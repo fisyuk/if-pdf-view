@@ -1580,7 +1580,7 @@ fn a_chord_with_shift() {
 }
 
 /// Up in a stepped field, and Shift+Up, as the program takes them before the field moves its
-/// caret: each runs the field's command with its own step on the value in effect.
+/// caret: each runs the field's command with its own step on the value in effect, nothing typed.
 #[test]
 fn a_stepped_field_by_its_keys() {
     let shared = Stocked::default();
@@ -1712,31 +1712,36 @@ fn steps_within_a_range() {
     }
 }
 
-/// a step of the size, in every window it stands in, drops a text typed and not entered and
-/// leaves the focus in the field: the next step goes on, and leaving the field runs nothing.
+
+
+
+
 #[test]
-fn a_step_drops_a_text_typed() {
+fn a_step_goes_from_the_number_typed() {
     let shared = Stocked::default();
     let [small, large] = STEP;
     for place in [Place::Drawer, Place::Own, Place::Settings] {
         let mut bench = degrees(&shared, Some([-180.0, 180.0]));
         macro_rules! act {
-            ($window:expr) => {{
+            ($window:expr, $text:expr) => {{
                 let window = &mut $window;
                 window.click(one(&window.find("stock.size", &json!({}))));
-                window.type_text("70");
+                window.type_text($text);
                 window.key(Key::Up);
                 window.key_by(Key::Up, true);
                 window.key(Key::Tab);
             }};
         }
-        match place {
-            Place::Drawer => act!(bench),
-            Place::Own => act!(bench.panel_window(STOCK).expect("it is open")),
-            Place::Settings => act!(bench.settings().expect("it is open")),
+        for (text, from) in [("70", 70.0), ("abc", 70.0 + small + large)] {
+            match place {
+                Place::Drawer => act!(bench, text),
+                Place::Own => act!(bench.panel_window(STOCK).expect("it is open"), text),
+                Place::Settings => act!(bench.settings().expect("it is open"), text),
+            }
+            let up = from + small;
+            assert_eq!(sizes(&mut bench), [up, up + large], "{text:?}, {place:?}");
+            assert_eq!(bench.message(), None, "{text:?}, {place:?}");
         }
-        let up = 10.0 + small;
-        assert_eq!(sizes(&mut bench), [up, up + large], "{place:?}");
     }
 }
 

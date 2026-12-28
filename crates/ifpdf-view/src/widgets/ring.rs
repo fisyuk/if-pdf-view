@@ -7,6 +7,8 @@ use masonry::theme::FOCUS_COLOR;
 
 const WIDTH: f64 = 2.0;
 const CORNERS: f64 = 3.0;
+/// The room a control brought into view keeps above and below it, for what its ring draws past it.
+pub(crate) const ROOM: f64 = 3.0;
 
 /// The ring inside the edge of `area`.
 pub(crate) fn draw(painter: &mut Painter<'_>, area: Rect) {

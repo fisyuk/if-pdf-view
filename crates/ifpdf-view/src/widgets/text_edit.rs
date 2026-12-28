@@ -1,0 +1,1725 @@
+//! The one text a person types into, in every window, and its
+//! box: the background, the border, the padding, the gray words of an empty field. The toolkit's own
+//! pair keeps its editor to itself, so it can neither take a letter back nor bring its caret into
+//! view, nor say what is selected in it. Ours stands on the same editor (`parley`) and says the
+//! toolkit's [`TextAction`]: changed, entered, canceled.
+
+use std::mem::take;
+use std::ops::Range;
+
+use masonry::TextAlign;
+use masonry::accesskit::{Action, ActionData, Node, Role};
+use masonry::core::keyboard::{Key, KeyState, NamedKey};
+use masonry::core::{
+    AccessCtx, AccessEvent, ActionCtx, ArcStr, BrushIndex, ChildrenIds, ComposeCtx, CursorIcon,
+    ErasedAction, EventCtx, Ime, KeyboardEvent, LayoutCtx, MeasureCtx, NewWidget, NoAction,
+    PaintCtx, PlainEditorAccessibility, PointerButton, PointerEvent, PropertiesMut, PropertiesRef,
+    QueryCtx, RegisterCtx, StyleProperty, TextEvent, TimerKey, Update, UpdateCtx, Widget, WidgetId,
+    WidgetMut, WidgetPod, paint_background, paint_border, render_text,
+    set_accesskit_brush_properties,
+};
+use masonry::imaging::Painter;
+use masonry::kurbo::{Affine, Axis, Point, Rect, Size, Vec2};
+use masonry::layout::{AsUnit, LayoutSize, LenReq, Length};
+use masonry::parley::PlainEditor;
+use masonry::parley::editing::{Generation, PlainEditorDriver};
+use masonry::peniko::Color;
+use masonry::properties::{
+    Background, BorderColor, BorderWidth, ContentColor, CornerRadius, LineBreaking, Padding,
+};
+use masonry::theme;
+use masonry::util::{Duration, Instant, bounding_box_to_rect};
+use masonry::widgets::{InsertNewline, Label, TextAction};
+use tracing::{Span, trace_span};
+
+/// The caret's half of a blink, and how long it blinks after the last key.
+const BLINK: Duration = Duration::from_millis(500);
+const BLINKS: Duration = Duration::from_secs(10);
+const BLINKER: TimerKey = TimerKey::new(0);
+/// The caret's width.
+const CARET: f32 = 1.5;
+
+/// The looks of a field, the toolkit's own for its input.
+const CORNERS: f64 = 4.0;
+const AROUND: (f64, f64) = (6.0, 12.0);
+
+/// The text itself: what takes the focus, the keys and the pointer in a field.
+pub(crate) struct TextEdit {
+    editor: PlainEditor<BrushIndex>,
+    runs: PlainEditorAccessibility,
+    /// The gray words of the box, for a screen reader.
+    placeholder: ArcStr,
+    /// The editor's state last laid out or painted.
+    seen: Generation,
+    /// The lines are broken at the width; else the text is one line, moved in its field.
+    wraps: bool,
+    align: TextAlign,
+    /// How far the line is moved to the left in its field, the width of the field, whether the text
+    /// is longer than it, and whether the text has the focus ([`TextEdit::place`]).
+    moved: f64,
+    room: f64,
+    long: bool,
+    focused: bool,
+    /// The place of the caret is to be told ([`Caret`]).
+    tells: bool,
+    /// The width the editor breaks its lines at now.
+    width: Option<f32>,
+    newline: InsertNewline,
+    history: History,
+    /// The caret is in the lit half of its blink, and the end of the blinking.
+    lit: bool,
+    until: Option<Instant>,
+}
+
+/// Where the caret stands: its line in the window's coordinates, told after a key, a letter, a paste
+/// and an undo, and where the text is asked to come into view. A field of one line, and any that is
+/// as high as its text, asks to be in view whole ([`in_view`]); a text of `many` lines tells the
+/// scroll it stands in, which goes to that line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Caret {
+    pub line: Rect,
+    pub many: bool,
+}
+
+/// A field's answer to an action of its text: whether it was a [`Caret`] of one that is to be in view
+/// whole, now asked for.
+pub(crate) fn in_view(ctx: &mut ActionCtx<'_>, action: &ErasedAction) -> bool {
+    let whole = action
+        .downcast_ref::<Caret>()
+        .is_some_and(|told| !told.many);
+    if whole {
+        ctx.request_scroll_to_this();
+        ctx.set_handled();
+    }
+    whole
+}
+
+/// How many steps a text takes back.
+const STEPS: usize = 200;
+
+/// A text and its selection: the end that stays, then the caret.
+#[derive(Clone, Debug, PartialEq)]
+struct State {
+    text: String,
+    at: (usize, usize),
+}
+
+/// One step of an undo: the piece at the byte `at` that was `old` and is `new`, and the selection
+/// before it and after it.
+#[derive(Clone, Debug, PartialEq)]
+struct Step {
+    at: usize,
+    old: String,
+    new: String,
+    before: (usize, usize),
+    after: (usize, usize),
+}
+
+/// What made a step: letters typed one after another and a run of deletions go on with the step
+/// before them; a cut, a paste and a composed text are each a step of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Made {
+    Typed,
+    Deleted,
+    Whole,
+}
+
+/// What a text can take back and bring again. It is the text's own and begins anew where the program
+/// puts a text there ([`TextEdit::reset_text`]).
+#[derive(Debug, Default)]
+struct History {
+    done: Vec<Step>,
+    undone: Vec<Step>,
+    /// What the last step goes on with; none once the caret was moved.
+    open: Option<Made>,
+    /// The text an input method began to compose over, until what it leaves is noted.
+    composed: Option<State>,
+}
+
+impl Step {
+    /// The piece that differs between two texts.
+    fn between(before: &State, after: &State) -> Option<Step> {
+        let (old, new) = (before.text.as_str(), after.text.as_str());
+        if old == new {
+            return None;
+        }
+        let same = old.chars().zip(new.chars()).take_while(|(a, b)| a == b);
+        let at: usize = same.map(|(same, _)| same.len_utf8()).sum();
+        let end_of = |text: &str| text.get(at..).unwrap_or_default().to_string();
+        let (mut old, mut new) = (end_of(old), end_of(new));
+        let same = old.chars().rev().zip(new.chars().rev());
+        let same = same.take_while(|(a, b)| a == b);
+        let end: usize = same.map(|(same, _)| same.len_utf8()).sum();
+        old.truncate(old.len() - end);
+        new.truncate(new.len() - end);
+        Some(Step {
+            at,
+            old,
+            new,
+            before: before.at,
+            after: after.at,
+        })
+    }
+
+    /// This step and the `next` as one; `text`: the text between them.
+    fn joined(&self, next: &Step, text: &str) -> Step {
+        let own = self.at..self.at + self.new.len();
+        let gone = next.at..next.at + next.old.len();
+        let all = own.start.min(gone.start)..own.end.max(gone.end);
+        let put = |piece: &str, over: Range<usize>| {
+            let part = |of: Range<usize>| text.get(of).unwrap_or_default();
+            [part(all.start..over.start), piece, part(over.end..all.end)].concat()
+        };
+        Step {
+            at: all.start,
+            old: put(&self.old, own),
+            new: put(&next.new, gone),
+            before: self.before,
+            after: next.after,
+        }
+    }
+}
+
+impl History {
+    /// Notes what was done to a text, in the open step or as a new one. A word ends with the blanks
+    /// after it.
+    fn note(&mut self, made: Made, before: &State, after: &State) {
+        let Some(step) = Step::between(before, after) else {
+            return;
+        };
+        self.undone.clear();
+        let blank = |text: &str, last: bool| {
+            let letter = if last {
+                text.chars().next_back()
+            } else {
+                text.chars().next()
+            };
+            letter.is_some_and(char::is_whitespace)
+        };
+        let goes_on = self.open == Some(made)
+            && match made {
+                Made::Typed => (self.done.last())
+                    .is_some_and(|last| !blank(&last.new, true) || blank(&step.new, false)),
+                Made::Deleted => true,
+                Made::Whole => false,
+            };
+        let last = if goes_on { self.done.pop() } else { None };
+        let step = last.map_or_else(|| step.clone(), |last| last.joined(&step, &before.text));
+        self.done.push(step);
+        if self.done.len() > STEPS {
+            self.done.remove(0);
+        }
+        self.open = Some(made);
+    }
+}
+
+/// Where a key moves the caret.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Up,
+    Down,
+    LineStart,
+    LineEnd,
+    Start,
+    End,
+}
+
+/// What a key does in a text.
+#[derive(Clone, Debug)]
+enum Does {
+    /// Moves the caret, the selection's other end staying where `true`.
+    Goes(Way, bool),
+    SelectAll,
+    SelectNone,
+    Copy,
+    Cut,
+    Undo,
+    Redo,
+    /// Deletes the selection, else the letter or, by `word`, the word after the caret or before it.
+    Delete {
+        ahead: bool,
+        word: bool,
+    },
+    Types(String),
+    Enter,
+    Cancel,
+}
+
+/// What the key pressed does; `None` for one that is not the text's. `newline`: what Enter does.
+fn asked(event: &KeyboardEvent, newline: InsertNewline) -> Option<Does> {
+    let shift = event.modifiers.shift();
+    let primary = crate::keys::mods(event.modifiers).primary;
+    let named = match &event.key {
+        Key::Named(named) => named,
+        Key::Character(typed) => {
+            let letter = primary.then(|| typed.to_ascii_lowercase());
+            return Some(match letter.as_deref() {
+                Some("a") if shift => Does::SelectNone,
+                Some("a") => Does::SelectAll,
+                Some("c") => Does::Copy,
+                Some("x") => Does::Cut,
+                Some("z") if shift => Does::Redo,
+                Some("z") => Does::Undo,
+                // Windows' own; on the others the key never comes here (`crate::keys::types_nothing`).
+                Some("y") if !shift => Does::Redo,
+                Some("y") => return None,
+                _ => Does::Types(typed.to_string()),
+            });
+        }
+    };
+    let way = match named {
+        NamedKey::ArrowLeft if primary => Way::WordLeft,
+        NamedKey::ArrowLeft => Way::Left,
+        NamedKey::ArrowRight if primary => Way::WordRight,
+        NamedKey::ArrowRight => Way::Right,
+        NamedKey::ArrowUp => Way::Up,
+        NamedKey::ArrowDown => Way::Down,
+        NamedKey::Home if primary => Way::Start,
+        NamedKey::Home => Way::LineStart,
+        NamedKey::End if primary => Way::End,
+        NamedKey::End => Way::LineEnd,
+        NamedKey::Delete | NamedKey::Backspace => {
+            return Some(Does::Delete {
+                ahead: *named == NamedKey::Delete,
+                word: primary,
+            });
+        }
+        NamedKey::Enter => {
+            let breaks = match newline {
+                InsertNewline::OnEnter => true,
+                InsertNewline::OnShiftEnter => shift,
+                InsertNewline::Never => false,
+            };
+            return Some(if breaks {
+                Does::Types("\n".to_string())
+            } else {
+                Does::Enter
+            });
+        }
+        NamedKey::Escape => return Some(Does::Cancel),
+        _ => return None,
+    };
+    Some(Does::Goes(way, shift))
+}
+
+impl TextEdit {
+    /// A text of one line, or of many where it is given [`TextEdit::newline`].
+    pub(crate) fn new(text: &str) -> TextEdit {
+        let mut editor = PlainEditor::new(theme::TEXT_SIZE_NORMAL);
+        theme::default_text_styles(editor.edit_styles());
+        editor.set_text(text);
+        TextEdit {
+            editor,
+            runs: PlainEditorAccessibility::default(),
+            placeholder: "".into(),
+            seen: Generation::default(),
+            wraps: true,
+            align: TextAlign::Start,
+            moved: 0.0,
+            room: 0.0,
+            long: false,
+            focused: false,
+            tells: false,
+            width: None,
+            newline: InsertNewline::Never,
+            history: History::default(),
+            lit: true,
+            until: None,
+        }
+    }
+
+    pub(crate) fn with_style(mut self, style: impl Into<StyleProperty>) -> Self {
+        self.editor.edit_styles().insert(style.into());
+        self
+    }
+
+    /// Whether a line longer than the field is broken.
+    pub(crate) fn with_word_wrap(mut self, wraps: bool) -> Self {
+        self.wraps = wraps;
+        self
+    }
+
+    pub(crate) fn with_text_alignment(mut self, align: TextAlign) -> Self {
+        self.editor.set_alignment(align);
+        self.align = align;
+        self
+    }
+
+    pub(crate) fn with_insert_newline(mut self, newline: InsertNewline) -> Self {
+        self.newline = newline;
+        self
+    }
+
+    /// The text without what an input method is composing in it.
+    pub(crate) fn text(&self) -> String {
+        self.editor.text().to_string()
+    }
+
+    /// The text selected; `None` with no selection and while a text is being composed.
+    pub(crate) fn selected(&self) -> Option<&str> {
+        (self.editor.selected_text()).filter(|text| !text.is_empty())
+    }
+
+    /// Whether there is a step to take back, and one to bring again.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn undoes(&self) -> [bool; 2] {
+        if self.editor.is_composing() {
+            return [false; 2];
+        }
+        let left = (self.history.composed.as_ref())
+            .is_some_and(|before| self.editor.raw_text() != before.text);
+        [
+            left || !self.history.done.is_empty(),
+            !left && !self.history.undone.is_empty(),
+        ]
+    }
+
+    /// Puts `text` in place of the one there, the caret at its end; nothing before it can be taken
+    /// back.
+    pub(crate) fn reset_text(this: &mut WidgetMut<'_, Self>, text: &str) {
+        let editor = &mut this.widget.editor;
+        this.widget.history = History::default();
+        editor.set_text(text);
+        let (fonts, layouts) = this.ctx.text_contexts();
+        editor.driver(fonts, layouts).move_to_text_end();
+        this.ctx.request_layout();
+    }
+
+    /// Selects from the byte `start`, the caret at the byte `end`.
+    pub(crate) fn select_byte_range(this: &mut WidgetMut<'_, Self>, start: usize, end: usize) {
+        let (fonts, layouts) = this.ctx.text_contexts();
+        let mut driver = this.widget.editor.driver(fonts, layouts);
+        driver.select_byte_range(start, end);
+        this.widget.history.open = None;
+        this.widget.place();
+        this.ctx.request_render();
+    }
+
+    fn set_placeholder(this: &mut WidgetMut<'_, Self>, words: ArcStr) {
+        this.widget.placeholder = words;
+        this.ctx.request_accessibility_update();
+    }
+
+    /// What an input method is to keep clear of.
+    fn composed_at(&self) -> Rect {
+        bounding_box_to_rect(self.editor.ime_cursor_area()) - self.by()
+    }
+
+    fn by(&self) -> Vec2 {
+        Vec2::new(self.moved, 0.0)
+    }
+
+    /// The caret in the text's coordinates, as if it were not moved.
+    fn caret(&self) -> Option<Rect> {
+        self.editor.cursor_geometry(CARET).map(bounding_box_to_rect)
+    }
+
+    /// Moves a line no further than its caret needs, with no blank at an end where there is text to
+    /// show; a line that fits, and one without the focus, stands as its alignment puts it.
+    fn place(&mut self) {
+        let Some(layout) = self.editor.try_layout().filter(|_| !self.wraps) else {
+            return;
+        };
+        let free = self.room - f64::from(layout.full_width());
+        self.long = free < 0.0;
+        if !self.long {
+            self.moved = match self.align {
+                TextAlign::End | TextAlign::Right => -free,
+                TextAlign::Center => -free / 2.0,
+                _ => 0.0,
+            };
+            return;
+        }
+        let most = f64::from(CARET) - free;
+        let caret = self.caret().filter(|_| self.focused);
+        self.moved = match (caret, self.align) {
+            (Some(caret), _) => {
+                let least = caret.x1 - self.room;
+                (self.moved.clamp(0.0, most)).max(least).min(caret.x0)
+            }
+            (None, TextAlign::End | TextAlign::Right) => most,
+            (None, _) => 0.0,
+        };
+    }
+
+    /// Has the place of the caret told, once the text is laid out and stands in its place.
+    fn tell(&mut self, ctx: &mut EventCtx<'_>) {
+        self.tells = true;
+        ctx.request_compose();
+    }
+
+    /// Lets `drive` act on the editor.
+    fn drive(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        drive: impl FnOnce(&mut PlainEditorDriver<'_, BrushIndex>),
+    ) {
+        let (fonts, layouts) = ctx.text_contexts();
+        drive(&mut self.editor.driver(fonts, layouts));
+    }
+
+    fn state(&self) -> State {
+        let selection = self.editor.raw_selection();
+        State {
+            text: self.editor.raw_text().to_string(),
+            at: (selection.anchor().index(), selection.focus().index()),
+        }
+    }
+
+    /// Lets `drive` change the text, by a step of the history.
+    fn edit(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        made: Made,
+        drive: impl FnOnce(&mut PlainEditorDriver<'_, BrushIndex>),
+    ) {
+        self.settle();
+        let before = self.state();
+        self.drive(ctx, drive);
+        self.history.note(made, &before, &self.state());
+        self.acted(ctx, true);
+    }
+
+    /// A composed text that came to nothing may have taken the selected text with it: that is a step.
+    fn settle(&mut self) {
+        if let Some(before) = self.history.composed.take() {
+            self.history.note(Made::Whole, &before, &self.state());
+        }
+    }
+
+    /// Takes the last step back, or brings it `again`.
+    fn undo(&mut self, ctx: &mut EventCtx<'_>, again: bool) {
+        self.settle();
+        let history = &mut self.history;
+        history.open = None;
+        let from = if again {
+            &mut history.undone
+        } else {
+            &mut history.done
+        };
+        let Some(step) = from.pop() else {
+            return;
+        };
+        let (gone, put, at) = if again {
+            (&step.old, &step.new, step.after)
+        } else {
+            (&step.new, &step.old, step.before)
+        };
+        // The text whole: a selection of the piece would take the letter its first mark stands on.
+        let now = self.editor.raw_text();
+        let part = |of: Range<usize>| now.get(of).unwrap_or_default();
+        let after = part(step.at + gone.len()..now.len());
+        let text = [part(0..step.at), put, after].concat();
+        self.editor.set_text(&text);
+        self.drive(ctx, |text| text.select_byte_range(at.0, at.1));
+        let to = if again {
+            &mut self.history.done
+        } else {
+            &mut self.history.undone
+        };
+        to.push(step);
+        self.acted(ctx, true);
+    }
+
+    /// Something acted on the editor: a text that is another now is said and laid out, a caret or
+    /// a selection that moved is painted.
+    fn acted(&mut self, ctx: &mut EventCtx<'_>, edited: bool) {
+        let now = self.editor.generation();
+        if now == self.seen {
+            return;
+        }
+        self.seen = now;
+        if edited {
+            ctx.submit_action::<TextAction>(TextAction::Changed(self.text()));
+            ctx.request_layout();
+        } else {
+            self.history.open = None;
+            self.place();
+            ctx.request_render();
+            ctx.set_ime_area(self.composed_at());
+        }
+    }
+
+    fn go(&mut self, ctx: &mut EventCtx<'_>, way: Way, extend: bool) {
+        self.drive(ctx, |text| match (way, extend) {
+            (Way::Left, false) => text.move_left(),
+            (Way::Left, true) => text.select_left(),
+            (Way::Right, false) => text.move_right(),
+            (Way::Right, true) => text.select_right(),
+            (Way::WordLeft, false) => text.move_word_left(),
+            (Way::WordLeft, true) => text.select_word_left(),
+            (Way::WordRight, false) => text.move_word_right(),
+            (Way::WordRight, true) => text.select_word_right(),
+            (Way::Up, false) => text.move_up(),
+            (Way::Up, true) => text.select_up(),
+            (Way::Down, false) => text.move_down(),
+            (Way::Down, true) => text.select_down(),
+            (Way::LineStart, false) => text.move_to_line_start(),
+            (Way::LineStart, true) => text.select_to_line_start(),
+            (Way::LineEnd, false) => text.move_to_line_end(),
+            (Way::LineEnd, true) => text.select_to_line_end(),
+            (Way::Start, false) => text.move_to_text_start(),
+            (Way::Start, true) => text.select_to_text_start(),
+            (Way::End, false) => text.move_to_text_end(),
+            (Way::End, true) => text.select_to_text_end(),
+        });
+        self.acted(ctx, false);
+    }
+
+    fn key(&mut self, ctx: &mut EventCtx<'_>, event: &KeyboardEvent) {
+        if event.state != KeyState::Down || self.editor.is_composing() {
+            return;
+        }
+        let Some(does) = asked(event, self.newline) else {
+            return;
+        };
+        ctx.set_handled();
+        if !matches!(does, Does::Copy | Does::Enter | Does::Cancel) {
+            self.tell(ctx);
+        }
+        match does {
+            Does::Goes(way, extend) => self.go(ctx, way, extend),
+            Does::SelectAll => {
+                self.drive(ctx, |text| text.select_all());
+                self.acted(ctx, false);
+            }
+            Does::SelectNone => {
+                self.drive(ctx, |text| text.collapse_selection());
+                self.acted(ctx, false);
+            }
+            Does::Copy | Does::Cut => {
+                let Some(text) = self.selected().map(str::to_string) else {
+                    return;
+                };
+                copy(ctx, text);
+                if matches!(does, Does::Cut) {
+                    self.edit(ctx, Made::Whole, |text| text.delete_selection());
+                }
+            }
+            Does::Delete { ahead, word } => {
+                self.edit(ctx, Made::Deleted, |text| match (ahead, word) {
+                    (true, true) => text.delete_word(),
+                    (true, false) => text.delete(),
+                    (false, true) => text.backdelete_word(),
+                    (false, false) => text.backdelete(),
+                });
+            }
+            Does::Types(typed) => {
+                self.edit(ctx, Made::Typed, |text| {
+                    text.insert_or_replace_selection(&typed);
+                });
+            }
+            Does::Undo => self.undo(ctx, false),
+            Does::Redo => self.undo(ctx, true),
+            Does::Enter => ctx.submit_action::<TextAction>(TextAction::Entered(self.text())),
+            Does::Cancel => ctx.submit_action::<TextAction>(TextAction::Cancelled),
+        }
+    }
+
+    /// An input method composes: its text stands in the field, underlined by the system's window,
+    /// until it is committed or dropped.
+    fn compose(&mut self, ctx: &mut EventCtx<'_>, event: &Ime) {
+        ctx.set_handled();
+        match event {
+            Ime::Enabled => {}
+            Ime::Preedit(text, caret) if !text.is_empty() => {
+                if self.history.composed.is_none() {
+                    self.history.composed = Some(self.state());
+                }
+                self.drive(ctx, |driver| driver.set_compose(text, *caret));
+                self.acted(ctx, true);
+                self.tell(ctx);
+            }
+            Ime::Preedit(..) | Ime::Disabled => {
+                self.drive(ctx, |driver| driver.clear_compose());
+                if self.editor.generation() != self.seen {
+                    self.seen = self.editor.generation();
+                    ctx.request_layout();
+                }
+            }
+            Ime::Commit(text) => {
+                let before = take(&mut self.history.composed).unwrap_or_else(|| self.state());
+                self.drive(ctx, |driver| driver.insert_or_replace_selection(text));
+                self.history.note(Made::Whole, &before, &self.state());
+                self.acted(ctx, true);
+                self.tell(ctx);
+            }
+        }
+    }
+
+    /// The caret is lit and blinks for a while from now, where the keys are the text's.
+    fn blink(&mut self, now: Instant) {
+        self.lit = true;
+        self.until = Some(now + BLINKS);
+    }
+
+    /// The width the lines are broken at in a field of `space`.
+    fn breaks_at(&self, space: f64) -> Option<f32> {
+        self.wraps.then_some(space as f32)
+    }
+
+    fn set_width(&mut self, width: Option<f32>) {
+        if self.width != width {
+            self.width = width;
+            self.editor.set_width(width);
+        }
+    }
+}
+
+impl Widget for TextEdit {
+    type Action = TextAction;
+
+    /// A press sets the caret, with Shift moves the selection's end there; two select a word, three a
+    /// line of the text; a drag selects.
+    fn on_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        if self.editor.is_composing() {
+            return;
+        }
+        let moved = self.by();
+        let place = |ctx: &EventCtx<'_>, at| {
+            let at: Point = ctx.local_position(at) + moved;
+            (at.x as f32, at.y as f32)
+        };
+        match event {
+            PointerEvent::Down(down)
+                if matches!(down.button, None | Some(PointerButton::Primary)) =>
+            {
+                let (x, y) = place(ctx, down.state.position);
+                let extend = down.state.modifiers.shift();
+                self.drive(ctx, |text| match down.state.count {
+                    2 => text.select_word_at_point(x, y),
+                    3 => text.select_hard_line_at_point(x, y),
+                    _ if extend => text.shift_click_extension(x, y),
+                    _ => text.move_to_point(x, y),
+                });
+                self.acted(ctx, false);
+                ctx.request_focus();
+                ctx.capture_pointer();
+            }
+            PointerEvent::Move(moved) if ctx.is_active() => {
+                let (x, y) = place(ctx, moved.current.position);
+                self.drive(ctx, |text| text.extend_selection_to_point(x, y));
+                self.acted(ctx, false);
+            }
+            _ => {}
+        }
+    }
+
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        let leaves = matches!(event, TextEvent::WindowFocusChange(false));
+        if ctx.is_window_focused() && ctx.is_focus_target() && !leaves {
+            if !self.lit {
+                ctx.request_paint_only();
+            }
+            self.blink(ctx.now());
+            ctx.set_timer(BLINKER, BLINK);
+        } else {
+            self.until = None;
+            ctx.cancel_timer(BLINKER);
+        }
+        match event {
+            TextEvent::Keyboard(key) => self.key(ctx, key),
+            TextEvent::Ime(ime) => self.compose(ctx, ime),
+            TextEvent::ClipboardPaste(text) => {
+                // An empty one deletes the selection: Cut of the window's own under Wayland (`app.rs`).
+                self.edit(ctx, Made::Whole, |driver| {
+                    driver.insert_or_replace_selection(text);
+                });
+                self.tell(ctx);
+            }
+            // The caret and the selection's color.
+            TextEvent::WindowFocusChange(_) => ctx.request_paint_only(),
+        }
+    }
+
+    fn accepts_focus(&self) -> bool {
+        true
+    }
+
+    fn accepts_text_input(&self) -> bool {
+        true
+    }
+
+    fn on_access_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &AccessEvent,
+    ) {
+        // The focus came by Tab, or a screen reader asks: in view is the field, and in it the caret.
+        if event.action == Action::ScrollIntoView {
+            self.tell(ctx);
+            ctx.set_handled();
+        }
+        if event.action != Action::SetTextSelection || self.editor.is_composing() {
+            return;
+        }
+        let Some(ActionData::SetTextSelection(selection)) = &event.data else {
+            return;
+        };
+        let (fonts, layouts) = ctx.text_contexts();
+        let mut driver = self.editor.driver(fonts, layouts);
+        self.runs
+            .select_from_access_selection(&mut driver, selection);
+        self.acted(ctx, false);
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        if let Update::FocusChanged(focused) = event {
+            self.focused = *focused;
+            self.place();
+        }
+        match event {
+            Update::FontsChanged => {
+                // Asking for the styles is what has the editor lay the text out anew.
+                let _ = self.editor.edit_styles();
+                ctx.request_layout();
+            }
+            Update::FocusChanged(true) => {
+                self.lit = true;
+                if ctx.is_window_focused() {
+                    self.blink(ctx.now());
+                    ctx.set_timer(BLINKER, BLINK);
+                }
+                ctx.request_render();
+            }
+            Update::FocusChanged(false) | Update::DisabledChanged(_) => {
+                self.history.open = None;
+                self.until = None;
+                ctx.cancel_timer(BLINKER);
+                ctx.request_render();
+            }
+            // The last blink leaves the caret lit.
+            Update::TimerFired(BLINKER) if ctx.is_window_focused() && ctx.is_focus_target() => {
+                let Some(until) = self.until else { return };
+                let left = until.saturating_duration_since(ctx.now());
+                let lit = left.is_zero() || !self.lit;
+                if self.lit != lit {
+                    self.lit = lit;
+                    ctx.request_paint_only();
+                }
+                if left.is_zero() {
+                    self.until = None;
+                } else {
+                    ctx.set_timer(BLINKER, BLINK.min(left));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn register_children(&mut self, _ctx: &mut RegisterCtx<'_>) {}
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        cross_length: Option<Length>,
+    ) -> Length {
+        let space = match (axis, len_req) {
+            (Axis::Horizontal, LenReq::MinContent) => Some(Length::ZERO),
+            (Axis::Horizontal, LenReq::MaxContent) => None,
+            (Axis::Horizontal, LenReq::FitContent(space)) => Some(space),
+            (Axis::Vertical, LenReq::MinContent) => cross_length.or(Some(Length::ZERO)),
+            (Axis::Vertical, _) => cross_length,
+        };
+        let asked = space.and_then(|space| self.breaks_at(space.get()));
+        // Measured at another width, the text goes back to the one it is laid out in.
+        let stands = self.width;
+        self.set_width(asked);
+        let (fonts, layouts) = ctx.text_contexts();
+        let layout = self.editor.layout(fonts, layouts);
+        let length = match axis {
+            Axis::Horizontal => asked.unwrap_or(layout.full_width()),
+            Axis::Vertical => layout.height(),
+        };
+        if stands != asked {
+            self.set_width(stands);
+            self.editor.refresh_layout(fonts, layouts);
+        }
+        f64::from(length).px()
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        self.set_width(self.breaks_at(size.width));
+        self.seen = self.editor.generation();
+        let (fonts, layouts) = ctx.text_contexts();
+        let layout = self.editor.layout(fonts, layouts);
+        let baseline = |line: usize| {
+            let line = layout.get(line)?;
+            Some(f64::from(line.metrics().baseline))
+        };
+        let ends = baseline(0).zip(baseline(layout.len().saturating_sub(1)));
+        match ends {
+            Some((first, last)) => ctx.set_baselines(first, last),
+            None => ctx.clear_baselines(),
+        }
+        self.room = size.width;
+        self.place();
+        // What is out of the field at its sides is not drawn over the box; letters may reach out of
+        // their line.
+        if self.long {
+            ctx.set_clip_path(size.to_rect().inflate(0.0, size.height));
+        } else {
+            ctx.clear_clip_path();
+        }
+        ctx.set_ime_area(self.composed_at());
+    }
+
+    /// By now the text is laid out and its place in the window is known.
+    fn compose(&mut self, ctx: &mut ComposeCtx<'_>) {
+        if !take(&mut self.tells) {
+            return;
+        }
+        ctx.mutate_self_later(|mut text| {
+            let mut text = text.downcast::<TextEdit>();
+            let Some(caret) = text.widget.caret() else {
+                return;
+            };
+            let line = (text.ctx.window_transform()).transform_rect_bbox(caret - text.widget.by());
+            let many = !matches!(text.widget.newline, InsertNewline::Never);
+            text.ctx
+                .submit_untyped_action(Box::new(Caret { line, many }));
+        });
+    }
+
+    fn paint(
+        &mut self,
+        ctx: &mut PaintCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        painter: &mut Painter<'_>,
+    ) {
+        if self.editor.try_layout().is_none() {
+            let (fonts, layouts) = ctx.text_contexts();
+            self.editor.refresh_layout(fonts, layouts);
+        }
+        if ctx.is_focus_target() {
+            let front = ctx.is_window_focused();
+            let ground = if front {
+                theme::ACCENT_COLOR
+            } else {
+                theme::DISABLED_TEXT_COLOR
+            };
+            for (part, _) in self.editor.selection_geometry() {
+                let part = bounding_box_to_rect(part) - self.by();
+                painter.fill(part, ground).draw();
+            }
+            if let Some(caret) = self.caret().filter(|_| self.lit && front) {
+                painter.fill(caret - self.by(), theme::TEXT_COLOR).draw();
+            }
+        }
+        let ink = ink(ctx.is_disabled());
+        if let Some(layout) = self.editor.try_layout() {
+            let at = Affine::translate(-self.by());
+            render_text(painter, at, layout, &[ink.into()], true);
+        }
+    }
+
+    fn get_cursor(&self, _ctx: &QueryCtx<'_>, _pos: Point) -> CursorIcon {
+        CursorIcon::Text
+    }
+
+    fn accessibility_role(&self) -> Role {
+        match self.newline {
+            InsertNewline::Never => Role::TextInput,
+            _ => Role::MultilineTextInput,
+        }
+    }
+
+    fn accessibility(
+        &mut self,
+        ctx: &mut AccessCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        node: &mut Node,
+    ) {
+        if !self.placeholder.is_empty() {
+            node.set_placeholder(self.placeholder.to_string());
+        }
+        let ink = ink(ctx.is_disabled());
+        let at = ctx.border_box_translation() - self.by();
+        // Nothing comes back only where the text is not laid out, and it always is by now.
+        let _ = self.runs.build_nodes(
+            &self.editor,
+            ctx.tree_update(),
+            node,
+            AccessCtx::next_node_id,
+            at.x,
+            at.y,
+            |node, style| set_accesskit_brush_properties(node, style, &[ink.into()]),
+        );
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::new()
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("TextEdit", id = id.trace())
+    }
+
+    fn get_debug_text(&self) -> Option<String> {
+        Some(self.editor.text().chars().take(100).collect())
+    }
+}
+
+/// Puts a text on the clipboard by the toolkit's signal, as [`crate::app`]'s `copy` does. Under Wayland,
+/// where that signal is of no use, the key never comes here: the window takes it
+/// ([`crate::clipboard::asked`]).
+#[allow(clippy::disallowed_methods)]
+fn copy(ctx: &mut EventCtx<'_>, text: String) {
+    ctx.set_clipboard(text);
+}
+
+fn ink(disabled: bool) -> Color {
+    if disabled {
+        theme::DISABLED_TEXT_COLOR
+    } else {
+        theme::TEXT_COLOR
+    }
+}
+
+/// The box of a [`TextEdit`]: its ground and border, white while the text has the focus, and the
+/// gray words while it is empty.
+pub(crate) struct TextBox {
+    text: WidgetPod<TextEdit>,
+    words: WidgetPod<Label>,
+    said: ArcStr,
+    /// Nothing is drawn outside the padding's inner edge.
+    clip: bool,
+}
+
+/// The gray words of an empty field.
+fn words(words: ArcStr) -> WidgetPod<Label> {
+    let label = Label::new(words).accessibility_hidden(true).prepare();
+    label
+        .with_props((
+            LineBreaking::Clip,
+            ContentColor::new(theme::PLACEHOLDER_COLOR),
+        ))
+        .to_pod()
+}
+
+impl TextBox {
+    pub(crate) fn new(text: NewWidget<TextEdit>) -> TextBox {
+        TextBox {
+            text: text.to_pod(),
+            words: words("".into()),
+            said: "".into(),
+            clip: false,
+        }
+    }
+
+    /// Shows `said` in gray while the field is empty.
+    pub(crate) fn with_placeholder(mut self, said: impl Into<ArcStr>) -> Self {
+        let said = said.into();
+        self.words = words(said.clone());
+        self.said = said;
+        self
+    }
+
+    pub(crate) fn with_clip(mut self, clip: bool) -> Self {
+        self.clip = clip;
+        self
+    }
+
+    /// The box with the toolkit's padding.
+    pub(crate) fn boxed(self) -> NewWidget<TextBox> {
+        self.padded(Padding::from_vh(AROUND.0.px(), AROUND.1.px()))
+    }
+
+    /// The box with a `padding` of its own.
+    pub(crate) fn padded(self, padding: Padding) -> NewWidget<TextBox> {
+        NewWidget::new(self).with_props((padding, border()))
+    }
+
+    pub(crate) fn text_mut<'t>(this: &'t mut WidgetMut<'_, Self>) -> WidgetMut<'t, TextEdit> {
+        this.ctx.get_mut(&mut this.widget.text)
+    }
+
+    pub(crate) fn set_placeholder(this: &mut WidgetMut<'_, Self>, said: impl Into<ArcStr>) {
+        let said = said.into();
+        this.widget.said = said.clone();
+        Label::set_text(&mut this.ctx.get_mut(&mut this.widget.words), said.clone());
+        TextEdit::set_placeholder(&mut Self::text_mut(this), said);
+    }
+}
+
+fn border() -> BorderWidth {
+    BorderWidth {
+        width: theme::BORDER_WIDTH,
+    }
+}
+
+impl Widget for TextBox {
+    type Action = NoAction;
+
+    /// A press on the padding is the text's too.
+    fn on_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        if let PointerEvent::Down(down) = event
+            && matches!(down.button, None | Some(PointerButton::Primary))
+        {
+            ctx.set_focus(self.text.id());
+        }
+    }
+
+    fn on_action(
+        &mut self,
+        ctx: &mut ActionCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        action: &ErasedAction,
+        _source: WidgetId,
+    ) {
+        in_view(ctx, action);
+    }
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        ctx.register_child(&mut self.text);
+        ctx.register_child(&mut self.words);
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        match event {
+            Update::WidgetAdded => ctx.mutate_self_later(|mut this| {
+                let mut this = this.downcast::<Self>();
+                let said = this.widget.said.clone();
+                TextEdit::set_placeholder(&mut Self::text_mut(&mut this), said);
+            }),
+            Update::ChildFocusChanged(_) => ctx.request_pre_paint(),
+            _ => {}
+        }
+    }
+
+    fn measure(
+        &mut self,
+        ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        axis: Axis,
+        len_req: LenReq,
+        cross_length: Option<Length>,
+    ) -> Length {
+        if let LenReq::FitContent(space) = len_req {
+            return space;
+        }
+        let around = LayoutSize::maybe(axis.cross(), cross_length);
+        ctx.compute_length(&mut self.text, len_req.into(), around, axis, cross_length)
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        ctx.run_layout(&mut self.text, size);
+        ctx.place_child(&mut self.text, Point::ORIGIN);
+        ctx.derive_baselines(&self.text);
+        let empty = (ctx.get_raw(&mut self.text).0.editor.raw_text()).is_empty();
+        ctx.set_stashed(&mut self.words, !empty);
+        if empty {
+            ctx.run_layout(&mut self.words, size);
+            ctx.place_child(&mut self.words, Point::ORIGIN);
+        }
+        if self.clip {
+            ctx.set_clip_path(size.to_rect());
+        }
+    }
+
+    fn pre_paint(
+        &mut self,
+        ctx: &mut PaintCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        painter: &mut Painter<'_>,
+    ) {
+        let edge = ctx.border_box();
+        let corners = CornerRadius {
+            radius: CORNERS.px(),
+        };
+        let line = if ctx.has_focus_target() {
+            theme::FOCUS_COLOR
+        } else {
+            theme::ZYNC_600
+        };
+        let ground = Background::Color(theme::TEXT_BACKGROUND_COLOR);
+        paint_background(painter, edge, &ground, &border(), &corners);
+        paint_border(
+            painter,
+            edge,
+            &BorderColor { color: line },
+            &border(),
+            &corners,
+        );
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::GenericContainer
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::from_slice(&[self.text.id(), self.words.id()])
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("TextBox", id = id.trace())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use masonry::accesskit::{
+        Action, ActionData, ActionRequest, TextPosition, TextSelection, TreeId,
+    };
+    use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
+    use masonry::core::{
+        FromDynWidget, Ime, KeyboardEvent, Modifiers, NewWidget, PointerButton, PointerButtonEvent,
+        PointerEvent, PointerInfo, PointerState, PointerType, PointerUpdate, TextEvent, Widget,
+        WidgetTag,
+    };
+    use masonry::dpi::PhysicalPosition;
+    use masonry::theme::default_property_set;
+    use masonry::widgets::{InsertNewline, TextAction, TextArea, TextInput};
+    use masonry_testing::{TestHarness, TestHarnessParams};
+
+    use masonry::TextAlign;
+
+    use super::{TextBox, TextEdit};
+
+    const PRIMARY: Modifiers = if cfg!(target_os = "macos") {
+        Modifiers::META
+    } else {
+        Modifiers::CONTROL
+    };
+
+    /// One thing done to a field.
+    #[derive(Clone, Debug)]
+    enum Do {
+        /// A character typed, a named key, with what is held.
+        Key(Key, Modifiers),
+        /// A press at a place in the window, of so many clicks, with what is held; a move; a release.
+        Press(f64, f64, u8, Modifiers),
+        Move(f64, f64),
+        Release,
+        Compose(Ime),
+        Paste(&'static str),
+        /// A screen reader selects from one letter to another in the first run.
+        Select(usize, usize),
+        Window(bool),
+    }
+
+    fn pressed(key: Key, held: Modifiers) -> TextEvent {
+        TextEvent::Keyboard(KeyboardEvent {
+            state: KeyState::Down,
+            key,
+            code: Code::Unidentified,
+            modifiers: held,
+            ..KeyboardEvent::default()
+        })
+    }
+
+    fn mouse(at: (f64, f64), count: u8, held: Modifiers) -> (PointerInfo, PointerState) {
+        let pointer = PointerInfo {
+            pointer_id: Some(masonry::core::PointerId::PRIMARY),
+            persistent_device_id: None,
+            pointer_type: PointerType::Mouse,
+        };
+        let state = PointerState {
+            position: PhysicalPosition::new(at.0, at.1),
+            count,
+            modifiers: held,
+            ..PointerState::default()
+        };
+        (pointer, state)
+    }
+
+    /// A field in its bench and what of it is compared.
+    struct Bench<W: Widget> {
+        harness: TestHarness<W>,
+        text: WidgetTag<dyn Widget>,
+        at: (f64, f64),
+    }
+
+    impl<W: Widget + FromDynWidget> Bench<W> {
+        fn of(field: NewWidget<W>) -> Bench<W> {
+            let params = TestHarnessParams::size_and_padding((160, 90), 4);
+            let mut harness = TestHarness::create_with(default_property_set(), field, params);
+            let first = harness.root_widget().children()[0].id();
+            let text = harness.make_dyn_tag_for_widget(first);
+            harness.focus_on(text);
+            Bench {
+                harness,
+                text,
+                at: (0.0, 0.0),
+            }
+        }
+
+        fn run(&mut self, act: &Do) {
+            let button = Some(PointerButton::Primary);
+            match act.clone() {
+                Do::Key(key, held) => {
+                    self.harness.process_text_event(pressed(key, held));
+                }
+                Do::Press(x, y, count, held) => {
+                    self.at = (x, y);
+                    let (pointer, state) = mouse(self.at, count, held);
+                    let down = PointerButtonEvent {
+                        pointer,
+                        button,
+                        state,
+                    };
+                    self.harness.process_pointer_event(PointerEvent::Down(down));
+                }
+                Do::Move(x, y) => {
+                    self.at = (x, y);
+                    let (pointer, current) = mouse(self.at, 1, Modifiers::empty());
+                    let moved = PointerUpdate {
+                        pointer,
+                        current,
+                        coalesced: vec![],
+                        predicted: vec![],
+                    };
+                    self.harness
+                        .process_pointer_event(PointerEvent::Move(moved));
+                }
+                Do::Release => {
+                    let (pointer, state) = mouse(self.at, 1, Modifiers::empty());
+                    let up = PointerButtonEvent {
+                        pointer,
+                        button,
+                        state,
+                    };
+                    self.harness.process_pointer_event(PointerEvent::Up(up));
+                }
+                Do::Compose(ime) => {
+                    self.harness.process_text_event(TextEvent::Ime(ime));
+                }
+                Do::Paste(text) => {
+                    let paste = TextEvent::ClipboardPaste(text.to_string());
+                    self.harness.process_text_event(paste);
+                }
+                Do::Select(from, to) => {
+                    let node = self
+                        .harness
+                        .access_node(self.text)
+                        .expect("the text's node");
+                    let run = node.data().children()[0];
+                    let at = |character_index| TextPosition {
+                        node: run,
+                        character_index,
+                    };
+                    let selection = TextSelection {
+                        anchor: at(from),
+                        focus: at(to),
+                    };
+                    let target_node = self.harness.get_widget(self.text).id().to_raw().into();
+                    self.harness.process_access_event(ActionRequest {
+                        action: Action::SetTextSelection,
+                        target_tree: TreeId::ROOT,
+                        target_node,
+                        data: Some(ActionData::SetTextSelection(selection)),
+                    });
+                }
+                Do::Window(focused) => {
+                    let event = TextEvent::WindowFocusChange(focused);
+                    self.harness.process_text_event(event);
+                }
+            }
+        }
+
+        /// The text and the actions said, what Primary+C copies, the text's node with its runs and
+        /// where an input method is to stand. The ids of a tree are named by their order in it.
+        fn seen(&mut self) -> [String; 4] {
+            let mut said = Vec::new();
+            // Ours tells where its caret stands besides.
+            while let Some((action, _)) = self.harness.pop_action_erased() {
+                said.extend(
+                    action
+                        .downcast_ref::<TextAction>()
+                        .map(|act| format!("{act:?}")),
+                );
+            }
+            let _ = self.harness.redraw();
+            let node = self
+                .harness
+                .access_node(self.text)
+                .expect("the text's node");
+            let own = self.harness.get_widget(self.text).id().to_raw();
+            let mut ids = vec![masonry::accesskit::NodeId::from(own)];
+            ids.extend(node.data().children());
+            let mut whole = format!("{:?}", node.data());
+            for child in node.children() {
+                whole.push_str(&format!("\n{:?}", child.data()));
+            }
+            for (at, id) in ids.iter().enumerate() {
+                for end in [",", "]", " "] {
+                    whole = whole.replace(&format!("{id:?}{end}"), &format!("id {at}{end}"));
+                }
+            }
+            let at = format!("{:?}", self.harness.ime_rect());
+            // Copied last: the key itself lights the caret.
+            self.run(&Do::Key(Key::Character("c".into()), PRIMARY));
+            let copied = self.harness.clipboard_contents();
+            [format!("{said:?}"), copied, whole, at]
+        }
+    }
+
+    /// The same events, given to the toolkit's text and to ours, leave the same text, the same
+    /// selection, the same node and the same place for an input method. Each case is a branch of
+    /// what a field does; the text is Latin and of two bytes a letter.
+    #[test]
+    fn our_text_does_what_the_toolkits_did() {
+        use NamedKey::{
+            ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Backspace, Delete, End, Enter, Escape, Home,
+        };
+        let none = Modifiers::empty();
+        let shift = Modifiers::SHIFT;
+        let named = |key: NamedKey, held| Do::Key(Key::Named(key), held);
+        let typed = |text: &str, held| Do::Key(Key::Character(text.into()), held);
+        let moves = [ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home, End];
+        let mut cases = Vec::new();
+        for held in [none, shift, PRIMARY, PRIMARY | shift] {
+            // From the text's end and from its middle.
+            cases.push(moves.map(|key| named(key, held)).to_vec());
+            let middle = [Do::Press(40.0, 14.0, 1, none), Do::Release];
+            cases.push([&middle[..], &moves.map(|key| named(key, held))].concat());
+        }
+        for key in [Backspace, Delete] {
+            for held in [none, PRIMARY] {
+                let at = Do::Press(40.0, 14.0, 1, none);
+                cases.push(vec![at, named(key, held), named(key, held)]);
+                cases.push(vec![
+                    typed("a", PRIMARY),
+                    named(key, held),
+                    named(key, held),
+                ]);
+            }
+        }
+        for held in [none, shift] {
+            cases.push(vec![named(ArrowLeft, none), named(Enter, held)]);
+        }
+        cases.push(vec![
+            typed("д", none),
+            typed(" ", none),
+            typed("a", PRIMARY),
+            typed("A", PRIMARY | shift),
+            typed("A", PRIMARY),
+            typed("z", none),
+            named(Escape, none),
+        ]);
+        cases.push(vec![
+            named(Home, shift),
+            typed("x", PRIMARY),
+            typed("x", PRIMARY),
+            Do::Paste("вставка"),
+            Do::Paste(""),
+        ]);
+        cases.push(vec![
+            Do::Press(40.0, 14.0, 2, none),
+            Do::Release,
+            Do::Press(40.0, 14.0, 3, none),
+            Do::Release,
+            Do::Press(20.0, 14.0, 1, none),
+            Do::Move(60.0, 14.0),
+            Do::Move(10.0, 30.0),
+            Do::Release,
+            Do::Move(90.0, 14.0),
+            Do::Press(70.0, 14.0, 1, shift),
+            Do::Release,
+            Do::Window(false),
+            Do::Window(true),
+        ]);
+        let preedit = |text: &str, at| Do::Compose(Ime::Preedit(text.to_string(), at));
+        cases.push(vec![
+            named(ArrowLeft, shift),
+            Do::Compose(Ime::Enabled),
+            preedit("に", Some((3, 3))),
+            // While a text is composed, the keys and the pointer are the input method's.
+            named(Backspace, none),
+            Do::Press(20.0, 14.0, 1, none),
+            Do::Release,
+            preedit("にほ", None),
+            preedit("", None),
+            Do::Compose(Ime::Commit("日本".to_string())),
+            preedit("に", Some((0, 3))),
+            Do::Compose(Ime::Disabled),
+        ]);
+        cases.push(vec![Do::Select(1, 3), Do::Select(3, 0)]);
+
+        for newline in [
+            InsertNewline::Never,
+            InsertNewline::OnShiftEnter,
+            InsertNewline::OnEnter,
+        ] {
+            let text = match newline {
+                InsertNewline::Never => "one дваж(2) four",
+                _ => "one дваж(2) four five six seven\nnine",
+            };
+            for case in &cases {
+                let area = TextArea::new_editable(text).with_insert_newline(newline);
+                let theirs =
+                    TextInput::from_text_area(NewWidget::new(area)).with_placeholder("Say");
+                let mut theirs = Bench::of(NewWidget::new(theirs));
+                let area = TextEdit::new(text).with_insert_newline(newline);
+                let ours = TextBox::new(NewWidget::new(area)).with_placeholder("Say");
+                let mut ours = Bench::of(ours.boxed());
+                assert_eq!(ours.seen(), theirs.seen(), "{newline:?} before {case:?}");
+                for (at, act) in case.iter().enumerate() {
+                    ours.run(act);
+                    theirs.run(act);
+                    let done = &case[..=at];
+                    assert_eq!(ours.seen(), theirs.seen(), "{newline:?} after {done:?}");
+                }
+            }
+        }
+    }
+
+    /// A letter typed at `text`'s field.
+    fn letter(typed: &str) -> Do {
+        Do::Key(Key::Character(typed.into()), Modifiers::empty())
+    }
+
+    /// What is done to a text is taken back step by step, each time to the text and the selection as
+    /// they were before the step, and brought again. Every case names the texts between its steps.
+    #[test]
+    fn a_text_is_undone_by_steps() {
+        use NamedKey::{ArrowLeft, Backspace, Delete, End, Home};
+        let none = Modifiers::empty();
+        let shift = Modifiers::SHIFT;
+        let named = |key: NamedKey, held| Do::Key(Key::Named(key), held);
+        let typed =
+            |text: &str| -> Vec<Do> { text.chars().map(|one| letter(&one.to_string())).collect() };
+        let chord = |text: &str, held| Do::Key(Key::Character(text.into()), PRIMARY | held);
+        let preedit = |text: &str| Do::Compose(Ime::Preedit(text.to_string(), None));
+        let commit = |text: &str| Do::Compose(Ime::Commit(text.to_string()));
+        let all = |selected: &[Do], after: &[Do]| [selected, after].concat();
+        let last = named(ArrowLeft, shift);
+        // What was done to "ab дом", and the texts from the first to the last.
+        let cases: Vec<(Vec<Do>, &[&str])> = vec![
+            // By words, the blanks with the word before them.
+            (
+                typed("s на  2"),
+                &["ab дом", "ab домs ", "ab домs на  ", "ab домs на  2"],
+            ),
+            // The caret moved in the middle of a word ends the step, also where it comes back.
+            (
+                all(
+                    &typed("xy"),
+                    &all(&[named(ArrowLeft, none), named(End, none)], &typed("z")),
+                ),
+                &["ab дом", "ab домxy", "ab домxyz"],
+            ),
+            // Runs of deletions, back and ahead, and a letter after them.
+            (
+                vec![
+                    named(Backspace, none),
+                    named(Backspace, none),
+                    named(Home, none),
+                    named(Delete, none),
+                    named(Delete, none),
+                    letter("q"),
+                ],
+                &["ab дом", "ab д", " д", "q д"],
+            ),
+            // A letter over a selection; a cut; a paste, two in a row; the window's cut.
+            (vec![last.clone(), letter("я")], &["ab дом", "ab доя"]),
+            (
+                vec![
+                    last.clone(),
+                    chord("x", none),
+                    Do::Paste("дно"),
+                    Do::Paste("дно"),
+                    last.clone(),
+                    Do::Paste(""),
+                ],
+                &["ab дом", "ab до", "ab додно", "ab доднодно", "ab доднодн"],
+            ),
+            // A composed text over a selection, as winit tells it: emptied, then committed.
+            (
+                vec![
+                    last.clone(),
+                    preedit("に"),
+                    preedit("にほ"),
+                    preedit(""),
+                    commit("日本"),
+                ],
+                &["ab дом", "ab до日本"],
+            ),
+            // One given up, the selected letter gone with it; then a word.
+            (
+                vec![last.clone(), preedit("に"), preedit(""), letter("n")],
+                &["ab дом", "ab до", "ab доn"],
+            ),
+            // A step that ends or begins inside a letter: a stress mark typed by itself, and a
+            // deletion that takes the mark alone from a letter of two characters.
+            (
+                all(
+                    &typed("а"),
+                    &[named(ArrowLeft, none), named(End, none), letter("\u{301}")],
+                ),
+                &["ab дом", "ab дома", "ab дома\u{301}"],
+            ),
+            (
+                vec![Do::Paste("и\u{306}"), named(Backspace, none)],
+                &["ab дом", "ab доми\u{306}", "ab доми"],
+            ),
+        ];
+        for (case, texts) in cases {
+            let field = || TextBox::new(NewWidget::new(TextEdit::new("ab дом")));
+            let mut bench = Bench::of(field().boxed());
+            let now = |bench: &Bench<TextBox>| {
+                let text = bench.harness.get_widget(bench.text);
+                let text = text.downcast::<TextEdit>().expect("our text");
+                (text.state(), text.undoes())
+            };
+            bench.run(&named(End, none));
+            let mut states = vec![now(&bench).0];
+            for act in &case {
+                bench.run(act);
+                let state = now(&bench).0;
+                // The state before a step: the last with the text that the step begins with.
+                if states.last().is_some_and(|last| last.text == state.text) {
+                    states.pop();
+                }
+                states.push(state);
+            }
+            let before: Vec<_> = (texts.iter())
+                .map(|text| states.iter().rfind(|state| state.text == *text))
+                .map(|state| state.expect("a text of the case").clone())
+                .collect();
+            let (undo, redo) = (chord("z", none), chord("Z", shift));
+            assert_eq!(now(&bench).1, [true, false], "{case:?}");
+            for state in before.iter().rev().skip(1) {
+                bench.run(&undo);
+                let (text, [_, again]) = now(&bench);
+                assert_eq!((&text, again), (state, true), "{case:?}");
+            }
+            assert_eq!(now(&bench).1, [false, true], "{case:?}");
+            let _ = bench.seen();
+            // Nothing is left to take back: no word of a change.
+            bench.run(&undo);
+            assert_eq!(bench.seen()[0], "[]", "{case:?}");
+            assert_eq!(&now(&bench).0, &before[0], "{case:?}");
+            for text in &texts[1..] {
+                bench.run(&redo);
+                assert_eq!(now(&bench).0.text, *text, "{case:?}");
+                let said = TextAction::Changed(text.to_string());
+                let said = format!("{:?}", [format!("{said:?}")]);
+                assert_eq!(bench.seen()[0], said, "{case:?}");
+            }
+            // A letter after an undo drops what could be brought again.
+            bench.run(&undo);
+            bench.run(&letter("w"));
+            assert_eq!(now(&bench).1, [true, false], "{case:?}");
+            // A text the program puts there begins anew.
+            bench.harness.edit_root_widget(|mut field| {
+                TextEdit::reset_text(&mut TextBox::text_mut(&mut field), "new");
+            });
+            assert_eq!(now(&bench).1, [false, false], "{case:?}");
+        }
+    }
+
+    /// A line longer than its field stays one line and is moved no further than its caret asks: the
+    /// caret is in the field, no blank stands where there is text, and a click lands on the letter it
+    /// is over. Without the focus the line stands as its alignment puts it.
+    #[test]
+    fn the_caret_is_in_view() {
+        use NamedKey::{ArrowLeft, Backspace, End, Home};
+        let none = Modifiers::empty();
+        let named = |key: NamedKey| Do::Key(Key::Named(key), none);
+        let digits = ["1234567890"; 6].join(" ");
+        for align in [TextAlign::Start, TextAlign::Center, TextAlign::End] {
+            let area = TextEdit::new("")
+                .with_word_wrap(false)
+                .with_text_alignment(align);
+            let mut bench = Bench::of(TextBox::new(NewWidget::new(area)).boxed());
+            // The caret and the text's two ends in the field, and the field's width.
+            let stands = |bench: &Bench<TextBox>| {
+                let text = bench.harness.get_widget(bench.text);
+                let text = text.downcast::<TextEdit>().expect("our text");
+                let text = text.inner();
+                let caret = text.caret().expect("a caret") - text.by();
+                let layout = text.editor.try_layout().expect("laid out");
+                assert_eq!(layout.len(), 1, "one line");
+                let end = f64::from(layout.full_width()) - text.moved;
+                (caret, [-text.moved, end], text.room)
+            };
+            let shows = |bench: &Bench<TextBox>, act: &str| {
+                let (caret, [start, end], room) = stands(bench);
+                let inside = -0.01 <= caret.x0 && caret.x1 <= room + 0.01;
+                assert!(inside, "{align:?} {act}: {caret:?} in {room}");
+                assert!(
+                    end - start < room || (start <= 0.0 && end >= room - 2.0),
+                    "{align:?} {act}: a gap"
+                );
+            };
+            bench.run(&Do::Paste(Box::leak(digits.clone().into_boxed_str())));
+            shows(&bench, "pasted");
+            let (_, [start, end], room) = stands(&bench);
+            assert!(end - start > 2.0 * room, "longer than its field");
+            // Back into the text, no further than the caret asks: it comes to the field's start.
+            for _ in 0..digits.len() {
+                bench.run(&named(ArrowLeft));
+                shows(&bench, "to the left");
+            }
+            assert_eq!(stands(&bench).1[0], 0.0);
+            bench.run(&letter("7"));
+            shows(&bench, "typed at the start");
+            // Deleted at the end, the text follows the caret and leaves no gap.
+            bench.run(&named(End));
+            for _ in 0..30 {
+                bench.run(&named(Backspace));
+                shows(&bench, "deleted");
+            }
+            bench.run(&Do::Key(Key::Character("z".into()), PRIMARY));
+            shows(&bench, "undone");
+            // A click where the caret stands leaves it there, in a text that was moved.
+            bench.run(&named(End));
+            for _ in 0..4 {
+                bench.run(&named(ArrowLeft));
+            }
+            let (caret, [start, _], _) = stands(&bench);
+            assert!(start < -100.0, "moved");
+            let of = bench
+                .harness
+                .get_widget(bench.text)
+                .ctx()
+                .window_transform();
+            let at = of * caret.center();
+            let at_index = |bench: &Bench<TextBox>| {
+                let text = bench.harness.get_widget(bench.text);
+                text.downcast::<TextEdit>().expect("our text").state().at.1
+            };
+            let before = at_index(&bench);
+            bench.run(&Do::Press(at.x, at.y, 1, none));
+            bench.run(&Do::Release);
+            assert_eq!(at_index(&bench), before, "{align:?}: the click");
+            bench.run(&named(Home));
+            // Without the focus the alignment alone tells.
+            assert!(bench.harness.render_root().focus_on(None));
+            let _ = bench.harness.redraw();
+            let (_, [start, end], room) = stands(&bench);
+            match align {
+                TextAlign::End => assert!((end - room).abs() <= 2.0, "{end} of {room}"),
+                _ => assert_eq!(start, 0.0),
+            }
+        }
+    }
+}

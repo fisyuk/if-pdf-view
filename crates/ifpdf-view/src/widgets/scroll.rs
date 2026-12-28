@@ -12,10 +12,10 @@
 use masonry::accesskit::{Action, ActionData, Node, Role, ScrollUnit};
 use masonry::core::keyboard::{Key, NamedKey};
 use masonry::core::{
-    AccessCtx, AccessEvent, ChildrenIds, ComposeCtx, EventCtx, FromDynWidget, LayoutCtx,
-    MeasureCtx, NewWidget, PaintCtx, PointerButton, PointerEvent, PointerScrollEvent,
-    PropertiesMut, PropertiesRef, RegisterCtx, TextEvent, Update, UpdateCtx, Widget, WidgetId,
-    WidgetMut, WidgetPod,
+    AccessCtx, AccessEvent, ActionCtx, ChildrenIds, ComposeCtx, ErasedAction, EventCtx,
+    FromDynWidget, LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerButton, PointerEvent,
+    PointerScrollEvent, PropertiesMut, PropertiesRef, RegisterCtx, TextEvent, Update, UpdateCtx,
+    Widget, WidgetId, WidgetMut, WidgetPod,
 };
 use masonry::dpi::{LogicalPosition, PhysicalPosition};
 use masonry::imaging::Painter;
@@ -25,6 +25,8 @@ use masonry::peniko::Color;
 use tracing::{Span, trace_span};
 
 use crate::frame::HAIRLINE;
+use crate::widgets::ring;
+use crate::widgets::text_edit::Caret;
 
 /// The strip the bar takes at the box's right edge, and the gap between it and the content.
 pub(crate) const BAR: f64 = 8.0;
@@ -65,6 +67,9 @@ pub(crate) struct Scroll<W: Widget + ?Sized> {
     content: f64,
     /// Whether the bar is shown, as of the last layout.
     shown: bool,
+    /// The line of the caret in a text of many lines, in the content's coordinates, until the scroll
+    /// has gone to it (`Scroll::on_action`).
+    line: Option<(f64, f64)>,
     /// Where in the thumb the pointer took hold, while it drags.
     grab: Option<f64>,
     /// The widget inside told of every scroll and layout.
@@ -87,6 +92,7 @@ impl<W: Widget + ?Sized> Scroll<W> {
             view: Size::ZERO,
             content: 0.0,
             shown: false,
+            line: None,
             grab: None,
             tell: None,
             dragged: None,
@@ -298,6 +304,24 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
         }
     }
 
+    /// The text in the box says where its caret stands. The scroll asks for itself, so that one around
+    /// it brings the whole box into view, and goes to the line as that request comes to it: the toolkit
+    /// carries one rectangle up the tree and does not count what the scrolls on its way have moved.
+    fn on_action(
+        &mut self,
+        ctx: &mut ActionCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        action: &ErasedAction,
+        _source: WidgetId,
+    ) {
+        if let Some(caret) = action.downcast_ref::<Caret>() {
+            let own = |y: f64| ctx.to_local(Point::new(caret.line.x0, y)).y + self.offset;
+            self.line = Some((own(caret.line.y0), own(caret.line.y1)));
+            ctx.request_scroll_to_this();
+            ctx.set_handled();
+        }
+    }
+
     /// The keys a widget inside did not take scroll the column.
     fn on_text_event(
         &mut self,
@@ -348,16 +372,22 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
         match event {
-            Update::HoveredChanged(_) | Update::ActiveChanged(_) => ctx.request_render(),
+            Update::HoveredChanged(_) | Update::ActiveChanged(_) | Update::FocusChanged(_) => {
+                ctx.request_render();
+            }
             // No move tells that the pointer has left the box.
             Update::ChildHoveredChanged(false) if self.near => {
                 self.near = false;
                 ctx.request_render();
             }
             // A widget inside took the focus: bring it into view (its rectangle is in the
-            // content's coordinates).
+            // content's coordinates), its ring too.
             Update::RequestPanToChild(target) => {
-                let (top, bottom) = (target.y0, target.y1);
+                let around = (
+                    (target.y0 - ring::ROOM).max(0.0),
+                    (target.y1 + ring::ROOM).min(self.content),
+                );
+                let (top, bottom) = self.line.take().unwrap_or(around);
                 let (start, view) = (self.offset, self.view.height);
                 let held = (top <= start && start + view <= bottom)
                     || (start <= top && bottom <= start + view);
@@ -438,13 +468,17 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
 
     fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
 
-    /// The thumb over the content, a row's ground under an overlaid bar.
+    /// The thumb over the content, a row's ground under an overlaid bar; under it the ring, where the
+    /// box itself has the focus.
     fn post_paint(
         &mut self,
         ctx: &mut PaintCtx<'_>,
         _props: &PropertiesRef<'_>,
         painter: &mut Painter<'_>,
     ) {
+        if ctx.is_focus_target() {
+            ring::draw(painter, self.view.to_rect());
+        }
         let Some(strip) = self.thumb() else { return };
         let light = self.grab.is_some() || self.near || ctx.is_hovered();
         let width = if light { BAR } else { REST };
@@ -505,10 +539,12 @@ pub(crate) fn clear_of_bar<R: Widget, W: Widget + FromDynWidget>(
     tag: masonry::core::WidgetTag<Scroll<W>>,
 ) {
     use masonry::core::WidgetRef;
-    use masonry::widgets::{Label, TextInput};
+    use masonry::widgets::Label;
+
+    use crate::widgets::text_edit::TextBox;
 
     fn right(widget: WidgetRef<'_, dyn Widget>) -> f64 {
-        let text = widget.downcast::<Label>().is_some() || widget.downcast::<TextInput>().is_some();
+        let text = widget.downcast::<Label>().is_some() || widget.downcast::<TextBox>().is_some();
         let own = text.then(|| widget.ctx().bounding_box().x1);
         let under = widget.children().into_iter().map(right);
         under.chain(own).fold(f64::NEG_INFINITY, f64::max)

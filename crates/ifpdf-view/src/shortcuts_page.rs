@@ -27,7 +27,7 @@ use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::peniko::Color;
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{ContentColor, Gap, LineBreaking, Padding};
-use masonry::widgets::{Flex, Label, TextAction, TextArea, TextInput};
+use masonry::widgets::{Flex, Label, TextAction};
 use serde_json::json;
 use tracing::{Span, trace_span};
 
@@ -38,6 +38,7 @@ use crate::widgets::elided::Elided;
 use crate::widgets::menu_bar::Row;
 use crate::widgets::ring;
 use crate::widgets::scroll::Scroll;
+use crate::widgets::text_edit::{TextBox, TextEdit};
 use crate::widgets::zoom_field::{ZoomAct, ZoomField};
 
 /// The layout's colors.
@@ -716,7 +717,7 @@ impl Widget for Caption {
 }
 
 /// The find field as the window needs to know it: whether it has the focus.
-pub(crate) struct FindField(WidgetPod<TextInput>);
+pub(crate) struct FindField(WidgetPod<TextBox>);
 
 /// The find field took the focus or lost it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1313,13 +1314,13 @@ impl Widget for BarLine {
 /// Its widgets are kept by their ids, for the toolkit frees no tag as a widget goes, and they are
 /// made again each time the keyboard's part comes.
 fn made(tree: &mut impl Tree, words: &Words<'_>, keys: &Arc<Shortcuts>) -> Page {
-    let area = TextArea::new_editable("")
+    let area = TextEdit::new("")
         .with_word_wrap(false)
         .with_style(StyleProperty::FontSize(15.0));
-    let field = TextInput::from_text_area(NewWidget::new(area))
+    let field = TextBox::new(NewWidget::new(area))
         .with_placeholder(words.say("keys-find", &[]))
         .with_clip(true);
-    let field = NewWidget::new(field).with_props(Padding::from_vh(5.0.px(), 12.0.px()));
+    let field = field.padded(Padding::from_vh(5.0.px(), 12.0.px()));
     let find = field.id();
     let field = NewWidget::new(FindField(field.to_pod()));
     let bar = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
@@ -1393,8 +1394,8 @@ fn refresh_list(
     if !fresh {
         if page.language != language {
             tree.edit_id(page.find, |mut field| {
-                let mut field = field.downcast::<TextInput>();
-                TextInput::set_placeholder(&mut field, words.say("keys-find", &[]));
+                let mut field = field.downcast::<TextBox>();
+                TextBox::set_placeholder(&mut field, words.say("keys-find", &[]));
             });
         } else if Arc::ptr_eq(&page.keys, keys) && page.own == own && page.query == page.listed {
             return draw_mode(tree, page, &words, app);
@@ -1723,7 +1724,9 @@ pub(crate) fn hears(page: &Page, event: &KeyboardEvent) -> Option<Heard> {
         None => Struck::Unknown,
     };
     let takes = match &page.mode {
-        Mode::Nobody => page.finding && chord.is_some_and(finds),
+        Mode::Nobody => {
+            page.finding && chord.is_some_and(|chord| finds(chord, page.keys.platform()))
+        }
         Mode::Waits(..) => true,
         Mode::Asks { .. } => !chord.is_some_and(works_buttons),
         Mode::Deletes(_) => chord == Some(Chord::new(Mods::NONE, Key::Escape)),
@@ -1731,10 +1734,14 @@ pub(crate) fn hears(page: &Page, event: &KeyboardEvent) -> Option<Heard> {
     takes.then_some(Heard::Down(event.code, stroke))
 }
 
-/// A chord the find field takes: but for those that edit its text.
-fn finds(chord: Chord) -> bool {
-    let edits =
-        chord.mods == Mods::PRIMARY && matches!(chord.key, Key::A | Key::C | Key::V | Key::X);
+/// A chord the find field takes: but for those that edit its text, undo and redo with them.
+fn finds(chord: Chord, platform: Platform) -> bool {
+    let edits = match chord.key {
+        Key::A | Key::C | Key::V | Key::X => chord.mods == Mods::PRIMARY,
+        Key::Z => [Mods::PRIMARY, Mods::PRIMARY.with(Mods::SHIFT)].contains(&chord.mods),
+        Key::Y => chord.mods == Mods::PRIMARY && platform == Platform::Windows,
+        _ => false,
+    };
     let escape = chord == Chord::new(Mods::NONE, Key::Escape);
     !edits && (escape || crate::windows::is_chord(chord))
 }
@@ -1837,8 +1844,8 @@ fn find(tree: &mut impl Tree, page: &mut Page, chord: Chord) {
         _ => page.keys.chord_text(chord, page.keys.platform()),
     };
     tree.edit_id(page.find, |mut field| {
-        let mut field = field.downcast::<TextInput>();
-        TextArea::reset_text(&mut TextInput::text_mut(&mut field), &text);
+        let mut field = field.downcast::<TextBox>();
+        TextEdit::reset_text(&mut TextBox::text_mut(&mut field), &text);
     });
     page.query = text;
 }

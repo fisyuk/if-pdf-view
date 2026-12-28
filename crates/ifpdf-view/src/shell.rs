@@ -102,6 +102,8 @@ pub(crate) enum Input {
     },
     /// The cross of the strip that tells of the document's file.
     CloseNotice,
+    /// Why a field did not take the text typed into it.
+    Refused(Error),
     /// What a row under the pointer runs as the pointer comes onto it and goes off: as `Run`, but no
     /// command of the person's, so the status bar keeps the word of a save.
     Hover(Invocation),
@@ -538,6 +540,13 @@ pub(crate) struct Shell {
     name: String,
     /// The text of [`Input::Copy`] until it is taken.
     copied: Option<String>,
+    /// Whether a button of the pointer is down in a window of the program ([`Shell::pressing`]).
+    pressing: bool,
+    /// The window told of a text not taken while the button is down: the click out of the field, whose
+    /// own command must not end the word it brought.
+    told_pressed: Option<WindowId>,
+    /// How many times a window was refused something.
+    refusals: u64,
     /// The window with the system's focus: a document window, or a panel's own window and its
     /// document's.
     in_focus: Option<(WindowId, Option<&'static str>)>,
@@ -719,6 +728,9 @@ impl Shell {
         let mut shell = Shell {
             name: name.to_string(),
             copied: None,
+            pressing: false,
+            told_pressed: None,
+            refusals: 0,
             in_focus: None,
             flatpak: None,
             registrar,
@@ -998,7 +1010,38 @@ impl Shell {
 
     /// A failure found after its round, told in `window`.
     pub(crate) fn refuse(&mut self, window: WindowId, error: Error) {
+        self.refusals += 1;
         self.session.refuse(window, error);
+    }
+
+    /// A button of the pointer goes down in a window, before its widgets hear of it, or has gone up,
+    /// after they have: the whole of a click.
+    pub(crate) fn pressing(&mut self, down: bool) {
+        self.pressing = down;
+        self.told_pressed = None;
+    }
+
+    /// How many refusals were told by now, for [`Shell::refuse_text`].
+    pub(crate) fn refusals(&self) -> u64 {
+        self.refusals
+    }
+
+    /// A text a field did not take told in `window`, where the command it came with was not itself
+    /// refused since `before`; it stands until the person's next command there.
+    pub(crate) fn refuse_text(&mut self, window: WindowId, error: Error, before: u64) {
+        if self.refusals == before {
+            self.told_pressed = self.pressing.then_some(window);
+            self.refuse(window, error);
+        }
+    }
+
+    /// The person's command begins in `window`: the word of a save goes, and of a text not taken but by
+    /// this very click.
+    fn begins(&mut self, window: WindowId) {
+        self.session.drop_saved_word(window);
+        if self.told_pressed != Some(window) {
+            self.session.drop_refused_text(window);
+        }
     }
 
     /// A window of the session with its current tool (View's hand tool) made.
@@ -1229,7 +1272,7 @@ impl Shell {
             return Ok(());
         }
         if persons {
-            self.session.drop_saved_word(window);
+            self.begins(window);
         }
         #[cfg(any(test, feature = "testing"))]
         self.ran.push(invocation.clone());
@@ -1243,7 +1286,7 @@ impl Shell {
         self.started.extend(cx.take_jobs());
         if let Err(error) = &result {
             tracing::warn!(command = %invocation.id, %error, "command refused");
-            self.session.refuse(window, error.clone());
+            self.refuse(window, error.clone());
         }
         self.follow_tool(window);
         self.aimed(window);
@@ -1717,11 +1760,12 @@ impl Shell {
                 self.poll();
             }
             Input::Run(invocation) => self.run(window, invocation),
+            Input::Refused(error) => self.refuse_text(window, error, self.refusals),
             Input::Again { run, fold, even } => {
                 let nearer =
                     (run.as_ref()).is_some_and(|run| self.session.bring_nearer(window, run));
                 if nearer {
-                    self.session.drop_saved_word(window);
+                    self.begins(window);
                     self.aimed(window);
                     self.poll_or_owe();
                 } else if let Some(run) = fold.map_or(run, |fold| even.then_some(fold)) {
@@ -2916,7 +2960,9 @@ impl Shell {
         };
         let tool = self.tools.get(&window);
         let tool_view = ToolView::new(&self.session, window);
-        let options = tool.and_then(|tool| tool.options(&tool_view));
+        let mut options = tool.and_then(|tool| tool.options(&tool_view));
+        let mut mode = self.session.mode_options(window);
+        Content::mark_all(options.iter_mut().chain(&mut mode));
         let pointed = tool.filter(|tool| !matches!(tool.aim(&tool_view), Aim::Never));
         let deeper = pointed.map(|tool| {
             let (id, on) = (tool.spec().id, self.session.deeper_on(tool.spec().id));
@@ -2949,7 +2995,7 @@ impl Shell {
             tool: text(&TextKey::tool_title(current), &[]),
             help: format!("tool:{current}"),
             options,
-            mode: self.session.mode_options(window),
+            mode,
             deeper,
             notice: self.notice(window),
             strip,

@@ -53,7 +53,7 @@ use masonry::widgets::{ButtonPress, Flex, Label, SizedBox};
 use serde_json::json;
 use tracing::{Span, trace_span};
 
-use crate::content::{self, Beside, Bound, RowKey, Stepped, Stood};
+use crate::content::{self, Beside, Bound, Numbers, Read, RowKey, Stepped, Stood};
 use crate::menu::Platform;
 use crate::open_picker::OpenPicker;
 use crate::picker::PickerInput;
@@ -3389,9 +3389,15 @@ fn stepped_to(state: &FrameState, widget: WidgetId, act: Step) -> Option<Invocat
         };
     }
     let part = (state.sections.iter().chain([&state.drawer]))
-        .find(|part| part.all().any(|(id, _)| id == widget))?;
-    let bound: Vec<_> = part.all().collect();
-    let bound: Vec<_> = bound.iter().map(|(id, bound)| (*id, bound)).collect();
+        .find(|part| part.all().any(|(id, _)| id == widget));
+    let part: Option<Vec<_>> = part.map(|part| part.all().collect());
+    let bound: Vec<_> = match &part {
+        Some(part) => part.iter().map(|(id, bound)| (*id, bound)).collect(),
+        None => (state.bound.iter())
+            .filter(|(part, ..)| *part == Part::Options)
+            .map(|(_, id, bound)| (*id, bound))
+            .collect(),
+    };
     match content::step_among(&bound, widget, act)? {
         Ok(row) => {
             state.going.set(Some(Going::To(row)));
@@ -3405,11 +3411,19 @@ fn stepped_to(state: &FrameState, widget: WidgetId, act: Step) -> Option<Invocat
 /// where it runs, a left text marks the next
 /// refresh to keep the focus in the fields' place.
 fn typed_input(state: &FrameState, bound: Bound, text: &str, left: bool) -> Option<Input> {
-    let run = typed_run(bound, text, left)?;
-    if left {
+    let input = asked_by(typed_run(bound, text, left))?;
+    if left && matches!(input, Input::Run(_)) {
         state.typed.set(true);
     }
-    Some(Input::Run(run))
+    Some(input)
+}
+
+/// What a field's text asks of the shell: its command, or the word of one the field did not take.
+pub(crate) fn asked_by(read: Read) -> Option<Input> {
+    read.map_or_else(
+        |refused| Some(Input::Refused(refused)),
+        |run| run.map(Input::Run),
+    )
 }
 
 /// The text typed in the field `id` and not taken yet, the value in effect shown in it again: for a
@@ -3426,12 +3440,12 @@ fn take_edit(tree: &mut impl Tree, id: WidgetId, bound: Option<&Bound>) -> Optio
 }
 
 /// What the field being typed in among `bound` runs as its window closes: what it runs when the
-/// focus leaves it. Nothing where the text is no value of it, or
-/// where Enter alone enters it (a new printing method's name).
+/// focus leaves it. Nothing where Enter alone enters it (a new
+/// printing method's name).
 pub(crate) fn closing_run<'a>(
     tree: &mut impl Tree,
     bound: impl Iterator<Item = (WidgetId, &'a Bound)>,
-) -> Option<Invocation> {
+) -> Read {
     let mut fields = bound.filter(|(_, bound)| {
         let entered = matches!(
             bound,
@@ -3442,14 +3456,14 @@ pub(crate) fn closing_run<'a>(
         );
         !entered
     });
-    fields.find_map(|(id, bound)| {
-        let text = take_edit(tree, id, Some(bound))?;
+    let typed = fields.find_map(|(id, bound)| Some((take_edit(tree, id, Some(bound))?, bound)));
+    typed.map_or(Ok(None), |(text, bound)| {
         typed_run(bound.clone(), &text, true)
     })
 }
 
 /// The same of a field in any window.
-pub(crate) fn typed_run(bound: Bound, text: &str, left: bool) -> Option<Invocation> {
+pub(crate) fn typed_run(bound: Bound, text: &str, left: bool) -> Read {
     match bound {
         Bound::Amount {
             run,
@@ -3467,9 +3481,8 @@ pub(crate) fn typed_run(bound: Bound, text: &str, left: bool) -> Option<Invocati
             given,
             entered,
         } => content::entry(run, key, (length, angle), &given, (text, left), entered),
-        Bound::Field { run, key } if left => content::left(run, key, text.to_string()),
-        Bound::Field { run, key } => Some(content::entered(run, key, text.to_string())),
-        _ => None,
+        Bound::Field { run, key } => content::left(run, key, text),
+        _ => Ok(None),
     }
 }
 
@@ -3503,7 +3516,7 @@ pub(crate) fn takes_key(
     if let Some(taken) = crate::keys::of(event).filter(|(chord, _)| opens_list(*chord)) {
         return list_field(state).map(|_| taken);
     }
-    field_chord(event, bound)
+    field_chord(event, bound, Platform::current())
 }
 
 /// The number of the bar's menu that Alt and a letter open ([`menu_of`]): none with other modifiers,
@@ -3534,25 +3547,29 @@ fn drag_key(state: &FrameState, event: &KeyboardEvent) -> Option<(Chord, KeyEven
 }
 
 /// The chord a field in use gives away in every window: a key down with Primary or Control held (on
-/// macOS a person's own chord may have Control alone, and no menu item carries it), a character key, a chord the registry or a tool binds (`bound`), its character not a, c, v, x or z (the text
-/// area's select all, copy, cut, the window's paste).
-/// With Shift, a is given away too. The chord is by the key's sign ([`crate::keys::Presses::own`]),
-/// under a layout of another alphabet by its place, and so is the undo's: it never runs a command of
-/// the page from a field. What stays and types nothing is dropped after ([`crate::keys::types_nothing`]).
+/// macOS a person's own chord may have Control alone, and no menu item carries it), a character key, a
+/// chord the registry or a tool binds (`bound`), its character not a, c, v or x (the text's select all,
+/// copy and cut, the window's paste); with Shift, a is given away too. Nor is it the text's undo and
+/// redo, Primary with Z and on Windows with Y: they never run a command of the page from a field. The
+/// chord is by the key's sign ([`crate::keys::Presses::own`]), under a layout of another alphabet by its
+/// place. What stays and types nothing is dropped after ([`crate::keys::types_nothing`]).
 pub(crate) fn field_chord(
     event: &KeyboardEvent,
     bound: impl Fn(Chord) -> bool,
+    platform: Platform,
 ) -> Option<(Chord, KeyEvent)> {
     let Logical::Character(text) = &event.key else {
         return None;
     };
     let is = |letter: &str| text.eq_ignore_ascii_case(letter);
-    if ["c", "v", "x", "z"].into_iter().any(is) || is("a") && !event.modifiers.shift() {
+    if ["c", "v", "x"].into_iter().any(is) || is("a") && !event.modifiers.shift() {
         return None;
     }
     let (chord, key) = crate::keys::of(event)?;
     let held = chord.mods.primary || chord.mods.control;
-    (held && chord.key != Key::Z && bound(chord)).then_some((chord, key))
+    let redoes = platform == Platform::Windows && chord == Chord::new(Mods::PRIMARY, Key::Y);
+    let undoes = chord.mods.primary && (chord.key == Key::Z || is("z")) || redoes;
+    (held && !undoes && bound(chord)).then_some((chord, key))
 }
 
 /// What becomes of a key that no field in use gave away, where a text field of any window has the
@@ -3561,9 +3578,10 @@ pub(crate) fn field_chord(
 pub(crate) fn not_typed(
     event: &KeyboardEvent,
     bound: impl Fn(Chord) -> bool,
+    platform: Platform,
 ) -> Option<Option<(Chord, KeyEvent)>> {
-    let chord = field_chord(event, bound);
-    (chord.is_some() || crate::keys::types_nothing(event)).then_some(chord)
+    let chord = field_chord(event, bound, platform);
+    (chord.is_some() || crate::keys::types_nothing(event, platform)).then_some(chord)
 }
 
 /// The field in use where it is one that may have a list.
@@ -3583,8 +3601,8 @@ fn field_bound(state: &FrameState) -> impl Iterator<Item = &Bound> {
 }
 
 /// Up or Down, with Shift or not, in the field in use of any window, bound by `field`, where it is
-/// one of `Content::Stepped`: taken before the text area moves its caret, so
-/// the value in effect is stepped ([`step_run`]).
+/// one of `Content::Stepped`: taken before the text area moves its caret, for
+/// the number is stepped ([`step_run`]).
 pub(crate) fn stepped<'a>(
     mut field: impl Iterator<Item = &'a Bound>,
     event: &KeyboardEvent,
@@ -3601,12 +3619,14 @@ fn step_chord(chord: Chord) -> bool {
     arrow && !mods.primary && !mods.alt && !mods.control
 }
 
-/// What the value in effect of a stepped field, bound by `field`, moved by one step runs:
-/// Up adds, Down takes away, the first step, with Shift the second, no
-/// further than the end of the field's range; nothing where that is the same value. None for another
-/// chord or field.
+/// What a step from the number of a stepped field, bound by `field`, runs:
+/// from the one `typed`, where the field reads it, else from the value in effect. Up adds,
+/// Down takes away, the first step, with Shift the second, no further than the end of the field's
+/// range, without one than 0; a length keeps the unit typed with it. Nothing where that is the value
+/// in effect. None for another chord or field.
 pub(crate) fn step_run<'a>(
     field: impl Iterator<Item = &'a Bound>,
+    typed: Option<&str>,
     chord: Chord,
 ) -> Option<Option<Invocation>> {
     let (mut steps, mut amount) = (None, None);
@@ -3614,21 +3634,34 @@ pub(crate) fn step_run<'a>(
         match bound {
             Bound::Stepped(value, step) => steps = Some((*value, *step)),
             Bound::Amount {
-                run, key, range, ..
-            } => amount = Some((run, key, *range)),
+                run,
+                key,
+                decimals,
+                length,
+                range,
+            } => amount = Some((run, key, (*decimals, length.as_ref()), *range)),
             _ => {}
         }
     }
-    let ((value, [small, large]), (run, key, range)) = steps.zip(amount)?;
+    let ((value, [small, large]), (run, key, takes, range)) = steps.zip(amount)?;
     let by = if chord.mods.shift { large } else { small };
     let by = match chord.key {
         Key::Up => by,
         Key::Down => -by,
         _ => return None,
     };
-    let to = range.map_or(value + by, |[least, most]| (value + by).clamp(least, most));
-    let run = (to != value).then(|| content::with_number(run.clone(), key.clone(), to));
-    Some(run.flatten())
+    let own = takes.1.map(|(field, _)| field.shown);
+    let typed = typed.and_then(|text| content::number_in(text, takes, range));
+    let (from, unit) = typed.unwrap_or((value, own));
+    let to = range.map_or((from + by).max(0.0), |[least, most]| {
+        (from + by).clamp(least, most)
+    });
+    // One in another unit is another value, whatever its number.
+    if to == value && unit == own {
+        return Some(None);
+    }
+    let unit = takes.1.zip(unit);
+    Some(content::with_length(run.clone(), key.clone(), to, unit))
 }
 
 /// Of the bindings `bound` of the Settings window or a panel's own, those of its field in use.
@@ -3641,19 +3674,21 @@ pub(crate) fn of_field<'a>(
 }
 
 /// What a step of the number of `field`, the field in use of the Settings window or a panel's own
-/// among `bound`, runs ([`step_run`]), a text typed in it dropped; the focus stays in the field. None
-/// where `chord` is no step of it.
+/// among `bound`, runs ([`step_run`]), the value in effect shown again; the focus stays in the field.
+/// None where `chord` is no step of it.
 pub(crate) fn step_in<'a>(
     tree: &mut impl Tree,
     bound: impl Iterator<Item = (WidgetId, &'a Bound)>,
     field: Option<WidgetId>,
     chord: Chord,
 ) -> Option<Option<Invocation>> {
-    let run = step_run(of_field(bound, field), chord)?;
-    tree.edit_id(field?, |mut field| {
-        Amount::restore(&mut field.downcast::<Amount>());
-    });
-    Some(run)
+    let own: Vec<&Bound> = of_field(bound, field).collect();
+    if !step_chord(chord) || !own.iter().any(|bound| matches!(bound, Bound::Stepped(..))) {
+        return None;
+    }
+    let take = |mut field: WidgetMut<'_, dyn Widget>| Amount::take(&mut field.downcast());
+    let typed = tree.edit_id(field?, take).flatten();
+    step_run(own.into_iter(), typed.as_deref(), chord)
 }
 
 /// Whether a row offered now holds a chord.
@@ -3707,32 +3742,41 @@ pub(crate) fn run_taken(
         tree.open_list(id);
         return;
     }
+    let mut refused = None;
     if let Some(id) = state.field.get() {
         let bound = (state.bound.iter())
             .find(|(_, b, _)| *b == id)
             .map(|(_, _, bound)| bound.clone());
         let toolbar = id == state.zoom || id == state.page;
-        if let Some(run) = step_run(field_bound(state), chord) {
-            // The edit dropped, the value in effect stepped; the focus stays in the field.
-            take_edit(tree, id, bound.as_ref());
+        let text = take_edit(tree, id, bound.as_ref());
+        if let Some(run) = step_run(field_bound(state), text.as_deref(), chord) {
+            // The focus stays in the field.
             if let Some(run) = run {
                 state.typed.set(true);
                 shell.input(window, Input::Run(run));
             }
             return;
         }
-        let text = take_edit(tree, id, bound.as_ref());
         let input = match (text, bound) {
             (Some(text), _) if toolbar => field_typed(state, id, &text),
             (Some(text), Some(bound)) => typed_input(state, bound, &text, true),
             _ => None,
         };
-        if let Some(input) = input {
-            shell.input(window, input);
+        match input {
+            Some(Input::Refused(error)) => refused = Some(error),
+            Some(input) => shell.input(window, input),
+            None => {}
         }
     }
-    if !repeat || shell.repeats(chord) {
-        shell.key(window, chord, event);
+    let run = |shell: &mut Shell| {
+        if !repeat || shell.repeats(chord) {
+            shell.key(window, chord, event);
+        }
+    };
+    let before = shell.refusals();
+    run(shell);
+    if let Some(error) = refused {
+        shell.refuse_text(window, error, before);
     }
 }
 
@@ -3751,38 +3795,44 @@ fn field_input(state: &FrameState, field: WidgetId, action: ErasedAction) -> Opt
             field_typed(state, field, &text?)
         }
         ZoomAct::Escape | ZoomAct::Pressed => None,
-        ZoomAct::Entered(text) => field_run(state, field, &text),
+        ZoomAct::Entered(text) => asked_by(field_run(state, field, &text)),
         ZoomAct::List(run) => Some(Input::Run(run)),
     }
 }
 
 /// What a text typed into `field`, the toolbar's zoom field or its page field, runs.
-fn field_run(state: &FrameState, field: WidgetId, text: &str) -> Option<Input> {
-    if field == state.page {
-        page_run(state, text)
+fn field_run(state: &FrameState, field: WidgetId, text: &str) -> Read {
+    if text.trim().is_empty() {
+        Ok(None)
+    } else if field == state.page {
+        let pages = state.last.as_ref().map(|model| model.page.pages);
+        pages.map_or(Ok(None), |pages| page_run(pages, text))
     } else {
         zoom_run(text)
     }
 }
 
-/// `view.page.go` with a typed page: a whole number from 1 to the page count shown.
-fn page_run(state: &FrameState, text: &str) -> Option<Input> {
-    let text = text.trim();
-    let digits = text.bytes().all(|byte| byte.is_ascii_digit());
-    let page: usize = text.parse().ok().filter(|_| digits)?;
-    let pages = state.last.as_ref()?.page.pages;
-    (1..=pages).contains(&page).then(|| {
-        Input::Run(Invocation {
-            id: PAGE_GO.as_str().to_string(),
-            settings: json!({ "page": page }),
-        })
-    })
+/// `view.page.go` with a typed page: a whole number from 1 to the document's `pages`.
+fn page_run(pages: usize, text: &str) -> Read {
+    let settings = Invocation {
+        id: PAGE_GO.as_str().to_string(),
+        settings: json!({}),
+    };
+    let range = Some([1.0, pages as f64]);
+    content::amount(settings, "page".to_string(), (0, None), range, text)
 }
 
 /// `view.zoom.set` with a typed percentage, where it parses.
-fn zoom_run(text: &str) -> Option<Input> {
-    let percent = parse(text)?;
-    Some(Input::Run(Invocation {
+fn zoom_run(text: &str) -> Read {
+    let takes = Numbers {
+        decimals: 2,
+        // The least of two digits after the point that is above 0.
+        least: Some(0.01),
+        sign: Some('%'),
+        ..Numbers::default()
+    };
+    let percent = parse(text).ok_or_else(|| content::refused(text, takes))?;
+    Ok(Some(Invocation {
         id: ZOOM_SET.as_str().to_string(),
         settings: json!({ "percent": percent }),
     }))
@@ -3791,8 +3841,10 @@ fn zoom_run(text: &str) -> Option<Input> {
 /// The text left in `field`, one of the toolbar's two, or taken from it with a chord.
 ///
 fn field_typed(state: &FrameState, field: WidgetId, text: &str) -> Option<Input> {
-    let input = field_run(state, field, text)?;
-    state.typed.set(true);
+    let input = asked_by(field_run(state, field, text))?;
+    if matches!(input, Input::Run(_)) {
+        state.typed.set(true);
+    }
     Some(input)
 }
 
@@ -6355,7 +6407,7 @@ pub(crate) mod tests {
         click(&mut bench, swatch);
         assert!(data(&bench).picker.is_some());
         let picker = bench.state.picker.widget().expect("it is open");
-        let field = under::<masonry::widgets::TextArea<true>>(&bench, picker)[0];
+        let field = under::<crate::widgets::text_edit::TextEdit>(&bench, picker)[0];
         click(&mut bench, field);
         assert_eq!(bench.harness.focused_widget_id(), Some(field));
         bench.key(Key::Escape);
@@ -9472,7 +9524,7 @@ pub(crate) mod tests {
     #[test]
     fn no_point_in_a_russian_window() {
         fn shows_commas(bench: &Bench, root: WidgetId, place: &str) {
-            type Area = masonry::widgets::TextArea<true>;
+            type Area = crate::widgets::text_edit::TextEdit;
             let fields = under::<Area>(bench, root);
             let mut texts = labels_under(bench, root);
             texts.extend(fields.into_iter().map(|area| area_text(bench, area)));
@@ -16880,9 +16932,9 @@ pub(crate) mod tests {
     fn area_text(bench: &Bench, area: WidgetId) -> String {
         let area = bench.harness.get_widget_with_id(area);
         let area = area
-            .downcast::<masonry::widgets::TextArea<true>>()
+            .downcast::<crate::widgets::text_edit::TextEdit>()
             .expect("the field's text area");
-        area.inner().text().into_iter().collect()
+        area.inner().text()
     }
 
     /// The zoom field's open list, if any.
@@ -16945,6 +16997,231 @@ pub(crate) mod tests {
 
     fn zoom_set(percent: f64) -> Invocation {
         invocation(ZOOM_SET.as_str(), json!({ "percent": percent }))
+    }
+
+    /// the command of a step in a field by the text in it, `None` where it runs none: from
+    /// the number typed, whatever the range, else from the value in effect; no further than the
+    /// range's end, or than 0; a length in the unit typed. A value in effect equal as a number and of
+    /// another unit is another value.
+    #[test]
+    fn a_step_goes_from_the_typed_number() {
+        use super::step_run;
+        use crate::content;
+        use ifpdf_view_commands::{Key, LengthField};
+        let set = || invocation("size.set", json!({}));
+        let field = |value: f64, length, range| {
+            let amount = Bound::Amount {
+                run: set(),
+                key: "size".to_string(),
+                decimals: 1,
+                length,
+                range,
+            };
+            [amount, Bound::Stepped(value, [1.0, 10.0])]
+        };
+        let up = Chord::new(Mods::default(), Key::Up);
+        let down = Chord::new(Mods::default(), Key::Down);
+        let step = |field: &[Bound; 2], typed: Option<&str>, chord| {
+            let run = step_run(field.iter(), typed, chord).expect("a step");
+            run.map(|run| {
+                assert_eq!(run.id, "size.set");
+                run.settings
+            })
+        };
+        let to = |size: f64| content::with_number(set(), "size".to_string(), size);
+        let to = |size: f64| to(size).map(|run| run.settings);
+        let within = field(10.0, None, Some([5.0, 40.0]));
+        for (typed, chord, size) in [
+            (None, up, to(11.0)),
+            (Some("20.5"), up, to(21.5)),
+            (Some("20,5"), down, to(19.5)),
+            (Some("abc"), up, to(11.0)),
+            (Some("20.55"), up, to(11.0)),
+            (Some("900"), up, to(40.0)),
+            (Some("900"), down, to(40.0)),
+            (Some("9"), up, None),
+        ] {
+            assert_eq!(step(&within, typed, chord), size, "{typed:?}, {chord:?}");
+        }
+        let free = field(10.0, None, None);
+        assert_eq!(step(&free, Some("0.5"), down), to(0.0), "no less than 0");
+        assert_eq!(
+            step(&free, Some("-5"), up),
+            to(11.0),
+            "no number of the field"
+        );
+        let words = ["mm", "in", "pt"].map(str::to_string);
+        let length = LengthField {
+            shown: ifpdf_view_commands::Units::Inches,
+            decimals: [2, 3, 2],
+            key: "unit".to_string(),
+        };
+        let inches = field(6.0, Some((length, words)), None);
+        for (typed, size) in [
+            ("5 mm", Some(json!({ "size": 6, "unit": "mm" }))),
+            ("5", None),
+            ("7", Some(json!({ "size": 8, "unit": "in" }))),
+        ] {
+            assert_eq!(step(&inches, Some(typed), up), size, "{typed:?} in inches");
+        }
+    }
+
+    /// what a text asks of each kind of field, by Enter and by leaving it: nothing where it
+    /// is empty or the one shown, else the reason it is not taken, in the numbers of the field.
+    #[test]
+    fn a_refused_text_is_told() {
+        use super::{field_run, typed_run};
+        use ifpdf_view_commands::LengthField;
+        let set = || invocation("size.set", json!({}));
+        let key = || "size".to_string();
+        let amount = |decimals, length, range| Bound::Amount {
+            run: set(),
+            key: key(),
+            decimals,
+            length,
+            range,
+        };
+        let entry = |length, empty| Bound::Entry {
+            run: set(),
+            key: key(),
+            given: "12".to_string(),
+            length,
+            angle: empty,
+            entered: None,
+        };
+        let form = |held: serde_json::Value| Bound::Field {
+            run: invocation("size.set", json!({ "size": held })),
+            key: key(),
+        };
+        let length = || {
+            let field = LengthField {
+                shown: ifpdf_view_commands::Units::Millimeters,
+                decimals: [2, 3, 2],
+                key: "unit".to_string(),
+            };
+            Some((field, ["mm", "in", "pt"].map(str::to_string)))
+        };
+        let long = "a".repeat(60);
+        let whole = || amount(0, None, Some([1.0, 99.0]));
+        let free = || amount(1, None, None);
+        type Row<'a> = (Bound, &'a str, &'static str, &'a [(&'static str, &'a str)]);
+        let rows: Vec<Row<'_>> = vec![
+            (
+                whole(),
+                "-5",
+                "number.range",
+                &[("least", "1"), ("most", "99")],
+            ),
+            (whole(), "5.5", "number.whole", &[]),
+            (whole(), "abc", "number.whole", &[]),
+            (free(), "-0.5", "number.least", &[("least", "0")]),
+            (free(), "0.55", "number.digits", &[("decimals", "1")]),
+            (free(), "abc", "number.read", &[]),
+            (
+                amount(0, length(), None),
+                "-5 mm",
+                "number.least",
+                &[("least", "0")],
+            ),
+            (
+                amount(0, length(), None),
+                "5.1234 mm",
+                "number.digits",
+                &[("decimals", "2")],
+            ),
+            (
+                entry(length(), None),
+                "abc",
+                "number.length",
+                &[("units", "mm, in, pt")],
+            ),
+            (
+                entry(None, Some(invocation("size.none", json!({})))),
+                "181",
+                "number.range",
+                &[("least", "−180.00"), ("most", "180.00")],
+            ),
+            (form(json!(5)), "abc", "number.whole", &[]),
+            (form(json!(5)), "5.5", "number.whole", &[]),
+            (form(json!(0.5)), "abc", "number.read", &[]),
+        ];
+        let told = |code, text: &str, args: &[(&'static str, &str)]| {
+            let error = ifpdf_view_commands::Error::new(code).arg("text", text);
+            (args.iter()).fold(error, |error, (name, value)| error.arg(name, value))
+        };
+        for (bound, text, code, args) in rows {
+            for left in [false, true] {
+                let read = typed_run(bound.clone(), text, left);
+                assert_eq!(read, Err(told(code, text, args)), "{text:?} in {bound:?}");
+                let empty = typed_run(bound.clone(), " ", true);
+                assert_eq!(empty, Ok(None), "nothing typed in {bound:?}");
+            }
+        }
+        assert_eq!(typed_run(entry(length(), None), "12", false), Ok(None));
+        let error = typed_run(free(), &long, false).expect_err("no number");
+        let (name, cut) = error.args.first().expect("the text");
+        assert_eq!((*name, cut), ("text", &format!("{}…", "a".repeat(40))));
+
+        let (mut bench, _file) = zoom_bench("refused-text");
+        let (zoom, page) = (bench.state.zoom, bench.state.page);
+        let (pages, percents) = ([("least", "1"), ("most", "3")], [("least", "0.01")]);
+        for (field, text, code, args) in [
+            (page, "-3", "number.range", &pages[..]),
+            (page, "4", "number.range", &pages),
+            (page, "abc", "number.whole", &[]),
+            (zoom, "0", "number.least", &percents),
+            (zoom, "abc %", "number.read", &[]),
+        ] {
+            let read = field_run(&bench.state, field, text);
+            assert_eq!(read, Err(told(code, text, args)), "{text:?}");
+            assert_eq!(field_run(&bench.state, field, ""), Ok(None));
+        }
+
+        // In the window: the word stands in the status line until the next command of the person.
+        let pick = |id: &str| json!({ "id": id, "on": true });
+        run(&mut bench, CHECK_PICK.as_str(), pick(COVERAGE));
+        let limit = |bench: &Bench| {
+            let line = bench.harness.get_widget_with_id(amounts(bench)[0]);
+            line.downcast::<Amount>().expect("an amount").inner().area()
+        };
+        let line = |bench: &Bench| {
+            let line = bench.harness.get_widget(STATUS_LINE);
+            line.inner().text().to_string()
+        };
+        for by in [NamedKey::Enter, NamedKey::Tab] {
+            for (text, code) in [("abc", Some("number.whole")), ("270", None)] {
+                let at = limit(&bench);
+                click(&mut bench, at);
+                typed_in(&mut bench, text);
+                named(&mut bench, by);
+                assert_eq!(message(&bench), code, "{text:?} by {by:?}");
+                let says = line(&bench).contains("is not taken");
+                assert_eq!(says, code.is_some(), "{text:?} by {by:?}");
+            }
+            let other = ifpdf_view_commands::Error::new("clipboard.refused");
+            bench.shell.refuse(bench.window, other);
+            run(&mut bench, "meter.limit", json!({ "percent": 280 }));
+            assert_eq!(
+                message(&bench),
+                Some("clipboard.refused"),
+                "another word stays"
+            );
+        }
+
+        // A click out of the field: the word stands past the click's own command, not the next.
+        let at = limit(&bench);
+        click(&mut bench, at);
+        typed_in(&mut bench, "abc");
+        ran(&mut bench);
+        let check = bench.find(CHECK_PICK.as_str(), &pick(OVERLAP));
+        bench.click(*check.first().expect("the checkbox"));
+        assert_eq!(
+            ran(&mut bench),
+            [invocation(CHECK_PICK.as_str(), pick(OVERLAP))]
+        );
+        assert_eq!(message(&bench), Some("number.whole"), "after the click");
+        run(&mut bench, "meter.limit", json!({ "percent": 270 }));
+        assert_eq!(message(&bench), None, "the next command");
     }
 
 
@@ -17327,20 +17604,6 @@ pub(crate) mod tests {
             testing::acme::ask(&mut harness, id, Action::Click);
             assert_eq!(harness.pop_action_erased().is_some(), enabled);
         }
-    }
-
-    /// a text longer than the zoom field stays one line, where it could break too. The
-    /// text area is as high as the field's inside whatever it holds: its lines tell.
-    #[test]
-    fn a_long_text_in_the_zoom_field_is_one_line() {
-        let (mut bench, _file) = zoom_bench("zoom-long");
-        click_on(&mut bench, into_field);
-        let digits = ["1234567890"; 6].join(" ");
-        type_text(&mut bench, &digits);
-        assert_eq!(field_text(&bench), digits);
-        let area = bench.harness.get_widget(ZOOM).inner().area();
-        let area = bench.harness.get_widget_with_id(area);
-        assert_eq!(area.ctx().last_baseline(), area.ctx().first_baseline());
     }
 
     /// a choice holds the longest of its values, whichever is chosen, and is never
@@ -18144,19 +18407,45 @@ pub(crate) mod tests {
         }
     }
 
-    /// Primary+Z in the zoom field, in a section's field and in a field of
-    /// Settings leaves the text as it was and runs nothing, by its character and, with every chord
-    /// bound, by its key under a Russian layout. Defects: the letter typed; an undo of the page
-    /// from a field.
+    /// Primary+Z in the zoom field, in a section's field and in a field of Settings
+    /// takes the typed text back and, with Shift, brings it again; it runs nothing, with every chord
+    /// bound and under a Russian layout too, and with nothing to take back it does nothing. Defects: the
+    /// letter typed; an undo of the page from a field.
     #[test]
-    fn an_undo_in_a_field_does_nothing() {
-        use crate::testing::acme;
+    fn an_undo_stays_in_its_field() {
+        use crate::testing::{acme, seen};
+        use ifpdf_view_commands::Platform::{Linux, MacOs, Windows};
 
+        let text = |root: &mut masonry::app::RenderRoot| {
+            let area = root.focused_widget().expect("the field has the keys");
+            let area = root.get_widget(area).expect("its widget");
+            let area = area.downcast::<crate::widgets::text_edit::TextEdit>();
+            area.expect("our text").inner().text()
+        };
+        // Z of an English and of a Russian layout, there and back; past the first step and past the last.
+        let shift = primary() | Modifiers::SHIFT;
+        let turns = |typed: &str, before: &str| {
+            [
+                ("z", primary(), before.to_string()),
+                ("я", primary(), before.to_string()),
+                ("Z", shift, typed.to_string()),
+                ("Я", shift, typed.to_string()),
+                ("я", primary(), before.to_string()),
+                ("Я", shift, typed.to_string()),
+            ]
+        };
         let (mut bench, _file) = zoom_bench("undo");
         click_on(&mut bench, into_field);
+        let before = text(bench.harness.render_root());
         type_text(&mut bench, "3");
-        chord(&mut bench, Code::KeyZ, "z", primary());
-        assert_eq!(field_text(&bench), "3", "the zoom field");
+        for (key, held, now) in turns("3", &before) {
+            chord(&mut bench, Code::KeyZ, key, held);
+            assert_eq!(
+                text(bench.harness.render_root()),
+                now,
+                "the zoom field, {key}"
+            );
+        }
         assert_eq!(ran(&mut bench), []);
 
         let probing = Probing(Arc::default());
@@ -18176,11 +18465,18 @@ pub(crate) mod tests {
             .inner()
             .area();
         assert!(bench.harness.render_root().focus_on(Some(area)));
+        let before = text(bench.harness.render_root());
         typed_in(&mut bench, "3");
-        let text = area_text(&bench, area);
-        assert!(text.contains('3'), "{text}");
-        chord(&mut bench, Code::KeyZ, "z", primary());
-        assert_eq!(area_text(&bench, area), text, "a section's field");
+        let after = text(bench.harness.render_root());
+        assert!(after.contains('3'), "{after}");
+        for (key, held, now) in turns(&after, &before) {
+            chord(&mut bench, Code::KeyZ, key, held);
+            assert_eq!(
+                text(bench.harness.render_root()),
+                now,
+                "a section's field, {key}"
+            );
+        }
         assert_eq!(ran(&mut bench), []);
 
         run(&mut bench, "app.settings", json!({ "tab": "view" }));
@@ -18191,22 +18487,65 @@ pub(crate) mod tests {
         settings.wheel(over, [0.0, -820.0]);
         let field = settings.find("meter.ppi", &json!({}))[0];
         settings.click(field);
-        settings.type_text("5");
-        let text = |settings: &mut crate::testing::SettingsBench<'_>| {
+        let of = |settings: &mut crate::testing::SettingsBench<'_>| {
             let (harness, _) = settings.parts();
-            let area = harness.focused_widget_id().expect("the field has the keys");
-            let area = harness.get_widget_with_id(area);
-            let area = area.downcast::<masonry::widgets::TextArea<true>>();
-            let area = area.expect("a text area");
-            area.inner().text().into_iter().collect::<String>()
+            text(harness.render_root())
         };
-        let before = text(&mut settings);
-        settings.key_event(acme::primary(Code::KeyZ, "z"));
-        assert_eq!(text(&mut settings), before, "a field of Settings");
+        let before = of(&mut settings);
+        settings.type_text("5");
+        let after = of(&mut settings);
+        assert_ne!(after, before);
+        for (key, held, now) in turns(&after, &before) {
+            settings.key_event(KeyboardEvent {
+                modifiers: held,
+                ..acme::primary(Code::KeyZ, key)
+            });
+            assert_eq!(of(&mut settings), now, "a field of Settings, {key}");
+        }
         assert_eq!(bench.ran(), []);
 
-        let given = |text: &str| super::field_chord(&acme::primary(Code::KeyZ, text), |_| true);
-        assert_eq!((given("z"), given("я")), (None, None));
+        // The road of a key, with every chord bound: what a field gives away, what types nothing and
+        // is dropped, and the letter the text sees. Ctrl+Y brings again on Windows alone, by its place
+        // under a Russian layout too; elsewhere it runs its command.
+        let layout = ifpdf_view_commands::Layout::default();
+        let road = |code, typed: &str, held, platform| {
+            let event = KeyboardEvent {
+                modifiers: held,
+                ..acme::primary(code, typed)
+            };
+            let given = super::not_typed(&event, |_| true, platform).map(|given| given.is_some());
+            let letter = crate::keys::latin(&event, platform);
+            (
+                given,
+                letter.or(matches!(typed, "z" | "Z" | "y").then_some("own")),
+            )
+        };
+        for platform in [MacOs, Windows, Linux] {
+            for (typed, letter) in [("z", "own"), ("я", "z")] {
+                for held in [primary(), shift] {
+                    let gone = road(Code::KeyZ, typed, held, platform);
+                    assert_eq!(gone, (None, Some(letter)), "{platform:?} {typed} {held:?}");
+                }
+            }
+            for (typed, letter) in [("y", Some("own")), ("н", Some("y"))] {
+                let gone = road(Code::KeyY, typed, primary(), platform);
+                let own = platform == Windows;
+                let expected = match own {
+                    true => (None, letter),
+                    false => (Some(true), letter.filter(|letter| *letter == "own")),
+                };
+                assert_eq!(gone, expected, "{platform:?} {typed}");
+            }
+        }
+        // The text brings again by Y, as it comes there on Windows.
+        let (mut bench, _file) = zoom_bench("undo");
+        click_on(&mut bench, into_field);
+        type_text(&mut bench, "3");
+        chord(&mut bench, Code::KeyZ, "z", primary());
+        let redo = seen(acme::primary(Code::KeyY, "y"), &layout);
+        bench.harness.process_text_event(TextEvent::Keyboard(redo));
+        assert_eq!(text(bench.harness.render_root()), "3");
+
         // On a Mac a person's own chord may have Control and no Command.
         let control = KeyboardEvent {
             code: Code::KeyK,
@@ -18214,7 +18553,7 @@ pub(crate) mod tests {
             modifiers: Modifiers::CONTROL,
             ..KeyboardEvent::default()
         };
-        assert!(super::field_chord(&control, |_| true).is_some());
+        assert!(super::field_chord(&control, |_| true, MacOs).is_some());
     }
 
 
@@ -23813,7 +24152,9 @@ pub(crate) mod tests {
                     hint: None,
                 };
                 let lines = (0..60).map(line);
-                Content::List([swatch].into_iter().chain(lines).chain([check]).collect())
+                let last = Content::Label(plain("The end"));
+                let rows = [swatch].into_iter().chain(lines);
+                Content::List(rows.chain([check, last]).collect())
             };
             let mut bench = drawn(content, 240);
             let of = |bench: &Bench, which: fn(&Bound) -> bool| {
@@ -23840,6 +24181,8 @@ pub(crate) mod tests {
             }
             assert_eq!(bench.harness.focused_widget_id(), Some(check));
             assert!(seen(&bench), "brought into view");
+            let under = rect(&bench, view).y1 - rect(&bench, check).y1;
+            assert!((under - 3.0).abs() < 0.01, "room for its ring: {under}");
 
             // Back to the scroll itself, which stays where it is.
             let end = |mut scroll: WidgetMut<'_, Scroll<Flex>>| Scroll::by(&mut scroll, 1e4);
@@ -24032,8 +24375,8 @@ pub(crate) mod tests {
             }
         }
 
-        /// the ring of the focus around a swatch, the chosen one of the colors, a segment
-        /// and a choice from a list: on each side at least 2 pixels deep change, each by a contrast of 3
+        /// the ring of the focus around a swatch, the chosen one of the colors, a segment,
+        /// a choice from a list and a scroll: on each side at least 2 pixels deep change, each by a contrast of 3
         /// or more, no parent and no neighbor cutting it.
         #[test]
         fn the_focus_is_seen() {
@@ -24076,6 +24419,7 @@ pub(crate) mod tests {
             let swatches = under::<Swatch>(&bench, drawer);
             let segment = under::<crate::widgets::choice::Segment>(&bench, drawer)[0];
             let pick = under::<ZoomField>(&bench, drawer)[0];
+            let scroll = bench.harness.get_widget(DRAWER_SCROLL).id();
             // A swatch has the ring outside its square of 16.
             let around = |rect: Rect| Rect::from_center_size(rect.center(), (22.0, 22.0));
             let all = [
@@ -24083,6 +24427,7 @@ pub(crate) mod tests {
                 (swatches[2], around(rect(&bench, swatches[2]))),
                 (segment, rect(&bench, segment)),
                 (pick, rect(&bench, pick)),
+                (scroll, rect(&bench, scroll)),
             ];
             let light = |color: [u8; 4]| {
                 let line = |byte: u8| match f64::from(byte) / 255.0 {
@@ -24132,6 +24477,98 @@ pub(crate) mod tests {
                 *run = Some(count());
             }
             row
+        }
+
+        /// A tool whose options are two rows, the second selected.
+        struct Kinds;
+
+        impl Tool for Kinds {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec {
+                    id: "test.kinds",
+                    chord: None,
+                    icon: Icon("M5 5H19V19H5Z"),
+                    toolbar: Some(ToolbarPlace::new(9, 0)),
+                    shape: ifpdf_view_commands::PointerShape::default(),
+                }
+            }
+
+            fn pointer(&mut self, _: &mut ToolContext<'_>, _: &PointerEvent) -> Reply {
+                Reply::Ignored
+            }
+
+            fn options(&self, _: &ToolView<'_>) -> Option<Content> {
+                let mut two = running("Two");
+                if let Content::Row { selected, .. } = &mut two {
+                    *selected = true;
+                }
+                Some(Content::List(vec![running("One"), two]))
+            }
+        }
+
+        impl Extension for Kinds {
+            fn name(&self) -> &'static str {
+                "kinds"
+            }
+
+            fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+                r.command(super::Count(Arc::default()))?;
+                r.tool(Box::new(|| Box::new(Kinds)))?;
+                let texts = "tool-test-kinds = Kinds\ncommand-test-count = Count\n";
+                r.texts(Language::ENGLISH, texts)
+            }
+        }
+
+        /// Enter pressed in the picker's field, which closes it, presses nothing else as it
+        /// comes up, though a text button has the focus again by then.
+        #[test]
+        fn enter_in_the_picker_presses_nothing_else() {
+            let content = || {
+                let settings = json!({ "id": "gauge.color", "settings": {} });
+                Content::List(vec![
+                    Content::Button {
+                        label: plain("Count"),
+                        run: count(),
+                        enabled: true,
+                        tip: None,
+                    },
+                    Content::Swatch {
+                        color: Some([0, 70, 255]),
+                        label: plain("Color"),
+                        run: Some(invocation(MARK_PICKER, settings)),
+                    },
+                ])
+            };
+            let mut bench = bench_with(Arc::new(Stub), 1200, 750, &[&Drawn(content), &Kinds]);
+            let open = json!({ "id": "test.drawn", "open": true });
+            super::run(&mut bench, WINDOW_DRAWER.as_str(), open);
+            let of = |bench: &Bench, which: fn(&Bound) -> bool| {
+                let own = |(part, _, bound): &&(Part, WidgetId, Bound)| {
+                    *part == Part::Drawer && which(bound)
+                };
+                bench.state.bound.iter().find(own).expect("it is there").1
+            };
+            let button = of(
+                &bench,
+                |bound| matches!(bound, Bound::Run(run) if *run == count()),
+            );
+            assert!(super::super::Focus::focus(&mut bench.harness, button));
+            let swatch = of(&bench, |bound| matches!(bound, Bound::Swatch(_)));
+            super::press(&mut bench, swatch);
+            pump(&mut bench);
+            assert!(data(&bench).picker.is_some());
+            assert!(
+                crate::keys::in_text(bench.harness.render_root()),
+                "its field"
+            );
+            super::ran(&mut bench);
+            bench.key(Key::Enter);
+            assert!(data(&bench).picker.is_none(), "closed");
+            assert_eq!(bench.harness.focused_widget_id(), Some(button));
+            let ran = super::ran(&mut bench);
+            assert!(!ran.contains(&count()), "{ran:?}");
+            bench.key(Key::Enter);
+            assert_eq!(super::ran(&mut bench), [count()], "the button's own Enter");
         }
 
         /// the flat rows of a panel that take the keys are one stop of Tab, its selected row;
@@ -24234,6 +24671,24 @@ pub(crate) mod tests {
             };
             let mut bench = drawn(folded, 240);
             assert_eq!(stops(&mut bench), ["One"]);
+
+            // The rows of a tool's options.
+            let mut bench = bench_with(Arc::new(Stub), 1200, 750, &[&Kinds]);
+            super::run(
+                &mut bench,
+                TOOL_PICK.as_str(),
+                json!({ "id": "test.kinds" }),
+            );
+            super::ran(&mut bench);
+            assert_eq!(stops(&mut bench), ["Two"], "the selected one");
+            while at(&bench).as_deref() != Some("Two") {
+                bench.key(Key::Tab);
+            }
+            assert_eq!(goes(&mut bench, Key::Up), "One");
+            assert_eq!(goes(&mut bench, Key::Down), "Two");
+            assert_eq!(super::ran(&mut bench), []);
+            assert_eq!(goes(&mut bench, Key::Enter), "Two");
+            assert_eq!(super::ran(&mut bench), [count()]);
 
             // A long list: Tab goes by it at once, the arrows take the view along.
             let long = || {

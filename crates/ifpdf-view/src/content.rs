@@ -31,7 +31,7 @@
 use std::sync::Arc;
 
 use ifpdf_view_commands::{
-    BrailleCell, CellLook, CommandId, Content, EntryRow, EntryTabs, Fact, Icon, Invocation,
+    BrailleCell, CellLook, CommandId, Content, EntryRow, EntryTabs, Error, Fact, Icon, Invocation,
     Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NOTE_FIELD, PAGE_GO, PickOption,
     SettingNote, Takes, Text, TextKey, Texts, TreeItem, TreeNode, Units, ZOOM_IN, ZOOM_OUT,
 };
@@ -58,7 +58,7 @@ use masonry::widgets::{
 use tracing::{Span, trace_span};
 
 use crate::shell::Input;
-use crate::widgets::amount::{Amount, Typed, number, signed};
+use crate::widgets::amount::{Amount, Typed, number, shown, signed};
 use crate::widgets::choice::{Choice, Fill};
 use crate::widgets::detail::{Detail, Lines};
 use crate::widgets::elided::Elided;
@@ -173,9 +173,10 @@ pub(crate) enum Bound {
         length: Option<(LengthField, [String; 3])>,
         range: Option<[f64; 2]>,
     },
-    /// The steps of the [`Bound::Amount`] bound before it to the same field, a field of
-    /// [`Content::Stepped`]: Up and Down step the value in effect by the
-    /// first, with Shift by the second, and run that field's command; runs nothing itself.
+    /// The value in effect and the steps of the [`Bound::Amount`] bound before it to the same field, a
+    /// field of [`Content::Stepped`]: Up and Down step the number typed, else
+    /// that value, by the first, with Shift by the second, and run that field's command; runs nothing
+    /// itself.
     Stepped(f64, [f64; 2]),
     /// The number of a row: Enter runs `run` with the typed words at `key`, unless they are
     /// empty or `given`, what the field showed.
@@ -623,71 +624,158 @@ impl Bound {
     }
 }
 
-/// A field's invocation with its entered `text` at `key` (`Bound::Field`): a number where the
-/// invocation holds a number at `key` and the trimmed text reads as one, else the text.
-///
-pub(crate) fn entered(mut run: Invocation, key: String, text: String) -> Invocation {
-    if let Some(settings) = run.settings.as_object_mut() {
-        let number = (settings.get(&key))
-            .filter(|held| held.is_number())
-            .and_then(|_| text.trim().parse::<serde_json::Number>().ok());
-        let value = number.map_or(serde_json::Value::String(text), serde_json::Value::Number);
-        settings.insert(key, value);
+/// What a text typed into a field comes to: the command it runs; nothing, where nothing is asked, the
+/// text empty or the one shown; or why the field does not take it.
+pub(crate) type Read = Result<Option<Invocation>, Error>;
+
+/// What a field of a number takes, for the word of a text it does not.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Numbers<'a> {
+    pub decimals: u8,
+    pub range: Option<[f64; 2]>,
+    /// The least number of a field with no `range`; none where the command alone knows it.
+    pub least: Option<f64>,
+    /// The unit's sign the field shows and lets be typed.
+    pub sign: Option<char>,
+    pub length: Option<&'a (LengthField, [String; 3])>,
+}
+
+/// Any number of digits after the point.
+const ANY: u8 = u8::MAX;
+/// The letters of a typed text its refusal tells.
+const TOLD: usize = 40;
+
+/// Why a field that `takes` does not take `text`, the first reason that fits: the text is read once
+/// more, with its unit off, a sign and any number of digits, for the message alone.
+pub(crate) fn refused(text: &str, takes: Numbers<'_>) -> Error {
+    let text = text.trim();
+    let error = |code| {
+        let mut told: String = text.chars().take(TOLD).collect();
+        if told.len() < text.len() {
+            told.push('…');
+        }
+        Error::new(code).arg("text", told)
+    };
+    let (rest, unit) = match takes.length {
+        Some((field, words)) => {
+            let (rest, unit) = unit_of(text, field, words);
+            (rest, Some((field, unit)))
+        }
+        None => (
+            takes
+                .sign
+                .map_or(text, |sign| text.strip_suffix(sign).unwrap_or(text)),
+            None,
+        ),
+    };
+    let decimals = unit.map_or(takes.decimals, |(field, unit)| decimals_of(field, unit));
+    let number = signed(rest, ANY);
+    if let (Some(number), Some([least, most])) = (number, takes.range)
+        && !(least..=most).contains(&number)
+    {
+        let [least, most] = [least, most].map(|end| shown(end, decimals));
+        return error("number.range").arg("least", least).arg("most", most);
     }
-    run
+    if let (Some(number), Some(least), None) = (number, takes.least, takes.range)
+        && number < least
+    {
+        let decimals = if least == 0.0 { 0 } else { decimals };
+        return error("number.least").arg("least", shown(least, decimals));
+    }
+    match takes.length {
+        None if decimals == 0 => error("number.whole"),
+        _ if number.is_some() => error("number.digits").arg("decimals", decimals),
+        Some((_, words)) => error("number.length").arg("units", words.join(", ")),
+        None => error("number.read"),
+    }
 }
 
-/// A field's invocation with the `text` its focus left in it: as
-/// [`entered`], but none where the invocation holds a number at `key` and the text is no number.
-pub(crate) fn left(run: Invocation, key: String, text: String) -> Option<Invocation> {
-    let number = (run.settings.get(&key)).is_some_and(serde_json::Value::is_number);
-    let read = text.trim().parse::<serde_json::Number>().is_ok();
-    (read || !number).then(|| entered(run, key, text))
+/// A form's field's invocation with its `text` at `key`, entered or left in it: a
+/// number where the invocation holds one there,
+/// a whole one where that is whole, else the text.
+pub(crate) fn left(mut run: Invocation, key: String, text: &str) -> Read {
+    let held = run.settings.get(&key).filter(|held| held.is_number());
+    let Some(held) = held else {
+        if let Some(settings) = run.settings.as_object_mut() {
+            settings.insert(key, text.into());
+        }
+        return Ok(Some(run));
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let decimals = if held.is_f64() { ANY } else { 0 };
+    let takes = Numbers {
+        decimals,
+        ..Numbers::default()
+    };
+    let number = signed(text, decimals).ok_or_else(|| refused(text, takes))?;
+    Ok(with_number(run, key, number))
 }
 
-/// An amount's invocation with its typed `text` at `key` (`Bound::Amount`): a number of at most
-/// `decimals` after its point, with a sign where the `range` has a least below 0, or a `length`
-/// ([`with_length`]); `None` where the text is not a number the field takes.
+/// The number a field of an amount reads in `text`, whatever its `range`, and the unit of a `length`
+/// ([`typed`]): of at most `decimals` after its point, with a sign where the `range` has a least below
+/// 0. `None` for anything else.
+pub(crate) fn number_in(
+    text: &str,
+    (decimals, length): (u8, Option<&(LengthField, [String; 3])>),
+    range: Option<[f64; 2]>,
+) -> Option<(f64, Option<Units>)> {
+    if let Some((field, words)) = length {
+        return typed(text, field, words).map(|(number, unit)| (number, Some(unit)));
+    }
+    let negative = range.is_some_and(|[least, _]| least < 0.0);
+    let number = signed(text, decimals).filter(|number| negative || *number >= 0.0);
+    number.map(|number| (number, None))
+}
+
+/// An amount's invocation with its typed `text` at `key` (`Bound::Amount`): the number
+/// [`number_in`] reads, inside the `range`.
 pub(crate) fn amount(
     run: Invocation,
     key: String,
     (decimals, length): (u8, Option<(LengthField, [String; 3])>),
     range: Option<[f64; 2]>,
     text: &str,
-) -> Option<Invocation> {
-    match length {
-        Some(length) => with_length(run, key, &length, text),
-        None => {
-            let negative = range.is_some_and(|[least, _]| least < 0.0);
-            let read = if negative { signed } else { number };
-            let number = read(text, decimals)?;
-            let within = range.is_none_or(|[least, most]| (least..=most).contains(&number));
-            within.then(|| with_number(run, key, number)).flatten()
-        }
+) -> Read {
+    if text.trim().is_empty() {
+        return Ok(None);
     }
+    let length = length.as_ref();
+    let within = |number: &f64| range.is_none_or(|[least, most]| (least..=most).contains(number));
+    let read = number_in(text, (decimals, length), range).filter(|(number, _)| within(number));
+    let takes = Numbers {
+        decimals,
+        range,
+        least: Some(0.0),
+        length,
+        sign: None,
+    };
+    let (number, unit) = read.ok_or_else(|| refused(text, takes))?;
+    Ok(with_length(run, key, number, length.zip(unit)))
 }
 
-/// An invocation with the length typed in `text` at `key` and its unit at the field's own key;
-/// `None` where the text is not a length ([`typed`]).
-fn with_length(
+/// An invocation with `number` at `key` and, of a length, its unit at the field's own key.
+pub(crate) fn with_length(
     run: Invocation,
     key: String,
-    (field, words): &(LengthField, [String; 3]),
-    text: &str,
+    number: f64,
+    unit: Option<(&(LengthField, [String; 3]), Units)>,
 ) -> Option<Invocation> {
-    let (number, unit) = typed(text, field, words)?;
     let mut run = with_number(run, key, number)?;
-    (run.settings.as_object_mut()?).insert(field.key.clone(), serde_json::json!(unit));
+    if let Some(((field, _), unit)) = unit {
+        (run.settings.as_object_mut()?).insert(field.key.clone(), serde_json::json!(unit));
+    }
     Some(run)
 }
 
-/// A row's number's invocation with its typed `text` at `key` (`Bound::Count`); `None` where
-/// nothing was typed, or what the field showed.
-pub(crate) fn count(run: Invocation, key: String, given: &str, text: &str) -> Option<Invocation> {
-    let typed = !text.trim().is_empty();
-    typed
-        .then(|| entry(run, key, (None, None), given, (text, false), None))
-        .flatten()
+/// A row's number's invocation with its typed `text` at `key` (`Bound::Count`); nothing where nothing
+/// was typed, or what the field showed. Its words are the command's to read.
+pub(crate) fn count(run: Invocation, key: String, given: &str, text: &str) -> Read {
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    entry(run, key, (None, None), given, (text, false), None)
 }
 
 /// An invocation with `number` at `key`: a whole one goes out as an integer.
@@ -712,8 +800,8 @@ pub(crate) fn railed(
     with_number(run, key, (least * (most / least).powf(at)).round())
 }
 
-/// A tool's field's invocation with its typed `text` at `key` (`Bound::Entry`); `None` where the
-/// text is what the field showed, or is not what it takes. A field of an angle emptied runs `empty`
+/// A tool's field's invocation with its typed `text` at `key` (`Bound::Entry`); nothing where the
+/// text is what the field showed. A field of an angle emptied runs `empty`
 /// by Enter, nothing when it is `left`. With a key at `entered`, Enter
 /// puts `true` there, and runs with the text shown too; `left` does neither.
 pub(crate) fn entry(
@@ -723,30 +811,44 @@ pub(crate) fn entry(
     given: &str,
     (text, left): (&str, bool),
     entered: Option<String>,
-) -> Option<Invocation> {
+) -> Read {
     let text = text.trim();
     let entered = entered.filter(|_| !left);
     if text == given && entered.is_none() {
-        return None;
+        return Ok(None);
     }
-    let mut run = match (angle, length) {
-        (Some(empty), _) if text.is_empty() => (!left).then_some(empty)?,
+    let run = match (angle, length) {
+        (Some(empty), _) if text.is_empty() => (!left).then_some(empty),
         (Some(_), _) => {
-            run.settings
-                .as_object_mut()?
-                .insert(key, degrees(text)?.into());
-            run
+            let takes = Numbers {
+                decimals: ANGLE_DECIMALS,
+                range: Some(ANGLES),
+                sign: Some('°'),
+                ..Numbers::default()
+            };
+            let angle = degrees(text).ok_or_else(|| refused(text, takes))?;
+            put(&mut run, key, angle.into());
+            Some(run)
         }
-        (None, Some(length)) => with_length(run, key, &length, text)?,
+        (None, Some(length)) => amount(run, key, (0, Some(length)), None, text)?,
         (None, None) => {
-            run.settings.as_object_mut()?.insert(key, text.into());
-            run
+            put(&mut run, key, text.into());
+            Some(run)
         }
     };
-    if let Some(entered) = entered {
-        run.settings.as_object_mut()?.insert(entered, true.into());
+    Ok(run.map(|mut run| {
+        if let Some(entered) = entered {
+            put(&mut run, entered, true.into());
+        }
+        run
+    }))
+}
+
+/// Puts `value` at `key` of the settings.
+fn put(run: &mut Invocation, key: String, value: serde_json::Value) {
+    if let Some(settings) = run.settings.as_object_mut() {
+        settings.insert(key, value);
     }
-    Some(run)
 }
 
 /// The binding of a [`Content::Entry`]; none of any other content.
@@ -788,9 +890,13 @@ pub(crate) fn entry_bound(texts: &Texts, content: &Content) -> Option<Bound> {
 /// A typed angle: a [`signed`] number with at most two digits after
 /// the point, a "°" after it; −180 to 180. `None` for anything else.
 fn degrees(text: &str) -> Option<f64> {
-    let angle = signed(text.strip_suffix('°').unwrap_or(text), 2)?;
-    (-180.0..=180.0).contains(&angle).then_some(angle)
+    let angle = signed(text.strip_suffix('°').unwrap_or(text), ANGLE_DECIMALS)?;
+    let [least, most] = ANGLES;
+    (least..=most).contains(&angle).then_some(angle)
 }
+
+const ANGLES: [f64; 2] = [-180.0, 180.0];
+const ANGLE_DECIMALS: u8 = 2;
 
 /// The short form of a bar's item: a `Line` of colors and an amount
 /// with the amount's name not shown, still its name for a screen reader; a `Toggle` bare, the
@@ -939,12 +1045,8 @@ pub(crate) fn unit_words(texts: &Texts) -> [String; 3] {
     })
 }
 
-/// A typed length and its unit: the one typed after the number, by the interface's
-/// `words` in the order of [`Units::ALL`], by `mm`, `in`, `pt` or by `"` for inches; with none, the
-/// field's `shown`. The digits are [`number`]'s, as many after the point as the field's `decimals`
-/// of the unit. In inches a fraction too, `1/16`, `1 1/2`, `1-1/2`. `None` for anything else.
-fn typed(text: &str, field: &LengthField, words: &[String; 3]) -> Option<(f64, Units)> {
-    let shown = field.shown;
+/// A length's text with its unit off, and the unit: the one typed, else the field's `shown`.
+fn unit_of<'a>(text: &'a str, field: &LengthField, words: &[String; 3]) -> (&'a str, Units) {
     let text = text.trim();
     let named = Units::ALL.iter().zip(words).find_map(|(&unit, word)| {
         let sign = (unit == Units::Inches).then_some("\"");
@@ -954,12 +1056,26 @@ fn typed(text: &str, field: &LengthField, words: &[String; 3]) -> Option<(f64, U
             .find_map(|word| text.strip_suffix(word))
             .map(|rest| (rest, unit))
     });
-    let (rest, unit) = named.unwrap_or((text, shown));
+    named.unwrap_or((text, field.shown))
+}
+
+/// How many digits after the point the field takes in `unit`.
+fn decimals_of(field: &LengthField, unit: Units) -> u8 {
+    let mut decimals = Units::ALL.iter().zip(field.decimals);
+    let own = decimals.find_map(|(&one, decimals)| (one == unit).then_some(decimals));
+    own.unwrap_or_default()
+}
+
+/// A typed length and its unit: the one typed after the number, by the interface's
+/// `words` in the order of [`Units::ALL`], by `mm`, `in`, `pt` or by `"` for inches; with none, the
+/// field's `shown`. The digits are [`number`]'s, as many after the point as the field's `decimals`
+/// of the unit. In inches a fraction too, `1/16`, `1 1/2`, `1-1/2`. `None` for anything else.
+fn typed(text: &str, field: &LengthField, words: &[String; 3]) -> Option<(f64, Units)> {
+    let (rest, unit) = unit_of(text, field, words);
     let inches = unit == Units::Inches;
     let Some((over, under)) = rest.split_once('/') else {
-        let mut decimals = Units::ALL.iter().zip(field.decimals);
-        let decimals = decimals.find_map(|(&one, decimals)| (one == unit).then_some(decimals));
-        return number(rest, decimals?).map(|number| (number, unit));
+        let number = signed(rest, decimals_of(field, unit)).filter(|number| *number >= 0.0);
+        return number.map(|number| (number, unit));
     };
     let over = over.trim();
     // The whole before a space or a hyphen; a hyphen with nothing before it is no whole.

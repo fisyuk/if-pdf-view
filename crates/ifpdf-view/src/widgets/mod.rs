@@ -6,7 +6,7 @@
 //! palette of tools and the line of a setting with its number field, two settings on a
 //! line, the mark of a note and the navigator, the scrolling box of the drawer and the
 //! side panel with its own bar, a strip of icon buttons and the focus's ring, the
-//! graph of a tool's numbers, the lines of a tool's box. Masonry's `CollapsePanel`
+//! graph of a tool's numbers, the text typed into, the lines of a tool's box. Masonry's `CollapsePanel`
 //! and `Split` cannot tell View of a click, so these are ours.
 
 pub(crate) mod amount;
@@ -41,6 +41,7 @@ pub(crate) mod section;
 pub(crate) mod sortable;
 pub(crate) mod strip;
 pub(crate) mod swatch;
+pub(crate) mod text_edit;
 pub(crate) mod thumbnails;
 pub(crate) mod tip;
 pub(crate) mod told;

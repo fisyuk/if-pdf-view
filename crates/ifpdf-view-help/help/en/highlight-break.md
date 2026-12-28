@@ -29,7 +29,7 @@ Marks the places where an ink's tint is below the minimum dot, the smallest dot 
 
 ## Good to know
 
-- Only the inks shown are checked, Technical ones never: hide inks one by one to find which one makes a mark.
+- Only the inks shown are checked, **Technical** ones never: hide inks one by one to find which one makes a mark.
 - The page is checked at the view's resolution, without edge smoothing. On a whole sheet a thin strip may be missed: zoom in to be sure.
 - A tint under 0.4 %, or one below the minimum dot by less than 0.4 %, may not be marked.
 - The minimum dot is the same as in {check:view.flexo}. With a curve loaded there, the minimum dot goes by the curve.

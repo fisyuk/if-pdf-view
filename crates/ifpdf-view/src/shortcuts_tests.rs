@@ -17,7 +17,7 @@ use masonry::core::{
 };
 use masonry::dpi::PhysicalSize;
 use masonry::kurbo::Vec2;
-use masonry::widgets::{Label, TextArea, TextInput};
+use masonry::widgets::Label;
 use masonry_testing::{TestHarness, assert_render_snapshot};
 use serde_json::json;
 
@@ -33,6 +33,7 @@ use crate::testing::{
 };
 use crate::view::tests::File;
 use crate::widgets::scroll::Scroll;
+use crate::widgets::text_edit::{TextBox, TextEdit};
 use crate::widgets::zoom_field::ZoomField;
 
 const LANGUAGES: [(&str, &str); 2] = [("en", ""), ("ru", "_russian")];
@@ -173,7 +174,7 @@ fn a_press_is_the_key_of_its_sign() {
     press(&mut bench, none, Code::Digit7, typed("7"));
     let field = bench.harness.get_widget(crate::frame::ZOOM).inner().area();
     let text = bench.harness.get_widget_with_id(field);
-    let text = text.downcast::<TextArea<true>>().expect("the field's text");
+    let text = text.downcast::<TextEdit>().expect("the field's text");
     assert_eq!(text.inner().text().to_string(), "7", "typed over all of it");
     let closed = press(&mut bench, primary, Code::KeyZ, typed("w"));
     // After what was typed, which leaving the field runs.
@@ -485,7 +486,7 @@ fn own_keys_from_the_other_windows() {
         let (harness, _) = settings.parts();
         let area = harness.focused_widget_id().expect("the field has the keys");
         let area = harness.get_widget_with_id(area);
-        let area = area.downcast::<masonry::widgets::TextArea<true>>();
+        let area = area.downcast::<crate::widgets::text_edit::TextEdit>();
         area.expect("a text area").inner().text().to_string()
     };
     let before = text(&mut bench);
@@ -519,9 +520,9 @@ pub(crate) fn find_area(
 ) -> (WidgetId, String) {
     let page = state.page.as_ref().expect("the tab shows");
     harness.edit_widget_with_id(page.find(), |mut field| {
-        let mut field = field.downcast::<TextInput>();
-        let area = TextInput::text_mut(&mut field);
-        (area.ctx.widget_id(), area.widget.text().to_string())
+        let mut field = field.downcast::<TextBox>();
+        let area = TextBox::text_mut(&mut field);
+        (area.ctx.widget_id(), area.widget.text())
     })
 }
 
@@ -556,7 +557,7 @@ fn in_settings(bench: &mut Bench, keys: &str) -> Vec<Invocation> {
 /// Test 13: the tab lists the map's rows by its groups, and finds one by a part of its name in
 /// Russian, by a typed key and by a pressed chord, which runs nothing; the field keeps its text and
 /// the focus as the list is built anew. Defects: a row the map has and the list has not; a chord
-/// that runs its command from the field.
+/// that runs its command from the field; an undo taken for a chord to find.
 #[test]
 fn the_tab_lists_and_finds() {
     let (mut bench, _file) = inks_bench(1200, 750);
@@ -617,6 +618,12 @@ fn the_tab_lists_and_finds() {
     in_settings(&mut bench, "Escape");
     bench.settings().expect("open").type_text("qqq");
     assert_eq!(listed(&mut bench), []);
+    assert_eq!(field(&mut bench), ("qqq".to_string(), true));
+
+    // Undo and redo are the field's own, not a chord to find; the bench types each letter as a step.
+    assert_eq!(in_settings(&mut bench, "Primary+Z"), []);
+    assert_eq!(field(&mut bench), ("qq".to_string(), true));
+    assert_eq!(in_settings(&mut bench, "Primary+Shift+Z"), []);
     assert_eq!(field(&mut bench), ("qqq".to_string(), true));
 }
 

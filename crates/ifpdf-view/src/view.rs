@@ -14,11 +14,12 @@ use masonry::core::{
 use masonry::layout::AsUnit;
 use masonry::properties::types::{CrossAxisAlignment, MainAxisAlignment};
 use masonry::properties::{LineBreaking, Padding};
-use masonry::widgets::{Button, ButtonPress, Flex, IndexedStack, Label, TextArea};
+use masonry::widgets::{Button, ButtonPress, Flex, IndexedStack, Label};
 
 use crate::content::level_color;
 use crate::shell::{Input, Shell, Shown};
 use crate::surface::{Surface, SurfaceInput};
+use crate::widgets::text_edit::TextEdit;
 use crate::widgets::told::Told;
 use crate::widgets::tree::IconMark;
 use ifpdf_view_commands::{Icon, Mods, Text, TextKey, Texts, WRONG_ICON, WindowId};
@@ -124,9 +125,9 @@ pub(crate) trait Tree {
 }
 
 /// Selects the whole text of a text area.
-pub(crate) fn select_all(mut area: WidgetMut<'_, TextArea<true>>) {
-    let len = area.widget.text().into_iter().map(str::len).sum();
-    TextArea::select_byte_range(&mut area, 0, len);
+pub(crate) fn select_all(mut area: WidgetMut<'_, TextEdit>) {
+    let len = area.widget.text().len();
+    TextEdit::select_byte_range(&mut area, 0, len);
 }
 
 impl Tree for RenderRoot {

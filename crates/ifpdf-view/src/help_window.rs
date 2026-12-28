@@ -39,7 +39,7 @@ use masonry::parley::{
 use masonry::peniko::{Brush, Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 use masonry::properties::{ContentColor, Padding};
 use masonry::theme::{self, TEXT_COLOR};
-use masonry::widgets::{Button, ButtonPress, Label, TextAction, TextArea, TextInput};
+use masonry::widgets::{Button, ButtonPress, Label, TextAction};
 use masonry::{TextAlign, TextAlignOptions};
 use tracing::{Span, trace_span};
 
@@ -54,6 +54,7 @@ use crate::view::Tree;
 use crate::widgets::icon::{CURRENT, IconButton, Pressed};
 use crate::widgets::scroll::{PULL, PULL_MORE, PULL_STEP, ROOM, Scroll};
 use crate::widgets::sortable::THRESHOLD;
+use crate::widgets::text_edit::{TextBox, TextEdit};
 use crate::widgets::tip::Side;
 
 /// The window's first size and its least.
@@ -130,7 +131,7 @@ const SMALLER: WidgetTag<IconButton> = WidgetTag::named("help text smaller");
 const LARGER: WidgetTag<IconButton> = WidgetTag::named("help text larger");
 const ENGLISH: WidgetTag<Button> = WidgetTag::named("help english");
 const RUSSIAN: WidgetTag<Button> = WidgetTag::named("help russian");
-const SEARCH_FIELD: WidgetTag<TextInput> = WidgetTag::named("help search");
+const SEARCH_FIELD: WidgetTag<TextBox> = WidgetTag::named("help search");
 const WEB: WidgetTag<Link> = WidgetTag::named("help web");
 
 /// The address on `site` of the help's page for `reference`, as `help.site` takes it: the page the
@@ -1385,7 +1386,7 @@ pub(crate) struct HelpRoot {
     size: f64,
     back: WidgetPod<Button>,
     forward: WidgetPod<Button>,
-    search: WidgetPod<TextInput>,
+    search: WidgetPod<TextBox>,
     smaller: WidgetPod<IconButton>,
     larger: WidgetPod<IconButton>,
     /// The link to the page on the site; none with no site.
@@ -1635,13 +1636,13 @@ pub(crate) fn root(
 ) -> (NewWidget<HelpRoot>, State) {
     // One line in the buttons' size, its padding the zoom field's kind: with the defaults its text
     // stood cut at the field's bottom.
-    let area = TextArea::new_editable("")
+    let area = TextEdit::new("")
         .with_word_wrap(false)
         .with_style(StyleProperty::FontSize(TEXT_SIZE));
-    let search = TextInput::from_text_area(NewWidget::new(area))
+    let search = TextBox::new(NewWidget::new(area))
         .with_placeholder(text(texts, &language, "help-search"))
         .with_clip(true);
-    let search = NewWidget::new(search).with_props(Padding {
+    let search = search.padded(Padding {
         top: 5.0.px(),
         bottom: 5.0.px(),
         left: 8.0.px(),
@@ -1788,8 +1789,8 @@ fn clear_query(tree: &mut impl Tree, state: &mut State) {
     if !state.query.is_empty() {
         state.query.clear();
         tree.edit(SEARCH_FIELD, |mut input| {
-            let mut area = TextInput::text_mut(&mut input);
-            TextArea::reset_text(&mut area, "");
+            let mut area = TextBox::text_mut(&mut input);
+            TextEdit::reset_text(&mut area, "");
         });
     }
 }
@@ -1917,7 +1918,7 @@ fn show(
         });
     }
     tree.edit(SEARCH_FIELD, |mut input| {
-        TextInput::set_placeholder(&mut input, text(texts, &language, "help-search"));
+        TextBox::set_placeholder(&mut input, text(texts, &language, "help-search"));
     });
 }
 
@@ -2252,7 +2253,7 @@ pub(crate) fn key(root: &mut RenderRoot, event: &KeyboardEvent) -> Option<Own> {
     }
     let chord = Chord::new(
         crate::keys::mods(event.modifiers),
-        crate::keys::letter(event)?,
+        crate::keys::letter(event, Platform::current())?,
     );
     let copy = match chord {
         HELP_SELECT_ALL => {

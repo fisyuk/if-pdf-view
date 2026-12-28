@@ -1,7 +1,7 @@
 ---
 covers: cmd:window.toolbar, cmd:window.side, cmd:window.arrangement.reset, cmd:window.new, cmd:window.front, cmd:window.arrange.side, cmd:window.arrange.stacked, cmd:view.link, cmd:view.unlink, cmd:view.link.alone
 related: hand-and-magnifier, quality-control, settings
-words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows, restart, reopen windows, Window menu, window list, switch windows, single instance, one instance, held key, key repeat, Control-click, menu keys, tooltip, cut text, tree, arrow keys, Tab key, keyboard navigation, keyboard focus, focus ring, accessibility, arrange windows, side by side, stacked windows, tile windows, compare two documents, linked windows, link windows, unlink, synchronized scrolling, synchronized zoom, sync views, compare two versions, chain icon, display profile, monitor profile, ICC profile, color management, HDR, sRGB preview
+words: interface, layout, toolbar, panels, drawers, sidebar, status bar, workspace, view mode, print view, preview, wireframe, keyboard, new window, two windows, several windows, multiple windows, restart, reopen windows, Window menu, window list, switch windows, single instance, one instance, held key, key repeat, Control-click, menu keys, tooltip, cut text, tree, arrow keys, Tab key, keyboard navigation, keyboard focus, focus ring, accessibility, arrange windows, side by side, stacked windows, tile windows, compare two documents, linked windows, link windows, unlink, synchronized scrolling, synchronized zoom, sync views, compare two versions, chain icon, display profile, monitor profile, ICC profile, color management, HDR, sRGB preview, undo, redo, text field
 ---
 # The Window
 
@@ -46,7 +46,7 @@ On Windows the line is also yellow when another display under the window is in o
 
 - A file opened from outside View, as by a double click, goes to the View that is running: it takes an empty window or a new one, which comes to the front. To have it replace the document in the window in front instead, set **Files from Other Programs** to **Front Window** in {page:settings}.
 - On Windows and Linux, starting View again while it runs shows an empty window; with **Front Window**, it brings the window in front forward.
-- To have {menu:file.open}, Open Recent and a drop onto a window keep the document and open a new window, set **File › Open and Drop** to **New Window** in {page:settings}.
+- To have {menu:file.open}, **Open Recent** and a drop onto a window keep the document and open a new window, set **File › Open and Drop** to **New Window** in {page:settings}.
 - Each window has its own document, page, zoom, tool and panels, and the same file can be open in two of them. Menus, hot keys and the toolbar act on the window in front.
 - On Windows and Linux, the **Window** menu lists up to nine open windows in the order they were opened, with a check mark on the one whose menu it is; a minimized window comes back when you choose it. Windows with the same name are numbered, and a very long name is cut in the middle. On macOS the system keeps its own list there.
 - A new window is as large as the one you were in, a little lower and to the side where the screen has room. When that one is maximized or in full screen, the new one gets the usual size instead. On Linux with Wayland the system chooses its place.
@@ -67,7 +67,7 @@ On macOS and Windows, View can place the document windows on one display, side b
 - The windows keep the order in which they stand on the screen, so choosing the same command again moves nothing. To swap two windows, drag one past the other and choose the command again.
 - The window you were in keeps the focus and stays in front. The others come right under it, above the windows of other programs.
 - A minimized window stays minimized while two other document windows are on the screen. With fewer than two, the minimized ones come back and take part.
-- A window in full screen or on another desktop takes no part. If that leaves fewer than two windows to arrange, nothing moves. Only document windows move: the Help window, for one, stays where it is.
+- A window in full screen or on another desktop takes no part. If that leaves fewer than two windows to arrange, nothing moves. Only document windows move: the **Help** window, for one, stays where it is.
 - With only one document window open, both commands are dimmed.
 - On Linux there are no such commands.
 
@@ -109,6 +109,8 @@ Linked document windows move, zoom, turn and change pages together, so you can c
 - A group of icon buttons, such as the toolbar, the drawer icons on the left edge or the buttons of a section header, is one stop of {key:Tab}. {key:Left} and {key:Right} move inside the group; among the drawer icons, {key:Up} and {key:Down}. A choice of colors is one stop too: the arrow keys move over the colors, {key:Space} or {key:Enter} picks one.
 - A list of rows in a panel or a drawer, such as {panel:view.inks}, the codes of {check:view.barcodes} or {panel:view.messages}, is one stop: {key:Tab} comes to the selected row, else to the first. {key:Down} and {key:Up} move between rows, and {key:Enter} or {key:Space} does what a click does; on the row of an ink it shows or hides the ink. {key:Right} goes to the buttons and the swatch inside a row, {key:Left} back to the row.
 - {key:Tab} does not go through a tree, as in {panel:view.layers} and {panel:view.objects}, row by row: it comes to the selected row, else to the first. {key:Down} and {key:Up} move between rows, {key:Right} unfolds a row or goes to the first row inside it, {key:Left} folds it or goes to the row it is in. On an object, {key:Enter} or {key:Space} does what a click does; on a layer, it shows or hides the layer; on a heading in {panel:view.layers}, a layer locked by the file or one that always shows, it folds or unfolds the row.
+- In a text field, Cmd or Ctrl with {key:Z} takes back what you typed, a step at a time, and with Shift as well brings it again; on Windows, Ctrl with {key:Y} brings it again too. On macOS, **Undo** and **Redo** of the **Edit** menu do the same. A long text scrolls so that the cursor stays in view.
+- When a field does not take what you typed, such as a letter in a number field or a page the document does not have, the status line says why, until your next command in that window.
 - After {key:Tab} or an arrow key has taken you to a control, {key:Escape} gives the keys back to the page; the next {key:Escape} acts on the page.
 - An open list stays inside the window: near the right edge it moves left, and where it does not fit under its field it opens over it if there is more room there, and scrolls if it is still too long.
 - A tool's settings that do not fit into one row of the options bar go on in the next row.

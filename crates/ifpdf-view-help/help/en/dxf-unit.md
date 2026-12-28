@@ -20,7 +20,7 @@ For a DXF drawing that names no unit, View asks which unit and scale its sizes a
 
 | Setting | What it does | Range |
 |---|---|---|
-| Unit | The unit the numbers of the drawing are taken in. | Millimeters, Centimeters, Inches, Feet, Meters; Millimeters at first |
+| Unit | The unit the numbers of the drawing are taken in. | **Millimeters**, **Centimeters**, **Inches**, **Feet**, **Meters**; **Millimeters** at first |
 | Scale | Multiplies every size of the drawing. | 0.001 to 1000, up to six decimals; 1 at first |
 
 ## Good to know

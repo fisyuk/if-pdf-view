@@ -49,7 +49,7 @@ use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, Point, Rect, RoundedRect, Size, Stroke};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
 use masonry::properties::Padding;
-use masonry::widgets::{TextAction, TextArea, TextInput};
+use masonry::widgets::TextAction;
 use tracing::{Span, trace_span};
 
 use crate::widgets::amount;
@@ -57,6 +57,7 @@ use crate::widgets::elided::{Elided, TextCtx, widest};
 use crate::widgets::icon::{HOVER, INK, TILE, path_of};
 use crate::widgets::menu_bar::{Column, Row, next};
 use crate::widgets::ring;
+use crate::widgets::text_edit::{TextBox, TextEdit};
 use crate::widgets::tip::{self, Side};
 
 /// The zoom field's width, a tool's field's, and the height of both.
@@ -161,7 +162,7 @@ const WHEEL: f64 = 72.0;
 /// The field: its text input, the chevron, the given text and the list's rows.
 pub(crate) struct ZoomField {
     /// None for a choice, whose `words` say what is chosen.
-    input: Option<WidgetPod<TextInput>>,
+    input: Option<WidgetPod<TextBox>>,
     words: Option<WidgetPod<Elided>>,
     split: Option<Split>,
     /// The input's text area.
@@ -335,24 +336,23 @@ impl ZoomField {
         given: String,
         rows: Vec<Row>,
     ) -> Self {
-        let area = TextArea::new_editable(&given);
+        // What is typed may be longer than the field: one line, moved in it to its caret.
+        let area = TextEdit::new(&given).with_word_wrap(false);
         let area = if of == Of::Page {
-            // A text is centered in the width it wraps in: without wrapping there is none.
             area.with_text_alignment(TextAlign::Center)
         } else {
-            // What is typed may be longer than the field: one line, cut at its edge.
-            area.with_word_wrap(false)
+            area
         };
         let area = NewWidget::new(area);
         let id = area.id();
-        let input = TextInput::from_text_area(area).with_clip(true);
+        let input = TextBox::new(area).with_clip(true);
         // The zoom field and the page field are never empty, so they say nothing in gray.
         let input = if of == Of::Tool {
             input.with_placeholder(name)
         } else {
             input
         };
-        let input = NewWidget::new(input).with_props(Padding {
+        let input = input.padded(Padding {
             // The text's baseline as the status line's, the caret inside the border.
             top: 3.0.px(),
             // The input is cut at this inside, so it reaches the border: a line is higher than
@@ -592,8 +592,8 @@ impl ZoomField {
             return;
         };
         let mut input = this.ctx.get_mut(input);
-        let mut area = TextInput::text_mut(&mut input);
-        TextArea::reset_text(&mut area, &given);
+        let mut area = TextBox::text_mut(&mut input);
+        TextEdit::reset_text(&mut area, &given);
     }
 
     fn close_list(this: &mut WidgetMut<'_, Self>) {
@@ -634,7 +634,7 @@ impl ZoomField {
             return;
         };
         ctx.later(area, move |mut area| {
-            TextArea::reset_text(&mut area.downcast::<TextArea<true>>(), &given);
+            TextEdit::reset_text(&mut area.downcast::<TextEdit>(), &given);
         });
     }
 

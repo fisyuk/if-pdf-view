@@ -9,7 +9,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use ifpdf_view_commands::{FileQuestion, Language, Text, TextKey, Texts, WindowId as SessionId};
+use ifpdf_view_commands::{
+    Error, FileQuestion, Language, Text, TextKey, Texts, WindowId as SessionId,
+};
 use ifpdf_view_extension::Draft;
 use masonry::accesskit::{Action, Node, Role, Toggled};
 use masonry::core::keyboard::{Key, KeyState, NamedKey};
@@ -30,7 +32,7 @@ use masonry::theme::TEXT_COLOR;
 use masonry::widgets::{Button, ButtonPress, Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
-use crate::content::{self, SECONDARY};
+use crate::content::{self, Numbers, SECONDARY};
 use crate::frame::Focus;
 use crate::update_window::{GAP, HEAD_SIZE, MARGIN, Spoken, TEXT_SIZE, label};
 use crate::view::Tree;
@@ -64,6 +66,8 @@ pub(crate) enum Asked {
     Draft(Draft),
     /// OK.
     Run,
+    /// The word of a text the field does not take.
+    Refused(Error),
 }
 
 /// The parts of a choice that change.
@@ -353,12 +357,23 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: &ErasedAction) -> Opt
         }?;
         let asked = question.number.as_ref()?;
         let [least, most] = asked.range;
+        if typed.trim().is_empty() {
+            return None;
+        }
         let number = number(typed, asked.decimals);
-        let number = number.filter(|number| (least..=most).contains(number))?;
-        return Some(Asked::Draft(Draft {
-            chosen: question.chosen,
-            number: Some(number),
-        }));
+        let number = number.filter(|number| (least..=most).contains(number));
+        let takes = Numbers {
+            decimals: asked.decimals,
+            range: Some(asked.range),
+            ..Numbers::default()
+        };
+        return Some(match number {
+            Some(_) => Asked::Draft(Draft {
+                chosen: question.chosen,
+                number,
+            }),
+            None => Asked::Refused(content::refused(typed, takes)),
+        });
     }
     if let Some(act) = action.downcast_ref::<ExplainAct>() {
         match act {
@@ -703,6 +718,7 @@ mod tests {
                 match act(&self.state, widget, &action) {
                     Some(Asked::Draft(draft)) => session.file_question_set(window, draft),
                     Some(Asked::Run) => self.ran.extend(session.file_question_run(window)),
+                    Some(Asked::Refused(error)) => session.refuse(window, error),
                     None => {}
                 }
                 self.round();

@@ -35,7 +35,7 @@ use masonry_testing::{PRIMARY_MOUSE, TestHarness, TestHarnessParams};
 use serde_json::Value;
 
 use crate::App;
-use crate::content::Bound;
+use crate::content::{Bound, Read};
 use crate::frame::{self, FrameRoot, FrameState, SIDE_SCROLL, Spot, frame, input_of, refresh};
 use crate::keys::Presses;
 use crate::menu::Platform;
@@ -226,6 +226,8 @@ pub struct Bench {
     settings: Option<Settings>,
     /// What was asked of the program's window since [`Bench::asked`].
     asked: Vec<WindowRequest>,
+    /// Enter and Space pressed and not let go of, of whichever window has the keys.
+    presses: Presses,
     /// The type of the widget that acted last.
     acted: Option<&'static str>,
     size: (u32, u32),
@@ -313,8 +315,10 @@ macro_rules! acts {
         #[track_caller]
         pub fn click_by(&mut self, at: Found, button: Button, shift: bool) {
             let place = self.reach(at);
+            self.pressing(true);
             press_at(self.harness(), place, button, shift, 1);
             self.settle();
+            self.pressing(false);
         }
 
         /// A click and a press counted second.
@@ -322,8 +326,10 @@ macro_rules! acts {
         pub fn double_click(&mut self, at: Found) {
             let place = self.reach(at);
             for count in [1, 2] {
+                self.pressing(true);
                 press_at(self.harness(), place, Button::Primary, false, count);
                 self.settle();
+                self.pressing(false);
             }
         }
 
@@ -657,6 +663,9 @@ impl Bench {
     /// what the field in use gives away runs as a chord, the rest goes to the widgets.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
         let event = seen(event, self.shell.session().shortcuts().layout());
+        if !passes(&mut self.presses, &mut self.harness, &event) {
+            return self.settle();
+        }
         let repeat = event.repeat;
         let bound = |chord| frame::bound_chord(&self.shell, chord);
         let taken = frame::takes_key(&self.state, &event, bound);
@@ -682,18 +691,34 @@ impl Bench {
     }
 
     /// A chord pressed in Settings or in a panel's own window, `from`, by the application's road
-    /// (`app.rs`, `app_chord`): the text typed is run, then the chord by the windows' routing;
-    /// whether it closes that window.
+    /// (`app.rs`, `app_chord`): the text typed is run, then the chord by the windows' routing, then why
+    /// the text was not taken is told; whether it closes that window.
     fn app_chord(
         &mut self,
         from: Kind,
-        typed: Option<Invocation>,
+        typed: Read,
         chord: Chord,
         (key, repeat): (&KeyEvent, bool),
     ) -> bool {
-        if let Some(run) = typed {
-            self.shell.run(self.window, run);
+        let refused = match typed {
+            Ok(run) => {
+                if let Some(run) = run {
+                    self.shell.run(self.window, run);
+                }
+                None
+            }
+            Err(error) => Some(error),
+        };
+        let before = self.shell.refusals();
+        let closes = self.app_command(from, chord, (key, repeat));
+        if let Some(error) = refused {
+            self.shell.refuse_text(self.window, error, before);
         }
+        closes
+    }
+
+    /// The chord's own command.
+    fn app_command(&mut self, from: Kind, chord: Chord, (key, repeat): (&KeyEvent, bool)) -> bool {
         let mut windows = Windows::new();
         windows.add(0, Kind::Document(self.window));
         windows.focus(0);
@@ -723,7 +748,7 @@ impl Bench {
                 return false;
             };
             let (taken, repeat) = (crate::keys::of(&key), key.repeat);
-            taken.is_some_and(|(chord, key)| self.app_chord(from, None, chord, (&key, repeat)))
+            taken.is_some_and(|(chord, key)| self.app_chord(from, Ok(None), chord, (&key, repeat)))
         })
     }
 
@@ -759,6 +784,10 @@ impl Bench {
         );
         let now = Picture::of(&mut self.harness, place);
         now.check(&Path::new(folder).join("screenshots"), name);
+    }
+
+    fn pressing(&mut self, down: bool) {
+        self.shell.pressing(down);
     }
 
     fn harness(&mut self) -> &mut TestHarness<FrameRoot> {
@@ -826,6 +855,9 @@ impl PanelBench<'_> {
         }
         let own = (self.bench.panels.iter_mut()).find(|open| open.state.panel == self.panel);
         let own = own.expect("the panel's own window is closed");
+        if !passes(&mut self.bench.presses, &mut own.harness, &event) {
+            return self.settle();
+        }
         let shell = &mut self.bench.shell;
         let bound = |chord| frame::bound_chord(shell, chord);
         let taken = panel_window::gives_key(&own.state, &event, bound);
@@ -869,7 +901,7 @@ impl PanelBench<'_> {
 
     /// What the window runs as it closes.
     #[cfg(test)]
-    pub(crate) fn closing(&mut self) -> Option<Invocation> {
+    pub(crate) fn closing(&mut self) -> Read {
         let own = (self.bench.panels.iter_mut()).find(|open| open.state.panel == self.panel);
         let own = own.expect("the panel's own window is closed");
         let session = self.bench.shell.session();
@@ -890,6 +922,10 @@ impl PanelBench<'_> {
 
     fn tree(&self) -> &TestHarness<PanelRoot> {
         &self.own().harness
+    }
+
+    fn pressing(&mut self, down: bool) {
+        self.bench.shell.pressing(down);
     }
 
     fn harness(&mut self) -> &mut TestHarness<PanelRoot> {
@@ -982,6 +1018,9 @@ impl SettingsBench<'_> {
         let repeat = event.repeat;
         let own = self.bench.settings.as_mut();
         let own = own.expect("the settings window is closed");
+        if !passes(&mut self.bench.presses, &mut own.harness, &event) {
+            return self.settle();
+        }
         let shell = &mut self.bench.shell;
         if let Some(heard) = settings_window::hears(&own.state, &event) {
             let run = settings_window::heard(&mut own.harness, &mut own.state, heard);
@@ -1016,6 +1055,10 @@ impl SettingsBench<'_> {
             SettingsBench { bench: self.bench }.close();
         }
         self.settle();
+    }
+
+    fn pressing(&mut self, down: bool) {
+        self.bench.shell.pressing(down);
     }
 
     fn harness(&mut self) -> &mut TestHarness<SettingsRoot> {
@@ -1085,10 +1128,23 @@ pub(crate) fn seen(mut event: KeyboardEvent, layout: &Layout) -> KeyboardEvent {
     if let Some(sign) = own.sign {
         event.key = Logical::Character(sign.to_string());
     }
-    if let Some(letter) = crate::keys::latin(&event) {
+    if let Some(letter) = crate::keys::latin(&event, Platform::current()) {
         event.key = Logical::Character(letter.into());
     }
     event
+}
+
+/// Whether the widgets are to get the key, by the application's [`Presses`].
+fn passes<R: Widget>(
+    presses: &mut Presses,
+    harness: &mut TestHarness<R>,
+    event: &KeyboardEvent,
+) -> bool {
+    let passes = presses.passes(event);
+    if crate::keys::presses(event) && crate::keys::in_text(harness.render_root()) {
+        presses.over(event);
+    }
+    passes
 }
 
 /// A key no field in use gave away, by the application's road (`app.rs`, `window_event`): what of it
@@ -1098,7 +1154,7 @@ fn give<R: Widget>(
     event: KeyboardEvent,
     bound: impl Fn(Chord) -> bool,
 ) -> Option<(Chord, KeyEvent)> {
-    if let Some(chord) = frame::not_typed(&event, bound)
+    if let Some(chord) = frame::not_typed(&event, bound, Platform::current())
         && crate::keys::in_text(harness.render_root())
     {
         return chord;
@@ -1510,6 +1566,7 @@ pub(crate) fn bench_at(
         settings: None,
         asked: Vec::new(),
         acted: None,
+        presses: Presses::default(),
         size,
         scale,
         _folder: folder,
@@ -1646,10 +1703,10 @@ fn settings_round(bench: &mut Bench) -> bool {
     let acted = action.is_some();
     if let Some((action, widget)) = action {
         bench.acted = type_of(&own.harness, widget);
-        let run = settings_window::act(&mut own.harness, &mut own.state, widget, action);
+        let input = settings_window::act(&mut own.harness, &mut own.state, widget, action);
         settings_window::into_view(own.harness.render_root(), &mut own.state);
-        if let Some(run) = run {
-            bench.shell.run(bench.window, run);
+        if let Some(input) = input {
+            bench.shell.input(bench.window, input);
         }
     }
     let shown = bench.shell.session().settings_shown();

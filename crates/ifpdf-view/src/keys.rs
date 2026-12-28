@@ -2,13 +2,14 @@
 //! a key by the letter or the sign it types, under a layout of another alphabet by its place on the
 //! US one. Primary is Command on macOS and Control elsewhere.
 
-use ifpdf_view_commands::{Chord, Key, KeyEvent, Layout, Mods};
+use ifpdf_view_commands::{Chord, Key, KeyEvent, Layout, Mods, Platform};
 use masonry::app::RenderRoot;
+
+use crate::widgets::text_edit::TextEdit;
 #[cfg(any(target_os = "macos", test))]
 use masonry::core::TextEvent;
 use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
 use masonry::core::{KeyboardEvent, Modifiers};
-use masonry::widgets::TextArea;
 use masonry_winit::winit::keyboard::KeyCode;
 
 /// The chord and the tool's key event of a key press; `None` for a release or a key View does
@@ -143,6 +144,17 @@ impl Presses {
         self.before.retain(|key| *key != event.key);
         at.map(|at| self.seen.swap_remove(at)).is_some()
     }
+
+    /// The press of `event` ([`presses`]) went to a text field, which acts on it: it is over with that,
+    /// and its release reaches nobody, wherever the focus is by then.
+    pub(crate) fn over(&mut self, event: &KeyboardEvent) {
+        self.seen.retain(|code| *code != event.code);
+    }
+}
+
+/// Whether the key is a press of Enter or Space, not a repeat of one.
+pub(crate) fn presses(event: &KeyboardEvent) -> bool {
+    event.state == KeyState::Down && !event.repeat && acts(event)
 }
 
 /// Whether the key is Enter or Space, as the toolkit's button knows them.
@@ -154,12 +166,12 @@ fn acts(event: &KeyboardEvent) -> bool {
 }
 
 /// Whether a text field must not get the key: a press of a character with Ctrl or Cmd held is a
-/// chord, and the toolkit's text area would type the character, in any alphabet. Not select all,
-/// copy, cut and paste with Primary ([`letter`]), on which the toolkit acts; not Ctrl with Alt
+/// chord, and the text would type the character, in any alphabet. Not select all, copy, cut, paste,
+/// undo and redo with Primary ([`letter`]), on which the text acts; not Ctrl with Alt
 /// outside macOS: that is AltGr, which types. Outside macOS Alt alone too: a character with it is a
 /// menu's access key, which on Windows the system acts on besides and on Linux the bar of
 /// the window, where winit does not name AltGr so.
-pub(crate) fn types_nothing(event: &KeyboardEvent) -> bool {
+pub(crate) fn types_nothing(event: &KeyboardEvent, platform: Platform) -> bool {
     if !matches!(event.key, Logical::Character(_)) {
         return false;
     }
@@ -168,7 +180,7 @@ pub(crate) fn types_nothing(event: &KeyboardEvent) -> bool {
     if event.state != KeyState::Down || !(held.ctrl() || held.meta() || access) {
         return false;
     }
-    let edits = mods(held).primary && letter(event).is_some();
+    let edits = mods(held).primary && letter(event, platform).is_some();
     !alt_gr(held) && !edits
 }
 
@@ -176,14 +188,27 @@ fn alt_gr(held: Modifiers) -> bool {
     !cfg!(target_os = "macos") && held.ctrl() && held.alt()
 }
 
-/// The letters of select all, copy, cut and paste, the only ones the toolkit acts on.
-const EDITING: [(&str, Key); 4] = [("a", Key::A), ("c", Key::C), ("v", Key::V), ("x", Key::X)];
+/// The letters of select all, copy, cut, paste and undo, with Shift redo, the only ones a text acts on;
+/// and Windows' other one of redo.
+const EDITING: [(&str, Key); 5] = [
+    ("a", Key::A),
+    ("c", Key::C),
+    ("v", Key::V),
+    ("x", Key::X),
+    ("z", Key::Z),
+];
+const REDOES: (&str, Key) = ("y", Key::Y);
 
-/// Which letter of select all, copy, cut and paste a key press is, whatever is held with it: by the
-/// character A, C, V or X in either case and, where the layout gives a character outside ASCII, by
-/// the key at that place, so a chord is the same under a Russian layout; the toolkit goes by the
-/// character alone. An ASCII character counts as itself: a layout may have a full stop on the key V.
-pub(crate) fn letter(event: &KeyboardEvent) -> Option<Key> {
+fn editing(platform: Platform) -> impl Iterator<Item = (&'static str, Key)> {
+    let redoes = (platform == Platform::Windows).then_some(REDOES);
+    EDITING.into_iter().chain(redoes)
+}
+
+/// Which of the letters a text acts on ([`editing`]) a key press is, whatever is held with it: by the
+/// character in either case and, where the layout gives a character outside ASCII, by the key at that
+/// place, so a chord is the same under a Russian layout; the text goes by the character alone. An
+/// ASCII character counts as itself: a layout may have a full stop on the key V.
+pub(crate) fn letter(event: &KeyboardEvent, platform: Platform) -> Option<Key> {
     if event.state != KeyState::Down {
         return None;
     }
@@ -191,17 +216,17 @@ pub(crate) fn letter(event: &KeyboardEvent) -> Option<Key> {
         return None;
     };
     let by_place = if text.is_ascii() { None } else { key(event) };
-    let mut editing = EDITING.iter().filter(|(letter, key)| match by_place {
+    let mut found = editing(platform).filter(|(letter, key)| match by_place {
         Some(place) => *key == place,
         None => text.eq_ignore_ascii_case(letter),
     });
-    editing.next().map(|(_, key)| *key)
+    found.next().map(|(_, key)| key)
 }
 
-/// The Latin letter the toolkit is to see in place of the layout's character, for [`letter`] under a
+/// The Latin letter the text is to see in place of the layout's character, for [`letter`] under a
 /// layout of another alphabet with Primary held: the key then does what it does under a Latin one.
 /// None where the character already is that letter, and under AltGr, which types.
-pub(crate) fn latin(event: &KeyboardEvent) -> Option<&'static str> {
+pub(crate) fn latin(event: &KeyboardEvent, platform: Platform) -> Option<&'static str> {
     let Logical::Character(text) = &event.key else {
         return None;
     };
@@ -209,21 +234,23 @@ pub(crate) fn latin(event: &KeyboardEvent) -> Option<&'static str> {
     if text.is_ascii() || !mods(held).primary || alt_gr(held) {
         return None;
     }
-    let found = letter(event)?;
-    let editing = EDITING.iter().find(|(_, key)| *key == found);
-    editing.map(|(letter, _)| *letter)
+    let found = letter(event, platform)?;
+    let found = editing(platform).find(|(_, key)| *key == found);
+    found.map(|(letter, _)| letter)
 }
 
 /// Whether the widget that has the keys is a text field's, in any window.
 pub(crate) fn in_text(root: &RenderRoot) -> bool {
     let focused = root.focused_widget().and_then(|id| root.get_widget(id));
-    focused.is_some_and(|widget| widget.downcast::<TextArea<true>>().is_some())
+    focused.is_some_and(|widget| widget.downcast::<TextEdit>().is_some())
 }
 
 /// What a click in the Edit menu of macOS asks of the text field with the focus.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Edit {
+    Undo,
+    Redo,
     Cut,
     Copy,
     Paste,
@@ -241,10 +268,13 @@ pub(crate) fn edit(
     if !in_text(root) {
         return false;
     }
-    let (letter, code) = match edit {
-        Edit::Cut => ("x", Code::KeyX),
-        Edit::Copy => ("c", Code::KeyC),
-        Edit::SelectAll => ("a", Code::KeyA),
+    let held = Modifiers::empty();
+    let (letter, code, held) = match edit {
+        Edit::Undo => ("z", Code::KeyZ, held),
+        Edit::Redo => ("z", Code::KeyZ, Modifiers::SHIFT),
+        Edit::Cut => ("x", Code::KeyX, held),
+        Edit::Copy => ("c", Code::KeyC, held),
+        Edit::SelectAll => ("a", Code::KeyA, held),
         Edit::Paste => {
             if let Some(text) = pasted() {
                 root.handle_text_event(TextEvent::ClipboardPaste(text));
@@ -257,13 +287,22 @@ pub(crate) fn edit(
         key: Logical::Character(letter.into()),
         code,
         modifiers: if cfg!(target_os = "macos") {
-            Modifiers::META
+            held | Modifiers::META
         } else {
-            Modifiers::CONTROL
+            held | Modifiers::CONTROL
         },
         ..KeyboardEvent::default()
     }));
     true
+}
+
+/// Whether the text with the focus has something to take back and something to bring again: what
+/// Undo and Redo of the Edit menu ask. None of either where no text has the keys.
+#[cfg(target_os = "macos")]
+pub(crate) fn undoes(root: &RenderRoot) -> [bool; 2] {
+    let focused = root.focused_widget().and_then(|id| root.get_widget(id));
+    let text = focused.and_then(|widget| widget.downcast::<TextEdit>());
+    text.map_or([false; 2], |text| text.undoes())
 }
 
 pub(crate) fn mods(modifiers: Modifiers) -> Mods {
@@ -359,15 +398,16 @@ mod tests {
     #[test]
     fn an_item_of_the_edit_menu_in_a_field() {
         use super::{Edit, edit};
+        use crate::widgets::text_edit::TextEdit;
         use masonry::core::NewWidget;
         use masonry::theme::default_property_set;
-        use masonry::widgets::TextArea;
         use masonry_testing::{TestHarness, TestHarnessParams};
 
-        let field = NewWidget::new(TextArea::new_editable("abab"));
+        let field = NewWidget::new(TextEdit::new("abab"));
         let params = TestHarnessParams::default();
         let mut harness = TestHarness::create_with(default_property_set(), field, params);
-        for item in [Edit::Cut, Edit::Copy, Edit::Paste, Edit::SelectAll] {
+        let items = [Edit::Undo, Edit::Redo, Edit::Cut, Edit::Copy, Edit::Paste];
+        for item in items.into_iter().chain([Edit::SelectAll]) {
             let done = edit(harness.render_root(), item, || {
                 panic!("the clipboard is read")
             });
@@ -380,7 +420,7 @@ mod tests {
             )));
             // Has the harness hear what the field put on the clipboard.
             harness.edit_root_widget(|_| ());
-            let text = harness.root_widget().text().to_string();
+            let text = harness.root_widget().text();
             (text, harness.clipboard_contents())
         };
         let nothing = done(Edit::Copy, "");
@@ -390,11 +430,14 @@ mod tests {
         assert_eq!(done(Edit::Paste, "cd").0, "cd", "over the selection");
         done(Edit::SelectAll, "");
         assert_eq!(done(Edit::Cut, ""), (String::new(), "cd".into()));
+        // The menu's two items: the text as before the cut, then as after it.
+        assert_eq!(done(Edit::Undo, "").0, "cd");
+        assert_eq!(done(Edit::Redo, "").0, "");
     }
 
     /// which keys a text field does not get. Defects: a chord's letter typed, in
     /// another alphabet too; outside macOS the letter of a menu opened with Alt typed;
-    /// select all, copy, cut or paste, a capital, or a character of AltGr or of a Mac's Option lost.
+    /// select all, copy, cut, paste, undo or redo, a capital, or a character of AltGr or of a Mac's Option lost.
     #[test]
     fn a_chord_types_nothing() {
         let mac = cfg!(target_os = "macos");
@@ -402,14 +445,15 @@ mod tests {
         let (alt, shift) = (Modifiers::ALT, Modifiers::SHIFT);
         let primary = if mac { meta } else { ctrl };
         for (text, modifiers, nothing) in [
-            ("z", ctrl, true),
-            ("я", ctrl, true),
-            ("Z", ctrl | shift, true),
+            ("z", ctrl, mac),
+            ("Z", ctrl | shift, mac),
             ("e", meta, true),
             ("a", primary, false),
             ("c", primary, false),
             ("v", primary, false),
             ("x", primary, false),
+            ("z", primary, false),
+            ("Z", primary | shift, false),
             ("z", Modifiers::empty(), false),
             ("Z", shift, false),
             ("ß", alt, !mac),
@@ -421,12 +465,19 @@ mod tests {
                 modifiers,
                 ..KeyboardEvent::default()
             };
-            assert_eq!(super::types_nothing(&press), nothing, "{press:?}");
+            assert_eq!(
+                super::types_nothing(&press, Platform::current()),
+                nothing,
+                "{press:?}"
+            );
             let release = KeyboardEvent {
                 state: KeyState::Up,
                 ..press
             };
-            assert!(!super::types_nothing(&release), "{release:?}");
+            assert!(
+                !super::types_nothing(&release, Platform::current()),
+                "{release:?}"
+            );
         }
     }
 
@@ -455,23 +506,36 @@ mod tests {
             ("м", Code::KeyV, "v"),
         ] {
             let chord = press(text, code, primary);
-            assert_eq!(super::latin(&chord), Some(letter), "{chord:?}");
-            assert!(!super::types_nothing(&chord), "{chord:?}");
+            assert_eq!(
+                super::latin(&chord, Platform::current()),
+                Some(letter),
+                "{chord:?}"
+            );
+            assert!(
+                !super::types_nothing(&chord, Platform::current()),
+                "{chord:?}"
+            );
             for types in [Modifiers::empty(), Modifiers::CONTROL | Modifiers::ALT] {
                 if mac && !types.is_empty() {
                     continue;
                 }
                 let typed = press(text, code, types);
-                assert_eq!(super::latin(&typed), None, "{typed:?}");
-                assert!(!super::types_nothing(&typed), "{typed:?}");
+                assert_eq!(super::latin(&typed, Platform::current()), None, "{typed:?}");
+                assert!(
+                    !super::types_nothing(&typed, Platform::current()),
+                    "{typed:?}"
+                );
             }
         }
         let dot_on_v = press(".", Code::KeyV, primary);
-        assert_eq!(super::latin(&dot_on_v), None);
-        assert!(super::types_nothing(&dot_on_v));
+        assert_eq!(super::latin(&dot_on_v, Platform::current()), None);
+        assert!(super::types_nothing(&dot_on_v, Platform::current()));
         let v_elsewhere = press("v", Code::Period, primary);
-        assert_eq!(super::latin(&v_elsewhere), None);
-        assert_eq!(super::letter(&v_elsewhere), Some(Key::V));
+        assert_eq!(super::latin(&v_elsewhere, Platform::current()), None);
+        assert_eq!(
+            super::letter(&v_elsewhere, Platform::current()),
+            Some(Key::V)
+        );
     }
 
     /// a digit of the numpad is the top row's, with NumLock off it is no key of View's.

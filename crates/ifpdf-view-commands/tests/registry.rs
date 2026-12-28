@@ -1174,6 +1174,13 @@ fn every_text_is_in_english_and_russian() {
         // Told by View on Linux when a copy or a paste fails.
         "error-clipboard-refused",
         "error-clipboard-unread",
+        // Told by View of a text a field does not take.
+        "error-number-range",
+        "error-number-least",
+        "error-number-whole",
+        "error-number-digits",
+        "error-number-length",
+        "error-number-read",
         // Told by View of files opened together, and on Linux of a drop not read.
         "error-open-several",
         "error-open-several-flatpak",

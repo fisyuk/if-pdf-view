@@ -291,6 +291,7 @@ fn what_cannot_be_given() {
         ("Alt+Shift+F5", Some(Alt), Some(Alt)),
         ("Primary+C", Some(Editing), Some(Editing)),
         ("Primary+Shift+C", None, None),
+        ("Primary+Shift+Z", Some(Editing), Some(Editing)),
         ("Primary+Shift+Home", Some(Editing), Some(Editing)),
         ("Primary+H", Some(System), None),
         ("Primary+Alt+H", Some(System), Some(Typing)),
@@ -333,6 +334,14 @@ fn what_cannot_be_given() {
                 (None, None) => {}
             }
         }
+        // Given in an earlier version, before a text took it for its redo: it does not act.
+        let own = OwnKeys {
+            row: hand.clone(),
+            keys: Some(chord("Primary+Shift+Z")),
+        };
+        let stored = Shortcuts::made(&declared, |_| true, platform, &Layout::default(), &[own]);
+        let row = stored.row(&hand).expect("the Hand's row");
+        assert_eq!((row.keys, row.changed()), (row.standard, false));
         fixed.sort_by_key(|reason| *reason as u8);
         assert_eq!(
             fixed,

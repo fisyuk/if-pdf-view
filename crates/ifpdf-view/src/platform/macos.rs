@@ -54,6 +54,8 @@ static EDITS: OnceLock<Box<dyn Fn(Edit) + Send + Sync>> = OnceLock::new();
 
 /// Whether a text field has the keys in the focused window of ours ([`set_in_text`]).
 static IN_TEXT: AtomicBool = AtomicBool::new(false);
+/// Whether that field has something to take back, and something to bring again ([`set_in_text`]).
+static UNDOES: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 /// The type encoding of `- (void)application:(NSApplication *)app openURLs:(NSArray *)urls`.
 const TYPES: &CStr = c"v@:@@";
@@ -197,9 +199,8 @@ const ASKS: &CStr = if cfg!(target_arch = "aarch64") {
     c"c@:@"
 };
 
-/// The actions of the Edit menu that a text field of ours can do. Undo and Redo are not among
-/// them, the toolkit having none: every window answers those itself, and ours says they are dimmed
-/// ([`window_validate`]).
+/// The actions of the Edit menu that a text field of ours can do and that come to the delegate. Undo
+/// and Redo never do: `NSWindow` answers those itself, so ours does ([`undoing`]).
 fn actions() -> [(Sel, Edit); 4] {
     [
         (sel!(cut:), Edit::Cut),
@@ -214,10 +215,14 @@ fn action(selector: Sel) -> Option<Edit> {
     found.map(|(_, edit)| edit)
 }
 
-/// Says whether a text field has the keys in the focused window: a menu asks at once, while the
-/// window's widgets are out of its reach.
-pub(crate) fn set_in_text(on: bool) {
+/// Says whether a text field has the keys in the focused window, and whether it has something to take
+/// back and something to bring again: a menu asks at once, while the window's widgets are out of its
+/// reach.
+pub(crate) fn set_in_text(on: bool, undoes: [bool; 2]) {
     IN_TEXT.store(on, Ordering::Relaxed);
+    for (own, on) in UNDOES.iter().zip(undoes) {
+        own.store(on, Ordering::Relaxed);
+    }
 }
 
 /// Whether the keys go to a window of ours, not to a window of the system.
@@ -236,9 +241,12 @@ fn ours() -> bool {
     }
 }
 
-/// `cut:`, `copy:`, `paste:` and `selectAll:`: a click in the menu over a window of ours.
+/// `cut:`, `copy:`, `paste:` and `selectAll:` of the delegate, `undo:` and `redo:` of a window of ours:
+/// a click in the menu over that window.
 unsafe extern "C" fn edit(_this: &AnyObject, selector: Sel, _sender: *const AnyObject) {
-    if let (Some(edit), Some(send)) = (action(selector), EDITS.get())
+    let own = undoing().into_iter().find(|(own, _)| *own == selector);
+    let edit = action(selector).or(own.map(|(_, edit)| edit));
+    if let (Some(edit), Some(send)) = (edit, EDITS.get())
         && ours()
     {
         send(edit);
@@ -259,20 +267,21 @@ thread_local! {
     static WORDS: RefCell<[Option<Retained<NSString>>; 2]> = const { RefCell::new([None, None]) };
 }
 
-/// The actions of Undo and Redo, in the order of [`WORDS`].
-fn undoing() -> [Sel; 2] {
-    [sel!(undo:), sel!(redo:)]
+/// The actions of Undo and Redo, in the order of [`WORDS`] and [`UNDOES`].
+fn undoing() -> [(Sel, Edit); 2] {
+    [(sel!(undo:), Edit::Undo), (sel!(redo:), Edit::Redo)]
 }
 
 /// `validateMenuItem:` of a window of ours. `NSWindow` titles Undo and Redo in the system's
 /// language, whatever the interface's, and names in them what a panel of the system would undo;
-/// here they are dimmed and have the menu's own words.
+/// here they have the menu's own words, and are lit where the field with the keys has something to
+/// take back or to bring again.
 unsafe extern "C" fn window_validate(this: &AnyObject, _cmd: Sel, item: &AnyObject) -> Bool {
     // SAFETY: AppKit calls this on the main thread with a live window and a live `NSMenuItem`,
     // whose action is read and whose title is set; the class above winit's window is `NSWindow`.
     unsafe {
         let selector: Option<Sel> = msg_send![item, action];
-        let Some(at) = undoing().iter().position(|own| selector == Some(*own)) else {
+        let Some(at) = undoing().iter().position(|(own, _)| selector == Some(*own)) else {
             let lit: bool = msg_send![super(this, class!(NSWindow)), validateMenuItem: item];
             return Bool::new(lit);
         };
@@ -281,7 +290,8 @@ unsafe extern "C" fn window_validate(this: &AnyObject, _cmd: Sel, item: &AnyObje
                 let _: () = msg_send![item, setTitle: &**word];
             }
         });
-        Bool::NO
+        let has = (UNDOES.get(at)).is_some_and(|own| own.load(Ordering::Relaxed));
+        Bool::new(has && IN_TEXT.load(Ordering::Relaxed) && ours())
     }
 }
 
@@ -292,7 +302,7 @@ const VIEW: &str = "WinitView";
 const WINDOW: &str = "WinitWindow";
 
 /// Has winit's view take the keys of the Edit menu before the menu does and show our pointers, and
-/// winit's window answer for Undo and Redo; call once a window is there, for winit registers the
+/// winit's window do Undo and Redo and answer for them; call once a window is there, for winit registers the
 /// classes with the first.
 pub(crate) fn keep_keys() {
     static ONCE: OnceLock<()> = OnceLock::new();
@@ -314,6 +324,20 @@ pub(crate) fn keep_keys() {
             });
             if !added {
                 tracing::warn!("{class} did not take a method of the Edit menu");
+            }
+        }
+        let act: unsafe extern "C" fn(&AnyObject, Sel, *const AnyObject) = edit;
+        for (action, _) in undoing() {
+            // SAFETY: as above, with the signature `ACTION` encodes.
+            let added = AnyClass::get(WINDOW).is_some_and(|class| unsafe {
+                let function = std::mem::transmute::<
+                    unsafe extern "C" fn(&AnyObject, Sel, *const AnyObject),
+                    Imp,
+                >(act);
+                add(class, action, function, ACTION)
+            });
+            if !added {
+                tracing::warn!("{WINDOW} did not take a method of the Edit menu");
             }
         }
         let gives: unsafe extern "C" fn(&AnyObject, Sel, NSRect, &AnyObject) = cursor_rect;
@@ -524,7 +548,7 @@ pub(crate) fn ask_items(index: usize) {
         let menu: Option<Retained<AnyObject>> = item.and_then(|item| msg_send_id![&item, submenu]);
         if let Some(menu) = menu {
             let _: () = msg_send![&menu, setAutoenablesItems: true];
-            let words = undoing().map(|action| -> Option<Retained<NSString>> {
+            let words = undoing().map(|(action, _)| -> Option<Retained<NSString>> {
                 let none: *const AnyObject = std::ptr::null();
                 let at: isize = msg_send![&menu, indexOfItemWithTarget: none, andAction: action];
                 let item: Option<Retained<AnyObject>> = match at {

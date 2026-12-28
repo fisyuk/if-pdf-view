@@ -30,10 +30,10 @@ use masonry::properties::{Gap, Padding};
 use masonry::widgets::{Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
-use crate::content::{self, Bound, Stood};
+use crate::content::{self, Bound, Read, Stood};
 use crate::frame::{
-    Focus, Note, areas, blank, closing_run, escaped, field_chord, of_field, show, shows, step_in,
-    stepped, takes_hands, typed_into, typed_run,
+    Focus, Note, areas, asked_by, blank, closing_run, escaped, field_chord, of_field, show, shows,
+    step_in, stepped, takes_hands, typed_into, typed_run,
 };
 use crate::open_picker::OpenPicker;
 use crate::picker::{PickerInput, mark_command};
@@ -486,7 +486,7 @@ pub(crate) fn gives_key(
     state.field.get()?;
     (crate::keys::of(event).filter(|(chord, _)| takes_key(state, *chord).is_some()))
         .or_else(|| stepped(of_field(state.bound(), state.field.get()), event))
-        .or_else(|| field_chord(event, bound))
+        .or_else(|| field_chord(event, bound, ifpdf_view_commands::Platform::current()))
 }
 
 /// What a step of the number of the field in use runs, by [`step_in`].
@@ -505,13 +505,9 @@ pub(crate) fn step(
 /// What the window runs as it closes, as [`crate::settings_window::closing`]; nothing where it closes
 /// because the panel's extension was switched off or stopped: the refusal would be of something
 /// nobody did.
-pub(crate) fn closing(
-    tree: &mut impl Tree,
-    state: &State,
-    session: &Session,
-) -> Option<Invocation> {
+pub(crate) fn closing(tree: &mut impl Tree, state: &State, session: &Session) -> Read {
     let run = closing_run(tree, state.bound())?;
-    session.panel_runs(state.panel).then_some(run)
+    Ok(run.filter(|_| session.panel_runs(state.panel)))
 }
 
 /// What the hands do in the window, by the rule of [`crate::frame::hands`].
@@ -586,32 +582,30 @@ fn asked_of(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Inp
         }
         Bound::Amount { .. } | Bound::Count { .. } | Bound::Field { .. } => {
             match *action.downcast::<AmountAct>().ok()? {
-                AmountAct::Entered(text) => typed_run(bound, &text, false),
+                AmountAct::Entered(text) => asked_by(typed_run(bound, &text, false)),
                 AmountAct::Left(text) => {
                     state.left(widget);
-                    typed_run(bound, &text?, true)
+                    asked_by(typed_run(bound, &text?, true))
                 }
                 AmountAct::Focused => {
                     state.field.set(Some(widget));
                     None
                 }
             }
-            .map(Input::Run)
         }
         Bound::Entry { .. } => match *action.downcast::<ZoomAct>().ok()? {
-            ZoomAct::Entered(text) => typed_run(bound, &text, false),
+            ZoomAct::Entered(text) => asked_by(typed_run(bound, &text, false)),
             ZoomAct::Left(text) => {
                 state.left(widget);
-                typed_run(bound, &text?, true)
+                asked_by(typed_run(bound, &text?, true))
             }
-            ZoomAct::List(run) => Some(run),
+            ZoomAct::List(run) => Some(Input::Run(run)),
             ZoomAct::Focused => {
                 state.field.set(Some(widget));
                 None
             }
             ZoomAct::Escape | ZoomAct::Pressed => None,
-        }
-        .map(Input::Run),
+        },
         Bound::Pick => match *action.downcast::<ZoomAct>().ok()? {
             ZoomAct::List(run) => Some(Input::Run(run)),
             ZoomAct::Focused => {
@@ -1397,7 +1391,7 @@ mod tests {
 
         let mut bench = opened();
         let mut own = bench.panel_window(acme::PANEL).expect("it is open");
-        assert_eq!(Vec::from_iter(own.closing()), left);
+        assert_eq!(Vec::from_iter(own.closing().expect("a value")), left);
         typed(&mut bench);
         let off = ifpdf_view_commands::Invocation {
             id: "app.extension".to_string(),
@@ -1405,7 +1399,7 @@ mod tests {
         };
         (bench.shell.try_run(bench.window, off)).expect("it is switched off");
         let mut own = bench.panel_window(acme::PANEL).expect("not closed yet");
-        assert_eq!(own.closing(), None);
+        assert_eq!(own.closing(), Ok(None));
     }
 
     /// in a panel's own window a button pressed after a number was typed runs at its

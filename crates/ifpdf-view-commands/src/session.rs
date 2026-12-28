@@ -2541,6 +2541,16 @@ impl Session {
         }
     }
 
+    /// The word of a text a field did not take goes, a command of the person's running in the window; any
+    /// other message stays.
+    pub fn drop_refused_text(&mut self, window: WindowId) {
+        if let Some(view) = self.views.get_mut(&window)
+            && (view.message()).is_some_and(|told| told.code.starts_with("number."))
+        {
+            view.message = None;
+        }
+    }
+
     /// As [`Session::refuse`], for files opened together whose openings each lacked `permission`
     /// ([`Session::lacked`]): the window keeps it with the message, as with the failure of its own
     /// opening.

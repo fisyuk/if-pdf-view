@@ -44,7 +44,7 @@ use masonry_winit::winit::application::ApplicationHandler;
 use masonry_winit::winit::dpi::PhysicalSize;
 use masonry_winit::winit::dpi::{LogicalSize, Position};
 use masonry_winit::winit::event::{
-    DeviceEvent, DeviceId, KeyEvent, MouseButton, StartCause, WindowEvent,
+    DeviceEvent, DeviceId, KeyEvent, MouseButton, StartCause, TouchPhase, WindowEvent,
 };
 use masonry_winit::winit::event_loop::{ActiveEventLoop, ControlFlow};
 use masonry_winit::winit::keyboard::{Key as WinitKey, ModifiersState, PhysicalKey};
@@ -642,6 +642,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         arguments,
         modifiers: HashMap::new(),
         presses: HashMap::new(),
+        pressed: None,
         #[cfg(target_os = "windows")]
         flat: HashSet::new(),
     };
@@ -828,6 +829,8 @@ struct Application {
     modifiers: HashMap<HandleId, ModifiersState>,
     /// Enter and Space pressed, per window, since its last change of focus.
     presses: HashMap<HandleId, crate::keys::Presses>,
+    /// The window a button of the pointer is down in.
+    pressed: Option<HandleId>,
     /// The minimized windows, which Windows gives no size.
     #[cfg(target_os = "windows")]
     flat: HashSet<HandleId>,
@@ -1158,7 +1161,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 dead = true;
             }
             let pressed = seen(key);
-            if let Some(letter) = crate::keys::latin(&pressed) {
+            if let Some(letter) =
+                crate::keys::latin(&pressed, ifpdf_view_commands::Platform::current())
+            {
                 key.logical_key = WinitKey::Character(letter.into());
             }
         }
@@ -1255,8 +1260,12 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 send(&self.driver.proxy, id, Signal::Wake);
             }
         }
-        if let WindowEvent::Focused(_) = &event {
+        if let WindowEvent::Focused(on) = &event {
             self.presses.remove(&handle);
+            if !on && self.pressed == Some(handle) {
+                self.pressed = None;
+                self.driver.shell.pressing(false);
+            }
         }
         // A key held when the window gains the focus comes again as synthetic: masonry_winit
         // skips it, and so does this but for `Presses`, else the Ctrl+W that closed a window closes
@@ -1293,6 +1302,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             if !self.presses.entry(handle).or_default().passes(&pressed) {
                 return;
             }
+            if crate::keys::presses(&pressed) && self.in_text(event_loop, handle) {
+                self.presses.entry(handle).or_default().over(&pressed);
+            }
             #[cfg(target_os = "linux")]
             if self.field_key(event_loop, handle, key, modifiers) {
                 return;
@@ -1312,7 +1324,8 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             // A chord nobody took runs from any text field or types nothing there:
             // the text area would type its letter.
             let bound = |chord| frame::bound_chord(&self.driver.shell, chord);
-            if let Some(chord) = frame::not_typed(&pressed, bound)
+            if let Some(chord) =
+                frame::not_typed(&pressed, bound, ifpdf_view_commands::Platform::current())
                 && self.in_text(event_loop, handle)
             {
                 if let Some((chord, key)) = chord
@@ -1353,6 +1366,20 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             WindowEvent::Resized(size) => Some(size),
             _ => None,
         };
+        // A press or a release, of the mouse or a finger.
+        let pointer = match &event {
+            WindowEvent::MouseInput { state, .. } => Some(state.is_pressed()),
+            WindowEvent::Touch(touch) => match touch.phase {
+                TouchPhase::Started => Some(true),
+                TouchPhase::Moved => None,
+                _ => Some(false),
+            },
+            _ => None,
+        };
+        if pointer == Some(true) {
+            self.pressed = Some(handle);
+            self.driver.shell.pressing(true);
+        }
         let button = matches!(&event, WindowEvent::MouseInput { state, .. } if state.is_pressed());
         let began = Instant::now();
         if !(redraw && self.drawn_past(event_loop, handle)) {
@@ -1368,6 +1395,10 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                     self.new_surface(event_loop, id, ask);
                 }
             }
+        }
+        if pointer == Some(false) {
+            self.pressed = None;
+            self.driver.shell.pressing(false);
         }
         self.followed(event_loop, handle, before);
         if button && let Some(&id) = self.driver.handles.get(&handle) {
@@ -1810,13 +1841,17 @@ impl Driver {
         self.tell_text(ctx);
     }
 
-    /// Tells the Edit menu whether a text field has the keys in the focused window.
+    /// Tells the Edit menu whether a text field has the keys in the focused window, and what of an
+    /// undo and a redo it has.
     #[cfg(target_os = "macos")]
     fn tell_text(&mut self, ctx: &mut DriverCtx<'_>) {
         let focused = self.cell.lock().ok().map(|cell| *cell);
         let focused = focused.filter(|id| self.handles.values().any(|other| other == id));
-        let on = focused.is_some_and(|id| crate::keys::in_text(ctx.render_root(id)));
-        crate::platform::macos::set_in_text(on);
+        let root = focused.map(|id| ctx.render_root(id));
+        let (on, undoes) = root.map_or((false, [false; 2]), |root| {
+            (crate::keys::in_text(root), crate::keys::undoes(root))
+        });
+        crate::platform::macos::set_in_text(on, undoes);
     }
 
     /// The snapshots whose window has no pass pending: drawn now, their PNG and
@@ -2047,7 +2082,7 @@ impl Driver {
         ctx: &mut DriverCtx<'_>,
     ) -> bool {
         use crate::clipboard::Asked;
-        use masonry::widgets::TextArea;
+        use crate::widgets::text_edit::TextEdit;
         let Some(drops) = &self.drops else {
             return false;
         };
@@ -2065,10 +2100,9 @@ impl Driver {
         if held {
             return true;
         }
-        let selected = root.edit_widget(field, |mut widget| {
-            let field = widget.try_downcast::<TextArea<true>>()?;
-            crate::clipboard::selected(field.widget)
-        });
+        let widget = root.get_widget(field);
+        let field = widget.and_then(|widget| widget.downcast::<TextEdit>());
+        let selected = field.and_then(|field| field.selected().map(str::to_string));
         let Some(text) = selected else {
             return true;
         };
@@ -2418,9 +2452,14 @@ impl Driver {
                 let root = ctx.render_root(id);
                 let run = crate::settings_window::act(root, state, widget, action);
                 crate::settings_window::into_view(ctx.render_root(id), state);
-                if let Some(run) = run {
-                    let command = run.id.clone();
-                    self.run_from(id, &command, |shell, window| shell.run(window, run), ctx);
+                match run {
+                    Some(Input::Run(run)) => self.run_asked(id, Some(run), ctx),
+                    Some(input) => {
+                        if let Some(window) = self.runs_in(id) {
+                            self.shell.input(window, input);
+                        }
+                    }
+                    None => {}
                 }
                 return;
             }
@@ -3601,26 +3640,28 @@ impl Driver {
     }
 
     /// The value typed and not taken yet in the Settings window or a panel's own window `id`, which
-    /// is about to close or whose field gave a chord away, run as any command of that window; whether
-    /// one ran.
+    /// is about to close, run as any command of that window; whether one ran. One the field does not
+    /// take goes with the window, untold.
     fn take_typed(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) -> bool {
-        if let Some(state) = self.settings.get(&id) {
-            let run = crate::settings_window::closing(ctx.render_root(id), state);
-            if let Some(run) = run {
-                let command = run.id.clone();
-                self.run_from(id, &command, |shell, window| shell.run(window, run), ctx);
-                return true;
-            }
+        self.run_typed(id, ctx).unwrap_or(false)
+    }
+
+    /// [`Self::take_typed`] for a chord the field gave away too: why the field does not take the text.
+    fn run_typed(
+        &mut self,
+        id: WindowId,
+        ctx: &mut DriverCtx<'_>,
+    ) -> Result<bool, ifpdf_view_commands::Error> {
+        let run = if let Some(state) = self.settings.get(&id) {
+            crate::settings_window::closing(ctx.render_root(id), state)?
         } else if let Some(state) = self.panels.get(&id) {
-            let window = state.window;
-            let session = self.shell.session();
-            let run = crate::panel_window::closing(ctx.render_root(id), state, session);
-            if let Some(run) = run {
-                self.shell.input(window, Input::Run(run));
-                return true;
-            }
-        }
-        false
+            crate::panel_window::closing(ctx.render_root(id), state, self.shell.session())?
+        } else {
+            None
+        };
+        let ran = run.is_some();
+        self.run_asked(id, run, ctx);
+        Ok(ran)
     }
 
     /// A round for a document window that is there, where a command ran as a window closed.
@@ -3907,6 +3948,14 @@ impl Driver {
         if let Some(run) = run {
             let command = run.id.clone();
             self.run_from(id, &command, |shell, window| shell.run(window, run), ctx);
+        }
+    }
+
+    /// The session window the commands from `id` run in.
+    fn runs_in(&self, id: WindowId) -> Option<ifpdf_view_commands::WindowId> {
+        match self.kinds.command(id, "") {
+            Route::Run(window) => Some(window),
+            Route::Close(_) | Route::Minimize(_) | Route::Dropped => None,
         }
     }
 
@@ -4484,6 +4533,7 @@ impl AppDriver for Driver {
                         self.shell.input(window, Input::Run(run));
                     }
                 }
+                Some(Asked::Refused(error)) => self.shell.input(window, Input::Refused(error)),
                 None => {}
             }
             self.after(ctx);
@@ -4833,8 +4883,13 @@ impl AppDriver for Driver {
                             self.run_asked(id, run, ctx);
                         } else {
                             // The edit first, as the document window's field.
-                            self.take_typed(id, ctx);
+                            let refused = self.run_typed(id, ctx).err();
+                            let before = self.shell.refusals();
+                            let window = self.runs_in(id);
                             self.app_chord(id, chord, (&key, repeat), ctx);
+                            if let Some((window, error)) = window.zip(refused) {
+                                self.shell.refuse_text(window, error, before);
+                            }
                         }
                     }
                     Fields::Help => match self.kinds.help_step(id, chord) {

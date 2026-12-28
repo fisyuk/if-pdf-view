@@ -33,7 +33,6 @@ use masonry::properties::{Background, ContentColor, Gap, LineBreaking, Padding};
 use masonry::theme::{self, TEXT_COLOR, ZYNC_800};
 use masonry::widgets::{
     Button, ButtonPress, CheckboxToggled, Flex, Image, InsertNewline, Label, SizedBox, TextAction,
-    TextArea, TextInput,
 };
 use serde_json::{Value, json};
 
@@ -45,6 +44,7 @@ use crate::widgets::choice::Choice;
 use crate::widgets::elided::lay_text;
 use crate::widgets::link::Link;
 use crate::widgets::scroll::Scroll;
+use crate::widgets::text_edit::{TextBox, TextEdit};
 
 /// The window's size in logical pixels, and its least.
 pub(crate) const SIZE: (f64, f64) = (CONTENT + 2.0 * MARGIN, 720.0);
@@ -73,11 +73,11 @@ const PDF_MOST: u64 = 2_147_483_648;
 
 const ROOT: WidgetTag<Scroll<Flex>> = WidgetTag::named("report root");
 const KIND: WidgetTag<SizedBox> = WidgetTag::named("report kind");
-const TITLE: WidgetTag<TextInput> = WidgetTag::named("report title");
-const TITLE_AREA: WidgetTag<TextArea<true>> = WidgetTag::named("report title area");
-const DESCRIPTION_AREA: WidgetTag<TextArea<true>> = WidgetTag::named("report description area");
-const DESCRIPTION_FIELD: WidgetTag<TextInput> = WidgetTag::named("report description");
-const DESCRIPTION_SCROLL: WidgetTag<Scroll<TextInput>> =
+const TITLE: WidgetTag<TextBox> = WidgetTag::named("report title");
+const TITLE_AREA: WidgetTag<TextEdit> = WidgetTag::named("report title area");
+const DESCRIPTION_AREA: WidgetTag<TextEdit> = WidgetTag::named("report description area");
+const DESCRIPTION_FIELD: WidgetTag<TextBox> = WidgetTag::named("report description");
+const DESCRIPTION_SCROLL: WidgetTag<Scroll<TextBox>> =
     WidgetTag::named("report description scroll");
 const LOWER: WidgetTag<Flex> = WidgetTag::named("report lower");
 const FOOTER: WidgetTag<Flex> = WidgetTag::named("report footer");
@@ -620,18 +620,19 @@ pub(crate) fn root(model: &Model, texts: &Texts, now: Instant) -> (NewWidget<Roo
     let (kinds, ids) = choice(texts, &language, model.kind);
     let kind = NewWidget::new(SizedBox::new(NewWidget::new(kinds))).with_tag(KIND);
     let style = StyleProperty::FontSize(TEXT_SIZE);
-    let title = TextArea::new_editable(&model.title).with_style(style.clone());
+    let title = TextEdit::new(&model.title).with_style(style.clone());
     let title = NewWidget::new(title).with_tag(TITLE_AREA);
     let title_id = title.id();
-    let title = NewWidget::new(TextInput::from_text_area(title)).with_tag(TITLE);
-    let description = TextArea::new_editable(&model.description)
+    let title = TextBox::new(title).boxed().with_tag(TITLE);
+    let description = TextEdit::new(&model.description)
         .with_style(style)
         .with_word_wrap(true)
         .with_insert_newline(InsertNewline::OnEnter);
     let description = NewWidget::new(description).with_tag(DESCRIPTION_AREA);
     let description_id = description.id();
-    let description =
-        NewWidget::new(TextInput::from_text_area(description)).with_tag(DESCRIPTION_FIELD);
+    let description = TextBox::new(description)
+        .boxed()
+        .with_tag(DESCRIPTION_FIELD);
     let description = NewWidget::new(Scroll::new(description)).with_tag(DESCRIPTION_SCROLL);
     let description = SizedBox::new(description).height(DESCRIPTION.px());
     let lower = NewWidget::new(Flex::column().cross_axis_alignment(CrossAxisAlignment::Stretch))
@@ -807,15 +808,15 @@ pub(crate) fn show(
     ] {
         tree.edit(tag, |mut input| {
             input.ctx.set_disabled(model.busy);
-            let mut area = TextInput::text_mut(&mut input);
-            let typed = area.widget.text().to_string();
+            let mut area = TextBox::text_mut(&mut input);
+            let typed = area.widget.text();
             if typed != *words {
-                TextArea::reset_text(&mut area, words);
+                TextEdit::reset_text(&mut area, words);
                 // The title pasted in lines, now in one: the caret stays after what was pasted.
                 let old = (state.shown.as_ref()).map_or("", |shown| shown.title.as_str());
                 if titles && one_line(&typed) == *words {
                     let at = words.len().saturating_sub(after_caret(old, &typed));
-                    TextArea::select_byte_range(&mut area, at, at);
+                    TextEdit::select_byte_range(&mut area, at, at);
                 }
             }
         });
@@ -925,8 +926,8 @@ pub(crate) fn caret(tree: &mut impl Tree, state: &State) {
     if tree.focus_text(state.title) {
         // The words set again leave the caret at their end, nothing selected.
         tree.edit(TITLE_AREA, |mut area| {
-            let words = area.widget.text().to_string();
-            TextArea::reset_text(&mut area, &words);
+            let words = area.widget.text();
+            TextEdit::reset_text(&mut area, &words);
         });
     }
 }
@@ -938,8 +939,8 @@ pub(crate) fn back(root: &mut RenderRoot, state: &mut State) {
         let _ = root.focus_on(Some(field));
         if state.last.get().is_none() {
             root.edit_widget_with_tag(DESCRIPTION_AREA, |mut area| {
-                let end = area.widget.text().to_string().len();
-                TextArea::select_byte_range(&mut area, end, end);
+                let end = area.widget.text().len();
+                TextEdit::select_byte_range(&mut area, end, end);
             });
         }
     }
@@ -1397,7 +1398,7 @@ mod tests {
     use masonry::kurbo::{Rect, Vec2};
     use masonry::peniko::ImageData;
     use masonry::theme::default_property_set;
-    use masonry::widgets::{Button, Label, TextArea};
+    use masonry::widgets::{Button, Label};
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::{Value, json};
 
@@ -1408,6 +1409,7 @@ mod tests {
     use crate::settings_window::WINDOW;
     use crate::widgets::link::Link;
     use crate::widgets::scroll::clear_of_bar;
+    use crate::widgets::text_edit::TextEdit;
 
     const LINK: &str = "https://report.ifpdf.app/r/1003-k7x2";
     /// A link as long as a real one, a key of 128 bits at its end.
@@ -2067,7 +2069,7 @@ mod tests {
             if let Some(tag) = tag {
                 bench.harness.focus_on(tag);
                 bench.harness.edit_widget(tag, |mut area| {
-                    TextArea::select_byte_range(&mut area, 1, 1);
+                    TextEdit::select_byte_range(&mut area, 1, 1);
                 });
                 let _ = acted(&mut bench);
             }
@@ -2111,7 +2113,7 @@ mod tests {
             let mut bench = bench(model.clone(), Some(&shot));
             bench.harness.focus_on(TITLE_AREA);
             bench.harness.edit_widget(TITLE_AREA, |mut area| {
-                TextArea::select_byte_range(&mut area, at, at);
+                TextEdit::select_byte_range(&mut area, at, at);
             });
             let pasted = TextEvent::ClipboardPaste("\na\r\n\tb\u{2028}c".to_string());
             bench.harness.process_text_event(pasted);
@@ -2561,5 +2563,89 @@ mod tests {
             data: None,
         });
         assert!(box_of(&bench, privacy).y1 <= edge, "in sight");
+    }
+
+    /// a letter typed past the description's lower edge scrolls the description to its
+    /// line and, in a low window, the window to the description; so does the caret sent to its start,
+    /// and so does the focus coming by Tab. A press scrolls nothing.
+    #[test]
+    fn the_caret_is_in_view() {
+        use masonry::core::keyboard::NamedKey;
+
+        use crate::widgets::scroll::Scroll;
+
+        // The caret's line, the description's box and the window's, all in the window; the offsets.
+        let stands = |bench: &Bench| {
+            let area = bench.harness.get_widget(DESCRIPTION_AREA);
+            let text = area.inner().text();
+            let (at, size) = bench.harness.ime_rect();
+            let line = (at.y, at.y + size.height);
+            let own = bench.harness.get_widget(DESCRIPTION_SCROLL);
+            let window = bench.harness.get_widget(ROOT);
+            let boxes = [own.ctx().bounding_box(), window.ctx().bounding_box()];
+            (
+                text,
+                line,
+                boxes,
+                [own.inner().offset(), window.inner().offset()],
+            )
+        };
+        let in_view = |bench: &Bench, act: &str| {
+            let (_, line, [own, window], offsets) = stands(bench);
+            let (top, bottom) = line;
+            assert!(
+                own.y0 <= top && bottom <= own.y1,
+                "{act}: {line:?} in {own:?}, {offsets:?}"
+            );
+            assert!(
+                window.y0 <= own.y0 && own.y1 <= window.y1,
+                "{act}: {own:?} in {window:?}"
+            );
+        };
+        let mut bench = low(20);
+        let away = |bench: &mut Bench| {
+            bench
+                .harness
+                .edit_widget(ROOT, |mut scroll| Scroll::to(&mut scroll, 1e6));
+            let (_, _, [own, window], _) = stands(bench);
+            assert!(own.y0 < window.y0, "the description is out of view");
+        };
+        bench.harness.focus_on(DESCRIPTION_AREA);
+        bench.harness.edit_widget(DESCRIPTION_AREA, |mut area| {
+            let end = area.widget.text().len();
+            TextEdit::select_byte_range(&mut area, end, end);
+        });
+        away(&mut bench);
+        let paste = |text: &str| TextEvent::ClipboardPaste(text.to_string());
+        bench.harness.process_text_event(paste("\nand on"));
+        in_view(&bench, "typed at the end");
+        let (text, _, _, [own, _]) = stands(&bench);
+        assert!(text.ends_with("and on") && own > 0.0, "{own}");
+        away(&mut bench);
+        let start = KeyboardEvent {
+            state: KeyState::Down,
+            key: Key::Named(NamedKey::Home),
+            modifiers: if cfg!(target_os = "macos") {
+                Modifiers::META
+            } else {
+                Modifiers::CONTROL
+            },
+            ..KeyboardEvent::default()
+        };
+        bench.harness.process_text_event(TextEvent::Keyboard(start));
+        in_view(&bench, "sent to the start");
+        away(&mut bench);
+        // As the window does where Tab brought the focus.
+        let area = bench.harness.get_widget(DESCRIPTION_AREA).id();
+        let shown = crate::frame::asked(Action::ScrollIntoView, area);
+        bench.harness.process_access_event(shown);
+        in_view(&bench, "the focus by Tab");
+        let offsets = stands(&bench).3;
+        let place = box_of(&bench, area).origin() + Vec2::new(40.0, 50.0);
+        bench.harness.mouse_move(place);
+        bench
+            .harness
+            .mouse_button_press(Some(masonry::core::PointerButton::Primary));
+        assert_eq!(stands(&bench).3, offsets, "a press");
     }
 }

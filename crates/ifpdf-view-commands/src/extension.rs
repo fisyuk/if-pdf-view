@@ -657,10 +657,11 @@ pub enum Content {
         key: String,
         range: [f64; 2],
     },
-    /// An [`Content::Amount`] whose field steps the value in effect: with
-    /// the focus in it, Up and Down by `step[0]`, with Shift by `step[1]`, each running the
-    /// field's command; everything else is the field's own. Of its `range` a step stops at the end
-    /// and runs nothing from there.
+    /// An [`Content::Amount`] whose field steps the number typed in it, else the value in effect:
+    /// with the focus in it, Up and Down by `step[0]`, with Shift by
+    /// `step[1]`, each running the field's command; everything else is the field's own. Of its
+    /// `range` a step stops at the end, of none at 0, and runs nothing where it comes to the value in
+    /// effect.
     Stepped {
         amount: Box<Content>,
         step: [f64; 2],

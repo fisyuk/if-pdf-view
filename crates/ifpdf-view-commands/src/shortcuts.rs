@@ -380,7 +380,9 @@ fn never(chord: Chord, platform: Platform, layout: &Layout) -> Option<Refusal> {
         ..mods
     };
     let edits = match key {
-        Key::A | Key::C | Key::V | Key::X | Key::Z => mods == Mods::PRIMARY,
+        Key::A | Key::C | Key::V | Key::X => mods == Mods::PRIMARY,
+        // Undo and redo of a text.
+        Key::Z => plain == Mods::PRIMARY,
         Key::Home | Key::End | Key::Delete => plain == Mods::PRIMARY,
         _ => false,
     };

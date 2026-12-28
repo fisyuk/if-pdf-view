@@ -79,7 +79,7 @@ use masonry::kurbo::{Axis, BezPath, Circle, Point, Rect, RoundedRect, Size, Stro
 use masonry::layout::{AsUnit, LenReq, Length, SizeDef};
 use masonry::peniko::{Color, Gradient};
 use masonry::properties::ContentColor;
-use masonry::widgets::{Button, ButtonPress, Label, TextAction, TextArea, TextInput};
+use masonry::widgets::{Button, ButtonPress, Label, TextAction};
 use tracing::{Span, trace_span};
 
 use super::elided::Elided;
@@ -89,6 +89,7 @@ use super::tip::{self, Tip};
 use crate::content::SECONDARY;
 use crate::frame::HAIRLINE;
 use crate::picker::{FIELD, Form, Model, OPACITY, PickerInput, PickerShown, rgb_of};
+use crate::widgets::text_edit::{TextBox, TextEdit};
 
 /// How much wider every form is than its table has it: the room of the longest word beside the two
 /// colors, «Текущий», and a margin after it.
@@ -228,20 +229,20 @@ pub(crate) enum FieldAct {
 
 /// A text field of the picker: a text input that says when the focus leaves it.
 pub(crate) struct PickerField {
-    input: WidgetPod<TextInput>,
+    input: WidgetPod<TextBox>,
 }
 
 impl PickerField {
-    fn new(area: NewWidget<TextArea<true>>) -> PickerField {
+    fn new(area: NewWidget<TextEdit>) -> PickerField {
         PickerField {
-            input: NewWidget::new(TextInput::from_text_area(area)).to_pod(),
+            input: TextBox::new(area).boxed().to_pod(),
         }
     }
 
     fn set_text(this: &mut WidgetMut<'_, Self>, text: &str) {
         let mut input = this.ctx.get_mut(&mut this.widget.input);
-        let mut area = TextInput::text_mut(&mut input);
-        TextArea::reset_text(&mut area, text);
+        let mut area = TextBox::text_mut(&mut input);
+        TextEdit::reset_text(&mut area, text);
     }
 }
 
@@ -802,7 +803,7 @@ impl Picker {
             .iter()
             .chain([&percent.unwrap_or_default()])
             .map(|text| {
-                let area = NewWidget::new(TextArea::new_editable(text));
+                let area = NewWidget::new(TextEdit::new(text).with_word_wrap(false));
                 areas.push(area.id());
                 NewWidget::new(PickerField::new(area)).to_pod()
             })

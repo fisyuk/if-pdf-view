@@ -50,6 +50,13 @@ fn map_bench(name: &str) -> (Bench, Arc<Stub>, Folder) {
     (bench, stub, folder)
 }
 
+/// Waits until every tile queued is on the disk: a tile is written on the store's own thread, and
+/// the store's end drops the queued ones.
+fn written(bench: &Bench) {
+    let store = bench.session.tile_cache().store();
+    store.expect("the store").settle();
+}
+
 /// The kinds of the jobs running.
 fn kinds(bench: &Bench) -> Vec<Kind> {
     bench.session.running.iter().map(|job| job.kind).collect()
@@ -351,6 +358,7 @@ fn the_lens_finds_the_map() {
         let again = cells(region).iter().any(|cell| mapped.contains(cell));
         assert!(ppi != deep || !again, "asked again at k {k}: {region:?}");
     }
+    written(&bench);
     drop(bench);
 
     // A later launch over the same store: the box at a mapped place reads the disk.
@@ -374,6 +382,7 @@ fn the_lens_finds_the_map() {
     assert!(pinned.len() < drawn.len(), "fewer pins than cells");
     let unpinned: HashSet<_> = drawn.difference(&pinned).copied().collect();
     let place = over(&small, middle(&unpinned));
+    written(&small);
     let deep = deep_ppi(&small);
     let asked = looked(&mut small, &stub, place);
     assert!(

@@ -10743,14 +10743,12 @@ mod walks {
             start.check("the walk begins");
             std::thread::sleep(Duration::from_millis(1));
         }
-        // With room for one: its picture is held by the stub.
+        // With room for one: its picture is held by the stub. Its thread may come to the stub only
+        // after the walk's threads have stopped.
         let calls = stub.calls();
         bench.session.thumbnailing.bytes = room;
-        bench.poll_until(|_| walker.stopped(2) && walker.stopped(3));
-        assert!(
-            stub.calls() > calls && !walker.stopped(1),
-            "a page in small"
-        );
+        bench.poll_until(|_| walker.stopped(2) && walker.stopped(3) && stub.calls() > calls);
+        assert!(!walker.stopped(1), "a page in small");
         walker.free([1]);
         bench.poll_until(|_| walker.whole(1));
         wait(&mut bench);

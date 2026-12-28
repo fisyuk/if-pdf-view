@@ -43,14 +43,18 @@ use masonry::properties::{ContentColor, Gap, Padding};
 use masonry::widgets::{Checkbox, Flex, Label};
 use tracing::{Span, trace_span};
 
-use crate::content::{self, Bound, ROW_GAP};
-use crate::frame::{Focus, areas, closing_run, field_chord, of_field, step_in, stepped, typed_run};
+use crate::content::{self, Bound, ROW_GAP, Read};
+use crate::frame::{
+    Focus, areas, asked_by, closing_run, field_chord, of_field, step_in, stepped, typed_run,
+};
+use crate::shell::Input;
 use crate::shortcuts_page::{self, KeysFocus, Page};
 use crate::view::Tree;
 use crate::widgets::amount::{Amount, AmountAct, Typed};
 use crate::widgets::choice::{Choice, Fill};
 use crate::widgets::elided::Elided;
 use crate::widgets::explain::{Explain, ExplainAct};
+use crate::widgets::ink_row::RowAct;
 use crate::widgets::menu_bar::Row;
 use crate::widgets::ring;
 use crate::widgets::scroll::Scroll;
@@ -697,10 +701,11 @@ pub(crate) fn refresh(
     let mouse = on_controls && session.controls_mouse();
     // The keyboard's part is its page, not the tab's content.
     let keys = on_controls && !mouse;
-    let content = match keys {
+    let mut content = match keys {
         true => Content::List(Vec::new()),
         false => session.settings_content(state.tab, display),
     };
+    content.mark_stops();
     let last = state.shown.take();
     let (same_tab, same_language) = match &last {
         // Another part of a tab is as another tab.
@@ -1162,13 +1167,13 @@ pub(crate) fn wake(state: &State, session: &Session, now: Instant) -> Option<Ins
 }
 
 /// What a widget's action asks: a tab pressed is shown at the next refresh and runs nothing; a
-/// bound widget's invocation (a field's with its entered text at its key).
+/// bound widget's invocation (a field's with its entered text at its key), or why its text is not taken.
 pub(crate) fn act(
     tree: &mut (impl Tree + Focus),
     state: &mut State,
     widget: WidgetId,
     action: ErasedAction,
-) -> Option<Invocation> {
+) -> Option<Input> {
     let action = match action.downcast::<TabPicked>() {
         Ok(picked) => {
             state.tab = picked.0;
@@ -1208,7 +1213,7 @@ pub(crate) fn act(
     if let Some(page) = &mut state.page
         && state.bound.iter().all(|(own, _)| *own != widget)
     {
-        return shortcuts_page::act(tree, page, widget, action);
+        return shortcuts_page::act(tree, page, widget, action).map(Input::Run);
     }
     let bound = (state.bound())
         .find(|(id, _)| *id == widget)
@@ -1219,9 +1224,9 @@ pub(crate) fn act(
             state.entered = false;
             None
         }
-        Bound::Run(run) => Some(run),
+        Bound::Run(run) => Some(Input::Run(run)),
         Bound::Pick => match *action.downcast::<ZoomAct>().ok()? {
-            ZoomAct::List(run) => Some(run),
+            ZoomAct::List(run) => Some(Input::Run(run)),
             _ => None,
         },
         Bound::Entry { .. } => {
@@ -1231,7 +1236,7 @@ pub(crate) fn act(
                     state.field = state.field.filter(|field| *field != widget);
                     (text?, true)
                 }
-                ZoomAct::List(run) => return Some(run),
+                ZoomAct::List(run) => return Some(Input::Run(run)),
                 ZoomAct::Focused => {
                     state.field = Some(widget);
                     state.focused = Some(widget);
@@ -1239,7 +1244,7 @@ pub(crate) fn act(
                 }
                 ZoomAct::Escape | ZoomAct::Pressed => return None,
             };
-            typed_run(bound, &text, left)
+            asked_by(typed_run(bound, &text, left))
         }
         // Enter, and the focus leaving with a typed text, as in the frame; an
         // amount's number, a length with its unit, the same way.
@@ -1247,11 +1252,11 @@ pub(crate) fn act(
             match *action.downcast::<AmountAct>().ok()? {
                 AmountAct::Entered(text) => {
                     state.entered = true;
-                    typed_run(bound, &text, false)
+                    asked_by(typed_run(bound, &text, false))
                 }
                 AmountAct::Left(text) => {
                     state.field = state.field.filter(|field| *field != widget);
-                    typed_run(bound, &text?, true)
+                    asked_by(typed_run(bound, &text?, true))
                 }
                 AmountAct::Focused => {
                     state.entered = false;
@@ -1261,15 +1266,46 @@ pub(crate) fn act(
                 }
             }
         }
+        // A row, as in a panel's own window.
+        Bound::Row {
+            run,
+            context,
+            tree: branch,
+            eye,
+            ..
+        } => match *action.downcast::<RowAct>().ok()? {
+            RowAct::Click(click) => {
+                let secondary = click.secondary || (click.control && cfg!(target_os = "macos"));
+                match context.filter(|_| secondary) {
+                    Some(context) => Some(Input::Run(context)),
+                    None => content::clicked(click, run, branch, eye),
+                }
+            }
+            RowAct::Focused => {
+                state.focused = Some(widget);
+                None
+            }
+            RowAct::Step(step) => {
+                let bound: Vec<_> = state.bound().collect();
+                match content::step_among(&bound, widget, step)? {
+                    Ok(row) => {
+                        tree.focus(row);
+                        None
+                    }
+                    Err(fold) => Some(Input::Run(fold)),
+                }
+            }
+            RowAct::Hover(_) => None,
+        },
         _ => None,
     }
 }
 
 /// What the window runs as it closes, or at a chord its field in use gives away: the value typed
 /// and not taken yet, as at leaving its field.
-pub(crate) fn closing(tree: &mut impl Tree, state: &State) -> Option<Invocation> {
+pub(crate) fn closing(tree: &mut impl Tree, state: &State) -> Read {
     if let Some(page) = &state.page {
-        return shortcuts_page::take_name(tree, page);
+        return Ok(shortcuts_page::take_name(tree, page));
     }
     closing_run(tree, state.bound.iter().map(|(id, bound)| (*id, bound)))
 }
@@ -1293,12 +1329,12 @@ pub(crate) fn gives_key(
     bound: impl Fn(Chord) -> bool,
 ) -> Option<(Chord, KeyEvent)> {
     if state.page.as_ref().is_some_and(Page::is_naming) {
-        return field_chord(event, bound);
+        return field_chord(event, bound, ifpdf_view_commands::Platform::current());
     }
     state.field?;
     (crate::keys::of(event).filter(|(chord, _)| takes_key(state, *chord).is_some()))
         .or_else(|| stepped(of_field(state.bound(), state.field), event))
-        .or_else(|| field_chord(event, bound))
+        .or_else(|| field_chord(event, bound, ifpdf_view_commands::Platform::current()))
 }
 
 /// What the window does with a key before its widgets.
@@ -1749,11 +1785,13 @@ mod tests {
     fn round(bench: &mut Bench) -> Vec<Invocation> {
         let mut ran = Vec::new();
         while let Some((action, widget)) = bench.harness.pop_action_erased() {
-            let run = act(&mut bench.harness, &mut bench.state, widget, action);
+            let input = act(&mut bench.harness, &mut bench.state, widget, action);
             into_view(bench.harness.render_root(), &mut bench.state);
-            if let Some(run) = run {
-                ran.push(run.clone());
-                bench.shell.run(bench.window, run);
+            if let Some(input) = input {
+                if let crate::shell::Input::Run(run) = &input {
+                    ran.push(run.clone());
+                }
+                bench.shell.input(bench.window, input);
             }
         }
         bench.shell.settle();
@@ -2560,17 +2598,13 @@ mod tests {
     /// The text of the text area `area`.
     fn text_in(bench: &Bench, area: WidgetId) -> String {
         let area = bench.harness.get_widget_with_id(area);
-        let area = area.downcast::<masonry::widgets::TextArea<true>>();
-        area.expect("a text area")
-            .inner()
-            .text()
-            .into_iter()
-            .collect()
+        let area = area.downcast::<crate::widgets::text_edit::TextEdit>();
+        area.expect("a text area").inner().text()
     }
 
     /// the window that closes runs what Tab runs of the value typed, and shows the
     /// value in effect: the resolution, a form's text; the ruler's length, an amount with its unit.
-    /// Nothing of letters, with nothing typed, after Escape, and of a printing method's name, which
+    /// Letters it does not take; nothing with nothing typed, after Escape, and of a printing method's name, which
     /// Enter alone adds. Defects: a kind of field left out; a half-typed method added.
     #[test]
     fn a_typed_value_is_taken_as_the_window_closes() {
@@ -2594,16 +2628,17 @@ mod tests {
             let mut bench = with_ruler();
             let area = field(&bench);
             let given = text_in(&bench, area);
-            assert_eq!(closes(&mut bench), None, "{text}: nothing typed");
+            assert_eq!(closes(&mut bench), Ok(None), "{text}: nothing typed");
             typed_open(&mut bench, area, text);
-            assert_eq!(Vec::from_iter(closes(&mut bench)), left, "{text}");
+            let run = closes(&mut bench).expect("a value");
+            assert_eq!(Vec::from_iter(run), left, "{text}");
             assert_eq!(left.len(), 1, "{text}: a value");
             assert_eq!(text_in(&bench, area), given, "{text}: the value in effect");
             typed_open(&mut bench, area, "wide");
-            assert_eq!(closes(&mut bench), None, "{text}: letters");
+            assert!(closes(&mut bench).is_err(), "{text}: letters");
             let escape = NamedKey::Escape;
             typed_in(&mut bench, area, text, escape, Modifiers::empty());
-            assert_eq!(closes(&mut bench), None, "{text}: Escape");
+            assert_eq!(closes(&mut bench), Ok(None), "{text}: Escape");
         }
 
         let mut bench = methods_bench();
@@ -2611,7 +2646,7 @@ mod tests {
         click(&mut bench, widget);
         let field = method_field(&bench);
         typed_open(&mut bench, field, "Other");
-        assert_eq!(closes(&mut bench), None, "a method's name");
+        assert_eq!(closes(&mut bench), Ok(None), "a method's name");
     }
 
 
@@ -2711,6 +2746,16 @@ mod tests {
         typed(&mut bench, "700", NamedKey::Escape, Modifiers::empty());
         assert_eq!(round(&mut bench), [], "Escape");
         assert_eq!(shown(&bench), "600");
+        // Past the range: the end of it is in effect, and shown.
+        typed(&mut bench, "5000", NamedKey::Enter, Modifiers::empty());
+        round(&mut bench);
+        let kept = bench.shell.session().arrangement(bench.window);
+        let kept = kept
+            .expect("the window's arrangement")
+            .meter_ppi
+            .to_string();
+        assert_ne!(kept, "5000");
+        assert_eq!(shown(&bench), kept, "past the range");
 
         let area = resolution(&bench);
         typed_open(&mut bench, area, "700");
@@ -3272,13 +3317,8 @@ mod tests {
         assert!(own.expect("its row").y0 > placed(&bench, field).y1);
         assert!(own.expect("its row").y1 < offset.expect("Offset").y0);
         let shown = bench.harness.get_widget_with_id(field);
-        let shown = shown.downcast::<masonry::widgets::TextArea<true>>();
-        let shown: String = shown
-            .expect("a text area")
-            .inner()
-            .text()
-            .into_iter()
-            .collect();
+        let shown = shown.downcast::<crate::widgets::text_edit::TextEdit>();
+        let shown: String = shown.expect("a text area").inner().text();
         assert_eq!(shown, "");
 
         typed_open(&mut bench, field, "Other");
@@ -3417,9 +3457,9 @@ mod tests {
     }
 
     /// Semi-opaque of a method and its number, by the keys' road: each step runs from
-    /// the value in effect, stops at the end of the range and changes the number in place, the
-    /// focus in the same field; a number outside runs nothing; one typed and not entered goes with
-    /// a step and is taken as the window closes.
+    /// the value in effect, or from a number typed and not entered, stops at the end of the
+    /// range and changes the number in place, the focus in the same field; a number outside runs
+    /// nothing; one typed is taken as the window closes.
     #[test]
     fn a_methods_percent_is_stepped() {
         use ifpdf_view_commands::Key;
@@ -3443,9 +3483,9 @@ mod tests {
             let (harness, _) = settings.parts();
             let area = harness.get_widget_with_id(field.widget());
             let focused = area.ctx().is_focus_target();
-            let area = area.downcast::<masonry::widgets::TextArea<true>>();
+            let area = area.downcast::<crate::widgets::text_edit::TextEdit>();
             let area = area.expect("a text area").inner();
-            (area.text().into_iter().collect(), focused)
+            (area.text(), focused)
         }
         let pick = |settings: &mut SettingsBench<'_>, percent: u8| {
             let list = settings.with_list(SET, &brings(percent))[0];
@@ -3471,17 +3511,17 @@ mod tests {
         settings.type_text("70");
         assert_eq!(shows(&mut settings, field).0, "70");
         settings.key(Key::Up);
-        assert_eq!(shows(&mut settings, field), ("52".to_string(), true));
-        assert_eq!(bench.ran(), [run(SET, brings(51)), run(SET, brings(52))]);
+        assert_eq!(shows(&mut settings, field), ("71".to_string(), true));
+        assert_eq!(bench.ran(), [run(SET, brings(51)), run(SET, brings(71))]);
 
         let mut settings = bench.settings().expect("it is open");
-        for _ in 0..5 {
+        for _ in 0..3 {
             settings.key_by(Key::Up, true);
         }
         settings.key(Key::Up);
         assert_eq!(shows(&mut settings, field), ("99".to_string(), true));
         settings.key(Key::Escape);
-        let steps = [62, 72, 82, 92, 99].map(|percent| run(SET, brings(percent)));
+        let steps = [81, 91, 99].map(|percent| run(SET, brings(percent)));
         assert_eq!(bench.ran(), steps);
 
         for outside in ["0", "100"] {
@@ -3608,6 +3648,18 @@ mod tests {
                         step: [1.0, 10.0],
                     };
                     rows.push(setting("other", C::List(vec![led, stepped]), None));
+                }
+                for on in [false, true].into_iter().filter(|_| is("rows")) {
+                    rows.push(C::Row {
+                        items: vec![C::Label(words(if on { "large" } else { "small" }))],
+                        selected: is("on") == on,
+                        dimmed: false,
+                        tooltip: None,
+                        run: Some(run("show", json!({ "on": on }))),
+                        context: None,
+                        tree: None,
+                        hover: None,
+                    });
                 }
                 if is("fields") {
                     rows.push(setting("other", entry("other", "more"), None));
@@ -3791,9 +3843,9 @@ mod tests {
         /// What the field that runs `command` shows.
         fn text_of(bench: &Bench, command: &str) -> String {
             let area = bench.harness.get_widget_with_id(area(bench, command));
-            let area = area.downcast::<masonry::widgets::TextArea<true>>();
+            let area = area.downcast::<crate::widgets::text_edit::TextEdit>();
             let area = area.expect("a text area");
-            area.inner().text().into_iter().collect()
+            area.inner().text()
         }
 
         /// `text` typed in the field of `command`, the edit left open, then a round.
@@ -4437,8 +4489,46 @@ mod tests {
             let mut bench = shelves(json!({ "text": "old" }));
             half_typed(&mut bench, "first.name", "new");
             let run = closing(&mut bench.harness, &bench.state);
-            assert_eq!(run, Some(name(Value::Null, "new")));
+            assert_eq!(run, Ok(Some(name(Value::Null, "new"))));
             assert_eq!(text_of(&bench, "first.name"), "old");
+        }
+
+        /// the rows of an extension's tab are one stop of Tab, the selected one; Up and Down go
+        /// over them; Enter, which leaves the focus there, and a click run the row.
+        #[test]
+        fn the_rows_of_a_tab_are_one_stop() {
+            let mut bench = shelves(json!({ "rows": true }));
+            let rows = |bench: &Bench| -> Vec<WidgetId> {
+                let bound = bench.state.bound.iter();
+                let rows = bound.filter(|(_, bound)| matches!(bound, Bound::Row { .. }));
+                rows.map(|(id, _)| *id).collect()
+            };
+            let at = |bench: &Bench| {
+                let focused = bench.harness.focused_widget_id();
+                rows(bench).iter().position(|id| Some(*id) == focused)
+            };
+            let key = |bench: &mut Bench, key: NamedKey, code: Code| {
+                let ran = press(bench, Key::Named(key), code);
+                (at(bench), ran)
+            };
+            let mut stops = Vec::new();
+            for _ in 0..40 {
+                stops.extend(key(&mut bench, NamedKey::Tab, Code::Tab).0);
+            }
+            stops.dedup();
+            assert_eq!(stops, [0], "one stop");
+            while at(&bench).is_none() {
+                key(&mut bench, NamedKey::Tab, Code::Tab);
+            }
+            let down = key(&mut bench, NamedKey::ArrowDown, Code::ArrowDown);
+            assert_eq!(down, (Some(1), vec![]));
+            let show = |on: bool| run("first.show", json!({ "on": on }));
+            let enter = key(&mut bench, NamedKey::Enter, Code::Enter);
+            assert_eq!(enter, (Some(1), vec![show(true)]));
+            let up = key(&mut bench, NamedKey::ArrowUp, Code::ArrowUp);
+            assert_eq!(up, (Some(0), vec![]));
+            let first = rows(&bench).first().copied().expect("a row");
+            assert_eq!(click(&mut bench, first), [show(false)]);
         }
 
         /// a text half typed outlives another value and other settings of its field,

@@ -29,7 +29,7 @@ Marks every place of the page where all inks together are over the limit your pr
 
 ## Good to know
 
-- Every ink counts but a Technical one: white, varnish and hidden inks too. To leave an ink out of the total, set its kind to **Technical** in {panel:view.inks}.
+- Every ink counts but a **Technical** one: white, varnish and hidden inks too. To leave an ink out of the total, set its kind to **Technical** in {panel:view.inks}.
 - With **At Inkspector resolution** off, marks are made at the view's resolution: a place under two pixels may show only when you zoom in.
 - With it on, a place marked on the whole page is still marked at every zoom. Zoomed in further than the **Inkspector Resolution**, the marks stay as coarse as that resolution; on a very large sheet they may be slightly wider than the place.
 - The page is checked while nothing is moving. Scrolling, zooming or a reading with {tool:view.meter} pauses the check, and it goes on with what is left. A large sheet takes long.

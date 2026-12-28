@@ -10,24 +10,24 @@ Open a PDF to view and check it, or a DXF drawing to look at it and measure it.
 ## How to use
 
 1. Choose {menu:file.open} and pick a PDF or a DXF drawing, or several files at once. Or drag one file or several from the desktop onto the window. A PDF or a DXF drawing can also be opened from your system's file manager: View is in its Open With list, beside your other programs.
-2. One file opened from View, also from Open Recent, or dropped onto a window replaces the document the window shows. To keep both, open {cmd:window.new} first, or set **File › Open and Drop** to **New Window** in {page:settings}: then only an empty window takes the file, and otherwise a new window opens beside yours. Several files opened together each get a window of their own, and no open document is replaced: the window you opened them from or dropped them on takes the first only if it is empty.
-3. To open a file you opened before, choose File › Open Recent and pick it from the list. {cmd:file.recent.clear} at the end of the list empties it.
+2. One file opened from View, also from **Open Recent**, or dropped onto a window replaces the document the window shows. To keep both, open {cmd:window.new} first, or set **File › Open and Drop** to **New Window** in {page:settings}: then only an empty window takes the file, and otherwise a new window opens beside yours. Several files opened together each get a window of their own, and no open document is replaced: the window you opened them from or dropped them on takes the first only if it is empty.
+3. To open a file you opened before, choose **File › Open Recent** and pick it from the list. {cmd:file.recent.clear} at the end of the list empties it.
 4. A large file shows its first page at once and grows sharper as it draws. {cmd:view.draw.stop} stops the drawing; the next change of the view draws again.
 
 ## When the File Changes on Disk
 
 View notices within a few seconds that another program has saved the file of an open document, also on a network drive, and waits until the writing is over. The status line says "Changed on disk" while the version you see is not the one on the disk.
 
-1. Click Reload in the strip "The file has changed on disk" over the page. To go on with the version shown, close the strip with the cross: it returns at the next change of the file.
+1. Click **Reload** in the strip "The file has changed on disk" over the page. To go on with the version shown, close the strip with the cross: it returns at the next change of the file.
 2. Or choose {menu:file.reload} at any time, with the strip or without it.
-3. To have new versions shown by themselves, set {cmd:app.changed} to Reload at Once in {page:settings}.
+3. To have new versions shown by themselves, set {cmd:app.changed} to **Reload at Once** in {page:settings}.
 
 - After a reload you stay on the same page, at the same place and zoom, with the same rotation, mirroring, tool and panels, and each ink keeps its state by its name. If the new version has fewer pages, its last page is shown. Layers stay as you switched them when the file lists the same layers in the same order; otherwise they are as the file sets them.
 - What belongs to the old version is cleared: the measurements of {tool:view.tape} and {tool:view.gauge}, the points of {tool:view.meter} and the frame held on a barcode.
-- With Reload at Once the new version waits while you hold a mouse button, have a menu, a list or the color picker open, or have a value half typed in a field of the document window or of an extension panel's own window. After 10 seconds of waiting, a strip says that the file has changed; Reload there shows the new version.
-- A PDF whose end is missing, such as one cut short, is not reloaded by itself: after a few seconds the strip appears, and Reload opens what is there.
+- With **Reload at Once** the new version waits while you hold a mouse button, have a menu, a list or the color picker open, or have a value half typed in a field of the document window or of an extension panel's own window. After 10 seconds of waiting, a strip says that the file has changed; **Reload** there shows the new version.
+- A PDF whose end is missing, such as one cut short, is not reloaded by itself: after a few seconds the strip appears, and **Reload** opens what is there.
 - If the new version does not open, the strip says "The new version cannot be opened:" and why, and the version you were looking at stays.
-- If you choose Reload while the file is still being written, the status line says "Waiting for the file…", and the new version comes once it is written. {cmd:view.draw.stop} stops a reload or this wait; a change you stopped is not reloaded by itself.
+- If you choose **Reload** while the file is still being written, the status line says "Waiting for the file…", and the new version comes once it is written. {cmd:view.draw.stop} stops a reload or this wait; a change you stopped is not reloaded by itself.
 - A save that leaves the contents as they were changes nothing on the screen.
 - A change that keeps both the size of the file and its modification time is not noticed. {menu:file.reload} reads the file in any case.
 - View does not compare the old version with the new one.
@@ -36,7 +36,7 @@ View notices within a few seconds that another program has saved the file of an 
 
 On Linux, View installed as a Flatpak package has no access to your folders. A file you pick with {menu:file.open}, drag onto the window or open from the file manager opens as usual. A path typed in a terminal does not: View says that the file was not found, or Flatpak does not let View see it. If you work from a terminal, allow View to read your files once:
 
-1. In the window without a document, click Copy the Command under the message.
+1. In the window without a document, click **Copy the Command** under the message.
 2. Paste the command into a terminal and run it.
 3. Close View and start it again.
 
@@ -56,39 +56,39 @@ For a file elsewhere, such as on another disk, it has host:ro in place of home:r
 
 ## DXF Drawings
 
-View opens a DXF drawing, text (ASCII) or binary, as a document of one page. The DXF Drawings extension does it, on at first.
+View opens a DXF drawing, text (ASCII) or binary, as a document of one page. The **DXF Drawings** extension does it, on at first.
 
 1. Choose {menu:file.open} and pick the drawing, drag it onto the window, or open it with View from your system's file manager.
-2. Open {panel:view.pages}: the Art box has the real size of the drawing's lines, which dimensions, texts, filled solids and hatches do not enlarge. The page holds all that is shown, with a margin round it.
+2. Open {panel:view.pages}: the **Art** box has the real size of the drawing's lines, which dimensions, texts, filled solids and hatches do not enlarge. The page holds all that is shown, with a margin round it.
 3. Hide or show its layers in {panel:view.layers}; a layer that is off or frozen in the drawing starts hidden.
 4. Measure with {tool:view.tape} or {tool:view.gauge}.
 5. Read {panel:view.messages} to learn what the drawing does not show.
 
-A drawing is shown on a black background at first. To change it, choose {menu:app.extensions}, click Settings… in the row of DXF Drawings and pick the Background: Black; White; or White, Light Lines Darkened. One choice holds for every drawing and is kept for the next launch. An open drawing changes at once and keeps its zoom, layers and measurements, and with {check:view.misregistration} on, the inks stay moved the same way.
+A drawing is shown on a black background at first. To change it, choose {menu:app.extensions}, click **Settings…** in the row of **DXF Drawings** and pick the **Background**: **Black**; **White**; or **White, Light Lines Darkened**. One choice holds for every drawing and is kept for the next launch. An open drawing changes at once and keeps its zoom, layers and measurements, and with {check:view.misregistration} on, the inks stay moved the same way.
 
 - Lines, arcs, circles, ellipses, polylines, splines, blocks, texts of one line and of many, block attributes, dimensions, filled solids and hatches are shown. Leaders and tables are not, nor are objects of the paper layout or outside the plane of the drawing, or blocks kept in another file.
 - A dimension is shown as the drawing file pictures it: View does not make one from the measured points, so a dimension with no picture in the file is not shown. Where the drawing has its fill mode off, solids show as outlines.
-- Hatches lie under everything else in the drawing. A solid hatch keeps the color of the file on every background, White, Light Lines Darkened included; only color 7 turns. The background color of a pattern and the transparency of a hatch are not shown.
+- Hatches lie under everything else in the drawing. A solid hatch keeps the color of the file on every background, **White, Light Lines Darkened** included; only color 7 turns. The background color of a pattern and the transparency of a hatch are not shown.
 - A hatch is shown by its outline alone where the file does not hold its pattern, where it is a gradient or where it has too many lines, and {panel:view.messages} says so. With the fill mode off, every hatch is shown so, with no message.
 - Zoomed out, a dense hatch is drawn with only a part of its lines, so that it stays light: they cover no more than about a third of its area, so thicker lines are thinned sooner. A pattern of several directions, such as bricks, may then not look like itself. Zoomed in, every line is there, and {cmd:view.wireframe} shows every line at any zoom.
 - {tool:view.tape} and {tool:view.gauge} snap to the boundary of a hatched area, not to the lines of its pattern.
 - A DXF names its fonts but does not hold them, so texts are shown in similar letters: a Times font with serifs, a Courier font in letters of one width, any other without serifs, and bold or slanted fonts in the regular weight. {tool:view.gauge} and {panel:view.fonts} name the drawing's own font. Chinese, Japanese and Korean characters stay blank.
 - The drawing sets which block attributes are seen: as a rule, all but the invisible ones. A text in several columns is shown as one, vertical writing runs horizontally, and a fill behind a text is not drawn.
-- At every zoom a line is as thick as **Line Weight in Drawings** in {page:settings} sets, in screen pixels, and in its own color; slanted lines and curves are smooth. At Auto, the first choice, that is 2 pixels on a display at 100 % and 4 at 200 %. {cmd:view.smoothing} is not available for a drawing: its lines are always smoothed.
+- At every zoom a line is as thick as **Line Weight in Drawings** in {page:settings} sets, in screen pixels, and in its own color; slanted lines and curves are smooth. At **Auto**, the first choice, that is 2 pixels on a display at 100 % and 4 at 200 %. {cmd:view.smoothing} is not available for a drawing: its lines are always smoothed.
 - Parallel lines closer than about the line's thickness and a pixel run together, and a circle smaller than the thickness loses its hole: zoom in, or choose a thinner line. Texts, arrowheads, filled solids and the outlines of {cmd:view.wireframe} do not grow with the setting.
 - {panel:view.pages} shows thin lines at every choice, and {tool:view.tape}, {tool:view.gauge} and the Quality Control checks do not change with it.
-- A line with a true color, set on the line or taken from its layer or block, is shown in it; the others are in the colors of the drawing's color numbers. Color 7 is white on a black background and black on a white one, and a line with a black true color is white on a black background. Other very dark lines are hardly seen on black: choose White for them. Texts and solids take their colors the same way. Line weights are not read.
+- A line with a true color, set on the line or taken from its layer or block, is shown in it; the others are in the colors of the drawing's color numbers. Color 7 is white on a black background and black on a white one, and a line with a black true color is white on a black background. Other very dark lines are hardly seen on black: choose **White** for them. Texts and solids take their colors the same way. Line weights are not read.
 - Dashed, dash-dot and dotted lines are drawn by the drawing's line types, at its line type scale and that of each object. A line begins and ends with a dash, and a circle has no seam. Each segment of a polyline has dashes of its own, unless the drawing runs them along the whole polyline. A line shorter than its pattern is solid. A gap shows what lies below.
 - A gap narrower than two screen pixels is not drawn, so zoomed out a dashed line can look solid, and sooner with thicker lines. {cmd:view.wireframe} shows every line whole, and {tool:view.tape} and {tool:view.gauge} measure the whole line, not its dashes.
 - Letters and symbols inside line types are not shown, only the dashes. Lines of a type that is not in the file or cannot be read are drawn solid, and where the line types are too large to show, all lines are. {panel:view.messages} says so in each case.
 - A black background is part of the page: {tool:view.meter} reads Black 100 % on it, and the substrate color does not show.
-- On White, light lines, yellow first of all, are hardly seen; white lines, of color 255 or of a white true color, are drawn black.
-- On White, Light Lines Darkened, light lines are drawn darker than in the file, in the same hue.
+- On **White**, light lines, yellow first of all, are hardly seen; white lines, of color 255 or of a white true color, are drawn black.
+- On **White, Light Lines Darkened**, light lines are drawn darker than in the file, in the same hue.
 - A drawing that names no unit is asked about: a small window asks for its unit and scale, and until you answer it is shown as millimeters. See {page:dxf-unit}.
 - A drawing larger than 70 m, or too far from its origin, does not open. Nor does a damaged drawing: the message names the line of the file where it is broken. For a binary DXF it names the byte and advises saving the drawing as an ASCII DXF.
 - Layer and block names that are not in UTF-8, as older drawings can have, are read by the code page the drawing names, the Windows, DOS and ISO 8859 code pages among them. They may look garbled where it names none that View knows, or a name does not fit that code page, and {panel:view.messages} then says so. Now and then a very short Chinese, Japanese or Korean name looks garbled too. Where a name writes a character as a code, the character itself is shown.
 - While View builds the page of a drawing, you can go on working with the document still shown in the window: pan and zoom it, read it with {tool:view.meter} and check it with {check:view.barcodes} and {check:view.coverage}. A tool's menu and the color pickers of a mark and of the substrate do not stay open during this time. {cmd:view.draw.stop} stops both the opening and the drawing of that document.
-- With the extension switched off in {page:settings}, a drawing does not open and the Settings… button of DXF Drawings is dimmed; a drawing already open stays.
+- With the extension switched off in {page:settings}, a drawing does not open and the **Settings…** button of **DXF Drawings** is dimmed; a drawing already open stays.
 
 ## Prepare on Open
 
@@ -103,7 +103,7 @@ Turn it on when you want that zoom ready from the start, as for a file you zoom 
 
 ## Good to know
 
-- Open Recent lists the last ten files you opened, the newest first, and keeps them between launches. A file that fails to open is not added. If a listed file was moved or deleted, it stays in the list, and choosing it gives a message. The menu shows only when the list is not empty.
+- **Open Recent** lists the last ten files you opened, the newest first, and keeps them between launches. A file that fails to open is not added. If a listed file was moved or deleted, it stays in the list, and choosing it gives a message. The menu shows only when the list is not empty.
 - A file opened from your system's file manager goes to the View that is running: it takes an empty window or a new one, and your document stays. To have it replace the document in the window in front, set **Files from Other Programs** to **Front Window** in {page:settings}.
 - With **File › Open and Drop** set to **New Window**, a file that does not open leaves no new window behind: the message is in the window you opened it from. A file that the check or a command of the window takes when dropped on it, such as a curve file, still goes to that window.
 - Where View is the only program for DXF drawings, a double click on a drawing opens it in View; Windows may first ask which program to use.
@@ -112,10 +112,10 @@ Turn it on when you want that zoom ready from the start, as for a file you zoom 
 - On Linux, with no default program chosen for DXF drawings, a double click can open them in View, even where another program opened them before. To keep that program, make it the default.
 - On Windows and Linux, when the running View does not answer, as when it hangs, the file opens after a few seconds in another View, in a window of its own.
 - A View run as administrator on Windows takes no files from the file manager: they open in another View.
-- Before more than ten documents open at once, View asks, for example “Open 11 documents?”. Open opens them all; Cancel or {key:Escape} opens none of them.
+- Before more than ten documents open at once, View asks, for example “Open 11 documents?”. **Open** opens them all; **Cancel** or {key:Escape} opens none of them.
 - When some of the files opened together do not open, a message in the window in front names them after “Did not open:”. When just one file fails to open, the message gives the reason, as for a file opened alone. With Flatpak the message for several files can differ, as described above.
 - While {check:view.flexo} is on, a curve file dropped together with documents goes to it, and the documents open as they do without the curve.
 - View never writes to the file it shows.
 - A file that cannot be opened gives a message in {panel:view.messages}, never a crash.
 - While a page waits for its tiles, a command that changes the view or acts on the page through a tool is refused with a message, and clicks and drags on the page do nothing. The menus, {page:settings}, other windows and closing the window work.
-- The tiles are kept in the disk cache, compressed without loss. The tiles drawn ahead for one document take at most half of Disk Cache, counted before compression; when a large page fills that half, it opens with what is ready. When the document's last window closes, its tiles are deleted from the disk, unless {cmd:app.cache.free.disk} is switched off in {page:settings}.
+- The tiles are kept in the disk cache, compressed without loss. The tiles drawn ahead for one document take at most half of **Disk Cache**, counted before compression; when a large page fills that half, it opens with what is ready. When the document's last window closes, its tiles are deleted from the disk, unless {cmd:app.cache.free.disk} is switched off in {page:settings}.

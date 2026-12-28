@@ -427,10 +427,10 @@ impl Run {
                 return rasterize(&mut root, settings_window::WINDOW, all, scale);
             }
             for (action, widget) in acts {
-                let run = settings_window::act(&mut root, &mut state, widget, action);
+                let input = settings_window::act(&mut root, &mut state, widget, action);
                 settings_window::into_view(&mut root, &mut state);
-                if let Some(run) = run {
-                    self.shell.run(self.window, run);
+                if let Some(input) = input {
+                    self.shell.input(self.window, input);
                 }
             }
         }

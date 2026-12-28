@@ -22,11 +22,12 @@ use masonry::kurbo::{Axis, Point, Size};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::properties::LineBreaking;
 use masonry::properties::Padding;
-use masonry::widgets::{Label, TextAction, TextArea, TextInput};
+use masonry::widgets::{Label, TextAction};
 use tracing::{Span, trace_span};
 
 use crate::content::{SECONDARY, language};
 use crate::widgets::elided::{Elided, TextCtx, widest};
+use crate::widgets::text_edit::{TextBox, TextEdit, in_view};
 use crate::widgets::tip::{self, Tip};
 
 /// The line's height.
@@ -183,7 +184,7 @@ fn focus_moved(
             let left = taken(edit, given).filter(|_| !ended);
             let given = given.to_string();
             ctx.mutate_later(area, move |mut area| {
-                TextArea::reset_text(&mut area.downcast::<TextArea<true>>(), &given);
+                TextEdit::reset_text(&mut area.downcast::<TextEdit>(), &given);
             });
             ctx.submit_action::<AmountAct>(AmountAct::Left(left));
         }
@@ -201,7 +202,7 @@ pub(crate) struct Amount {
     /// The label, or a checkbox of that label.
     label: Option<WidgetPod<dyn Widget>>,
     tip: Option<WidgetPod<Tip>>,
-    input: WidgetPod<TextInput>,
+    input: WidgetPod<TextBox>,
     /// The input's text area.
     area: WidgetId,
     unit: WidgetPod<dyn Widget>,
@@ -220,10 +221,14 @@ pub(crate) struct Amount {
 }
 
 /// A field with `given` in it, and its text area.
-fn input(given: &str) -> (NewWidget<TextInput>, WidgetId) {
-    let area = NewWidget::new(TextArea::new_editable(given).with_text_alignment(TextAlign::End));
+fn input(given: &str) -> (NewWidget<TextBox>, WidgetId) {
+    let area = NewWidget::new(
+        TextEdit::new(given)
+            .with_word_wrap(false)
+            .with_text_alignment(TextAlign::End),
+    );
     let id = area.id();
-    let input = NewWidget::new(TextInput::from_text_area(area)).with_props(Padding {
+    let input = TextBox::new(area).padded(Padding {
         // The top as the zoom field's; this input is not cut, so the bottom may stay even.
         top: 3.0.px(),
         bottom: 3.0.px(),
@@ -373,8 +378,8 @@ impl Amount {
         this.widget.edit = None;
         let given = this.widget.given.clone();
         let mut input = this.ctx.get_mut(&mut this.widget.input);
-        let mut area = TextInput::text_mut(&mut input);
-        TextArea::reset_text(&mut area, &given);
+        let mut area = TextBox::text_mut(&mut input);
+        TextEdit::reset_text(&mut area, &given);
     }
 }
 
@@ -523,7 +528,7 @@ impl Widget for Amount {
 /// A field of a form: its text area, edited as an [`Amount`]'s is, and the
 /// value in effect. It draws nothing of its own.
 pub(crate) struct Typed {
-    area: WidgetPod<TextArea<true>>,
+    area: WidgetPod<TextEdit>,
     given: String,
     edit: Option<String>,
 }
@@ -532,7 +537,7 @@ impl Typed {
     /// A field showing `given`.
     pub(crate) fn new(given: String) -> Typed {
         Typed {
-            area: NewWidget::new(TextArea::new_editable(&given)).to_pod(),
+            area: NewWidget::new(TextEdit::new(&given).with_word_wrap(false)).to_pod(),
             given,
             edit: None,
         }
@@ -556,7 +561,7 @@ impl Typed {
             return;
         }
         let mut area = this.ctx.get_mut(&mut this.widget.area);
-        TextArea::reset_text(&mut area, given);
+        TextEdit::reset_text(&mut area, given);
     }
 
     /// The edit, as [`Amount::take`]: the typed text unless it is the given one, which is shown
@@ -565,7 +570,7 @@ impl Typed {
         let edit = taken(&mut this.widget.edit, &this.widget.given);
         let given = this.widget.given.clone();
         let mut area = this.ctx.get_mut(&mut this.widget.area);
-        TextArea::reset_text(&mut area, &given);
+        TextEdit::reset_text(&mut area, &given);
         edit
     }
 }
@@ -580,7 +585,9 @@ impl Widget for Typed {
         action: &ErasedAction,
         _source: WidgetId,
     ) {
-        text_action(&mut self.edit, ctx, action);
+        if !in_view(ctx, action) {
+            text_action(&mut self.edit, ctx, action);
+        }
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
