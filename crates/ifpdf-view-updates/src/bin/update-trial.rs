@@ -34,8 +34,6 @@ struct Settings {
     /// The public half, in hex.
     key: String,
     system: String,
-    /// What the helper is: on macOS a bundle's file alone does not say it.
-    helper: Trial,
     /// What the program does when a helper waits for it: `mark`, `end`, `old-mark`, `late`,
     /// `late-end`, `twice`.
     does: String,
@@ -82,12 +80,10 @@ fn main() -> ExitCode {
     if first == Some("/S") {
         return set_up(&root, &settings, arguments.last());
     }
-    let itself = match first {
-        Some(ARGUMENT) => None,
-        _ => read(&file),
+    let Some(trial) = read(&file) else {
+        return ExitCode::SUCCESS;
     };
-    let trial = itself.as_ref().unwrap_or(&settings.helper);
-    match run(&root, &settings, trial, &file, &arguments) {
+    match run(&root, &settings, &trial, &file, &arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

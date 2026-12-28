@@ -3,7 +3,8 @@
 //! that exchanges the two once it has ended and brings the old one back when the new one does not
 //! start ([`helper`]), and the start after a helper that died ([`look`]).
 //!
-//! The helper is a copy of the running program's own file, started with [`ARGUMENT`]. What is
+//! The helper is a copy of the running program's own file, on macOS of its whole bundle, without
+//! which the system ends a signed program at its start; it is started with [`ARGUMENT`]. What is
 //! trusted comes from the signed text, which it verifies again. At every moment the program at its
 //! place is whole, the old one or the new one: every staged byte is on the disk before it takes
 //! the place.
@@ -638,7 +639,8 @@ fn clear(folder: &Path, system: System, left: Option<&Left>) {
         let name = item.file_name().and_then(OsStr::to_str).unwrap_or_default();
         gone &= match name {
             LOCK | PLAN => true,
-            name if name.starts_with(MOUNT) => {
+            // The helper's bundle has the name the person gave the program.
+            name if name.starts_with(MOUNT) && !name.ends_with(".app") => {
                 exchange::detach(item);
                 // Never what is inside: an image that is still there.
                 std::fs::remove_dir(item).is_ok()

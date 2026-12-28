@@ -1,5 +1,5 @@
-//! The helper: a copy of the running program's file that waits for its end, exchanges it, starts
-//! the new version, and brings the old one back when that gives no mark.
+//! The helper: a copy of the running program's file, on macOS of its bundle, that waits for its
+//! end, exchanges it, starts the new version, and brings the old one back when that gives no mark.
 //! It has no window; its lines
 //! go to its log, which the next start repeats.
 

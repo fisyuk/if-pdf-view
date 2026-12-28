@@ -178,8 +178,7 @@ pub(super) mod stage {
             let bundle = one_bundle(&attached.0)
                 .ok_or_else(|| Error::Package("not one bundle in the image".to_string()))?;
             let staged = &self.beside.staged;
-            let mut ditto = Command::new("/usr/bin/ditto");
-            self.tool("ditto", ditto.arg(bundle).arg(staged))?;
+            self.ditto(&bundle, staged)?;
             drop(attached);
             let mut verify = Command::new("/usr/bin/codesign");
             verify.args(["--verify", "--deep", "--strict"]).arg(staged);
@@ -187,6 +186,12 @@ pub(super) mod stage {
                 Error::Exchange(words) => Error::Package(words),
                 error => error,
             })
+        }
+
+        /// Copies the bundle `from` to `to` with its links, its attributes and its seal.
+        pub fn ditto(&self, from: &Path, to: &Path) -> Result<(), Error> {
+            let mut ditto = Command::new("/usr/bin/ditto");
+            self.tool("ditto", ditto.arg(from).arg(to))
         }
 
         /// Runs a tool of the system to its end; what it says goes to the helper's log.

@@ -92,7 +92,6 @@ impl Stand {
         }
         let mut settings = json!({
             "key": hex(&public(KEY)), "system": SYSTEM.name(),
-            "helper": { "version": OLD, "number": 1 },
             "does": does, "dies": false, "end": 30_000, "mark": 30_000, "setup": "well",
         });
         for (name, value) in more.as_object().unwrap() {
@@ -522,6 +521,27 @@ fn the_program_gives_up() {
     std::fs::write(stand.state().join(REOPEN), LIST).unwrap();
     stand.start();
     check("given up", &stand, OLD, &[(OLD, true, None)]);
+}
+
+/// macOS ends a program signed by a Developer ID at its start when its file stands without its
+/// bundle. An ad hoc one starts, but `codesign` refuses its file alone all the same.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_helper_runs_from_a_whole_bundle() {
+    let stand = Stand::new("mark", json!({}));
+    let pressed = stand.prepare().unwrap();
+    let helper = pressed.helper().unwrap().to_string();
+    let mut runs = Command::new("ps");
+    let runs = runs.args(["-ww", "-o", "comm=", "-p", &helper]).output();
+    let file = String::from_utf8(runs.unwrap().stdout).unwrap();
+    let file = Path::new(file.trim_end());
+    assert!(file.starts_with(stand.exchange()), "{file:?}");
+    let mut verify = Command::new("codesign");
+    tool(verify.args(["--verify", "--strict"]).arg(file));
+    drop(pressed);
+    let left = std::fs::read_dir(stand.exchange()).unwrap();
+    let left: Vec<_> = left.map(|item| item.unwrap().file_name()).collect();
+    assert_eq!(left, ["helper.lock"]);
 }
 
 /// A press that was canceled holds the folder while it clears it: the next one waits longer than

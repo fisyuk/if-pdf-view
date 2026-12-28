@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use super::helper::{GO, READY};
 use super::{
     ARGUMENT, Beside, Left, Limits, Log, Mark, Own, PAUSE, PLAN, Plan, Started as _, Uninstall,
-    apart, clear, copy, hold, place, write,
+    apart, clear, copy, hold, place, program_in, write,
 };
 use crate::signed::Signed;
 use crate::{Error, Stop, System, fetch};
@@ -97,8 +97,8 @@ impl Pressed {
         self.helper.as_ref().map(|(helper, _)| helper.id())
     }
 
-    /// The helper's file, and on macOS and for the archive the new version beside the old one,
-    /// which starts here and is the signed one.
+    /// The helper, whose file is given back, and on macOS and for the archive the new version beside
+    /// the old one, which starts here and is the signed one.
     fn stage(
         &self,
         own: &Own<'_>,
@@ -108,12 +108,20 @@ impl Pressed {
     ) -> Result<PathBuf, Error> {
         let disk = |error: io::Error| fetch::disk(of)(error);
         let name = own.file.file_name().unwrap_or_default();
-        let helper = self.folder.join(name);
-        copy(own.file, &helper).map_err(disk)?;
+        let bundle = (self.system == System::MacosUniversal)
+            .then(|| (self.folder).join(self.left.place.file_name().unwrap_or(name)));
+        let helper = match &bundle {
+            Some(bundle) => program_in(self.system, bundle, name),
+            None => {
+                let helper = self.folder.join(name);
+                copy(own.file, &helper).map_err(disk)?;
+                helper
+            }
+        };
         #[cfg(unix)]
         {
             use super::exchange::stage::Stage;
-            use super::{program_in, quiet, run};
+            use super::{quiet, run};
 
             let log = Log::open(&self.folder);
             let package = fetch::package(&own.cache.join(fetch::FOLDER), &of.file);
@@ -126,10 +134,14 @@ impl Pressed {
                 log: &log,
                 stop,
             };
-            stage.stage(self.system, &package).map_err(|error| {
-                // A tool of the system says no more than that it failed.
+            let copied = bundle.map_or(Ok(()), |to| stage.ditto(&self.left.place, &to));
+            let staged = copied.and_then(|()| stage.stage(self.system, &package));
+            staged.map_err(|error| {
+                // A tool of the system says no more than that it failed, and `ditto` deletes the
+                // file it had no room for: the disk is full while two programs do not fit.
+                let least = of.program.size.saturating_mul(2);
                 let full = rustix::fs::statvfs(&self.folder)
-                    .is_ok_and(|disk| disk.f_bavail.saturating_mul(disk.f_frsize) < 1 << 20);
+                    .is_ok_and(|disk| disk.f_bavail.saturating_mul(disk.f_frsize) < least);
                 match error {
                     Error::Exchange(_) if full => Error::Space(of.file.size),
                     error => error,
@@ -179,12 +191,26 @@ impl Pressed {
                 Ok(line) if line.trim_end() == READY => return Ok(()),
                 Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < until => {}
                 other => {
-                    tracing::warn!(?other, "the helper does not stand ready");
+                    let ended = self.helper_ended(other.is_ok());
+                    tracing::warn!(?other, ended, "the helper does not stand ready");
                     return Err(Error::Interrupted);
                 }
             }
             if stop.is_stopped() {
                 return Err(Error::Stopped);
+            }
+        }
+    }
+
+    /// How the helper ended, its status or its signal, if it has; `closed`: its output has, a moment
+    /// before its end can be asked for.
+    fn helper_ended(&mut self, closed: bool) -> Option<String> {
+        let (helper, _) = self.helper.as_mut()?;
+        let until = Instant::now() + LEAVES;
+        loop {
+            match helper.try_wait() {
+                Ok(None) if closed && Instant::now() < until => std::thread::sleep(PAUSE),
+                ended => return ended.ok()?.map(|status| status.to_string()),
             }
         }
     }
