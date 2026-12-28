@@ -2367,37 +2367,51 @@ fn mark_numbers(
     device: Option<[f64; 6]>,
     map: Option<Affine>,
     area: Rect,
-) -> Vec<(Point, u8)> {
-    let near = area.inflate(DISK + RING, DISK + RING);
+) -> Vec<(Point, u16, Color)> {
     let number = |mark: &Mark| match mark.shape {
         Shape::Number { at, n } => {
             let at = mark_map(mark, page, device, map)? * Point::new(at[0], at[1]);
-            (at.is_finite() && near.contains(at)).then_some((at, n))
+            let near = area.inflate(DISK + wider(n) + RING, DISK + RING);
+            let color = match mark.style {
+                Style::Color([r, g, b]) => Color::from_rgb8(r, g, b),
+                _ => MEASURE,
+            };
+            (at.is_finite() && near.contains(at)).then_some((at, n, color))
         }
         _ => None,
     };
     marks.iter().filter_map(number).collect()
 }
 
-/// Draws a number's disk, its white ring and its digits, made smaller where they are many.
-fn draw_number(painter: &mut Painter<'_>, at: Point, n: u8) {
-    let disk = Circle::new(at, DISK);
-    painter.fill(disk, MEASURE).draw();
-    painter
-        .stroke(disk, &Stroke::new(RING), Color::WHITE)
-        .draw();
+
+
+fn wider(n: u16) -> f64 {
+    let past = n.checked_ilog10().unwrap_or(0).saturating_sub(1);
+    DIGIT / 2.0 * f64::from(past)
+}
+
+
+fn draw_number(painter: &mut Painter<'_>, at: Point, n: u16, color: Color) {
+    let ring = Stroke::new(RING);
+    let past = wider(n);
+    if past > 0.0 {
+        let capsule = Rect::from_center_size(at, (2.0 * (DISK + past), 2.0 * DISK));
+        let capsule = capsule.to_rounded_rect(DISK);
+        painter.fill(capsule, color).draw();
+        painter.stroke(capsule, &ring, Color::WHITE).draw();
+    } else {
+        let disk = Circle::new(at, DISK);
+        painter.fill(disk, color).draw();
+        painter.stroke(disk, &ring, Color::WHITE).draw();
+    }
     let digits = n.to_string();
     let width = DIGIT * digits.len() as f64 - 1.0;
-    let scale = (11.0 / width).min(1.0);
-    let corner = Affine::translate(at.to_vec2())
-        * Affine::scale(scale)
-        * Affine::translate((-width / 2.0, -4.0));
+    let corner = Affine::translate(at.to_vec2()) * Affine::translate((-width / 2.0, -4.0));
     for (index, digit) in digits.bytes().enumerate() {
         let icon = DIGITS.get(usize::from(digit.saturating_sub(b'0')));
         if let Some(path) = icon.and_then(|icon| path_of(*icon)) {
             let place = corner * Affine::translate((DIGIT * index as f64, 0.0));
-            let stroke = Stroke::new(RING * scale);
-            painter.stroke(place * path, &stroke, Color::WHITE).draw();
+            painter.stroke(place * path, &ring, Color::WHITE).draw();
         }
     }
 }
@@ -3656,8 +3670,8 @@ impl Widget for Surface {
                 overlay,
                 area,
             );
-            for (at, n) in numbers {
-                draw_number(painter, at, n);
+            for (at, n, color) in numbers {
+                draw_number(painter, at, n, color);
             }
             // The dense sheet: the lines to the joined boxes, then the marks.
             let near = area.inflate(DISK + RING, DISK + RING);
@@ -4105,6 +4119,72 @@ mod tests {
         for (x, y) in [(294, 200), (306, 200), (300, 194), (300, 206), (300, 200)] {
             assert_eq!(rgb(x, y), [255, 255, 255], "white at ({x}, {y})");
         }
+    }
+
+
+
+    #[test]
+    fn a_number_has_its_marks_color_and_room_for_its_digits() {
+        assert!(
+            std::env::var("SKIP_RENDER_TESTS").map_or(true, |value| value.is_empty()),
+            "SKIP_RENDER_TESTS is set: the harness would skip the picture silently"
+        );
+        let raster = (400, 300);
+        let region = Region {
+            x: 0,
+            y: 0,
+            width: raster.0,
+            height: raster.1,
+        };
+        let white = flat(72, raster, region, [255, 255, 255]);
+        let picture = |n: u16, style: Style| {
+            let number = Mark {
+                space: Space::Surface,
+                shape: Shape::Number {
+                    at: [300.0, 200.0],
+                    n,
+                },
+                style,
+            };
+            let mut params = TestHarnessParams::default();
+            params.window_size = (600, 400).into();
+            let mut harness = TestHarness::create_with(
+                default_property_set(),
+                NewWidget::new(Surface::default()),
+                params,
+            );
+            let shown = Shown {
+                document: true,
+                pictures: vec![white.clone()],
+                ppi: 72,
+                scale: 1.0,
+                origin: [50.0, 50.0],
+                page: Some([400.0, 300.0]),
+                paper: [255; 3],
+                area: (600.0, 400.0, 1.0),
+                page_number: 1,
+                overlay: vec![number],
+                ..Shown::default()
+            };
+            harness.edit_root_widget(|mut root| Surface::set(&mut root, &shown, &Texts::new()));
+            let frame = harness.render();
+            assert_eq!(frame.width(), 600);
+            frame.pixels().map(|pixel| pixel.0).collect::<Vec<_>>()
+        };
+        // The pixels of `color` in the row through the disk's upper part, over the digits.
+        let columns = |frame: &[[u8; 4]], color: [u8; 3]| {
+            let row = &frame[194 * 600..195 * 600];
+            row.iter().filter(|pixel| pixel[..3] == color).count()
+        };
+        let violet = [0x7A, 0x4F, 0xB5];
+        let blue = [0, 102, 204];
+        let points = picture(42, Style::Measure);
+        assert_eq!(points, picture(42, Style::Color(blue)));
+        let two = picture(42, Style::Color(violet));
+        assert_eq!(columns(&two, blue), 0);
+        assert!(columns(&two, violet) > 0);
+        let thousand = picture(1_000, Style::Color(violet));
+        assert_eq!(columns(&thousand, violet), columns(&two, violet) + 2 * 6);
     }
 
     /// at each display scale, a band level and upright, its places between

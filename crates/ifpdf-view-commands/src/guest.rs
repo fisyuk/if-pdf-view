@@ -1064,6 +1064,10 @@ impl Hosted {
                 cells: cells.into_iter().map(braille_cell).collect(),
             },
             W::Note(note) => Content::Note(text(note)?),
+            W::Under {
+                text: under,
+                run: invocation,
+            } => Content::Whole(text(under)?).under(&run(invocation)?),
             W::Warning(warning) => Content::Warning(text(warning)?),
             W::Facts {
                 lead,

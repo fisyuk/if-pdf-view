@@ -942,11 +942,13 @@ mod tests {
         assert!(!window.contains(&"Full Section ›".to_string()));
         let view = lines(&menu(&mac, View).items);
         assert_eq!(
-            view[view.len() - 6..],
+            view[view.len() - 8..],
             [
                 "-",
                 "Page Boxes ·",
                 "Switch Units",
+                "Numbers of Comments ✓",
+                "Next Comment",
                 "-",
                 "Hide Toolbar",
                 "Hide Side Panel"
@@ -1088,6 +1090,7 @@ mod tests {
                 "Document ·",
                 "Ink Details ·",
                 "Fonts ·",
+                "Comments ·",
                 "Messages ·",
                 "-",
                 "Navigator ✓",
@@ -1162,7 +1165,9 @@ mod tests {
                 "Use Embedded Profiles of CMYK Objects ✓",
                 "-",
                 "Page Boxes ·",
-                "Switch Units"
+                "Switch Units",
+                "Numbers of Comments ✓",
+                "Next Comment",
             ]
         );
         // Page Boxes (Primary+B) checked after `view.boxes`; Switch Units is Primary+U.
@@ -1745,11 +1750,15 @@ mod tests {
         run(&mut shell, w, "window.drawer", json!({ "id": id }));
         assert_eq!(shows(&shell, w), open);
         shell.save_arrangement();
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert!(shell.finish_arrangement(far), "it is written");
         let (kept, of) = start();
         assert_eq!(shows(&kept, of), open, "kept with Debug on");
         run(&mut shell, w, "app.debug", json!({ "on": false }));
         assert_eq!(shows(&shell, w), none, "off again");
         shell.save_arrangement();
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert!(shell.finish_arrangement(far), "it is written");
         let (mut kept, of) = start();
         assert_eq!(shows(&kept, of), none, "kept open, Debug off");
         run(&mut kept, of, "app.debug", json!({ "on": true }));
@@ -2061,6 +2070,8 @@ mod tests {
         let w = shell.open_window();
         opened(&mut shell, w, &pdf);
         shell.save_arrangement();
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert!(shell.finish_arrangement(far), "it is written");
 
         for unavailable in [&[][..], &NAMED] {
             let store = Some(crate::store::Store::at(&folder));

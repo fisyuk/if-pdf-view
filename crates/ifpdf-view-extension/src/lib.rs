@@ -346,7 +346,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 25);
+pub const INTERFACE: (u16, u16) = (0, 26);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1052,10 +1052,11 @@ pub enum Shape {
         from: [f64; 2],
         lines: Vec<Text>,
     },
-    /// A held point's number in a circle at `at`.
+    /// A number in a disk at `at`, in the mark's own color ([`Style::Color`]) or in that of a
+    /// measured point; from 100 on the disk is as wide as the digits ask.
     Number {
         at: [f64; 2],
-        n: u8,
+        n: u16,
     },
     /// A band from `from` to `to` (none while it is placed) at `angle` degrees, the artwork
     /// around it faded by `fading` percent.
@@ -1282,6 +1283,13 @@ pub enum Content {
         cells: Vec<BrailleCell>,
     },
     Note(Text),
+    /// The text of the row above it, whole: in the primary color, wrapped, never cut. A press on it
+    /// runs `run`, what the row runs; for a screen reader and the keyboard the row alone is the
+    /// control.
+    Under {
+        text: Text,
+        run: Invocation,
+    },
     Warning(Text),
     Facts {
         lead: Lead,

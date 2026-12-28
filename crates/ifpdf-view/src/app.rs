@@ -278,9 +278,9 @@ pub(crate) fn send(proxy: &EventLoopProxy, window: WindowId, signal: Signal) {
 /// A document window's inner size where no other window gives it ([`place::beside`]).
 const SIZE: LogicalSize<f64> = LogicalSize::new(1200.0, 750.0);
 
-/// The least size of a document window: the toolbar in Russian lies whole in its width, the ink picker
-/// in its height.
-pub(crate) const LEAST: LogicalSize<f64> = LogicalSize::new(643.0, 440.0);
+/// The least size of a document window: the toolbar in Russian lies whole in its width, the strip of
+/// drawers over the status line in its height.
+pub(crate) const LEAST: LogicalSize<f64> = LogicalSize::new(643.0, 464.0);
 
 /// What a document window shows before its first frame.
 const BASE: Color = Color::from_rgb8(0x29, 0x29, 0x29);
@@ -423,7 +423,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         });
     }
     let render = Arc::new(EngineRender);
-    let store = Store::of_application(&identity.id, platform);
+    let store = Store::of_application(&identity.id, platform, |name| std::env::var_os(name));
     let folder =
         crate::store::extensions_folder(&identity.id, platform, |name| std::env::var_os(name));
     let registrar = launch.into_registrar(folder.as_deref());
@@ -1520,9 +1520,11 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         self.driver.shell.save_arrangement();
         self.driver.shell.save_kept_recent();
         self.driver.shell.quit();
-        // One for the two waits below: the deletion of the closed documents' tiles runs
-        // while the logs end, and quitting takes no longer than by them alone.
+        // One for the waits below: the deletion of the closed documents' tiles runs
+        // while the logs end, and quitting takes no longer than by them alone. The settings first:
+        // a choice is worth more than a log line or a deletion.
         let deadline = Instant::now() + EXIT_WAIT;
+        self.driver.shell.finish_arrangement(deadline);
         self.driver.shell.write_closed();
         // The timing logs' writer ends here, after the windows' last lines: on macOS
         // AppKit's terminate calls `exiting`, then never returns from `run_app`, so nothing

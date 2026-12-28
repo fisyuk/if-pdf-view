@@ -311,7 +311,7 @@ impl Row {
             "plates" | "ground" | "composite" => r.get(&format!("log-row-ended-{kind}"), &[]),
             "opening" | "reload" | "info" | "host" | "meter" | "original" | "apply" | "around"
             | "prepare" | "deeper" | "map" | "search" | "coverage" | "codes" | "die"
-            | "geometry" | "letters" | "objects" | "thumbnail" => {
+            | "geometry" | "letters" | "objects" | "thumbnail" | "comments" => {
                 r.get(&format!("log-row-{kind}"), &[])
             }
             // `log-row-frame` is a drawn frame's.
@@ -1369,8 +1369,8 @@ mod tests {
     #[test]
     fn every_job_has_its_words() {
         let kinds = (crate::Session::job_kinds().into_iter())
-            // The two jobs with no window, which the session keeps apart.
-            .chain(["info", "thumbnail"]);
+            // The jobs with no window, which the session keeps apart.
+            .chain(["info", "thumbnail", "comments"]);
         let registrar = registrar();
         let texts = registrar.text_tables();
         let words = |events: Vec<Event>, language: &Language| {

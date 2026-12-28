@@ -456,10 +456,11 @@ pub enum Shape {
         from: [f64; 2],
         lines: Vec<Text>,
     },
-    /// A numbered disk 16 logical pixels across with its center at `at`.
+    /// A numbered disk 16 logical pixels across with its center at `at`, wider from 100
+    /// on; in `Style::Color` that color's, else that of a measured point.
     Number {
         at: [f64; 2],
-        n: u8,
+        n: u16,
     },
     /// A band over the whole view: through `from` and
     /// `to` two lines at `angle` degrees on the surface, counterclockwise from the level, 0 up to

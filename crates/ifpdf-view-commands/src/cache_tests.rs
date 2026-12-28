@@ -7,10 +7,11 @@ use std::sync::Arc;
 use ifpdf_view_drawing::{
     FREED_AT_ONCE, Plate, Region, TILE_DISK_BYTES, Tile, TileCache, TileKey, TileStore,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{A4, Bench, Folder, Stub, choices, pdf};
 use crate::arrangement::NO_TILE_MEMORY;
+use crate::session::JobStop;
 use crate::{Arrangement, Content, Pressure, SettingsTab, Text, WindowId};
 
 const GIB: u64 = 1 << 30;
@@ -580,7 +581,7 @@ fn free_on_close_setting_persists_and_controls_tile_forgetting() {
         let Content::List(rows) = bench.session.settings_content(SettingsTab::Memory, None) else {
             panic!("Memory tab should be a list");
         };
-        match &rows[2] {
+        match &rows[3] {
             Content::Setting { control, .. } => match &**control {
                 Content::Toggle { on, run, .. } => (*on, run.id.clone(), run.settings.clone()),
                 other => panic!("expected toggle in row 2, got {other:?}"),
@@ -740,8 +741,8 @@ fn the_disk_s_switch_is_on_and_kept() {
         let Content::List(rows) = bench.session.settings_content(SettingsTab::Memory, None) else {
             panic!("a list");
         };
-        let Content::Setting { control, .. } = &rows[3] else {
-            panic!("{:?}", rows[3]);
+        let Content::Setting { control, .. } = &rows[4] else {
+            panic!("{:?}", rows[4]);
         };
         match &**control {
             Content::Toggle { on, run, .. } => (*on, run.id.clone(), run.settings.clone()),
@@ -756,6 +757,33 @@ fn the_disk_s_switch_is_on_and_kept() {
     let stored = bench.session.start_arrangement().to_json();
     assert!(stored.contains("free_disk_on_close"));
     assert!(!read(&stored).free_disk_on_close);
+}
+
+/// a place next to the file clears "Delete Cached Tiles from Disk", which the way back
+/// leaves as it is; the stored form names a chosen place alone, an unknown word is the system's
+/// folder, and a reset of the panels keeps the place.
+#[test]
+fn a_place_beside_clears_the_checkbox() {
+    let mut bench = machine(None);
+    let stored = |bench: &Bench| -> Value {
+        serde_json::from_str(&bench.session.start_arrangement().to_json()).unwrap()
+    };
+    for place in ["beside", "both"] {
+        bench.run("app.cache.free.disk", json!({ "on": true }));
+        bench.run("app.cache.disk.location", json!({ "in": place }));
+        bench.run("window.arrangement.reset", json!({}));
+        assert_eq!(stored(&bench)["tile_disk_place"], place);
+        assert!(!bench.session.start_arrangement().free_disk_on_close);
+        bench.run("app.cache.disk.location", json!({ "in": "system" }));
+        assert!(!bench.session.start_arrangement().free_disk_on_close);
+        assert_eq!(stored(&bench).get("tile_disk_place"), None, "{place}");
+    }
+    let mut form = stored(&bench);
+    form["tile_disk_place"] = json!("cloud");
+    let read = Arrangement::from_json(&form.to_string())
+        .unwrap()
+        .merge(&[]);
+    assert_eq!(read.tile_disk_place, "system");
 }
 
 /// with `app.cache.free.disk` on, a document's tiles leave the disk with its last window:
@@ -812,4 +840,48 @@ fn a_closed_document_leaves_the_disk_when_asked() {
     assert_eq!(held(), one_alone);
     show(&mut bench, &stub, window, &other);
     assert_eq!(held(), [hash(&bench, window)], "the one it replaced went");
+}
+
+/// what a session wrote next to a file is found by another one, with a system folder of
+/// its own and nothing chosen, before its first picture; not where View does not look there unasked
+/// (macOS). A host's document has no file to be next to: its tiles are in the system's folder.
+#[test]
+fn a_second_session_opens_from_beside() {
+    for looks in [true, false] {
+        let folder = Folder::new(&format!("cache-beside-{looks}"));
+        let one = folder.file("one.pdf", &pdf(&[[595, 842]]));
+        let session = |name: &str| {
+            let stub = Stub::new(A4, false);
+            let mut bench = Bench::new(stub.clone(), 1);
+            let tiles = folder.0.join(name);
+            let store = TileStore::open(&tiles, TILE_DISK_BYTES).expect("the store opens");
+            store.look_beside(looks);
+            (bench.session).set_tile_cache(TileCache::new(GIB, Some(store.clone())));
+            (stub, bench, store, tiles)
+        };
+        let (stub, mut bench, store, tiles) = session("first");
+        bench.run("app.cache.disk.location", json!({ "in": "beside" }));
+        let window = bench.window;
+        show(&mut bench, &stub, window, &one);
+        assert!(stub.calls() > 0);
+        assert_eq!(on_disk(&store, &tiles), [] as [String; 0]);
+
+        let hosted = folder.file("hosted.pdf", &pdf(&[[842, 595]]));
+        let mut of_host = super::opened(&hosted, "hosted");
+        let place = bench.session.looks_beside();
+        of_host.beside = place.look(&of_host.handle, &of_host.document, &JobStop::new());
+        let hash = of_host.document.hash();
+        let window = bench.session.open_window();
+        bench.session.set_area(window, 800.0, 600.0, 1.0);
+        let opening = bench.session.views[&window].opening_generation;
+        assert!((bench.session).apply_opening(window, opening, Ok(of_host)));
+        bench.drain(&stub);
+        let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(on_disk(&store, &tiles), [hash]);
+
+        let (stub, mut bench, ..) = session("second");
+        let window = bench.window;
+        show(&mut bench, &stub, window, &one);
+        assert_eq!(stub.calls() == 0, looks);
+    }
 }

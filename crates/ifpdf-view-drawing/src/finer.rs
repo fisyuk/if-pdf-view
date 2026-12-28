@@ -382,7 +382,7 @@ pub fn finer(
                     let Some(store) = store.filter(|_| of.disk) else {
                         return cache.peek(&key);
                     };
-                    let (tile, _) = store.read(&key, of.scale.raster)?;
+                    let (tile, _) = store.read(&key, of.scale.raster, 1)?;
                     bytes = bytes.saturating_add(tile.bytes());
                     most_read = most_read.max(u64::try_from(tile.planes()).unwrap_or(u64::MAX));
                     Some(Arc::new(tile))

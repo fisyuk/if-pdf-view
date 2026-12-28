@@ -311,8 +311,8 @@ fn an_extension_registers_beside_view() {
         .panels()
         .map(|(source, panel)| (source, panel.spec().id))
         .collect();
-    assert_eq!(panels.len(), 13, "View's twelve and the extension's");
-    assert_eq!(panels[12], ("test", "test.objects"));
+    assert_eq!(panels.len(), 14, "View's thirteen and the extension's");
+    assert_eq!(panels[13], ("test", "test.objects"));
     let checks: Vec<_> = r.checks().map(|(s, check)| (s, check.spec().id)).collect();
     assert_eq!(
         checks,

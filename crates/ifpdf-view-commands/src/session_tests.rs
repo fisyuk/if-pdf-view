@@ -1282,6 +1282,7 @@ fn opened(path: &Path, name: &str) -> Box<Opened> {
         document,
         picture: ifpdf_view_drawing::PictureProfile::BuiltIn(None),
         kept,
+        beside: None,
         remarks: Vec::new(),
         answer: None,
         about: None,
@@ -1984,6 +1985,248 @@ fn a_closed_documents_gathering_stops() {
         Some(true),
         "A's flag was set"
     );
+}
+
+/// A stub `Render` of the reading of comments: all else by `Stub`;
+/// `comments` sends an entry, and its first call waits until its `cancel` is set; every call gives
+/// what the reader gives.
+struct Commenting {
+    stub: Arc<Stub>,
+    calls: AtomicUsize,
+    entries: Mutex<std::sync::mpsc::Sender<()>>,
+}
+
+impl Render for Commenting {
+    fn plates(&self, document: &Document, request: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+        self.stub.plates(document, request)
+    }
+
+    fn composite(
+        &self,
+        document: &Document,
+        tile: &Tile,
+        shown: &ShownInks,
+    ) -> Result<Composite, DrawError> {
+        self.stub.composite(document, tile, shown)
+    }
+
+    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
+        self.stub.swatch(document, equivalent)
+    }
+
+    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+        self.stub.from_lab(document, lab)
+    }
+
+    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+        self.stub.to_lab(document, rgb)
+    }
+
+    fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+        self.stub.size(document, page)
+    }
+
+    fn raster(&self, document: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+        self.stub.raster(document, page, ppi)
+    }
+
+    fn comments(
+        &self,
+        document: &Document,
+        cancel: &Cancel,
+    ) -> Result<ifpdf_view_document::comments::Comments, ifpdf_view_document::comments::Stopped>
+    {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.entries.lock().unwrap().send(());
+        if call == 1 {
+            let start = crate::hang_tests::start();
+            while !cancel.is_cancelled() {
+                start.check("the first reading of comments is stopped");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        ifpdf_view_document::comments::read(document, cancel)
+    }
+}
+
+/// How many comments the session has read of `document`; `None` while it has not.
+fn commented(session: &Session, document: Option<super::DocumentId>) -> Option<usize> {
+    match session.comments(document?) {
+        Some(crate::CommentsState::Ready(comments)) => Some(comments.items.len()),
+        _ => None,
+    }
+}
+
+/// a closed document's reading stops and the next one's begins; a reload shows the new
+/// version's comments; with the extension off nothing is read, and switched on it reads what is
+/// open; a comment whose `/Rect` lies far off gives its marks and stops no extension. What the
+/// commands refuse comes as View's own error, and the drawer's line on what prints agrees with its
+/// number in both languages.
+#[test]
+fn comments_are_read_of_the_documents_shown() {
+    let folder = Folder::new("comments-of-the-shown");
+    let commented_pdf = ifpdf_view_document::testing::comments_pdf();
+    let path = folder.file("comments.pdf", &commented_pdf);
+    let bare = pdf(&[[400, 300], [400, 300], [400, 300]]);
+    let (sender, entries) = std::sync::mpsc::channel();
+    let stub = Arc::new(Commenting {
+        stub: Stub::new([400.0, 300.0], false),
+        calls: AtomicUsize::new(0),
+        entries: Mutex::new(sender),
+    });
+    let mut bench = Bench::new(stub.clone(), 2);
+    (bench.registrar)
+        .give_points(&mut bench.session)
+        .expect("View's points hold");
+    let one = bench.window;
+    bench.session.set_area(one, 800.0, 600.0, 1.0);
+    let open = json!({ "path": path.to_str().unwrap() });
+    let shown = |session: &Session, window| session.view(window).and_then(View::document);
+    let refused = |bench: &mut Bench, settings: Value| {
+        let shown = bench.try_run("comments.show", settings);
+        shown.expect_err("no such comment").code
+    };
+
+    assert_eq!(refused(&mut bench, json!({})), "view.empty");
+    bench.run_in(one, "file.open", open.clone());
+    entry_comes(
+        &mut bench,
+        &entries,
+        "the first document's comments are read",
+    );
+    assert_eq!(refused(&mut bench, json!({})), "comments.reading");
+    let two = bench.session.open_window();
+    bench.session.set_area(two, 800.0, 600.0, 1.0);
+    bench.run_in(two, "file.open", open);
+    bench.first_picture(two);
+    bench.session.close_window(one);
+    bench.window = two;
+    entry_comes(&mut bench, &entries, "the second's are, the first closed");
+    bench.session.settle(&bench.jobs);
+    let old = shown(&bench.session, two);
+    assert_eq!(commented(&bench.session, old), Some(9));
+    let said = |bench: &Bench| {
+        let part = bench.session.comments_status(two)?;
+        let tables = bench.registrar.text_tables();
+        Some(part.words(Some(tables), &crate::Language::ENGLISH))
+    };
+    assert_eq!(said(&bench).as_deref(), Some("Comments: 9"));
+    assert_eq!(refused(&mut bench, json!({ "n": 99 })), "comments.number");
+
+    // Page 2 has the place with a side of 1e9.
+    bench.run_in(two, "view.page.go", json!({ "page": 2 }));
+    bench.session.settle(&bench.jobs);
+    let mut overlay = crate::Overlay::default();
+    bench.session.guest_marks(two, &mut overlay);
+    let numbers = |overlay: &crate::Overlay| -> Vec<u16> {
+        (overlay.marks.iter())
+            .filter_map(|mark| match mark.shape {
+                crate::Shape::Number { n, .. } => Some(n),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(numbers(&overlay), [5, 6, 7, 8, 9]);
+    assert_eq!(bench.session.stopped("view.comments"), None);
+
+    folder.file("comments.pdf", &bare);
+    bench.run_in(two, "file.reload", json!({}));
+    bench.session.settle(&bench.jobs);
+    let new = shown(&bench.session, two);
+    assert_ne!(new, old);
+    assert_eq!(commented(&bench.session, new), Some(0));
+    assert_eq!(commented(&bench.session, old), None);
+    assert_eq!(said(&bench), None);
+    assert_eq!(refused(&mut bench, json!({})), "comments.none");
+
+    let calls = stub.calls.load(Ordering::SeqCst);
+    let switch = |on: bool| json!({ "id": "view.comments", "on": on });
+    bench.run_in(two, "app.extension", switch(false));
+    folder.file("comments.pdf", &commented_pdf);
+    bench.run_in(two, "file.reload", json!({}));
+    bench.session.settle(&bench.jobs);
+    assert_eq!(
+        stub.calls.load(Ordering::SeqCst),
+        calls,
+        "off, none is read"
+    );
+    assert_eq!(said(&bench), None);
+    bench.run_in(two, "app.extension", switch(true));
+    bench.session.settle(&bench.jobs);
+    let last = shown(&bench.session, two);
+    assert_eq!(commented(&bench.session, last), Some(9));
+
+    let english = [
+        "is set to print: it is drawn with the page and counts as ink.",
+        "are set to print: they are drawn with the page and count as ink.",
+    ];
+    let russian = [
+        "стоит отметка «Печатать»: оно нарисовано вместе со страницей и входит в замеры красок.",
+        "стоит отметка «Печатать»: они нарисованы вместе со страницей и входят в замеры красок.",
+    ];
+    for (print, all, en, ru) in [
+        (1, 3, ("1 of 3 comments", 0), ("У 1 замечания из 3", 0)),
+        (
+            21,
+            30,
+            ("21 of 30 comments", 1),
+            ("У 21 замечания из 30", 1),
+        ),
+        (1, 1, ("The comment", 0), ("У замечания", 0)),
+    ] {
+        folder.file("comments.pdf", &printing_pdf(print, all));
+        bench.run_in(two, "file.reload", json!({}));
+        bench.session.settle(&bench.jobs);
+        let notes = |language: &crate::Language| comments_notes(&bench, language);
+        for (notes, want) in [
+            (
+                notes(&crate::Language::ENGLISH),
+                format!("{} {}", en.0, english[en.1]),
+            ),
+            (
+                notes(&crate::Language::RUSSIAN),
+                format!("{} {}", ru.0, russian[ru.1]),
+            ),
+        ] {
+            assert!(notes.contains(&want), "{want:?} in {notes:#?}");
+        }
+    }
+}
+
+/// A page of `all` rectangles, the first `print` of them with the Print flag (ISO 32000-1, 12.5.3).
+fn printing_pdf(print: usize, all: usize) -> Vec<u8> {
+    let refs: Vec<String> = (0..all).map(|i| format!("{} 0 R", i + 4)).collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /Resources << >> /MediaBox [0 0 400 300] /Annots [{}] >>",
+            refs.join(" ")
+        ),
+    ];
+    objects.extend((0..all).map(|i| {
+        let flags = if i < print { 4 } else { 0 };
+        format!("<< /Type /Annot /Subtype /Square /Rect [10 10 50 50] /F {flags} >>")
+    }));
+    assembled(&objects)
+}
+
+/// The gray lines of the Comments drawer in `language`.
+fn comments_notes(bench: &Bench, language: &crate::Language) -> Vec<String> {
+    use crate::Content;
+    let id = "view.comments";
+    let panel = bench.registrar.find_panel(id).expect("registered");
+    let of = crate::PanelView::new(&bench.session, bench.window).of(id);
+    let Content::List(rows) = panel.content(&of) else {
+        panic!("the drawer is a list");
+    };
+    let tables = bench.registrar.text_tables();
+    (rows.iter())
+        .filter_map(|row| match row {
+            Content::Note(text) => Some(text.words(Some(tables), language)),
+            _ => None,
+        })
+        .collect()
 }
 
 /// The consecutive lines `want` stand somewhere in `lines`.
@@ -7967,7 +8210,7 @@ fn a_move_stops_every_ring() {
     store.settle();
     let queued: u64 = unwritten
         .iter()
-        .filter_map(|key| store.read(key, raster))
+        .filter_map(|key| store.read(key, raster, 4))
         .map(|(tile, _)| tile.bytes())
         .sum();
     assert!(queued > 0, "the stopped call's tiles queued");
@@ -9750,8 +9993,12 @@ fn a_file_too_long_is_refused_unread() {
     let stop = JobStop::new();
     stop.stop();
     let source = super::Source::Path(path.clone());
+    let beside = super::Beside {
+        disk: std::sync::Arc::new(super::DiskHost::new()),
+        store: None,
+    };
     let opened = super::open_job(
-        &super::DiskHost::new(),
+        &beside,
         (
             &[],
             &readers,

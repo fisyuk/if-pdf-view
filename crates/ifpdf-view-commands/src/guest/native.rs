@@ -1,7 +1,7 @@
 //! The answers to the built-in guests' own questions:
 //! native values of the types a guest shares with View, in `Arc`s, only what its rows read.
 
-use ifpdf_view_browse::{GapsAsk, ProfilesAsk};
+use ifpdf_view_browse::{CommentsAsk, GapsAsk, ProfilesAsk};
 use ifpdf_view_codes::barcodes::CodesAsk;
 use ifpdf_view_extension as wire;
 use ifpdf_view_marks::ask::CoverageAsk;
@@ -36,6 +36,10 @@ pub(super) fn answer(
             _ => Vec::new(),
         };
         return Ok(wire::Answer::Native(wire::Native::new(gaps)));
+    }
+    if let Some(CommentsAsk(window)) = question.of::<CommentsAsk>() {
+        let comments = session.comments_told(WindowId(*window));
+        return Ok(wire::Answer::Native(wire::Native::new(comments)));
     }
     if let Some(OriginalsAsk(window)) = question.of::<OriginalsAsk>() {
         let originals = session.originals(WindowId(*window));

@@ -33,7 +33,7 @@ use crate::menu::{Item, Menu, Platform, plain_title};
 use crate::picker::{Form, OwnSwatch, PickerInput, PickerShown, PickerState, Step};
 use crate::platform::alt_hold::AltHold;
 use crate::pointer::Look;
-use crate::store::Store;
+use crate::store::{Store, Writer};
 
 #[path = "groups.rs"]
 pub(crate) mod groups;
@@ -539,8 +539,8 @@ pub(crate) struct Shell {
     /// The id of the Flatpak the program runs in.
     flatpak: Option<String>,
     registrar: Registrar,
-    /// Where the arrangement is kept; `None` in tests and when the system names no folder.
-    store: Option<Store>,
+    /// Writes the arrangement; `None` in tests and when the system names no folder.
+    store: Option<Writer>,
     /// `recent.json`; `None` in tests and when the system
     /// names no folder: the list lives for the run.
     recent_file: Option<std::path::PathBuf>,
@@ -712,7 +712,7 @@ impl Shell {
             in_focus: None,
             flatpak: None,
             registrar,
-            store,
+            store: store.map(Writer::of),
             recent_file: None,
             recent_kept: Vec::new(),
             session,
@@ -782,6 +782,11 @@ impl Shell {
     pub(crate) fn set_tile_folder(&mut self, folder: Option<&std::path::Path>) {
         let disk = ifpdf_view_commands::gib_bytes(self.session.start_arrangement().tile_disk_gib);
         let store = folder.and_then(|folder| TileStore::open(folder, disk));
+        if let Some(store) = &store {
+            // macOS asks the person at the listing of a folder next to a PDF:
+            // there only who chose a place next to the file.
+            store.look_beside(!cfg!(target_os = "macos"));
+        }
         self.session
             .set_tile_cache(TileCache::new(TILE_CACHE_BYTES, store.clone()));
         // Here, not by the arrangement read at the start: a first run has none.
@@ -1085,18 +1090,25 @@ impl Shell {
         ran
     }
 
-    /// Writes the arrangement last changed, if one changed and there is a store; `app.rs`
-    /// calls it once per batch of events and at exit.
+    /// Hands the arrangement last changed to its writer, if one changed and there is a store;
+    /// `app.rs` calls it once per batch of events and at exit.
     pub(crate) fn save_arrangement(&mut self) {
         self.save_recent();
         let Some(arrangement) = self.session.take_arrangement_change() else {
             return;
         };
-        if let Some(store) = &self.store
-            && let Err(error) = store.write(&arrangement)
-        {
-            tracing::warn!(path = %store.path().display(), %error, "the arrangement is not written");
+        if let Some(store) = &self.store {
+            store.write(arrangement);
         }
+    }
+
+    /// Waits until `deadline` at most for the arrangement to be written; whether it is.
+    pub(crate) fn finish_arrangement(&self, deadline: Instant) -> bool {
+        let written = (self.store.as_ref()).is_none_or(|store| store.finish(deadline));
+        if !written {
+            tracing::warn!("the last change of the settings was not written in time");
+        }
+        written
     }
 
     /// Writes the recent files' changes since the last writing:
@@ -2981,6 +2993,9 @@ impl Shell {
             // The errors and the warnings about the file, before what stands after them: a narrow
             // window cuts the line from its end.
             if let Some(part) = self.session.remarks_status(window) {
+                status.push(crate::content::text_in(texts, &language, &part));
+            }
+            if let Some(part) = self.session.comments_status(window) {
                 status.push(crate::content::text_in(texts, &language, &part));
             }
             // What was refused, before what may be long, a check's words above all: past the
@@ -5843,6 +5858,44 @@ mod tests {
         assert_eq!(cache.stats().bound, 2 << 30);
         assert_eq!(cache.store().expect("the store opens").bound(), 16 << 30);
         std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// The settings are written off the interface thread: with the writer held, `save_arrangement`
+    /// returns, of three forms the first and the last are written, and the quit's wait ends at its
+    /// deadline.
+    #[test]
+    fn the_settings_are_written_off_the_interface_thread() {
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View's extension");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let (began, begins) = std::sync::mpsc::channel();
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        shell.store = Some(crate::store::Writer::by(move |arrangement| {
+            began.send(arrangement.tile_disk_gib).expect("the test");
+            let held = held.lock().expect("one thread");
+            held.recv_timeout(std::time::Duration::from_secs(20)).ok();
+        }));
+        let window = shell.open_window();
+        for (n, gib) in [1, 16, 64].into_iter().enumerate() {
+            let settings = json!({ "gib": gib });
+            let id = "app.cache.disk".to_string();
+            shell.run(window, Invocation { id, settings });
+            shell.save_arrangement();
+            if n == 0 {
+                assert_eq!(begins.recv(), Ok(1), "the first is in hand");
+            }
+        }
+        assert!(!shell.finish_arrangement(std::time::Instant::now()), "held");
+        drop(let_go);
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert!(shell.finish_arrangement(far), "let go");
+        assert_eq!(
+            begins.try_iter().collect::<Vec<_>>(),
+            [64],
+            "the last alone"
+        );
     }
 
     /// with `app.cache.free.disk` stored on, what an earlier run left on the disk goes as the

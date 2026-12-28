@@ -595,6 +595,9 @@ impl Bench {
         apply_by(self, &mut turns);
         pump_by(self, &mut turns);
         self.shell.save_arrangement();
+        // What a test then reads of the settings is written.
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        self.shell.finish_arrangement(far);
     }
 
     /// The widgets that run `id` with `settings`, those of one section from the top down: a

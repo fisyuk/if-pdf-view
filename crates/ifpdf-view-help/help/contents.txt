@@ -16,6 +16,7 @@ file-information
   document-and-pages
   ink-details
   fonts
+  comments
   messages
   objects
 measure

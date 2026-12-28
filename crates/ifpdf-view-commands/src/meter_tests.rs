@@ -1238,7 +1238,7 @@ fn obey(bench: &mut Bench, reply: &Reply) {
 }
 
 /// The overlay's rectangles, the middles of its crosses and its numbers' disks.
-type Drawn = (usize, Vec<[f64; 2]>, Vec<(u8, [f64; 2])>);
+type Drawn = (usize, Vec<[f64; 2]>, Vec<(u16, [f64; 2])>);
 
 fn overlay(bench: &Bench, tool: &InkMeter) -> Drawn {
     let mut overlay = Overlay::default();
@@ -1274,8 +1274,8 @@ fn check_points(bench: &Bench, tool: &InkMeter, points: &[PagePoint], what: &str
     let (rectangles, crosses, numbers) = overlay(bench, tool);
     assert_eq!(rectangles, 0, "{what}");
     assert_eq!(crosses.len(), points.len(), "{what}");
-    let order: Vec<u8> = numbers.iter().map(|(n, _)| *n).collect();
-    let expected: Vec<u8> = (1..=points.len() as u8).collect();
+    let order: Vec<u16> = numbers.iter().map(|(n, _)| *n).collect();
+    let expected: Vec<u16> = (1..=points.len() as u16).collect();
     assert_eq!(order, expected, "{what}");
     let view = bench.view();
     for ((cross, (_, disk)), p) in crosses.iter().zip(&numbers).zip(points) {

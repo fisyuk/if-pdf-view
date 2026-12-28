@@ -707,15 +707,16 @@ impl Session {
         let settings = self.maker_settings(&formats, answer);
         let guard = self.opening_guard();
         let (readers, render) = (Arc::clone(&self.readers), Arc::clone(&self.render));
-        let limit = self.kept_limit;
+        let (limit, beside) = (self.kept_limit, self.looks_beside());
         let handle = jobs.spawn_apart(Job::new(move |stop| {
             let same = file.info.length == length && Digest::of(&file.bytes) == shown;
             if same && !anew {
                 return Ok(Box::new(Remade { same, opened: None }));
             }
-            let parsed = parse_file(file, (&formats, &readers, &settings, guard), limit, stop);
+            let own = (&formats[..], &readers, &settings, guard);
+            let parsed = parse_file(file, own, limit, &beside, stop);
             let opened = match making_of(parsed) {
-                Ok(making) => make_job(making, limit, render.as_ref(), stop)?,
+                Ok(making) => make_job(making, limit, render.as_ref(), &beside, stop)?,
                 Err(result) => result?,
             };
             let opened = opened.downcast::<Opened>().map_err(|_| {

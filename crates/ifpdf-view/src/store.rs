@@ -1,7 +1,7 @@
 //! The store of the arrangement: `arrangement.json` in View's
-//! settings folder, read once at start and written on the interface thread when an arrangement
-//! changed. Only `app.rs` makes a store for the system's folder; tests make one in a temporary
-//! folder, so no test touches the system's settings. Beside it, [`cache_folder`]: where the
+//! settings folder, read once at start and written when an arrangement changed, on a thread of its
+//! own ([`Writer`]): a slow profile must not hold the window. Only `app.rs` makes a store for the
+//! system's folder; tests make one in a temporary folder, so no test touches the system's settings. Beside it, [`cache_folder`]: where the
 //! tiles are kept on disk, and [`log_folder`]: where the
 //! timing logs of files are kept, and [`recent_file`]:
 //! `recent.json`, the files of File › Open Recent,
@@ -12,6 +12,8 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use ifpdf_view_commands::{Arrangement, Recent, RecentChange};
 
@@ -45,11 +47,15 @@ impl Store {
         &self.folder
     }
 
-    /// The store of the application `id` in the system's settings folder:
-    /// `<config>/<id>/arrangement.json`; `None`, with a log line, when the system names no
-    /// folder.
-    pub(crate) fn of_application(id: &str, platform: Platform) -> Option<Store> {
-        let variable = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    /// The store of the application `id` in the system's settings folder, by the environment's
+    /// `variable`: `<config>/<id>/arrangement.json`; `None`, with a log line, when the system
+    /// names no folder.
+    pub(crate) fn of_application(
+        id: &str,
+        platform: Platform,
+        variable: impl Fn(&str) -> Option<OsString>,
+    ) -> Option<Store> {
+        let variable = |name: &str| variable(name).filter(|value| !value.is_empty());
         let config = match platform {
             Platform::MacOs => {
                 variable("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
@@ -114,15 +120,112 @@ impl Store {
         since
     }
 
-    /// Writes the arrangement: the text to `arrangement.json.<pid>.tmp` beside the file, then a
-    /// rename over it, so a reader never sees half a file.
+    /// Writes the arrangement ([`replace`]).
     pub(crate) fn write(&self, arrangement: &Arrangement) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.folder)?;
-        let temporary = self
-            .folder
-            .join(format!("{FILE}.{}.tmp", std::process::id()));
-        std::fs::write(&temporary, arrangement.to_json())?;
-        std::fs::rename(&temporary, self.path())
+        replace(&self.folder, FILE, &self.path(), &arrangement.to_json())
+    }
+}
+
+/// Writes `text` to `<name>.<pid>.tmp` in `folder`, then renames it over `path`, so that a reader
+/// never sees half a file; no temporary stays after a failure.
+fn replace(folder: &Path, name: &str, path: &Path, text: &str) -> std::io::Result<()> {
+    let temporary = folder.join(format!("{name}.{}.tmp", std::process::id()));
+    let written = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, path));
+    if written.is_err() {
+        std::fs::remove_file(&temporary).ok();
+    }
+    written
+}
+
+/// Writes the arrangements off the interface thread, the last one given last; one not begun gives
+/// way to the next. Its thread lives while there is one to write.
+pub(crate) struct Writer(Arc<Written>);
+
+struct Written {
+    write: Box<dyn Fn(&Arrangement) + Send + Sync>,
+    forms: Mutex<Forms>,
+    done: Condvar,
+}
+
+#[derive(Default)]
+struct Forms {
+    next: Option<Arrangement>,
+    /// The thread runs: it looks for `next` once more before it ends.
+    runs: bool,
+}
+
+impl Writer {
+    /// The writer into `store`; a failure is a log line.
+    pub(crate) fn of(store: Store) -> Writer {
+        Writer::by(move |arrangement| {
+            if let Err(error) = store.write(arrangement) {
+                tracing::warn!(path = %store.path().display(), %error, "the arrangement is not written");
+            }
+        })
+    }
+
+    pub(crate) fn by(write: impl Fn(&Arrangement) + Send + Sync + 'static) -> Writer {
+        Writer(Arc::new(Written {
+            write: Box::new(write),
+            forms: Mutex::default(),
+            done: Condvar::new(),
+        }))
+    }
+
+    /// Hands over `arrangement` and returns.
+    pub(crate) fn write(&self, arrangement: Arrangement) {
+        {
+            let mut forms = self.0.forms();
+            forms.next = Some(arrangement);
+            if std::mem::replace(&mut forms.runs, true) {
+                return;
+            }
+        }
+        let written = Arc::clone(&self.0);
+        let started = std::thread::Builder::new()
+            .name("settings".to_string())
+            .spawn(move || written.run());
+        if let Err(error) = started {
+            tracing::warn!(%error, "the settings' thread did not start");
+            self.0.run();
+        }
+    }
+
+    /// Waits until `deadline` at most for what was handed over; whether it is written.
+    pub(crate) fn finish(&self, deadline: Instant) -> bool {
+        let mut forms = self.0.forms();
+        while forms.runs {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return false;
+            }
+            let waited = self.0.done.wait_timeout(forms, wait);
+            forms = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        true
+    }
+}
+
+impl Written {
+    fn forms(&self) -> MutexGuard<'_, Forms> {
+        self.forms.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn run(&self) {
+        loop {
+            let next = {
+                let mut forms = self.forms();
+                let next = forms.next.take();
+                forms.runs = next.is_some();
+                next
+            };
+            let Some(arrangement) = next else {
+                self.done.notify_all();
+                return;
+            };
+            (self.write)(&arrangement);
+        }
     }
 }
 
@@ -225,8 +328,8 @@ pub(crate) fn recent_file(
     Some(logs.parent()?.join(RECENT_FILE))
 }
 
-/// The list of `file` read again with `changes` applied in order, written back by a temporary
-/// file and a rename, all under the exclusive lock of `recent.lock` beside it: the lock waits
+/// The list of `file` read again with `changes` applied in order, written back ([`replace`]), all
+/// under the exclusive lock of `recent.lock` beside it: the lock waits
 /// for another copy's write (Windows starts one copy per file chosen together), and the system
 /// releases it when a copy ends. `None`, with a warning, when the folder, the lock, the read
 /// (but no file) or the write fails: the caller keeps its changes for its next write, for a
@@ -260,9 +363,7 @@ pub(crate) fn merge_recent(file: &Path, changes: &[RecentChange]) -> Option<Rece
         _ => {}
     }
     let recent = ifpdf_view_commands::recent::merged(read, changes)?;
-    let temporary = folder.join(format!("{RECENT_FILE}.{}.tmp", std::process::id()));
-    let written = std::fs::write(&temporary, recent.to_json())
-        .and_then(|()| std::fs::rename(&temporary, file));
+    let written = replace(folder, RECENT_FILE, file, &recent.to_json());
     drop(lock);
     match written {
         Ok(()) => Some(recent),
@@ -282,22 +383,84 @@ mod tests {
     use ifpdf_view_commands::{Registrar, ViewExtension};
     use ifpdf_view_drawing::EngineRender;
 
-    use super::{Store, cache_folder, log_folder};
+    use super::{Store, cache_folder, log_folder, merge_recent};
     use crate::menu::Platform;
     use crate::shell::Shell;
+
+    /// An environment of `pairs`.
+    fn with(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<OsString> {
+        move |name| {
+            let pair = pairs.iter().find(|(key, _)| *key == name);
+            pair.map(|(_, value)| OsString::from(value))
+        }
+    }
+
+    /// The settings' folder per platform from the given variables; a relative `XDG_CONFIG_HOME`
+    /// falls back to `$HOME/.config`; no variable, or an empty one: none.
+    #[test]
+    fn the_settings_folder() {
+        let all: &[(&str, &str)] = &[
+            ("HOME", "/home/u"),
+            ("APPDATA", "C:/Users/u/AppData/Roaming"),
+            ("LOCALAPPDATA", "C:/Users/u/AppData/Local"),
+            ("XDG_CONFIG_HOME", "/etc/u"),
+        ];
+        let relative: &[(&str, &str)] = &[("HOME", "/home/u"), ("XDG_CONFIG_HOME", "config")];
+        let homeless: &[(&str, &str)] = &[("XDG_CONFIG_HOME", "/etc/u")];
+        let empty: &[(&str, &str)] = &[("HOME", ""), ("APPDATA", ""), ("XDG_CONFIG_HOME", "")];
+        let none: &[(&str, &str)] = &[];
+        let [mac, windows, linux] = [Platform::MacOs, Platform::Windows, Platform::Linux];
+        for (platform, variables, config) in [
+            (mac, all, Some("/home/u/Library/Application Support")),
+            (windows, all, Some("C:/Users/u/AppData/Roaming")),
+            (linux, all, Some("/etc/u")),
+            (linux, relative, Some("/home/u/.config")),
+            (linux, homeless, Some("/etc/u")),
+            (mac, homeless, None),
+            (windows, homeless, None),
+            (mac, empty, None),
+            (windows, empty, None),
+            (linux, empty, None),
+            (linux, none, None),
+        ] {
+            let id = "org.ifpdf.view";
+            let want = config.map(|config| Store::at(&PathBuf::from(config).join(id)));
+            let store = Store::of_application(id, platform, with(variables));
+            assert_eq!(store, want, "{platform:?} {variables:?}");
+        }
+    }
+
+    /// The rename that fails leaves no temporary: the arrangement's name is taken by a folder; the
+    /// recent files', which are read first, end in a separator, so that there is no such file and
+    /// none can get the name.
+    #[test]
+    fn a_failed_write_leaves_no_temporary() {
+        let name = format!("ifpdf-view-failed-write-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        let store = Store::at(&folder);
+        std::fs::create_dir_all(store.path()).expect("a folder of the file's name");
+        let arrangement = ifpdf_view_commands::Arrangement::defaults(&[]);
+        store.write(&arrangement).expect_err("no rename");
+        let held = || {
+            let names = std::fs::read_dir(&folder).expect("the folder");
+            let mut names: Vec<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(held(), [super::FILE]);
+        if cfg!(unix) {
+            let recent = folder.join(super::RECENT_FILE).join("");
+            assert_eq!(merge_recent(&recent, &[]), None);
+            assert_eq!(held(), [super::FILE, super::RECENT_LOCK]);
+        }
+        std::fs::remove_dir_all(&folder).expect("the folder is removed");
+    }
 
     /// the tile folder per platform from the given variables; a relative
     /// `XDG_CACHE_HOME` falls back to `$HOME/.cache`; no variable: `None`.
     #[test]
     fn the_cache_folder() {
-        let with = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| {
-                pairs
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| OsString::from(value))
-            }
-        };
         let all: &[(&str, &str)] = &[
             ("HOME", "/home/u"),
             ("APPDATA", "C:/Users/u/AppData/Roaming"),
@@ -345,14 +508,6 @@ mod tests {
     /// variable: `None`.
     #[test]
     fn the_log_folder() {
-        let with = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| {
-                pairs
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| OsString::from(value))
-            }
-        };
         let all: &[(&str, &str)] = &[
             ("HOME", "/home/u"),
             ("APPDATA", "C:/Users/u/AppData/Roaming"),

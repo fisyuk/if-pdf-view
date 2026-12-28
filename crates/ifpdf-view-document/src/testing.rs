@@ -447,7 +447,7 @@ BT /F1 12 Tf 10 100 Td (A) Tj ET /CS1 cs 0 0 0 1 sc 130 10 50 50 re f";
 
 /// A PDF of `objects` numbered from 1 (ISO 32000-2:2020, 7.5): header, body, cross-reference
 /// table, a trailer with `/Root 1 0 R` and `extra`.
-fn assemble(objects: &[Vec<u8>], extra: &str) -> Vec<u8> {
+pub(crate) fn assemble(objects: &[Vec<u8>], extra: &str) -> Vec<u8> {
     let mut pdf = b"%PDF-1.6\n".to_vec();
     let mut offsets = Vec::new();
     for (index, body) in objects.iter().enumerate() {
@@ -898,6 +898,147 @@ pub fn boxed_pages_pdf(pages: &[(String, String, Vec<u8>)]) -> Vec<u8> {
             .into_bytes(),
         );
         objects.push(stream("", content));
+    }
+    assemble(&objects, "")
+}
+
+
+
+
+
+
+
+
+
+
+pub fn comments_pdf() -> Vec<u8> {
+    let page = |annots: &str| {
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> \
+             /Contents 6 0 R /Annots {annots} >>"
+        )
+    };
+    let refs = |numbers: &[usize]| {
+        let refs: Vec<String> = numbers.iter().map(|n| format!("{n} 0 R")).collect();
+        page(&format!("[{}]", refs.join(" ")))
+    };
+    let mut objects = vec![b"null".to_vec(); 36];
+    let mut set = |number: usize, body: &str| {
+        if let Some(slot) = objects.get_mut(number - 1) {
+            *slot = body.as_bytes().to_vec();
+        }
+    };
+    set(1, "<< /Type /Catalog /Pages 2 0 R >>");
+    set(2, "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>");
+    set(
+        3,
+        &refs(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 99, 21, 22, 23]),
+    );
+    set(4, &refs(&[30, 31, 32, 33, 34, 35, 36]));
+    set(5, &page("7"));
+    let state = |to: usize, who: &str, state: &str, date: &str| {
+        format!(
+            "<< /Type /Annot /Subtype /Text /Rect [0 0 24 24] /F 30 /IRT {to} 0 R /T ({who}) \
+             /StateModel (Review) /State ({state}) /Contents ({state} set by {who}) /M ({date}) >>"
+        )
+    };
+    let annot = |body: &str| format!("<< /Type /Annot {body} >>");
+    for (number, body) in [
+        (
+            10,
+            annot(
+                "/Subtype /Text /Rect [20 240 40 260] /F 28 /T (Anna) /NM (note-1) \
+                 /Contents (The red is too dark.) /M (D:20260106091300+01'00')",
+            ),
+        ),
+        (
+            11,
+            annot(
+                "/Subtype /Text /Rect [20 240 44 264] /F 28 /T (Boris) /IRT 10 0 R /NM (reply-1) \
+                 /Contents (Which red?) /CreationDate (D:20260106101500Z)",
+            ),
+        ),
+        (
+            12,
+            annot(
+                "/Subtype /Text /Rect [20 240 44 264] /F 28 /T (Anna) /IRT 11 0 R /RT /R \
+                 /Contents (The one of the logo.)",
+            ),
+        ),
+        (13, state(10, "Anna", "Accepted", "D:20260108120000Z")),
+        (14, state(13, "Boris", "Rejected", "D:20260107120000Z")),
+        (15, state(11, "Carl", "Completed", "D:20260107120000Z")),
+        (
+            16,
+            annot("/Subtype /Popup /Rect [200 200 300 260] /Parent 10 0 R /Open true"),
+        ),
+        (
+            17,
+            annot(
+                "/Subtype /Caret /Rect [100 200 110 210] /T (Boris) \
+                 /Contents <FEFF043D043E0432044B0439000D0074006500780074>",
+            ),
+        ),
+        (
+            18,
+            annot(
+                "/Subtype /StrikeOut /Rect [100 212 60 198] /F 4 /IRT 17 0 R /RT /Group \
+                 /T (Nobody) /Contents (Not shown)",
+            ),
+        ),
+        (19, state(18, "Anna", "Cancelled", "D:20260107120000Z")),
+        (
+            21,
+            annot("/Subtype /Highlight /Rect [150 100 250 120] /T (Anna)"),
+        ),
+        (
+            22,
+            annot("/Subtype /Square /Rect [10 10 20 20] /F 6 /Contents (Hidden)"),
+        ),
+        (
+            23,
+            annot("/Subtype /Square /Rect [300 40 380 90] /F 36 /Contents (On paper alone)"),
+        ),
+        (
+            30,
+            annot(
+                "/Subtype /FileAttachment /Rect [20 260 34 280] /T (Carl) /Contents (See the file) \
+                 /FS << /Type /Filespec /F (old.docx) /UF (fixes.docx) >>",
+            ),
+        ),
+        (
+            31,
+            annot("/Subtype /Circle /Rect [100 200 150 250] /IRT 32 0 R /Contents (First)"),
+        ),
+        (
+            32,
+            annot("/Subtype /Circle /Rect [160 200 210 250] /IRT 31 0 R /Contents (Second)"),
+        ),
+        (
+            33,
+            annot("/Subtype /Text /Rect [300 200 320 220] /IRT 10 0 R /Contents (Of page 1)"),
+        ),
+        (
+            34,
+            annot("/Subtype /Square /Rect [50 50 1000000000 100] /Contents (Far)"),
+        ),
+        (
+            35,
+            annot("/Subtype /Stamp /Rect [1000 1000 1100 1050] /F 4 /Subj (Approved)"),
+        ),
+        (
+            36,
+            annot("/Subtype /Link /Rect [10 10 50 20] /F 4 /Contents (No comment)"),
+        ),
+    ] {
+        set(number, &body);
+    }
+    let content = stream(
+        "",
+        b"1 0 0 0 k 60 60 120 80 re f 0 0 0 1 k 200 150 100 40 re f",
+    );
+    if let Some(slot) = objects.get_mut(5) {
+        *slot = content;
     }
     assemble(&objects, "")
 }

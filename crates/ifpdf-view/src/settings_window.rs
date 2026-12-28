@@ -1883,13 +1883,15 @@ mod tests {
         );
     }
 
-    /// The Memory tab's two choices from lists, in their order.
-    fn picks(bench: &Bench) -> [WidgetId; 2] {
+    /// The Memory tab's three choices from lists, in their order.
+    fn picks(bench: &Bench) -> [WidgetId; 3] {
         let picks: Vec<WidgetId> = (bench.state.bound.iter())
             .filter(|(_, bound)| *bound == Bound::Pick)
             .map(|(widget, _)| *widget)
             .collect();
-        picks.try_into().expect("Memory Cache and Disk Cache")
+        picks
+            .try_into()
+            .expect("Memory Cache, Disk Cache and its location")
     }
 
     /// What a choice from a list says to a screen reader: its value, and whether it is expanded.
@@ -1931,7 +1933,7 @@ mod tests {
         let mut bench = bench();
         let widget = tab(&bench, SettingsTab::Memory);
         click(&mut bench, widget);
-        let [memory, disk] = picks(&bench);
+        let [memory, disk, _] = picks(&bench);
         assert!(bench.harness.render_root().focus_on(Some(memory)));
         let unlimited = || "Unlimited".to_string();
         assert_eq!(says(&mut bench, memory), (unlimited(), false));
@@ -2022,7 +2024,7 @@ mod tests {
         let mut bench = bench();
         let widget = tab(&bench, SettingsTab::Memory);
         click(&mut bench, widget);
-        let [memory, _] = picks(&bench);
+        let [memory, _, _] = picks(&bench);
         assert_eq!(click(&mut bench, memory), []);
         assert_render_snapshot!(bench.harness, "settings_8_memory_open");
         let field = placed(&bench, memory);

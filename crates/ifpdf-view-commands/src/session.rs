@@ -23,8 +23,9 @@ use std::time::Duration;
 use ifpdf_host::Cancel;
 use ifpdf_view_document::{Document, Guard, NotOpened, refused};
 use ifpdf_view_drawing::{
-    CUT_PAGE_BYTES, DrawError, FREED_AT_ONCE, InkKind, KEPT_BYTES, Kept, KeptCounts, OVERVIEW,
-    PictureProfile, Render, ShownInks, TILE_CACHE_BYTES, TileCache, ViewImage, overview,
+    CUT_PAGE_BYTES, DrawError, FREED_AT_ONCE, FoundBeside, InkKind, KEPT_BYTES, Kept, KeptCounts,
+    OVERVIEW, PictureProfile, Render, ShownInks, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage,
+    overview,
 };
 use ifpdf_view_host::disk::DiskHost;
 use ifpdf_view_host::watch::Look;
@@ -83,6 +84,8 @@ pub(crate) mod barcodes;
 pub(crate) mod breaks;
 #[path = "changed.rs"]
 pub(crate) mod changed;
+#[path = "comments.rs"]
+pub(crate) mod comments;
 #[cfg(test)]
 #[path = "../tests/counting/mod.rs"]
 pub(crate) mod counting;
@@ -255,6 +258,9 @@ struct Open {
     anew_of: Vec<DocumentId>,
     /// The file no save replaces: the disk host's, whether a path or a handle opened it.
     file: Option<PathBuf>,
+    /// The path the disk cache next to the file goes by; none for a host's document, and where the
+    /// opening did not learn it in time.
+    beside: Option<PathBuf>,
     /// The version of the file it shows, or another one found to hold the same bytes
     /// ([`changed`]).
     version: Look,
@@ -350,6 +356,21 @@ pub(crate) struct Arrived {
     pub profiles: Vec<object_profiles::Read>,
 }
 
+/// Where an opening looks for the disk cache next to its file.
+#[derive(Clone)]
+pub(crate) struct Beside {
+    disk: Arc<DiskHost>,
+    store: Option<TileStore>,
+}
+
+impl Beside {
+    /// What lies next to the file of `handle`; the job's thread waits two seconds at most.
+    fn look(&self, handle: &Handle, document: &Document, stop: &JobStop) -> Option<FoundBeside> {
+        let (store, file) = (self.store.as_ref()?, self.disk.path(handle)?);
+        store.look(&file, document.hash(), || stop.is_stopped())
+    }
+}
+
 /// What an opening job gives.
 pub(crate) struct Opened {
     pub name: String,
@@ -360,6 +381,8 @@ pub(crate) struct Opened {
     pub document: Document,
     pub picture: PictureProfile,
     pub kept: Kept,
+    /// What lies next to the file of the disk cache.
+    pub beside: Option<FoundBeside>,
     /// What the maker of a made PDF says of it, errors first ([`crate::remarks`]); empty for any
     /// other, whose warnings come with its information.
     pub remarks: Vec<Remark>,
@@ -658,6 +681,8 @@ pub struct Session {
     info_queue: VecDeque<(DocumentId, Document)>,
     /// The one gathering spawned: its document and its job.
     info_job: Option<(DocumentId, JobHandle, JobLog)>,
+    /// The comments of each open document and their reading.
+    comments: comments::Reading,
     /// The die lines being read.
     die_jobs: Vec<repeat::DieJob>,
     /// The reductions in flight for the navigator, at most one a window; outside `running`, for
@@ -842,6 +867,7 @@ impl Session {
             shared: Default::default(),
             info_queue: VecDeque::new(),
             info_job: None,
+            comments: comments::Reading::default(),
             die_jobs: Vec::new(),
             overview_jobs: HashMap::new(),
             call_rule: CallRule::default(),
@@ -2300,6 +2326,7 @@ impl Session {
     fn works_but_map(&self) -> bool {
         self.running.iter().any(|job| job.kind != Kind::Map)
             || self.info_job.is_some()
+            || self.comments.runs()
             || !self.die_jobs.is_empty()
             || !self.overview_jobs.is_empty()
             || self.thumbnailing.runs()
@@ -2522,7 +2549,7 @@ impl Session {
         (self.opening_sources).insert(window, (generation, source.clone()));
         self.end_reload(window);
         self.stop_but_host(window);
-        let disk = Arc::clone(&self.disk);
+        let beside = self.looks_beside();
         let limit = self.kept_limit;
         let readers = Arc::clone(&self.readers);
         let formats: Vec<_> = self.formats_known().cloned().collect();
@@ -2534,7 +2561,7 @@ impl Session {
         let handle = jobs.spawn(Job::new(move |stop| {
             let formats = (&formats[..], &readers, &settings, guard);
             let sandbox = (sandbox.as_deref(), &*lacks);
-            open_job(&disk, formats, sandbox, source, limit, stop)
+            open_job(&beside, formats, sandbox, source, limit, stop)
         }));
         let log = self.job_spawned(Some(window), "opening", Vec::new());
         self.running.push(Running {
@@ -2997,6 +3024,7 @@ impl Session {
             };
         }
         changed |= self.apply_info();
+        changed |= self.apply_comments();
         // Before the points are read again: they ask whether the page has such a profile.
         self.hear_profiles(false);
         changed |= self.apply_dies();
@@ -3039,6 +3067,7 @@ impl Session {
         changed |= notes != self.notes_seen;
         self.notes_seen = notes;
         self.start_info(jobs);
+        self.start_comments(jobs);
         self.start_host(jobs);
         self.start_look(jobs);
         self.start_attended(jobs);
@@ -3418,9 +3447,9 @@ impl Session {
         };
         view.coming = Coming::Makes;
         let limit = self.kept_limit;
-        let render = Arc::clone(&self.render);
+        let (render, beside) = (Arc::clone(&self.render), self.looks_beside());
         let handle = jobs.spawn_apart(Job::new(move |stop| {
-            make_job(making, limit, render.as_ref(), stop)
+            make_job(making, limit, render.as_ref(), &beside, stop)
         }));
         let log = self.job_spawned(Some(window), "opening", Vec::new());
         self.running.push(Running {
@@ -3522,6 +3551,14 @@ impl Session {
         }
     }
 
+    /// Where an opening of now looks for the disk cache next to its file.
+    fn looks_beside(&self) -> Beside {
+        Beside {
+            disk: Arc::clone(&self.disk),
+            store: self.cache.store().cloned(),
+        }
+    }
+
     /// Shows an opened document in the window in place of the old one, by its `way`.
     fn install(&mut self, window: WindowId, opened: Opened, source: Source, way: Way) -> bool {
         // The old document may be at work: drawn, read, searched.
@@ -3588,6 +3625,13 @@ impl Session {
             guarded(|| self.render.boxes(&opened.document, page)).map_err(|e| draw_error(&e))
         });
         let file = self.disk.path(&opened.handle);
+        let beside = opened.beside.map(|found| {
+            let path = found.file().to_path_buf();
+            if let Some(store) = self.cache.store() {
+                store.found(opened.document.hash(), found);
+            }
+            path
+        });
         self.documents.insert(
             id,
             Open {
@@ -3617,12 +3661,14 @@ impl Session {
                 source,
                 anew_of,
                 file,
+                beside,
                 version: opened.version,
                 remarks: opened.remarks,
                 answer: opened.answer,
                 about: opened.about,
             },
         );
+        self.keep_open_tiles();
         match information {
             Some(Arrived { state, profiles }) => {
                 // Arrived with the version, not by the job of the information: the same warnings.
@@ -4183,6 +4229,7 @@ impl Session {
         self.codes_left_behind();
         self.check_left_behind();
         self.info.retain(|id, _| shown.contains(id));
+        self.comments.drop_unused(&shown);
         self.shared.drop_unused(&shown);
         self.info_queue.retain(|(id, _)| shown.contains(id));
         self.timing.forget_documents(&shown);
@@ -4828,7 +4875,7 @@ fn unread(
 /// The opening job: the file read ([`read_file`]; stopped through the host's `Stop`), then the
 /// document of it ([`parse_file`]).
 fn open_job(
-    disk: &DiskHost,
+    beside: &Beside,
     (formats, readers, settings, guard): (
         &[crate::guest::Format],
         &Arc<crate::guest::Readers>,
@@ -4840,6 +4887,7 @@ fn open_job(
     limit: u64,
     stop: &JobStop,
 ) -> JobResult {
+    let disk = beside.disk.as_ref();
     let host_stop = Stop::new();
     stop.on_stop({
         let host_stop = host_stop.clone();
@@ -4851,7 +4899,13 @@ fn open_job(
     let describe = |handle: &Handle| disk.describe(handle);
     let file = read_file(disk, formats, source.clone(), &describe, &read)
         .map_err(|error| unread(error, &source, sandbox, lacks))?;
-    parse_file(file, (formats, readers, settings, guard), limit, stop)
+    parse_file(
+        file,
+        (formats, readers, settings, guard),
+        limit,
+        beside,
+        stop,
+    )
 }
 
 /// The second half of an opening, which touches no disk: the engine's open (not interruptible: a
@@ -4868,6 +4922,7 @@ fn parse_file(
         Guard,
     ),
     limit: u64,
+    beside: &Beside,
     stop: &JobStop,
 ) -> JobResult {
     let FileRead {
@@ -4910,7 +4965,8 @@ fn parse_file(
         let document =
             Document::open_shared(bytes, guard).map_err(|error| no_pdf(refused(&error, guard)))?;
         let name = (info.display_name, handle, version);
-        return opened(name, document, MadeBeside::default(), limit, stop);
+        let made = MadeBeside::default();
+        return opened(name, document, made, limit, beside, stop);
     }
     // The format is one that can be asked; only where none of those claims the file is it one that
     // is off or stopped, whose refusal says so.
@@ -4946,6 +5002,7 @@ fn parse_file(
         document,
         MadeBeside::default(),
         limit,
+        beside,
         stop,
     )
 }
@@ -4988,12 +5045,13 @@ pub(crate) struct MadeBeside {
     pub about: Option<serde_json::Value>,
 }
 
-/// The end of an opening: the document with its store.
+/// The end of an opening: the document with its store, and what lies next to its file.
 fn opened(
     (name, handle, version): (String, Handle, Look),
     document: Document,
-    beside: MadeBeside,
+    made: MadeBeside,
     limit: u64,
+    beside: &Beside,
     stop: &JobStop,
 ) -> JobResult {
     if stop.is_stopped() {
@@ -5002,6 +5060,7 @@ fn opened(
     // Here, off the interface's thread, which asks for swatches by the same link.
     let picture = ifpdf_view_drawing::prepare(&document);
     let kept = Kept::with_cut_pages(&document, limit, CUT_PAGE_BYTES);
+    let beside = beside.look(&handle, &document, stop);
     Ok(Box::new(Opened {
         name,
         handle,
@@ -5009,14 +5068,21 @@ fn opened(
         document,
         picture,
         kept,
-        remarks: beside.remarks,
-        answer: beside.answer,
-        about: beside.about,
+        beside,
+        remarks: made.remarks,
+        answer: made.answer,
+        about: made.about,
     }))
 }
 
 /// The second job of an opening whose format gives a PDF.
-fn make_job(making: Making, limit: u64, render: &dyn Render, stop: &JobStop) -> JobResult {
+fn make_job(
+    making: Making,
+    limit: u64,
+    render: &dyn Render,
+    beside: &Beside,
+    stop: &JobStop,
+) -> JobResult {
     let Making {
         name,
         handle,
@@ -5028,8 +5094,8 @@ fn make_job(making: Making, limit: u64, render: &dyn Render, stop: &JobStop) -> 
         guard,
     } = making;
     let given = (&settings, answer, guard);
-    let (document, beside) = format.make(&name, bytes, given, render, stop)?;
-    opened((name, handle, version), document, beside, limit, stop)
+    let (document, made) = format.make(&name, bytes, given, render, stop)?;
+    opened((name, handle, version), document, made, limit, beside, stop)
 }
 
 /// The making an opening job ended with, or its result.

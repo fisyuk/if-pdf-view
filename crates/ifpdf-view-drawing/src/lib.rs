@@ -60,6 +60,7 @@ use ifpdf_preview::{PreviewOptions, Show};
 use ifpdf_render::{
     ColorLimits, KeptDocument, KeptStats, Limits, Options, Plane, Plates, Profiles, Window,
 };
+use ifpdf_view_document::comments::{self, Comments, Stopped};
 use ifpdf_view_document::{Document, FileInfo};
 
 mod colors;
@@ -116,14 +117,15 @@ pub use overview::{OVERVIEW, overview};
 pub use print::{Print, Table, print};
 pub use shift::{GAP, OVERLAP, Offsets, Part, faults, moved, part, printed, printed_cells};
 pub use store::{
-    ENGINE_REV, LevelCells, Queued, StoredLevel, TILE_DISK_BYTES, TILE_FORMAT, TileStore,
+    DiskPlace, ENGINE_REV, Found as FoundBeside, LevelCells, Queued, StoredLevel, TILE_DISK_BYTES,
+    TILE_FORMAT, TileStore,
 };
 pub use tiles::{
     AroundCall, CacheStats, Drawn, Dropped, FREED_AT_ONCE, GROUND_PIXELS, GROUND_SIDE, ImageFilter,
     LayerChoice, MapCall, ObjectProfiles, PREVIEW_OPTIONS, Plate, PlatesRequest, ROUGH_K, Ring,
     TILE_CACHE_BYTES, Tile, TileCache, TileKey, blocks, cells_area, center_out, fetch, ground_ppi,
-    in_map_call, in_memory, lacking, lookup, quick_first, render_around, render_level, render_map,
-    render_missing, tile_cells, tile_region,
+    in_map_call, in_memory, lacking, lacking_near, lookup, quick_first, render_around,
+    render_level, render_map, render_missing, tile_cells, tile_region,
 };
 pub use wire::wire_mask;
 
@@ -414,6 +416,10 @@ pub trait Render: Send + Sync {
     /// The session's one seam to the engine, so the tests' stubs reach the gathering too.
     fn info(&self, document: &Document, cancel: &Cancel) -> FileInfo {
         document.info(cancel)
+    }
+    /// The comments of the file, by default the Document crate's reader, which a set `cancel` ends.
+    fn comments(&self, document: &Document, cancel: &Cancel) -> Result<Comments, Stopped> {
+        comments::read(document, cancel)
     }
 }
 

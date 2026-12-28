@@ -4073,6 +4073,29 @@ fn a_picture_and_a_slider_out_of_place_stop_the_guest() {
         let another = in_panel(Origin::Outside, slider(0.5, 100.0, runs));
         assert_eq!(another, (nothing.clone(), true), "{runs:?}");
     }
+
+    // a wrapped text that takes a press keeps its words and its command.
+    let under = |id: &str| wire::Content::Under {
+        text: wire::Text::Plain("Two\nlines".to_string()),
+        run: wire::Invocation {
+            id: id.to_string(),
+            settings: json!({ "n": 2 }),
+        },
+    };
+    for origin in any {
+        let (shown, stop) = in_panel(origin, under("probe.go"));
+        let Content::Under { text, run } = shown else {
+            panic!("{origin:?}: {shown:?}");
+        };
+        let words = Content::Whole(Text::Plain("Two\nlines".to_string()));
+        assert_eq!((*text, stop), (words, false), "{origin:?}");
+        assert_eq!(
+            (run.id.as_str(), run.settings),
+            ("probe.go", json!({ "n": 2 }))
+        );
+    }
+    let another = in_panel(Origin::Outside, under("nobody.has"));
+    assert_eq!(another, (nothing.clone(), true), "another's command");
 }
 
 /// a number field's range that is not finite or has its least above its most stops the

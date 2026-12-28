@@ -1,0 +1,1332 @@
+//! The places next to files: the folder `<PDF>.ifpdf-cache`, laid out as the system's.
+//! A reading place is the names its opening found; a writing place has the
+//! store's machine behind it too, on a thread of its own. A share may hang and a folder may be a
+//! stranger's: every operation there has a limit, and no link is followed.
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
+
+use super::deletion::{Asked, is_ours, marker};
+use super::{
+    Cells, ENGINE_REV, MOST_FILES, Message, Names, PageNotes, QUEUE, Shared, Tile, TileKey,
+    WAIT_STEP, cells_of, decode, hex, k_of, revision, tile_name,
+};
+
+/// How long an operation next to a file may take; over it the place is silent until the file is
+/// opened anew.
+pub(super) const LIMIT: Duration = Duration::from_secs(2);
+/// A folder of another format or engine revision next to a file goes once nothing was written in it
+/// for so long: a colleague's View of another version may use it.
+pub(super) const OTHERS_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// The most bytes of a tile's file next to a PDF: the largest, 68 plates of 65,536 samples, takes 4.5
+/// MB and the page's notes.
+const MOST_BYTES: u64 = 16 << 20;
+/// How often the wait for a listing reads its stop.
+const LOOK_STEP: Duration = Duration::from_millis(10);
+
+/// Where the tiles are written (`app.cache.disk.location`); they are looked up next to the file
+/// first, then in the system's folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DiskPlace {
+    #[default]
+    System,
+    Beside,
+    Both,
+}
+
+/// What an opening found next to its file ([`super::TileStore::look`]), for
+/// [`super::TileStore::found`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Found {
+    file: PathBuf,
+    /// The names of the document's tiles and records; `None` when the folder did not answer in time.
+    names: Option<HashSet<String>>,
+    /// Their index, made on the look's thread.
+    cells: Cells,
+}
+
+impl Found {
+    /// The file's canonical path, by which [`super::TileStore::keep`] names it.
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+}
+
+/// Whether `path` is a folder and no link.
+pub(super) fn is_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+}
+
+/// The folder next to `file`.
+pub(super) fn folder_of(file: &Path) -> PathBuf {
+    let mut name = OsString::from(file);
+    name.push(".ifpdf-cache");
+    PathBuf::from(name)
+}
+
+/// The names of the document `hash` next to `file`: of plain files, tiles and records alone, none of
+/// them opened. None where the revision's folder has the marker of a Clear cut short.
+fn list(file: &Path, hash: &[u8; 32], ended: &AtomicBool) -> HashSet<String> {
+    let folder = folder_of(file);
+    let root = folder.join(revision(ENGINE_REV));
+    let document = root.join(hex(hash));
+    let mut names = HashSet::new();
+    if !is_folder(&folder)
+        || !is_folder(&root)
+        || fs::symlink_metadata(marker(&root)).is_ok()
+        || !is_folder(&document)
+    {
+        return names;
+    }
+    for entry in fs::read_dir(&document).into_iter().flatten().flatten() {
+        let full = u64::try_from(names.len()).unwrap_or(u64::MAX) >= MOST_FILES;
+        if full || ended.load(Ordering::Relaxed) {
+            break;
+        }
+        if is_ours(&entry)
+            && let Ok(name) = entry.file_name().into_string()
+            && !name.ends_with(".tmp")
+        {
+            names.insert(name);
+        }
+    }
+    names
+}
+
+/// What is next to `file`, by its canonical path, asked for `limit` at most, on a thread that a
+/// `stopped` job and the limit leave behind: `None` when the file's own path did not come. Without
+/// `looks` no folder is asked.
+pub(super) fn look(
+    file: &Path,
+    hash: [u8; 32],
+    (looks, limit): (bool, Duration),
+    stopped: impl Fn() -> bool,
+) -> Option<Found> {
+    let file = file.to_path_buf();
+    look_with(limit, stopped, move |ended, tell| {
+        let Ok(file) = fs::canonicalize(file) else {
+            return;
+        };
+        tell(Found {
+            file: file.clone(),
+            names: None,
+            cells: Cells::new(),
+        });
+        let names = looks.then(|| list(&file, &hash, ended));
+        let names = names.unwrap_or_default();
+        let cells = cells_of(hash, &names);
+        tell(Found {
+            file,
+            names: Some(names),
+            cells,
+        });
+    })
+}
+
+/// [`look`], what it asks given: `ask` tells first the path alone, then the names.
+pub(super) fn look_with(
+    limit: Duration,
+    stopped: impl Fn() -> bool,
+    ask: impl FnOnce(&AtomicBool, &dyn Fn(Found)) + Send + 'static,
+) -> Option<Found> {
+    let ended = Arc::new(AtomicBool::new(false));
+    let (sender, receiver) = channel();
+    let flag = Arc::clone(&ended);
+    std::thread::Builder::new()
+        .name("tile place".to_string())
+        .spawn(move || {
+            ask(&flag, &|found| {
+                sender.send(found).ok();
+            });
+        })
+        .ok()?;
+    let deadline = Instant::now() + limit;
+    let mut found: Option<Found> = None;
+    while found.as_ref().is_none_or(|found| found.names.is_none()) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || stopped() {
+            break;
+        }
+        match receiver.recv_timeout(left.min(LOOK_STEP)) {
+            Ok(next) => found = Some(next),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    ended.store(true, Ordering::Relaxed);
+    found
+}
+
+/// Whether a place answers: silent once an operation there took over its limit, one asked of a
+/// helper thread or the one its own thread has in hand.
+#[derive(Debug)]
+pub(super) struct Voice {
+    limit: Duration,
+    silent: AtomicBool,
+    born: Instant,
+    /// When the operation in hand began, in milliseconds since `born` and 1; 0 for none.
+    since: AtomicU64,
+    /// A test holds every operation while it is set.
+    #[cfg(test)]
+    pub stalled: AtomicBool,
+}
+
+impl Voice {
+    fn new(limit: Duration) -> Voice {
+        Voice {
+            limit,
+            silent: AtomicBool::new(false),
+            born: Instant::now(),
+            since: AtomicU64::new(0),
+            #[cfg(test)]
+            stalled: AtomicBool::new(false),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        u64::try_from(self.born.elapsed().as_millis()).unwrap_or(u64::MAX - 1) + 1
+    }
+
+    /// The place's thread goes to a file or a name.
+    pub fn goes(&self) {
+        self.since.store(self.now(), Ordering::SeqCst);
+        #[cfg(test)]
+        self.stall();
+    }
+
+    /// It waits for a message or at the gate, or has ended.
+    pub fn rests(&self) {
+        self.since.store(0, Ordering::SeqCst);
+    }
+
+    /// Whether the thread hangs in an operation.
+    fn hangs(&self) -> bool {
+        let since = self.since.load(Ordering::SeqCst);
+        let limit = u64::try_from(self.limit.as_millis()).unwrap_or(u64::MAX);
+        since != 0 && self.now().saturating_sub(since) > limit
+    }
+
+    pub fn speaks(&self) -> bool {
+        if !self.silent.load(Ordering::SeqCst) && self.hangs() {
+            self.hush();
+        }
+        !self.silent.load(Ordering::SeqCst)
+    }
+
+    fn hush(&self) {
+        if !self.silent.swap(true, Ordering::SeqCst) {
+            tracing::warn!("a cache folder next to a file does not answer: it is let be");
+        }
+    }
+
+    /// The file is opened anew: the place speaks again, unless its thread still hangs.
+    fn anew(&self) {
+        let hangs = self.hangs();
+        self.silent.store(hangs, Ordering::SeqCst);
+    }
+
+    /// What `act` gives within the limit, on a thread of its own; else the place is silent.
+    fn limited<T: Send + 'static>(
+        self: &Arc<Self>,
+        act: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (sender, receiver) = channel();
+        #[cfg(test)]
+        let voice = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("tile place".to_string())
+            .spawn(move || {
+                #[cfg(test)]
+                voice.stall();
+                sender.send(act()).ok();
+            })
+            .ok()?;
+        match receiver.recv_timeout(self.limit) {
+            Ok(value) => Some(value),
+            Err(RecvTimeoutError::Timeout) => {
+                self.hush();
+                None
+            }
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn stall(&self) {
+        while self.stalled.load(Ordering::SeqCst) {
+            std::thread::sleep(WAIT_STEP);
+        }
+    }
+}
+
+/// What the store's machine has beside its own where it writes next to a file.
+pub(super) struct Beside {
+    /// The PDF, whose rights the folders get.
+    pub file: PathBuf,
+    /// `<PDF>.ifpdf-cache`.
+    pub folder: PathBuf,
+    pub voice: Arc<Voice>,
+    /// The system's store: it gets what cannot be written here.
+    pub system: Arc<Shared>,
+    /// The system's store gets every tile anyway.
+    pub both: AtomicBool,
+    /// The folder cannot be made or written: the place only reads until the file's last window
+    /// closes.
+    pub refused: AtomicBool,
+    /// The folder was gone over: the names are the thread's own.
+    pub swept: AtomicBool,
+    /// The thread ended by itself, or is about to; set under the lock of what is asked of it.
+    pub over: AtomicBool,
+    /// [`OTHERS_AGE`] (the tests: none).
+    pub age: Duration,
+}
+
+impl Shared {
+    /// The thread goes to a file or a name of its folder ([`Voice::goes`]).
+    pub(super) fn goes(&self) {
+        if let Some(beside) = &self.beside {
+            beside.voice.goes();
+        }
+    }
+
+    pub(super) fn rests(&self) {
+        if let Some(beside) = &self.beside {
+            beside.voice.rests();
+        }
+    }
+
+    /// Whether the store's folder may be gone into: next to a file, no link leads there.
+    pub(super) fn at_hand(&self) -> bool {
+        (self.beside.as_ref())
+            .is_none_or(|beside| is_folder(&beside.folder) && is_folder(&self.root))
+    }
+
+    pub(super) fn refused(&self) -> bool {
+        (self.beside.as_ref()).is_some_and(|beside| beside.refused.load(Ordering::SeqCst))
+    }
+
+    /// Whether the thread has gone over the folder next to the file.
+    fn swept(&self) -> bool {
+        (self.beside.as_ref()).is_some_and(|beside| beside.swept.load(Ordering::SeqCst))
+    }
+
+    /// Whether the thread next to a file has ended by itself.
+    fn is_over(&self) -> bool {
+        (self.beside.as_ref()).is_some_and(|beside| beside.over.load(Ordering::SeqCst))
+    }
+
+    /// A write failed: next to a file none is tried again.
+    pub(super) fn refuse(&self, error: &io::Error) {
+        if let Some(beside) = &self.beside
+            && !beside.refused.swap(true, Ordering::SeqCst)
+        {
+            let folder = beside.folder.display();
+            tracing::warn!(%folder, %error, "no tiles next to the file: they go to the system's folder");
+        }
+    }
+
+    /// Gives the system's store a tile this place, whose thread has taken up the Clear `generation`,
+    /// cannot write; it waits for room there, for nobody waits for this thread.
+    pub(super) fn hand_over(&self, key: TileKey, file: Vec<u8>, ceiling: u8, generation: u64) {
+        let Some(beside) = &self.beside else { return };
+        if beside.both.load(Ordering::SeqCst) {
+            return;
+        }
+        let system = &beside.system;
+        // A Clear raises this place's number before the system's.
+        let there = system.generation.load(Ordering::SeqCst);
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        self.rests();
+        while system.pending.left().messages > QUEUE / 2 {
+            if !system.alive.load(Ordering::SeqCst) || self.gate.closed() {
+                return;
+            }
+            std::thread::sleep(WAIT_STEP);
+        }
+        system.send(Message::Packed(key, file, ceiling, there));
+    }
+
+    /// Asks this writing place for `new`; `false` when its thread has ended.
+    fn asks(&self, new: Asked, both: bool) -> bool {
+        let Some(beside) = &self.beside else {
+            return false;
+        };
+        {
+            let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            if beside.over.load(Ordering::SeqCst) || !self.alive.load(Ordering::SeqCst) {
+                return false;
+            }
+            beside.both.store(both, Ordering::SeqCst);
+            if *asked == new {
+                return true;
+            }
+            if asked.ends && !new.ends {
+                beside.refused.store(false, Ordering::SeqCst);
+            }
+            *asked = new;
+            self.asks.fetch_add(1, Ordering::SeqCst);
+        }
+        self.send(Message::Wake);
+        true
+    }
+
+    /// Asks the thread for a Clear; `false` when it has ended by itself. Under the lock by which it
+    /// ends ([`Shared::ends`]): it takes up the Clear, or its place forgets.
+    pub(super) fn clear(&self) -> bool {
+        {
+            let _asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.is_over() {
+                return false;
+            }
+            self.generation.fetch_add(1, Ordering::SeqCst);
+        }
+        self.send(Message::Wake);
+        true
+    }
+
+    /// Whether the thread ends, the state `taken_up` being the last it knows: its file is closed, or
+    /// the setting writes elsewhere, and nothing is left to do. The folders go first, each only if
+    /// empty. Decided under one lock with [`Shared::asks`]: the same place goes on, or a new one
+    /// begins.
+    pub(super) fn ends(&self, taken_up: u64) -> bool {
+        let Some(beside) = &self.beside else {
+            return false;
+        };
+        let done = || {
+            let asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            let ends = asked.ends && self.asks.load(Ordering::SeqCst) == taken_up;
+            let ends = ends && !self.clearing() && self.pending.left().messages == 0;
+            (ends, asked)
+        };
+        if !done().0 {
+            return false;
+        }
+        self.goes();
+        if is_folder(&beside.folder) {
+            if is_folder(&self.root) {
+                fs::remove_dir(&self.root).ok();
+            }
+            fs::remove_dir(&beside.folder).ok();
+        }
+        let (ends, _asked) = done();
+        if ends {
+            beside.over.store(true, Ordering::SeqCst);
+        }
+        ends
+    }
+}
+
+/// The folders of a document next to its file, `<PDF>.ifpdf-cache` first.
+fn three<'a>(shared: &'a Shared, beside: &'a Beside, document: &'a Path) -> [&'a Path; 3] {
+    [&beside.folder, &shared.root, document]
+}
+
+/// Makes the folder `document` next to the PDF, each of the three by itself: one renamed or removed
+/// meanwhile, or the PDF's own, does not come back.
+pub(super) fn make_folders(shared: &Shared, beside: &Beside, document: &Path) -> io::Result<()> {
+    for folder in three(shared, beside, document) {
+        let made = match fs::symlink_metadata(folder) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => make_one(folder, &beside.file),
+            Err(error) => Err(error),
+        };
+        match made {
+            // Another computer may have made it just now.
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => return Err(error),
+            _ if !is_folder(folder) => {
+                return Err(io::Error::other("a link or a file has the folder's name"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Makes `folder`, closed to all others at first, then with the rights of `file`.
+fn make_one(folder: &Path, file: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _, chown};
+        fs::DirBuilder::new().mode(0o700).create(folder)?;
+        // An error leaves the folder closed: no refusal.
+        if let Ok(file) = fs::metadata(file) {
+            chown(folder, None, Some(file.gid())).ok();
+            let same = fs::metadata(folder).is_ok_and(|folder| folder.gid() == file.gid());
+            let mode = fs::Permissions::from_mode(folder_mode(file.mode(), same));
+            fs::set_permissions(folder, mode).ok();
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        fs::create_dir(folder)
+    }
+}
+
+/// The rights of a folder next to a PDF of the rights `file`: who reads the PDF may go in and read,
+/// who writes it may write, the owner all. Where the folder's group is not the PDF's (`same`), it
+/// gets only what the PDF gives its group and the others alike.
+#[cfg(unix)]
+fn folder_mode(file: u32, same: bool) -> u32 {
+    let class = |bits: u32| (bits & 6) | ((bits & 4) >> 2);
+    let (group, others) = ((file >> 3) & 7, file & 7);
+    let group = if same { group } else { group & others };
+    0o700 | (class(group) << 3) | class(others)
+}
+
+/// What a place next to a file gave.
+enum Given<T> {
+    Is(T),
+    /// The file is not there, is broken or is no tile's.
+    Miss,
+}
+
+/// The bytes of the plain file `path`, `most` at most; the handle is asked, not the path, and the
+/// reading is bounded too: a device has the length 0 and no end.
+fn read_plain(path: &Path, most: u64) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > most {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(most + 1).read_to_end(&mut bytes).ok()?;
+    (u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= most).then_some(bytes)
+}
+
+/// The place next to one file.
+pub(super) struct Place {
+    root: PathBuf,
+    /// The contents of the file open now, or, of a closed one, those of the last.
+    hashes: HashSet<[u8; 32]>,
+    open: bool,
+    names: Arc<Names>,
+    pub voice: Arc<Voice>,
+    pub writer: Option<Arc<Shared>>,
+}
+
+/// A place asked for a tile, taken out of the lock.
+pub(super) struct Reading {
+    root: PathBuf,
+    names: Arc<Names>,
+    voice: Arc<Voice>,
+    writer: Option<Arc<Shared>>,
+}
+
+impl Reading {
+    pub fn has(&self, key: &TileKey) -> bool {
+        self.names.has(&key.hash, &tile_name(key))
+    }
+
+    pub fn names(&self) -> &Names {
+        &self.names
+    }
+
+    /// The tile of `key`; a broken file leaves the names, and only the writing place's leaves the
+    /// disk. A reading place stamps nothing.
+    pub fn read(&self, key: &TileKey, raster: (u32, u32)) -> Option<(Tile, PageNotes)> {
+        if !self.has(key) || !self.voice.speaks() {
+            return None;
+        }
+        let path = self.root.join(hex(&key.hash)).join(tile_name(key));
+        let (key, writes, file) = (*key, self.writer.is_some(), path.clone());
+        let given = self.voice.limited(move || {
+            let tile = read_plain(&file, MOST_BYTES).and_then(|bytes| decode(&bytes, &key, raster));
+            match tile {
+                Some(tile) => {
+                    let now = SystemTime::now();
+                    if writes && let Ok(file) = fs::File::options().write(true).open(&file) {
+                        file.set_modified(now).ok();
+                    }
+                    Given::Is((tile, now))
+                }
+                None => {
+                    if writes {
+                        fs::remove_file(&file).ok();
+                    }
+                    Given::Miss
+                }
+            }
+        })?;
+        match given {
+            Given::Is((tile, now)) => {
+                if let Some(writer) = &self.writer {
+                    writer.send(Message::Used(path, now));
+                }
+                Some(tile)
+            }
+            Given::Miss => {
+                self.names.forget(&path);
+                None
+            }
+        }
+    }
+
+    /// The k of a ppi's record here ([`super::TileStore::ppi_k`]).
+    pub fn ppi_k(&self, hash: &[u8; 32], record: &str, ceiling: u8) -> Option<u8> {
+        if !self.names.has(hash, record) || !self.voice.speaks() {
+            return None;
+        }
+        let path = self.root.join(hex(hash)).join(record);
+        let bytes = self.voice.limited(move || read_plain(&path, 1))??;
+        k_of(&bytes, ceiling)
+    }
+}
+
+/// Where the tiles of a document go.
+pub(super) struct Routes {
+    pub beside: Vec<Arc<Shared>>,
+    pub system: bool,
+}
+
+/// The places next to the open files, by their paths, and what the settings say of them.
+#[derive(Default)]
+pub(super) struct Places {
+    /// Whether View looks next to a file under System Folder too.
+    pub looks: bool,
+    place: DiskPlace,
+    files: BTreeMap<PathBuf, Place>,
+}
+
+/// What a new writing place is made of.
+pub(super) struct Making {
+    pub file: PathBuf,
+    pub root: PathBuf,
+    pub names: Arc<Names>,
+    pub voice: Arc<Voice>,
+    pub asked: Asked,
+    pub both: bool,
+}
+
+impl Places {
+    /// Whether an opening looks next to its file.
+    pub fn looks(&self) -> bool {
+        self.looks || self.place != DiskPlace::System
+    }
+
+    #[cfg(test)]
+    pub fn of(&self, file: &Path) -> Option<&Place> {
+        self.files.get(file)
+    }
+
+    /// The writing places whose threads run, but the silent ones.
+    pub fn writers(&self) -> Vec<Arc<Shared>> {
+        (self.files.values())
+            .filter(|place| place.voice.speaks())
+            .filter_map(|place| place.writer.clone())
+            .filter(|writer| writer.alive.load(Ordering::SeqCst))
+            .collect()
+    }
+
+    /// All writing places, for the store's end.
+    pub fn all(&self) -> impl Iterator<Item = &Arc<Shared>> {
+        self.files
+            .values()
+            .filter_map(|place| place.writer.as_ref())
+    }
+
+    /// The places that answer for the document `hash`.
+    pub fn reading(&self, hash: &[u8; 32]) -> Vec<Reading> {
+        if !self.looks() {
+            return Vec::new();
+        }
+        (self.files.values())
+            .filter(|place| place.open && place.hashes.contains(hash) && place.voice.speaks())
+            .filter(|place| !(place.writer.as_ref()).is_some_and(|writer| writer.clearing()))
+            .map(|place| Reading {
+                root: place.root.clone(),
+                names: Arc::clone(&place.names),
+                voice: Arc::clone(&place.voice),
+                writer: (place.writer.clone())
+                    .filter(|writer| self.place != DiskPlace::System && !writer.is_over()),
+            })
+            .collect()
+    }
+
+    pub fn routes(&self, hash: &[u8; 32]) -> Routes {
+        let mut beside = Vec::new();
+        if self.place != DiskPlace::System {
+            let of = (self.files.values())
+                .filter(|place| place.hashes.contains(hash) && place.voice.speaks())
+                .filter_map(|place| place.writer.as_ref())
+                .filter(|writer| !writer.is_over() && !writer.refused())
+                .filter(|writer| writer.alive.load(Ordering::SeqCst));
+            beside.extend(of.cloned());
+        }
+        Routes {
+            system: self.place != DiskPlace::Beside || beside.is_empty(),
+            beside,
+        }
+    }
+
+    /// Takes in what an opening found: in place of a reading place's names, or of those of a writing
+    /// place that has not gone over its folder.
+    pub fn found(&mut self, hash: [u8; 32], found: Found, limit: Duration) {
+        let Found { file, names, cells } = found;
+        let place = (self.files.entry(file)).or_insert_with_key(|file| Place::new(file, limit));
+        place.hashes.insert(hash);
+        let Some(names) = names else {
+            place.voice.hush();
+            return;
+        };
+        place.voice.anew();
+        let own = (place.writer.as_ref()).is_some_and(|writer| writer.swept() && !writer.is_over());
+        if !own {
+            place.names.of_document(hash, names, cells);
+        }
+    }
+
+    /// Goes over to the files `open`, each with the contents its windows show, under `place`:
+    /// `delete` says whether a closed file's folder goes; `start` starts a writing place.
+    pub fn keep(
+        &mut self,
+        open: BTreeMap<PathBuf, HashSet<[u8; 32]>>,
+        place: DiskPlace,
+        (delete, limit): (bool, Duration),
+        start: impl Fn(Making) -> Option<Arc<Shared>>,
+    ) {
+        self.place = place;
+        let both = place == DiskPlace::Both;
+        for one in self.files.values_mut() {
+            one.open = false;
+        }
+        for (file, hashes) in open {
+            let one = (self.files.entry(file)).or_insert_with_key(|file| Place::new(file, limit));
+            (one.open, one.hashes) = (true, hashes);
+        }
+        for (file, one) in &mut self.files {
+            let writes = one.open && place != DiskPlace::System;
+            // The setting turned back leaves the tiles, whatever the checkbox says.
+            let goes = !one.open && delete && place != DiskPlace::System;
+            let asked = Asked {
+                open: if goes {
+                    HashSet::new()
+                } else {
+                    one.hashes.clone()
+                },
+                delete: true,
+                ends: !writes,
+            };
+            let goes_on =
+                (one.writer.as_ref()).is_some_and(|writer| writer.asks(asked.clone(), both));
+            if goes_on {
+                continue;
+            }
+            one.writer = None;
+            if writes {
+                one.writer = start(Making {
+                    file: file.clone(),
+                    root: one.root.clone(),
+                    names: Arc::clone(&one.names),
+                    voice: Arc::clone(&one.voice),
+                    asked,
+                    both,
+                });
+            }
+        }
+        let looks = self.looks();
+        (self.files).retain(|_, one| one.writer.is_some() || one.open && looks);
+    }
+
+    /// A Clear: every writing place is told, a silent one too, for it may speak again; every other
+    /// forgets its names until its file is opened anew.
+    pub fn clear(&self) {
+        for place in self.files.values() {
+            if !(place.writer.as_ref()).is_some_and(|writer| writer.clear()) {
+                place.names.clear();
+            }
+        }
+    }
+}
+
+impl Place {
+    fn new(file: &Path, limit: Duration) -> Place {
+        Place {
+            root: folder_of(file).join(revision(ENGINE_REV)),
+            hashes: HashSet::new(),
+            open: false,
+            names: Arc::new(Names::listed()),
+            voice: Arc::new(Voice::new(limit)),
+            writer: None,
+        }
+    }
+}
+
+/// The lock of the places, held for looks and swaps alone, never over a file.
+pub(super) type Lock = Mutex<Places>;
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{folder, names, returns, tile_of};
+    use super::*;
+    use crate::store::{StoredLevel, TILE_DISK_BYTES, TileStore};
+    use ifpdf_host::Cancel;
+
+    const RASTER: (u32, u32) = (2048, 2048);
+    type Set = fn(&mut Shared);
+
+    const FAR: Duration = Duration::from_secs(60);
+
+    /// A job's folder with a PDF in a new temporary one of the test's `name`; the PDF's canonical path.
+    fn job(name: &str) -> (PathBuf, PathBuf) {
+        let folder = folder(name);
+        fs::create_dir_all(folder.join("job")).unwrap();
+        let pdf = folder.join("job").join("a.pdf");
+        fs::write(&pdf, "%PDF").unwrap();
+        (folder, fs::canonicalize(pdf).unwrap())
+    }
+
+    /// A store over the system folder `folder`, with what `set` changes in each writing place.
+    fn store(folder: &Path, limit: Duration, set: Set) -> TileStore {
+        let mut store = TileStore::open(folder, TILE_DISK_BYTES).unwrap();
+        let front = Arc::get_mut(&mut store.0).unwrap();
+        (front.limit, front.set) = (limit, Some(set));
+        store.look_beside(true);
+        store
+    }
+
+    fn plain(folder: &Path) -> TileStore {
+        store(folder, FAR, |_| {})
+    }
+
+    /// The document `hash`, open from `pdf`.
+    fn open(pdf: &Path, hash: u8) -> HashSet<([u8; 32], Option<PathBuf>)> {
+        HashSet::from([([hash; 32], Some(pdf.to_path_buf()))])
+    }
+
+    /// The opening job's look, and its names handed over.
+    fn look_and_hand(store: &TileStore, pdf: &Path, hash: u8) {
+        let found = store.look(pdf, [hash; 32], || false).expect("the path");
+        store.found([hash; 32], found);
+    }
+
+    fn opened(store: &TileStore, pdf: &Path, hash: u8, place: DiskPlace) {
+        look_and_hand(store, pdf, hash);
+        store.keep(open(pdf, hash), place, false);
+    }
+
+    fn writer(store: &TileStore, pdf: &Path) -> Arc<Shared> {
+        let places = store.0.places.lock().unwrap();
+        places.of(pdf).unwrap().writer.clone().expect("it writes")
+    }
+
+    fn voice(store: &TileStore, pdf: &Path) -> Arc<Voice> {
+        Arc::clone(&store.0.places.lock().unwrap().of(pdf).unwrap().voice)
+    }
+
+    /// The document's folder next to its file, and in the system's.
+    fn next_to(pdf: &Path, hash: u8) -> PathBuf {
+        folder_of(pdf)
+            .join(revision(ENGINE_REV))
+            .join(hex(&[hash; 32]))
+    }
+
+    fn in_system(store: &TileStore, hash: u8) -> PathBuf {
+        store.0.root.join(hex(&[hash; 32]))
+    }
+
+    fn holds(folder: &Path, tile: &Tile) -> bool {
+        folder.join(tile_name(&tile.key)).is_file()
+    }
+
+    fn reads(store: &TileStore, tile: &Tile) -> Option<Tile> {
+        store.read(&tile.key, RASTER, 4).map(|(tile, _)| tile)
+    }
+
+    /// Everything under `folder` with its length and time.
+    fn snapshot(folder: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+        let mut all = Vec::new();
+        for path in names(folder) {
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() {
+                all.extend(snapshot(&path));
+            }
+            all.push((path, meta.len(), meta.modified().unwrap()));
+        }
+        all
+    }
+
+    /// The setting says where a tile is written; it is found next to the file whatever the setting,
+    /// before the system's folder, but where View does not look there under System Folder.
+    #[test]
+    fn a_cache_beside_is_read_first() {
+        let tile = tile_of(1, 0);
+        for (place, beside, system) in [
+            (DiskPlace::System, false, true),
+            (DiskPlace::Beside, true, false),
+            (DiskPlace::Both, true, true),
+        ] {
+            let (folder, pdf) = job(&format!("place-{place:?}"));
+            let first = plain(&folder.join("system"));
+            opened(&first, &pdf, 1, place);
+            first.write(Arc::clone(&tile), Arc::default(), 4);
+            first.settle();
+            assert_eq!(holds(&next_to(&pdf, 1), &tile), beside, "{place:?}");
+            assert_eq!(holds(&in_system(&first, 1), &tile), system, "{place:?}");
+            assert_eq!(folder_of(&pdf).exists(), beside, "{place:?}");
+            assert_eq!(reads(&first, &tile).as_ref(), Some(&*tile), "{place:?}");
+            drop(first);
+
+            for looks in [true, false] {
+                let second = plain(&folder.join(format!("other-{looks}")));
+                second.look_beside(looks);
+                opened(&second, &pdf, 1, DiskPlace::System);
+                let there = beside && looks;
+                let level = StoredLevel::of(&tile.key);
+                let k = second.ppi_k(&[1; 32], 0xab, 1, 72, 4);
+                assert_eq!(second.has(&tile.key), there, "{place:?} {looks}");
+                assert_eq!(k, there.then_some(1), "{place:?} {looks}");
+                assert_eq!(second.system_ppi_k(&[1; 32], 0xab, 1, 72, 4), None);
+                assert_eq!(second.cells_k1(&level).len(), usize::from(there));
+                assert_eq!(reads(&second, &tile).is_some(), there, "{place:?} {looks}");
+
+                let mut other = Tile::clone(&tile);
+                other.plates[0].samples.fill(9);
+                second.write(Arc::new(other.clone()), Arc::default(), 4);
+                second.settle();
+                let first = if there { &*tile } else { &other };
+                assert_eq!(
+                    reads(&second, &tile).as_ref(),
+                    Some(first),
+                    "{place:?} {looks}"
+                );
+            }
+            fs::remove_dir_all(&folder).ok();
+        }
+    }
+
+    /// A place that is only read stays as it was, name by name, whatever is read, closed and cleared
+    /// with the checkbox on; broken and long files are misses, and after a Clear all are, until the
+    /// file is opened anew. The look takes no names behind the marker of a Clear, no link and no pipe.
+    #[test]
+    fn a_reader_changes_nothing() {
+        let (folder, pdf) = job("reader");
+        let first = plain(&folder.join("system"));
+        opened(&first, &pdf, 1, DiskPlace::Beside);
+        let [whole, broken, long] = [0, 1, 2].map(|column| tile_of(1, column));
+        for tile in [&whole, &broken, &long] {
+            first.write(Arc::clone(tile), Arc::default(), 4);
+        }
+        first.settle();
+        drop(first);
+        let place = next_to(&pdf, 1);
+        fs::write(place.join(tile_name(&broken.key)), [1; 100]).unwrap();
+        let file = fs::File::options()
+            .write(true)
+            .open(place.join(tile_name(&long.key)));
+        file.unwrap().set_len(17 << 20).unwrap();
+        let old = place.join(format!("{}.1.tmp", tile_name(&whole.key)));
+        fs::write(&old, [1]).unwrap();
+        let hour = SystemTime::now() - Duration::from_secs(3600);
+        let file = fs::File::options().write(true).open(&old).unwrap();
+        file.set_modified(hour).unwrap();
+        let other = folder_of(&pdf).join("1-0123456789ab").join(hex(&[1; 32]));
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join(tile_name(&whole.key)), [1]).unwrap();
+        let before = snapshot(&folder_of(&pdf));
+
+        let reader = plain(&folder.join("reader"));
+        let keep = |open| {
+            reader.keep(open, DiskPlace::System, true);
+            reader.settle();
+        };
+        look_and_hand(&reader, &pdf, 1);
+        keep(open(&pdf, 1));
+        assert!(
+            reader.has(&broken.key) && reader.has(&long.key),
+            "by the names"
+        );
+        assert!(reads(&reader, &whole).is_some());
+        assert!(reads(&reader, &broken).is_none() && reads(&reader, &long).is_none());
+        assert!(!reader.has(&broken.key) && !reader.has(&long.key));
+        let long = place.join(tile_name(&long.key));
+        assert!(
+            read_plain(&long, MOST_BYTES).is_none(),
+            "its length asked first"
+        );
+        keep(HashSet::new());
+        look_and_hand(&reader, &pdf, 1);
+        keep(open(&pdf, 1));
+        assert!(reads(&reader, &whole).is_some(), "opened again");
+        reader.clear();
+        reader.settle();
+        assert!(reads(&reader, &whole).is_none(), "after a Clear");
+        let mut two = open(&pdf, 1);
+        two.insert(([2; 32], None));
+        keep(two);
+        assert!(reads(&reader, &whole).is_none(), "a second document opened");
+        look_and_hand(&reader, &pdf, 1);
+        assert!(reads(&reader, &whole).is_some(), "its names given anew");
+        assert_eq!(snapshot(&folder_of(&pdf)), before);
+
+        let looked = || reader.look(&pdf, [1; 32], || false).unwrap().names.unwrap();
+        let count = looked().len();
+        assert_eq!(count, 4, "three tiles and the record");
+        #[cfg(unix)]
+        {
+            let name = |column| place.join(tile_name(&tile_of(1, column).key));
+            std::os::unix::fs::symlink(name(0), name(5)).unwrap();
+            let pipe = std::process::Command::new("mkfifo").arg(name(6)).status();
+            assert!(pipe.unwrap().success());
+            assert_eq!(looked().len(), count, "a link and a pipe");
+        }
+        fs::write(marker(place.parent().unwrap()), []).unwrap();
+        assert_eq!(looked().len(), 0, "behind the marker of a Clear");
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// Where nothing can be written next to the file, a file or a link with the folder's name, or the
+    /// PDF's folder renamed, every tile goes to the system's folder and nothing where the name leads.
+    #[test]
+    fn a_folder_that_refuses_gives_to_the_system() {
+        let cases: &[&str] = if cfg!(unix) {
+            &["file", "renamed", "link"]
+        } else {
+            &["file", "renamed"]
+        };
+        for case in cases {
+            let (folder, pdf) = job(&format!("refuses-{case}"));
+            let store = store(&folder.join("system"), FAR, |shared| shared.gate.set(true));
+            opened(&store, &pdf, 1, DiskPlace::Beside);
+            let elsewhere = folder.join("elsewhere");
+            fs::create_dir(&elsewhere).unwrap();
+            for column in 0..3 {
+                store.write(tile_of(1, column), Arc::default(), 4);
+            }
+            match *case {
+                "file" => fs::write(folder_of(&pdf), [1]).unwrap(),
+                "renamed" => fs::rename(folder.join("job"), folder.join("done")).unwrap(),
+                #[cfg(unix)]
+                _ => std::os::unix::fs::symlink(&elsewhere, folder_of(&pdf)).unwrap(),
+                #[cfg(not(unix))]
+                _ => {}
+            }
+            writer(&store, &pdf).gate.set(false);
+            store.settle();
+            assert!(
+                store.routes(&[1; 32]).beside.is_empty(),
+                "{case}: later ones at once"
+            );
+            store.write(tile_of(1, 3), Arc::default(), 4);
+            let waits = store.clone();
+            let waited = returns("the wait", move || {
+                waits.wait_until(&[1; 32], 0, &Cancel::new())
+            });
+            assert!(waited, "{case}");
+            store.settle();
+            let held = names(&in_system(&store, 1));
+            assert_eq!(held.len(), 5, "{case}: four tiles and the record: {held:?}");
+            assert_eq!(names(&elsewhere), [] as [PathBuf; 0], "{case}");
+            assert_eq!(folder.join("job").exists(), *case != "renamed", "{case}");
+            fs::remove_dir_all(&folder).ok();
+        }
+    }
+
+    /// The last window's close waits for nobody; the quit's wait does, for the queue without the
+    /// checkbox, for the folder's end with it; the same file opened meanwhile has the same place; a
+    /// foreign file stays, with its folders alone.
+    #[test]
+    fn a_closed_file_s_place() {
+        let (folder, pdf) = job("closed-place");
+        let store = store(&folder.join("system"), FAR, |shared| shared.gate.set(true));
+        let close = |delete| {
+            let store = store.clone();
+            returns("keep", move || {
+                store.keep(HashSet::new(), DiskPlace::Beside, delete);
+            });
+        };
+        let finish = |wait| store.finish(Instant::now() + wait);
+        let tiles = [0, 2].map(|column| tile_of(1, column));
+        opened(&store, &pdf, 1, DiskPlace::Beside);
+        for tile in &tiles {
+            store.write(Arc::clone(tile), Arc::default(), 4);
+        }
+        let place = writer(&store, &pdf);
+        close(false);
+        assert!(!finish(Duration::from_millis(50)), "the tiles are queued");
+        opened(&store, &pdf, 1, DiskPlace::Beside);
+        assert!(Arc::ptr_eq(&place, &writer(&store, &pdf)), "the same place");
+        close(false);
+        place.gate.set(false);
+        assert!(finish(FAR));
+        assert!(tiles.iter().all(|tile| holds(&next_to(&pdf, 1), tile)));
+        assert!(!place.alive.load(Ordering::SeqCst), "its thread has ended");
+
+        for foreign in [true, false] {
+            opened(&store, &pdf, 1, DiskPlace::Beside);
+            writer(&store, &pdf).gate.set(false);
+            store.write(tile_of(1, 1), Arc::default(), 4);
+            store.settle();
+            let stranger = next_to(&pdf, 1).join("foreign.tmp");
+            if foreign {
+                fs::write(&stranger, [1]).unwrap();
+                let file = fs::File::options().write(true).open(&stranger).unwrap();
+                let hour = SystemTime::now() - Duration::from_secs(3600);
+                file.set_modified(hour).unwrap();
+            }
+            close(true);
+            assert!(finish(FAR));
+            if foreign {
+                assert_eq!(names(&next_to(&pdf, 1)), std::slice::from_ref(&stranger));
+                opened(&store, &pdf, 1, DiskPlace::Beside);
+                writer(&store, &pdf).gate.set(false);
+                store.settle();
+                assert!(stranger.exists(), "after the sweep");
+                fs::remove_file(stranger).unwrap();
+            } else {
+                assert!(!folder_of(&pdf).exists());
+            }
+        }
+
+        // Back at System Folder nothing next to a file goes, whatever the checkbox says.
+        opened(&store, &pdf, 1, DiskPlace::Beside);
+        store.write(Arc::clone(&tiles[0]), Arc::default(), 4);
+        let place = writer(&store, &pdf);
+        store.keep(open(&pdf, 1), DiskPlace::System, true);
+        store.keep(HashSet::new(), DiskPlace::System, true);
+        place.gate.set(false);
+        assert!(finish(FAR));
+        assert!(holds(&next_to(&pdf, 1), &tiles[0]), "under System Folder");
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// Without the checkbox a new version's tiles take the place of the old one's, and stay at the
+    /// close; the folder of another revision goes by its age alone.
+    #[test]
+    fn another_version_takes_the_old_one_s_place() {
+        let (folder, pdf) = job("another-version");
+        let other = folder_of(&pdf).join("1-0123456789ab").join(hex(&[1; 32]));
+        let sets: [(Set, bool); 2] = [
+            (|_| {}, true),
+            (
+                |shared| shared.beside.as_mut().unwrap().age = Duration::ZERO,
+                false,
+            ),
+        ];
+        for (set, stays) in sets {
+            fs::create_dir_all(&other).unwrap();
+            fs::write(other.join(tile_name(&tile_of(1, 0).key)), [1]).unwrap();
+            let store = store(&folder.join("system"), FAR, set);
+            for hash in [1, 2] {
+                opened(&store, &pdf, hash, DiskPlace::Beside);
+                store.write(tile_of(hash, 0), Arc::default(), 4);
+                store.settle();
+            }
+            assert!(!next_to(&pdf, 1).exists(), "the old version's");
+            store.keep(HashSet::new(), DiskPlace::Beside, false);
+            assert!(store.finish(Instant::now() + FAR));
+            assert!(holds(&next_to(&pdf, 2), &tile_of(2, 0)), "the last one's");
+            assert_eq!(other.exists(), stays);
+        }
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// A tile the system's folder has comes next to the file as it is read, with the ppi's record
+    /// where a record gave its k.
+    #[test]
+    fn a_tile_the_system_had_comes_beside() {
+        let (folder, pdf) = job("comes-beside");
+        let store = plain(&folder.join("system"));
+        let of = |ppi, k| {
+            let mut tile = Tile::clone(&tile_of(1, 0));
+            (tile.key.ppi, tile.key.k) = (ppi, k);
+            tile
+        };
+        let (full, quick) = (of(72, 2), of(144, 1));
+        opened(&store, &pdf, 1, DiskPlace::System);
+        store.write(Arc::new(full.clone()), Arc::default(), 4);
+        store.write(Arc::new(quick.clone()), Arc::default(), 1);
+        store.settle();
+        store.keep(open(&pdf, 1), DiskPlace::Beside, false);
+        assert!(store.read(&full.key, RASTER, 4).is_some());
+        assert!(store.read(&quick.key, RASTER, 1).is_some());
+        store.settle();
+        let place = next_to(&pdf, 1);
+        let record = super::super::k_name(0xab, 1, 72, 4).unwrap();
+        let mut want = [record, tile_name(&full.key), tile_name(&quick.key)];
+        want.sort();
+        assert_eq!(names(&place), want.map(|name| place.join(name)));
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// Waits until `done`, 60 s at most.
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let far = Instant::now() + FAR;
+        while !done() {
+            assert!(Instant::now() < far, "{what}");
+            std::thread::sleep(WAIT_STEP);
+        }
+    }
+
+    /// A share that does not answer holds nobody past the limit: a listing, a read, a write in hand;
+    /// the place is silent then, until the file is opened with its thread free. Another document's
+    /// wait does not see its queue.
+    #[test]
+    fn a_hung_place_holds_nothing() {
+        const LIMIT: Duration = Duration::from_millis(20);
+        let (folder, pdf) = job("hung");
+        let hash = [1; 32];
+        let [tile, second, third] = [0, 1, 2].map(|column| tile_of(1, column));
+        let (_hold, held) = channel::<()>();
+        let file = pdf.clone();
+        let found = look_with(
+            LIMIT,
+            || false,
+            move |_, tell| {
+                tell(Found {
+                    file,
+                    names: None,
+                    cells: Cells::new(),
+                });
+                held.recv().ok();
+            },
+        );
+        let found = found.expect("the path came");
+        assert_eq!(found.names, None);
+
+        let store = store(&folder.join("system"), LIMIT, |_| {});
+        store.found(hash, found);
+        store.keep(open(&pdf, 1), DiskPlace::Both, false);
+        assert!(!voice(&store, &pdf).speaks(), "the listing did not return");
+        store.write(Arc::clone(&tile), Arc::default(), 4);
+        store.settle();
+        assert!(holds(&in_system(&store, 1), &tile));
+        assert!(reads(&store, &tile).is_some(), "the system's");
+        // Speaks again once opened: on a busy machine 20 ms may pass by themselves.
+        let speaks = |tile: &Tile| {
+            until("it answers", || {
+                look_and_hand(&store, &pdf, 1);
+                let places = store.reading(&hash);
+                places
+                    .iter()
+                    .any(|place| place.read(&tile.key, RASTER).is_some())
+            });
+        };
+        until("it is written", || {
+            look_and_hand(&store, &pdf, 1);
+            store.write(Arc::clone(&tile), Arc::default(), 4);
+            store.settle();
+            holds(&next_to(&pdf, 1), &tile)
+        });
+        speaks(&tile);
+
+        store.keep(open(&pdf, 1), DiskPlace::Beside, false);
+        let hung = voice(&store, &pdf);
+        let place = writer(&store, &pdf);
+        until("its thread rests", || {
+            !hung.hangs() && place.pending.left().messages == 0
+        });
+        hung.stalled.store(true, Ordering::SeqCst);
+        assert!(
+            reads(&store, &tile).is_some(),
+            "the system's, for the place hangs"
+        );
+        assert!(
+            !hung.speaks() && store.reading(&hash).is_empty(),
+            "no second wait"
+        );
+        store.write(Arc::clone(&second), Arc::default(), 4);
+        store.settle();
+        assert!(holds(&in_system(&store, 1), &second));
+
+        // The thread itself hangs: with the place just opened, its write is in hand.
+        hung.anew();
+        store.write(Arc::clone(&third), Arc::default(), 4);
+        let waits = store.clone();
+        let waited = move || waits.wait_until(&[1; 32], 0, &Cancel::new());
+        assert!(returns("the wait for a held writer", waited));
+        until("the limit passes", || hung.hangs());
+        let next = tile_of(1, 3);
+        store.write(Arc::clone(&next), Arc::default(), 4);
+        store.settle();
+        assert!(holds(&in_system(&store, 1), &next));
+        store.keep(HashSet::new(), DiskPlace::Beside, false);
+        look_and_hand(&store, &pdf, 1);
+        store.keep(open(&pdf, 1), DiskPlace::Beside, false);
+        assert!(!hung.speaks(), "its thread hangs still");
+        assert!(
+            Arc::ptr_eq(&place, &writer(&store, &pdf)),
+            "no second thread"
+        );
+        hung.stalled.store(false, Ordering::SeqCst);
+        until("the thread is free", || !hung.hangs());
+        speaks(&tile);
+        drop(store);
+
+        // Silent, a place takes up a Clear and a new bound all the same.
+        let store = plain(&folder.join("system"));
+        opened(&store, &pdf, 1, DiskPlace::Beside);
+        store.write(Arc::clone(&tile), Arc::default(), 4);
+        store.settle();
+        assert!(!store.reading(&hash).is_empty() && holds(&next_to(&pdf, 1), &tile));
+        voice(&store, &pdf).hush();
+        store.set_bound(TILE_DISK_BYTES / 4);
+        store.clear();
+        look_and_hand(&store, &pdf, 1);
+        assert!(reads(&store, &tile).is_none(), "opened anew after a Clear");
+        store.settle();
+        assert!(reads(&store, &tile).is_none() && !holds(&next_to(&pdf, 1), &tile));
+        let bound = writer(&store, &pdf).bound.load(Ordering::SeqCst);
+        assert_eq!(bound, store.bound());
+        drop(store);
+
+        let store = super::tests::store(&folder.join("system"), FAR, |shared| {
+            shared.gate.set(true);
+        });
+        look_and_hand(&store, &pdf, 1);
+        let mut two = open(&pdf, 1);
+        two.insert(([2; 32], None));
+        store.keep(two, DiskPlace::Beside, false);
+        for _ in 0..=QUEUE / 2 {
+            store.write(Arc::clone(&tile), Arc::default(), 4);
+        }
+        assert!(store.pending(&hash) > QUEUE / 2);
+        let waited = move || store.wait_until(&[2; 32], 0, &Cancel::new());
+        assert!(returns("another document's wait", waited));
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// Who reads the PDF reads its tiles, and nobody else: by the PDF's rights, and on the disk
+    /// whatever the process's umask.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_has_the_rights_of_its_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (file, same, want) in [
+            (0o600, true, 0o700),
+            (0o640, true, 0o750),
+            (0o644, true, 0o755),
+            (0o664, true, 0o775),
+            (0o640, false, 0o700),
+            (0o664, false, 0o755),
+        ] {
+            let mode = folder_mode(0o100_000 | file, same);
+            assert_eq!(mode, want, "{file:o} {same}: {mode:o}");
+        }
+        let (folder, pdf) = job("rights");
+        fs::set_permissions(&pdf, fs::Permissions::from_mode(0o664)).unwrap();
+        let store = plain(&folder.join("system"));
+        opened(&store, &pdf, 1, DiskPlace::Beside);
+        let tile = tile_of(1, 0);
+        store.write(Arc::clone(&tile), Arc::default(), 4);
+        store.settle();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let document = next_to(&pdf, 1);
+        let root = document.parent().unwrap();
+        for path in [&folder_of(&pdf), root, &document] {
+            assert_eq!(mode(path), 0o775, "{}", path.display());
+        }
+        assert_eq!(mode(&document.join(tile_name(&tile.key))), 0o644);
+        fs::remove_dir_all(&folder).ok();
+    }
+}

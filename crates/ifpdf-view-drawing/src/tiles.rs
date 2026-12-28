@@ -748,6 +748,17 @@ impl TileCache {
         Some(self.keep_k(key, k))
     }
 
+    /// [`TileCache::ppi_k`] for the interface thread, which touches no file next to a PDF: a k that
+    /// only its folder has is not known.
+    fn near_k(&self, key: PpiKey) -> Option<u8> {
+        let (hash, options, page, ppi, ceiling) = key;
+        self.memory_k(key).or_else(|| {
+            let store = self.store.as_ref()?;
+            let k = store.system_ppi_k(&hash, options, page, ppi, ceiling)?;
+            Some(self.keep_k(key, k))
+        })
+    }
+
     /// The k of a ppi under a ceiling as memory knows it, with no disk read: 1
     /// under ceiling 1.
     fn memory_k(&self, key: PpiKey) -> Option<u8> {
@@ -1052,7 +1063,9 @@ pub fn lookup(
         Some(store) => {
             let absent = held.iter().filter(|(_, tile)| tile.is_none());
             let keys: Vec<TileKey> = absent.map(|(key, _)| *key).collect();
-            read_all(store, &keys, raster)
+            // A quick request's tiles are no ppi's of a record.
+            let ceiling = if quick { 1 } else { request.ceiling };
+            read_all(store, &keys, raster, ceiling)
         }
         None => Vec::new(),
     }
@@ -1081,9 +1094,13 @@ fn read_all(
     store: &TileStore,
     keys: &[TileKey],
     raster: (u32, u32),
+    ceiling: u8,
 ) -> Vec<Option<(Tile, PageNotes)>> {
     if let [] | [_] = keys {
-        return keys.iter().map(|key| store.read(key, raster)).collect();
+        return keys
+            .iter()
+            .map(|key| store.read(key, raster, ceiling))
+            .collect();
     }
     let budget = Budget::process();
     let grant = budget.job(keys.len().min(budget.threads().div_ceil(2)));
@@ -1092,7 +1109,9 @@ fn read_all(
     let per = keys.len().div_ceil(grant.threads().max(1)).max(1);
     std::thread::scope(|scope| {
         let read = |keys: &'_ [TileKey]| -> Vec<_> {
-            keys.iter().map(|key| store.read(key, raster)).collect()
+            keys.iter()
+                .map(|key| store.read(key, raster, ceiling))
+                .collect()
         };
         let parts: Vec<_> = (keys.chunks(per))
             .map(|keys| scope.spawn(move || read(keys)))
@@ -1317,7 +1336,8 @@ pub fn render_k1(
     let Some(store) = cache.store() else {
         return Ok(done);
     };
-    let level = store.pending();
+    let hash = document.hash();
+    let level = store.pending(&hash);
     let raster = render.raster(document, request.page, request.ppi)?;
     let Some(region) = bounds(missing, raster) else {
         return Ok(done);
@@ -1337,7 +1357,6 @@ pub fn render_k1(
         rough: false,
         ..request.clone()
     };
-    let hash = document.hash();
     let started = Instant::now();
     let (rendered, notes) = render.plates_noted(document, &asked)?;
     done.engine = started.elapsed();
@@ -1355,7 +1374,7 @@ pub fn render_k1(
     done.written = queued.written;
     done.unwritten = queued.unwritten;
     done.bytes = sizes.iter().take(queued.written).sum();
-    store.wait_until(level, &request.cancel);
+    store.wait_until(&hash, level, &request.cancel);
     done.write_wait = writing.elapsed();
     Ok(done)
 }
@@ -1370,8 +1389,31 @@ pub fn lacking(
     request: &PlatesRequest,
     cells: &[(u32, u32)],
 ) -> Vec<(u32, u32)> {
+    let k = cache.ppi_k(request.ppi_key(document.hash()));
+    lacking_at(cache, document, request, cells, k)
+}
+
+/// [`lacking`] for the interface thread: a k that only the folder next to the file knows is none, so
+/// every cell is lacking there.
+pub fn lacking_near(
+    cache: &TileCache,
+    document: &Document,
+    request: &PlatesRequest,
+    cells: &[(u32, u32)],
+) -> Vec<(u32, u32)> {
+    let k = cache.near_k(request.ppi_key(document.hash()));
+    lacking_at(cache, document, request, cells, k)
+}
+
+fn lacking_at(
+    cache: &TileCache,
+    document: &Document,
+    request: &PlatesRequest,
+    cells: &[(u32, u32)],
+    k: Option<u8>,
+) -> Vec<(u32, u32)> {
     let hash = document.hash();
-    let Some(k) = cache.ppi_k(request.ppi_key(hash)) else {
+    let Some(k) = k else {
         return cells.to_vec();
     };
     let options = request.drawn.options();
@@ -1446,7 +1488,8 @@ pub fn render_map(
 ) -> Result<MapCall, DrawError> {
     let mut done = MapCall::default();
     let store = cache.store();
-    let level = store.map(TileStore::pending);
+    let hash = document.hash();
+    let level = store.map(|store| store.pending(&hash));
     let raster = render.raster(document, request.page, request.ppi)?;
     let missing = lacking(cache, document, request, cells);
     let Some(region) = bounds(&missing, raster) else {
@@ -1462,7 +1505,6 @@ pub fn render_map(
     if crate::canceled(&request.cancel) {
         return Err(DrawError::Canceled);
     }
-    let hash = document.hash();
     let ppi_key = request.ppi_key(hash);
     let asked = PlatesRequest {
         region,
@@ -1510,7 +1552,7 @@ pub fn render_map(
         done.unwritten = queued.unwritten;
         done.bytes = sizes.iter().take(queued.written).sum();
         if let Some(level) = level {
-            store.wait_until(level, &request.cancel);
+            store.wait_until(&hash, level, &request.cancel);
         }
     }
     Ok(done)

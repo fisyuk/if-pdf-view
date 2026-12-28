@@ -18,7 +18,7 @@ use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, Spec};
 use crate::session::curve::StoredCurve;
 use crate::session::deeper::{DEEPER_TIMES, Reticle};
 use crate::session::repeat::RepeatBox;
-use crate::session::settings::{FileChanged, FilesIn, FilesInside, WheelDoes, WheelHeld};
+use crate::session::settings::{CacheIn, FileChanged, FilesIn, FilesInside, WheelDoes, WheelHeld};
 use crate::session::{RunContext, Session, WindowId, curve, quality};
 use crate::units::Units;
 
@@ -148,9 +148,8 @@ pub struct Arrangement {
     pub sections: Vec<SectionState>,
     /// The ink meter's measurement resolution in ppi, one for the application: 72–1200;
     /// absent, 300. The stored key keeps its name `meter_dpi`: the arrangement is a file on the
-    /// user's disk, and a key renamed would reset a saved value.
-    ///
-    ///
+    /// user's disk, and a key renamed would reset a saved value. Stored only while not the
+    /// default, as every value that has one.
     #[serde(
         rename = "meter_dpi",
         default = "meter_ppi_default",
@@ -165,7 +164,10 @@ pub struct Arrangement {
     pub coverage_limit: u32,
     /// The setting "Keep Timing Logs of Files", one for the
     /// application: absent in the older stored forms, read as on.
-    #[serde(default = "keep_logs_default")]
+    #[serde(
+        default = "keep_logs_default",
+        skip_serializing_if = "is_keep_logs_default"
+    )]
     pub keep_logs: bool,
     /// The setting of edge smoothing for new windows, one
     /// for the application: on or off; absent, on.
@@ -187,7 +189,10 @@ pub struct Arrangement {
     #[serde(default, skip_serializing_if = "is_piece_default")]
     pub piece: u32,
     /// The interface's language, `en` or `ru`; absent or another value, `en`.
-    #[serde(default = "language_default")]
+    #[serde(
+        default = "language_default",
+        skip_serializing_if = "is_language_default"
+    )]
     pub language: String,
     /// Whether the program looks for a new version of itself:
     /// `ask`, `auto` or `manual`; absent or another value, `ask`: the person was not asked yet.
@@ -208,6 +213,13 @@ pub struct Arrangement {
         skip_serializing_if = "is_tile_disk_default"
     )]
     pub tile_disk_gib: u32,
+    /// Where the disk cache is written: `system`, `beside` or `both`; absent or another
+    /// value, `system`.
+    #[serde(
+        default = "tile_disk_place_default",
+        skip_serializing_if = "is_tile_disk_place_default"
+    )]
+    pub tile_disk_place: String,
     /// Whether closing a document's last window forgets its tiles from memory; absent,
     /// on.
     #[serde(
@@ -223,8 +235,8 @@ pub struct Arrangement {
     )]
     pub free_disk_on_close: bool,
     /// The setting "Show Debug Panel": the Timing
-    /// Summary and Debug drawers in every document window; absent in the older stored forms, read as off.
-    #[serde(default)]
+    /// Summary and Debug drawers in every document window; absent, off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub debug_panel: bool,
     /// The ring around the view, one for the application:
     /// `off`, `ahead`, `half` or `one`; absent or another value, `half`.
@@ -647,7 +659,6 @@ pub struct Arrangement {
 
 
 
-
     #[serde(default)]
     pub choices_only_all: bool,
     /// Hybrid Preview and Wireframe are apart, each with its entry of settings and its switch:
@@ -745,6 +756,18 @@ fn is_overlay_default(mode: &String) -> bool {
 
 fn is_free_on_close_default(on: &bool) -> bool {
     *on == free_on_close_default()
+}
+
+fn is_keep_logs_default(on: &bool) -> bool {
+    *on == keep_logs_default()
+}
+
+fn is_language_default(language: &String) -> bool {
+    *language == language_default()
+}
+
+fn is_tile_disk_place_default(place: &String) -> bool {
+    *place == tile_disk_place_default()
 }
 
 fn is_free_disk_on_close_default(on: &bool) -> bool {
@@ -1095,6 +1118,10 @@ fn free_on_close_default() -> bool {
     true
 }
 
+fn tile_disk_place_default() -> String {
+    CacheIn::default().name().to_string()
+}
+
 fn free_disk_on_close_default() -> bool {
     true
 }
@@ -1174,6 +1201,7 @@ impl Arrangement {
             checks: checks_default(),
             tile_memory_mib: tile_memory_default(),
             tile_disk_gib: tile_disk_default(),
+            tile_disk_place: tile_disk_place_default(),
             free_on_close: free_on_close_default(),
             free_disk_on_close: free_disk_on_close_default(),
             debug_panel: false,
@@ -1401,16 +1429,16 @@ impl Arrangement {
         if !TILE_DISK_GIB.contains(&self.tile_disk_gib) {
             self.tile_disk_gib = tile_disk_default();
         }
+        self.tile_disk_place = CacheIn::of(&self.tile_disk_place).name().to_string();
         self.version = VERSION;
         self
     }
 
-
-
-
-
-
-
+    /// The stored form: JSON, the fields in the struct's order; the values that have a default
+    /// only while not the default: `language`, `keep_logs`, `debug_panel`, the meter's ppi, the
+    /// coverage limit, smoothing and its grid, the two cache bounds, the disk cache's place, `piece`, `around`,
+    /// `rest_order`, Highlight Break's three, Total ink coverage's two, Highlight Overprints' four,
+    /// the Size Gauge's three, the deeper zoom's four, the unit of lengths, `overlay` and `checks`.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
@@ -1840,6 +1868,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     checks: std::mem::take(&mut a.checks),
                     tile_memory_mib: a.tile_memory_mib,
                     tile_disk_gib: a.tile_disk_gib,
+                    tile_disk_place: std::mem::take(&mut a.tile_disk_place),
                     free_on_close: a.free_on_close,
                     free_disk_on_close: a.free_disk_on_close,
                     debug_panel: a.debug_panel,
@@ -1975,10 +2004,10 @@ mod tests {
             serde_json::from_str(&Arrangement::defaults(&[]).to_json()).unwrap();
         let object = stored.as_object_mut().unwrap();
         assert!(!object.contains_key("piece"), "only a choice is stored");
-        for key in ["language", "debug_panel"] {
-            assert!(object.remove(key).is_some(), "{key}");
-        }
         for key in [
+            "language",
+            "keep_logs",
+            "debug_panel",
             "tile_memory_mib",
             "tile_disk_gib",
             "coverage_limit",
@@ -2053,6 +2082,17 @@ mod tests {
         }
         let older = Arrangement::from_json(&stored.to_string()).unwrap();
         assert_eq!(settings(&older), defaults);
+
+        let mut written = stored.clone();
+        for (key, value) in [
+            ("language", json!("en")),
+            ("keep_logs", json!(true)),
+            ("debug_panel", json!(false)),
+        ] {
+            written[key] = value;
+        }
+        let written = Arrangement::from_json(&written.to_string()).unwrap();
+        assert_eq!(written, older, "the three at their defaults");
         assert_eq!(older.displays, [], "no width kept for a display");
         assert_eq!(older.methods, [], "no method kept");
         assert_eq!(curve(&older), no_curve);

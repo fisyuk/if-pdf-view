@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use ifpdf_view_drawing::{Dropped, FREED_AT_ONCE};
+use ifpdf_view_drawing::{DiskPlace, Dropped, FREED_AT_ONCE};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +49,8 @@ pub const APP_LANGUAGE: CommandId = CommandId::new("app.language");
 pub const APP_CACHE_MEMORY: CommandId = CommandId::new("app.cache.memory");
 /// `app.cache.disk`: the disk store's bound.
 pub const APP_CACHE_DISK: CommandId = CommandId::new("app.cache.disk");
+/// `app.cache.disk.location`: the folder the disk cache is written to.
+pub const APP_CACHE_DISK_LOCATION: CommandId = CommandId::new("app.cache.disk.location");
 /// `app.wheel`: what the mouse wheel does with a modifier held or none.
 pub const APP_WHEEL: CommandId = CommandId::new("app.wheel");
 /// `app.files`: where a file opened from outside View opens.
@@ -355,6 +357,47 @@ impl FilesIn {
         let named = |one: &FilesIn| one.name() == word;
         FilesIn::ALL.into_iter().find(named).unwrap_or_default()
     }
+}
+
+/// Where the disk cache is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum CacheIn {
+    /// The system's folder for caches.
+    #[default]
+    #[serde(rename = "system")]
+    System,
+    /// A folder next to each PDF.
+    #[serde(rename = "beside")]
+    Beside,
+    #[serde(rename = "both")]
+    Both,
+}
+
+impl CacheIn {
+    /// The options' order in the row.
+    pub const ALL: [CacheIn; 3] = [CacheIn::System, CacheIn::Beside, CacheIn::Both];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            CacheIn::System => "system",
+            CacheIn::Beside => "beside",
+            CacheIn::Both => "both",
+        }
+    }
+
+    /// The value of a stored word; another word, the first value, as [`WheelDoes::of`].
+    pub fn of(word: &str) -> CacheIn {
+        let named = |one: &CacheIn| one.name() == word;
+        CacheIn::ALL.into_iter().find(named).unwrap_or_default()
+    }
+}
+
+/// The settings of `app.cache.disk.location`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CacheInSettings {
+    #[serde(rename = "in")]
+    pub cache_in: CacheIn,
 }
 
 /// The window a file opened from View itself takes: File › Open, Open Recent, a drop onto a
@@ -966,11 +1009,30 @@ impl Session {
         self.keep_open_tiles();
     }
 
-    /// Tells the disk store which documents are open and whether the others' tiles go: at each
+    /// `app.cache.disk.location`. A place next to the files is for the next opening, on any
+    /// computer: choosing one keeps the tiles of closed documents.
+    pub(crate) fn set_cache_in(&mut self, place: CacheIn) {
+        self.set_application(|arrangement| {
+            arrangement.tile_disk_place = place.name().to_string();
+            if place != CacheIn::System {
+                arrangement.free_disk_on_close = false;
+            }
+        });
+        self.keep_open_tiles();
+    }
+
+    /// Tells the disk store which documents are open, where their tiles are written and whether the others' tiles go: at each
     /// change of any of it, the store itself included.
     pub(crate) fn keep_open_tiles(&self) {
         if let Some(store) = self.cache.store() {
-            store.keep(self.open_contents(), self.start.free_disk_on_close);
+            let open = self.documents.values();
+            let open = open.map(|open| (open.document.hash(), open.beside.clone()));
+            let place = match CacheIn::of(&self.start.tile_disk_place) {
+                CacheIn::System => DiskPlace::System,
+                CacheIn::Beside => DiskPlace::Beside,
+                CacheIn::Both => DiskPlace::Both,
+            };
+            store.keep(open.collect(), place, self.start.free_disk_on_close);
         }
     }
 
@@ -1746,6 +1808,23 @@ impl Command for CacheDisk {
     }
 }
 
+/// `app.cache.disk.location`.
+struct CacheDiskLocation;
+
+impl Command for CacheDiskLocation {
+    type Settings = CacheInSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_CACHE_DISK_LOCATION)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: CacheInSettings) -> Result<NoOutput, Error> {
+        cx.session().set_cache_in(settings.cache_in);
+        Ok(NoOutput {})
+    }
+}
+
 /// `app.wheel`.
 struct Wheel;
 
@@ -1998,6 +2077,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(crate::display::DisplaySize)?;
     r.command(CacheMemory)?;
     r.command(CacheDisk)?;
+    r.command(CacheDiskLocation)?;
     r.command(CacheFree)?;
     r.command(CacheFreeDisk)?;
     r.command(Wheel)?;
@@ -2604,6 +2684,13 @@ impl Session {
                         (size(gib, "settings-gb"), run)
                     })
                     .collect();
+                let place = CacheIn::ALL.map(|place| {
+                    let text = key(&format!("settings-disk-location-{}", place.name()));
+                    let run = invocation(APP_CACHE_DISK_LOCATION, json!({ "in": place }));
+                    (text, run)
+                });
+                let cache_in = CacheIn::of(&start.tile_disk_place);
+                let placed = CacheIn::ALL.iter().position(|one| *one == cache_in);
                 let on_disk = self.cache.store().map(|store| store.used());
                 let in_use = in_use(self.cache.stats().bytes, on_disk);
                 // Its line stands under every size where Unlimited is offered, so that nothing
@@ -2638,6 +2725,19 @@ impl Session {
                             at(&TILE_DISK_GIB, start.tile_disk_gib),
                         ),
                         about("settings-note-disk"),
+                    ),
+                    setting(
+                        "settings-disk-location",
+                        pick(
+                            "settings-disk-location",
+                            place.to_vec(),
+                            placed.unwrap_or(0),
+                        ),
+                        about(match self.sandbox {
+                            // The document portal gives a file without its folder.
+                            Some(_) => "settings-note-disk-location-flatpak",
+                            None => "settings-note-disk-location",
+                        }),
                     ),
                     setting(
                         "settings-close",

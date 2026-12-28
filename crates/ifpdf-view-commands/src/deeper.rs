@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_drawing::{
-    Composite, DrawError, Region, TILE_SIDE, Tile, TileKey, ViewImage, in_memory, lacking, lookup,
-    render_missing, tile_cells, tile_region,
+    Composite, DrawError, Region, TILE_SIDE, Tile, TileKey, ViewImage, in_memory, lacking_near,
+    lookup, render_missing, tile_cells, tile_region,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -578,7 +578,7 @@ impl Session {
             need.drawn.clone(),
             Cancel::new(),
         );
-        !lacking(&self.cache, &open.document, &request, cells).is_empty()
+        !lacking_near(&self.cache, &open.document, &request, cells).is_empty()
     }
 
     /// Starts the box's next job, one at a time; a ring's call in flight gives way, and the ring

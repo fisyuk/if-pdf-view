@@ -6,11 +6,12 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use super::{Cells, Gate, Index, K_SUFFIXES, QUEUE, Shared, Victim, forget, most_files, victims};
+use super::beside::is_folder;
+use super::{Gate, Index, K_SUFFIXES, Names, QUEUE, Shared, Victim, most_files, victims};
 
 /// A slice removes files, or reads names, for about so long, one at least: about 80 files.
 ///
@@ -25,9 +26,10 @@ pub(super) fn marker(root: &Path) -> PathBuf {
     root.join(CLEAR)
 }
 
-/// Leaves the marker; without it the Clear goes on, and ends with the process.
+/// Leaves the marker, never through a link of its name; without it the Clear goes on, and ends with the
+/// process.
 pub(super) fn mark(root: &Path) {
-    fs::write(marker(root), []).ok();
+    fs::File::create_new(marker(root)).ok();
 }
 
 /// What [`super::TileStore::keep`] asked last.
@@ -37,6 +39,8 @@ pub(super) struct Asked {
     pub open: HashSet<[u8; 32]>,
     /// Whether the others' tiles go.
     pub delete: bool,
+    /// Whether the thread ends once all is done: next to a file whose last window closed.
+    pub ends: bool,
 }
 
 /// What follows a message.
@@ -139,10 +143,7 @@ impl Folder {
 
     /// Takes a plain file whose name is ours.
     fn take(&mut self, entry: &fs::DirEntry) {
-        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
-            return;
-        }
-        match entry.file_name().to_str().and_then(ours) {
+        match kind_of(entry) {
             Some(Ours::TileOrTemporary) => self.tiles.push(entry.path()),
             Some(Ours::Record) => self.records.push(entry.path()),
             None => {}
@@ -172,13 +173,15 @@ impl Ppis {
         }
     }
 
-    /// The records of the ppis with no tile left: one would skip the quick first tiles.
-    pub fn without_tiles(self) -> Vec<PathBuf> {
-        let records = self.records.into_iter();
-        records
-            .filter(|(ppi, _)| !self.drawn.contains(ppi))
-            .map(|(_, path)| path)
-            .collect()
+    /// The records of the ppis with a tile, and of those with none left: one of these would skip the
+    /// quick first tiles.
+    pub fn records(self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let (mut with, mut without) = (Vec::new(), Vec::new());
+        for (ppi, path) in self.records {
+            let drawn = self.drawn.contains(&ppi);
+            if drawn { &mut with } else { &mut without }.push(path);
+        }
+        (with, without)
     }
 }
 
@@ -201,13 +204,13 @@ impl Pass {
     }
 
     /// Reads a name or removes a record, sparing those `noted`; whether the pass goes on.
-    fn step(&mut self, noted: &HashSet<PathBuf>) -> bool {
+    fn step(&mut self, noted: &HashSet<PathBuf>, known: &Names) -> bool {
         if let Some(names) = &mut self.names {
             if let Some(Ok(entry)) = names.next() {
                 self.ppis.take(&entry);
             } else {
                 self.names = None;
-                self.records = std::mem::take(&mut self.ppis).without_tiles();
+                self.records = std::mem::take(&mut self.ppis).records().1;
             }
             return true;
         }
@@ -217,6 +220,7 @@ impl Pass {
         };
         if !noted.contains(&record) {
             fs::remove_file(&record).ok();
+            known.forget(&record);
         }
         true
     }
@@ -241,7 +245,7 @@ impl Bound {
 
     /// Removes the next victim; its bytes. One used, written or removed since it was chosen is
     /// passed over.
-    fn victim(&mut self, index: &mut Index, cells: &Mutex<Cells>) -> Option<u64> {
+    fn victim(&mut self, index: &mut Index, names: &Names) -> Option<u64> {
         loop {
             let victim = self.victims.next()?;
             self.bytes = self.bytes.saturating_sub(victim.bytes);
@@ -252,7 +256,7 @@ impl Bound {
             // One that will not go leaves the index too: the next sweep finds it.
             fs::remove_file(&victim.path).ok();
             index.take(&victim.path);
-            forget(cells, &victim.path);
+            names.forget(&victim.path);
             if let Some(folder) = victim.path.parent()
                 && !self.touched.contains(folder)
             {
@@ -263,14 +267,9 @@ impl Bound {
     }
 
     /// Removes a victim, or goes on with the pass over a folder, which begins `noted` anew.
-    fn step(
-        &mut self,
-        index: &mut Index,
-        cells: &Mutex<Cells>,
-        noted: &mut Option<HashSet<PathBuf>>,
-    ) {
+    fn step(&mut self, index: &mut Index, names: &Names, noted: &mut Option<HashSet<PathBuf>>) {
         if self.victims.len() > 0 {
-            self.victim(index, cells);
+            self.victim(index, names);
             return;
         }
         if self.pass.is_none() {
@@ -278,7 +277,7 @@ impl Bound {
             *noted = Some(HashSet::new());
         }
         let noted_now = noted.get_or_insert_default();
-        if !(self.pass.as_mut()).is_some_and(|pass| pass.step(noted_now)) {
+        if !(self.pass.as_mut()).is_some_and(|pass| pass.step(noted_now, names)) {
             (self.pass, *noted) = (None, None);
         }
     }
@@ -328,11 +327,16 @@ pub(super) struct Deletion {
 impl Deletion {
     /// The start's list, the state 1: what other formats and engine revisions left in `folder`
     /// beside the store's own folder `name`. No Clear is taken up yet: one asked before, or left by
-    /// a quit, has another number.
-    pub fn at_start(folder: &Path, name: &str, slice: Duration) -> Deletion {
+    /// a quit, has another number. Next to a file one written lately stays.
+    pub fn at_start(shared: &Shared, folder: &Path, name: &str) -> Deletion {
         let mut others = Vec::new();
-        for (path, other) in folders(folder) {
-            if other != name && is_revision(&other) {
+        let age = shared.beside.as_ref().map(|beside| beside.age);
+        // The first opening by a new version has no folder of its own yet.
+        let there = (shared.beside.as_ref()).is_none_or(|beside| is_folder(&beside.folder));
+        let of = there.then(|| folders(folder));
+        for (path, other) in of.into_iter().flatten() {
+            shared.goes();
+            if other != name && is_revision(&other) && age.is_none_or(|age| is_older(&path, age)) {
                 others.push(Folder::of_revision(path.clone()));
                 others.extend(documents(&path).map(|(path, _)| Folder::new(path)));
             }
@@ -348,7 +352,7 @@ impl Deletion {
             others,
             noted: None,
             keep: None,
-            slice,
+            slice: shared.slice,
         }
     }
 
@@ -370,7 +374,7 @@ impl Deletion {
             self.count = shared.asks.load(Ordering::SeqCst);
         }
         self.documents.clear();
-        if self.asked.delete {
+        if self.asked.delete && shared.at_hand() {
             let closed = documents(&shared.root)
                 .filter(|(_, hash)| self.skips(hash))
                 .map(|(path, _)| Folder::new(path));
@@ -382,20 +386,19 @@ impl Deletion {
     /// Begins a Clear: its marker first, for a quit may come before the first slice; the index moves
     /// whole into what is to go, to what an earlier Clear has left.
     fn take_up(&mut self, shared: &Shared, index: &mut Index) {
-        mark(&shared.root);
+        let at_hand = shared.at_hand();
+        if at_hand {
+            mark(&shared.root);
+        }
         let mut going = std::mem::take(index);
         if let Some(before) = self.clear.take() {
             going.join(before.going);
         }
-        // Dropped outside the lock: the interface thread reads the cells.
-        let cells = {
-            let mut cells = shared.cells.lock().unwrap_or_else(PoisonError::into_inner);
-            std::mem::take(&mut *cells)
-        };
-        drop(cells);
+        shared.names.clear();
         self.bound = Bound::default();
         self.noted = Some(HashSet::new());
-        let folders = documents(&shared.root).map(|(path, _)| Folder::new(path));
+        let folders = at_hand.then(|| documents(&shared.root));
+        let folders = (folders.into_iter().flatten()).map(|(path, _)| Folder::new(path));
         self.clear = Some(Clear {
             going,
             folders: folders.collect(),
@@ -451,11 +454,12 @@ impl Deletion {
 
     /// Removes files whose paths are known already until so many `bytes` and `files` are gone
     /// ([`After::Remove`]).
-    pub fn remove(&mut self, bytes: u64, files: u64, index: &mut Index, cells: &Mutex<Cells>) {
+    pub fn remove(&mut self, bytes: u64, files: u64, index: &mut Index, shared: &Shared) {
         let (mut freed, mut gone) = (0u64, 0);
         while freed < bytes || gone < files {
+            shared.goes();
             let cleared = self.clear.as_mut().and_then(Clear::known);
-            let Some(one) = cleared.or_else(|| self.bound.victim(index, cells)) else {
+            let Some(one) = cleared.or_else(|| self.bound.victim(index, &shared.names)) else {
                 return;
             };
             freed = freed.saturating_add(one);
@@ -464,17 +468,18 @@ impl Deletion {
     }
 
     /// Goes on with the lists for a slice, one name or file at least.
-    pub fn slice(&mut self, root: &Path, index: &mut Index, cells: &Mutex<Cells>) {
+    pub fn slice(&mut self, shared: &Shared, index: &mut Index) {
         let started = Instant::now();
         while !self.is_empty() {
-            self.step(root, index, cells);
+            shared.goes();
+            self.step(&shared.root, index, &shared.names);
             if started.elapsed() >= self.slice {
                 return;
             }
         }
     }
 
-    fn step(&mut self, root: &Path, index: &mut Index, cells: &Mutex<Cells>) {
+    fn step(&mut self, root: &Path, index: &mut Index, names: &Names) {
         if let Some(folder) = self.documents.last_mut() {
             match folder.next() {
                 Next::Name => {}
@@ -483,7 +488,7 @@ impl Deletion {
                     if removed(&path) {
                         index.take(&path);
                         self.written(&path);
-                        forget(cells, &path);
+                        names.forget(&path);
                     }
                 }
                 Next::End => {
@@ -513,7 +518,7 @@ impl Deletion {
                 }
             }
         } else if !self.bound.is_empty() {
-            self.bound.step(index, cells, &mut self.noted);
+            self.bound.step(index, names, &mut self.noted);
         } else if let Some(folder) = self.others.last_mut() {
             // In no index, though their names are those of ours.
             match folder.next() {
@@ -537,8 +542,19 @@ fn removed(path: &Path) -> bool {
     }
 }
 
+/// Whether nothing was written for `age` in a revision's folder `path`, by its own time and those of its
+/// documents' folders. One whose time does not come, or is still to come, is not.
+fn is_older(path: &Path, age: Duration) -> bool {
+    let now = SystemTime::now();
+    let old = |path: &Path| {
+        let written = fs::metadata(path).and_then(|meta| meta.modified());
+        written.is_ok_and(|at| now.duration_since(at).is_ok_and(|since| since >= age))
+    };
+    old(path) && documents(path).all(|(path, _)| old(&path))
+}
+
 /// The documents' folders in the store's folder `root`, with their hashes.
-fn documents(root: &Path) -> impl Iterator<Item = (PathBuf, [u8; 32])> {
+pub(super) fn documents(root: &Path) -> impl Iterator<Item = (PathBuf, [u8; 32])> {
     folders(root).filter_map(|(path, name)| Some((path, hash_of(&name)?)))
 }
 
@@ -572,8 +588,19 @@ fn ours(name: &str) -> Option<Ours> {
     let Some(temporary) = name.strip_suffix(".tmp") else {
         return whole(name);
     };
-    let (of, pid) = temporary.rsplit_once('.')?;
-    (is_number(pid) && whole(of).is_some()).then_some(Ours::TileOrTemporary)
+    let (of, number) = temporary.rsplit_once('.')?;
+    (is_number(number) && whole(of).is_some()).then_some(Ours::TileOrTemporary)
+}
+
+/// What the plain file `entry` of a document's folder is; `None` for a link too.
+fn kind_of(entry: &fs::DirEntry) -> Option<Ours> {
+    let plain = entry.file_type().is_ok_and(|kind| kind.is_file());
+    entry.file_name().to_str().filter(|_| plain).and_then(ours)
+}
+
+/// Whether `entry` is a plain file of a name of ours.
+pub(super) fn is_ours(entry: &fs::DirEntry) -> bool {
+    kind_of(entry).is_some()
 }
 
 /// Whether `stem` is the drawing options, 16 hex digits, and `numbers` numbers after them.
@@ -600,7 +627,7 @@ fn is_revision(name: &str) -> bool {
 }
 
 /// The document's hash a folder is named by.
-fn hash_of(name: &str) -> Option<[u8; 32]> {
+pub(super) fn hash_of(name: &str) -> Option<[u8; 32]> {
     if !is_hex(name, 64) {
         return None;
     }

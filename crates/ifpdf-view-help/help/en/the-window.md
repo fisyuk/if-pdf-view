@@ -12,10 +12,10 @@ A document window: the toolbar on top, the drawers on the left, the side panel o
 ## Parts
 
 1. The toolbar (1): the tools in two blocks, **Navigate** and **Measure**, the zoom field, the page number of a document of two pages or more, the units button and the edge smoothing button. In **Navigate**, buttons switch how the page is shown, {cmd:view.preview} and {cmd:view.wireframe} among them; the pressed one is the window's mode. See {page:wireframe}.
-2. A drawer (2): the file information, the page's objects and messages; while {cmd:app.debug} is on, also {panel:view.timing} and {panel:view.debug}. Click an icon on the left edge to open one; opening one closes the other.
+2. A drawer (2): the file information, the page's objects, comments and messages; while {cmd:app.debug} is on, also {panel:view.timing} and {panel:view.debug}. Click an icon on the left edge to open one; opening one closes the other.
 3. The tool options bar (3), over the page: the current tool's settings and a hint on how to use it.
 4. The side panel (4): the sections {panel:view.navigator}, {panel:view.quality}, {panel:view.inks} and {panel:view.layers}. Fold a section by its header, close it with its ×, and move it up or down with {cmd:window.section.move}.
-5. The status line (5): the page, the zoom, what the screen shows, the display profile and the state of the check that is on.
+5. The status line (5): the page, the number of comments, the zoom, what the screen shows, the display profile and the state of the check that is on.
 
 ## Display profile
 

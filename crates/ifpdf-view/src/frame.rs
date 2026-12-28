@@ -5683,6 +5683,21 @@ pub(crate) mod tests {
         );
     }
 
+    /// the Comments drawer with a comment chosen, its replies under it; on the page the
+    /// numbers and the frame round the place.
+    #[test]
+    fn the_comments_drawer() {
+        let file = File::new("comments", &ifpdf_view_document::testing::comments_pdf());
+        let mut bench = bench(Arc::new(EngineRender), 1200, 750);
+        open(&mut bench, &file);
+        let comments = json!({ "id": "view.comments" });
+        run(&mut bench, WINDOW_DRAWER.as_str(), comments);
+        run(&mut bench, "comments.show", json!({ "n": 1 }));
+        let still = rect(&bench, bench.harness.get_widget(STATUS_LINE).id()).center();
+        bench.harness.mouse_move(still);
+        assert_render_snapshot!(bench.harness, "comments_1_drawer");
+    }
+
 
 
     struct ThreeFonts;

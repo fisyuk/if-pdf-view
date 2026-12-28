@@ -1859,12 +1859,13 @@ fn pages(cx: &PanelView<'_>) -> Content {
 
 /// The frame's order of View's own panels, whichever extension registers each: a built-in
 /// extension registers after the core, its panels keep their places ([`Registrar::panel`]).
-pub(crate) const ORDER: [&str; 12] = [
+pub(crate) const ORDER: [&str; 13] = [
     OBJECTS,
     PAGES,
     DOCUMENT,
     INK_DETAILS,
     FONTS,
+    ifpdf_view_browse::COMMENTS,
     MESSAGES,
     // The timing log's drawer beside Messages, then the Debug drawer.
     TIMING,
@@ -1916,6 +1917,11 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.panel(Box::new(TimingPanel::default()))?;
     r.panel(crate::session::debug::panel())?;
     r.panel(crate::session::quality::panel())
+}
+
+/// The Comments drawer: the built-in extension `view.comments`, a guest.
+pub(crate) fn comments() -> Box<dyn ifpdf_view_extension::Guest> {
+    Box::new(ifpdf_view_browse::CommentsDrawer::new())
 }
 
 /// The Document and Fonts drawers: the built-in extension `view.document`, a guest;

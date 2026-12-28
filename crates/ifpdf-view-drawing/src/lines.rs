@@ -837,7 +837,7 @@ mod tests {
         let store = TileStore::open(&folder, u64::MAX).expect("a store");
         store.write(Arc::new(own.clone()), Arc::new(PageNotes::default()), 1);
         store.settle();
-        let read = store.read(&own.key, sheet).map(|(tile, _)| tile);
+        let read = store.read(&own.key, sheet, 1).map(|(tile, _)| tile);
         drop(store);
         std::fs::remove_dir_all(&folder).ok();
         assert_eq!(read, Some(own), "the disk");

@@ -39,6 +39,9 @@
 //!
 //!
 //!
+//!
+//!
+//!
 //! a PDF an extension made of a file ([`Document::open_made`]) is a PDF like any other;
 //! [`Document::made`] tells what of.
 
@@ -58,6 +61,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 
+pub mod comments;
 mod file_info;
 mod format;
 mod ink_list;

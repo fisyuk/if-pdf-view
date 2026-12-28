@@ -303,7 +303,7 @@ fn on_surface(shows: &Shows, point: PagePoint) -> Option<[f64; 2]> {
 
 /// A point's cross at `at` of the surface and its number's disk beside it: right of and
 /// above it, or left or below where the surface, `width` wide, ends within [`NEAR`].
-fn cross_and_number(width: f64, at: [f64; 2], n: u8, out: &mut Vec<Mark>) {
+fn cross_and_number(width: f64, at: [f64; 2], n: u16, out: &mut Vec<Mark>) {
     let [x, y] = at;
     let half = CROSS / 2.0;
     let mut push = |shape: Shape| {
