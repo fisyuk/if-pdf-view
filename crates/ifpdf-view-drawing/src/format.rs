@@ -53,11 +53,7 @@ pub(crate) fn cut_tiles(
                         let from = line * stride + left;
                         cut.extend_from_slice(samples.get(from..from + span).unwrap_or_default());
                     }
-                    Plate {
-                        name: name.clone(),
-                        equivalent: *equivalent,
-                        samples: cut,
-                    }
+                    Plate::new(name.clone(), *equivalent, cut)
                 })
                 .collect();
             let key = key(column, row);

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
-use ifpdf_view_document::testing::{inks_pdf, layers_pdf};
+use ifpdf_view_document::testing::{inks_pdf, layers_pdf, pages_pdf};
 use ifpdf_view_drawing::{
     Composite, DrawError, EngineRender, Field, GROUND_PIXELS, GROUND_SIDE, KEPT_BYTES, Kept,
     OVERVIEW, PageBoxes, PlatesRequest, Region, Render, ShownBox, ShownInks, ShownRect, TILE_SIDE,
@@ -8777,6 +8777,73 @@ fn the_small_picture_rests_while_hidden() {
         assert_small(&bench, bench.view().shown(), id);
         assert!(small(&bench).0 != before, "{id}: the new picture");
     }
+}
+
+/// An ink's square is its solid on the page shown, where the file gives one name another color on
+/// each of two pages: after each change of the page, the one back to tiles in memory too, where no
+/// job comes that would list the inks again. So with the shade an Opaque ink has near the white of
+/// the paper, on the second page alone. Defects: the list kept from the page before, or by the CMYK;
+/// the shade not made with a new square, or left after the old one.
+#[test]
+fn an_ink_s_square_is_its_solid_on_the_page_shown() {
+    let page = |lab: &str| {
+        let space = format!(
+            "[/Separation /Spot [/Lab << /WhitePoint [0.9642 1 0.8249] /Range [-128 127 -128 127] >>] \
+             << /FunctionType 2 /Domain [0 1] /C0 [100 0 0] /C1 [{lab}] /N 1 >>]"
+        );
+        let resources = format!("<< /ColorSpace << /S {space} >> >>");
+        (resources, b"/S cs 1 scn 0 0 100 100 re f".to_vec())
+    };
+    let folder = Folder::new("ink-squares");
+    let file = folder.file(
+        "two.pdf",
+        &pages_pdf(100.0, 100.0, &[page("62 65 70"), page("99 0 0")]),
+    );
+    let mut bench = Bench::new(Arc::new(EngineRender), 2);
+    bench.session.set_area(bench.window, 200.0, 200.0, 1.0);
+    bench.open(&file);
+    bench.session.settle(&bench.jobs);
+
+    let near = |one: [u8; 3], other: [u8; 3], by: u8| {
+        (one.iter().zip(other)).all(|(one, other)| one.abs_diff(other) <= by)
+    };
+    let solid = |bench: &Bench| -> [u8; 3] {
+        let image = bench.view().shown().expect("the page is shown");
+        let (width, height) = (image.region.width as usize, image.region.height as usize);
+        let at = (height / 2 * width + width / 2) * 4;
+        image.rgba[at..at + 3].try_into().expect("a pixel")
+    };
+    let square = |bench: &Bench| {
+        let ink = bench.view().inks().find("Spot").expect("the ink");
+        ink.swatch.expect("its square")
+    };
+    let first = square(&bench);
+    assert!(near(first, solid(&bench), 1), "{first:?} on page 1");
+    bench.run("view.page.next", json!({}));
+    bench.session.settle(&bench.jobs);
+    let second = square(&bench);
+    assert!(near(second, solid(&bench), 1), "{second:?} on page 2");
+    assert!(!near(first, second, 100), "{first:?} and {second:?}");
+    bench.run("view.page.previous", json!({}));
+    bench.session.poll(&bench.jobs);
+    let view = bench.view();
+    assert!(
+        view.in_flight.is_none() && view.held.as_ref().is_some_and(|held| held.need.page == 1),
+        "page 1 is served from memory"
+    );
+    assert_eq!(square(&bench), first, "back on page 1");
+    bench.session.settle(&bench.jobs);
+    assert!(near(first, solid(&bench), 1), "back on page 1");
+
+    bench.run("ink.kind", json!({ "ink": "Spot", "kind": "opaque" }));
+    bench.run("view.page.next", json!({}));
+    bench.session.settle(&bench.jobs);
+    let shade = solid(&bench);
+    assert!(near(shade, [232; 3], 2), "{shade:?}, a shade of white");
+    bench.run("view.page.previous", json!({}));
+    bench.session.settle(&bench.jobs);
+    let back = solid(&bench);
+    assert!(near(back, first, 2), "{back:?}, its own color on page 1");
 }
 
 /// a ruler's length sets the width of its display alone, kept in the

@@ -74,13 +74,15 @@ fn tiles() -> Vec<Arc<Tile>> {
             let region = tile_region(column, row, RASTER);
             let plates = PLATES
                 .iter()
-                .map(|(name, value)| Plate {
-                    name: (*name).to_string(),
-                    equivalent: None,
-                    samples: (region.y..region.y + region.height)
-                        .flat_map(|y| (region.x..region.x + region.width).map(move |x| (x, y)))
-                        .map(|(x, y)| value(x, y))
-                        .collect(),
+                .map(|(name, value)| {
+                    Plate::new(
+                        *name,
+                        None,
+                        (region.y..region.y + region.height)
+                            .flat_map(|y| (region.x..region.x + region.width).map(move |x| (x, y)))
+                            .map(|(x, y)| value(x, y))
+                            .collect(),
+                    )
                 })
                 .collect();
             let key = TileKey {
@@ -274,11 +276,7 @@ fn strip(width: u32, planes: Vec<(String, Vec<u8>)>) -> Tile {
         },
         plates: planes
             .into_iter()
-            .map(|(name, samples)| Plate {
-                name,
-                equivalent: None,
-                samples,
-            })
+            .map(|(name, samples)| Plate::new(name, None, samples))
             .collect(),
         lines: None,
         ring: None,

@@ -13,19 +13,51 @@ use ifpdf_preview::{ScreenLink, SpotColour, SrgbLink};
 use ifpdf_render::{Error, Profiles};
 use ifpdf_view_document::{Document, IntentProfile, NotUsed};
 
-use crate::{DrawError, preview_error};
+use crate::{DrawError, preview_error, wide};
 
 /// What a document's plates and picture are made by.
 pub(crate) struct Colors {
     /// Into the profile's inks: the objects of a page in RGB, Lab and ICC colors.
     pub(crate) profiles: Profiles,
-    /// From the profile's inks to the screen: a swatch, its Lab, the inks summed as CMYK.
+    /// Between Lab and the sRGB of the screen: the colors a person picks, the Lab of a swatch.
     pub(crate) link: SrgbLink,
     /// From the profile's inks to the wide RGB of the page's picture, on the calling thread: the
     /// tiles are split over threads by their job.
     pub(crate) screen: ScreenLink,
     /// The inks' colors by [`Colors::table`].
-    tables: Mutex<HashMap<[u16; 4], Arc<SpotColour>>>,
+    tables: Mutex<HashMap<[u16; 4], OwnColor>>,
+}
+
+/// The color of a spot ink by its table of 256 tones, from paper to the solid; a clone shares it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnColor(Arc<SpotColour>);
+
+impl OwnColor {
+    pub(crate) fn new(table: SpotColour) -> OwnColor {
+        OwnColor(Arc::new(table))
+    }
+
+    /// The color of the words `tints`, three of the wide RGB a tone, as [`OwnColor::tints`] gives
+    /// them.
+    pub(crate) fn of_tints(tints: [[u16; 3]; 256]) -> OwnColor {
+        OwnColor::new(SpotColour::from_tints(tints))
+    }
+
+    pub(crate) fn tints(&self) -> &[[u16; 3]; 256] {
+        self.0.tints()
+    }
+
+    /// The table, as the engine's composite takes it.
+    pub(crate) fn table(&self) -> &SpotColour {
+        &self.0
+    }
+
+    /// The solid in sRGB, by the way the page's picture goes: the ink's square is its pixel there.
+    pub fn solid(&self) -> [u8; 3] {
+        let [.., [red, green, blue]] = *self.tints();
+        let rgba = wide::srgb(&[red, green, blue, u16::MAX]);
+        rgba.first_chunk().copied().unwrap_or_default()
+    }
 }
 
 /// The most tables a profile keeps, 1.5 MB of them.
@@ -56,16 +88,17 @@ impl Colors {
         })
     }
 
-    /// The colors of an ink at its 256 tones, by its CMYK `equivalent`. Kept, for one takes some
+    /// The color of an ink by its CMYK `equivalent`, its tints straight to it: of one the file gives
+    /// no color of its own, and of a process ink's square. Kept, for one takes some
     /// 10 us and every tile asks for each of its spot inks; at [`TABLES`] all go, so a file of more
     /// inks pays only that time.
-    pub(crate) fn table(&self, equivalent: [u16; 4]) -> Result<Arc<SpotColour>, DrawError> {
+    pub(crate) fn table(&self, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
         let kept = || self.tables.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(table) = kept().get(&equivalent) {
             return Ok(table.clone());
         }
         // Outside the lock: the other tiles go on.
-        let table = Arc::new(self.screen.recipe(equivalent).map_err(preview_error)?);
+        let table = OwnColor::new(self.screen.recipe(equivalent).map_err(preview_error)?);
         let mut tables = kept();
         if tables.len() >= TABLES {
             tables.clear();

@@ -1,7 +1,7 @@
 ---
 covers: panel:view.inks, cmd:ink.alone, cmd:ink.kind, cmd:ink.method, cmd:app.overlay, cmd:app.process
 related: substrate, ink-details, layers, settings
-words: process inks, CMYK, not on page, missing ink, separations, plates, spot color, show ink, hide ink, single plate, ink order, print order, ink sequence, printing sequence, opaque ink, ink opacity, semi-opaque ink, translucent ink, spot ink overprint, solidity, simulation, white, varnish, technical ink, printing method, offset, gravure, flexo, screen printing, inkjet, toner
+words: process inks, CMYK, not on page, missing ink, separations, plates, spot color, show ink, hide ink, single plate, ink order, print order, ink sequence, printing sequence, opaque ink, ink opacity, semi-opaque ink, translucent ink, spot ink overprint, solidity, simulation, white, varnish, technical ink, printing method, offset, gravure, flexo, screen printing, inkjet, toner, tint, swatch
 ---
 # Inks
 
@@ -74,7 +74,8 @@ A method that is **Normal**, **Opaque** or **Semi-opaque** gives that kind to it
 
 - A **Normal** spot ink over other inks is multiplied over them as a transparent layer; the process inks go to the screen together, through the **Simulation profile**.
 - That overprint is an estimate. A solid spot ink over other solid inks looks darker than in print, and some mixes differ in hue: orange over cyan or green shows green, where print gives brown.
-- A spot ink's color on the page may differ slightly from its swatch in the list.
+- A spot ink has on the page the color and the tints that the file gives it, until you choose another color in its picker. Its swatch in the list is the color of its solid on white paper; where pages define the ink differently, the swatch follows the current page. Until a page with the ink has been shown, the swatch is the closest CMYK color.
+- The Lab values in an ink's picker are those of its swatch, an sRGB color, not the file's: for a color outside sRGB the two differ.
 - Nothing in the document changes: the colors, kinds, printing methods and order are those of the screen alone. The status line tells when the colors, kinds or order differ from the file; {panel:view.ink.details} marks a method you changed.
 - While the picker is open, the page shows the color, kind and opacity that **OK** would keep, also those a printing method or **Reset** brings. A new place in the print order shows only after **OK**.
 - While the page shows the marks or the simulation of a check, outlines or a seamless repeat, a change to or from **Technical** shows only after **OK**.

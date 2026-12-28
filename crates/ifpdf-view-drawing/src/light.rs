@@ -12,7 +12,7 @@ use crate::compose::{Beneath, Composite, Lay, ShownInk, ShownInks, blend, on_sub
 use crate::cover::{
     Covered, InkKind, SUBSTRATE_WHITE, Substrate, SubstrateKind, cover, covered, laid, walk,
 };
-use crate::tiles::{Plate, Tile};
+use crate::tiles::Tile;
 use crate::{DrawError, Render, edge};
 
 /// The whole of a pixel, 255 · 255: an opacity of 255 at a plate value of 255.
@@ -189,11 +189,7 @@ fn left_by(laid: &Tile, tile: &Tile, walk: &[&ShownInk]) -> Tile {
             for (v, p) in samples.iter_mut().zip(&product) {
                 *v = covered(*v, *p);
             }
-            plates.push(Plate {
-                name: plate.name.clone(),
-                equivalent: plate.equivalent,
-                samples,
-            });
+            plates.push(plate.like(samples));
         }
         if ink.kind == InkKind::Opaque
             && let Some(plate) = tile.plate(&ink.name)

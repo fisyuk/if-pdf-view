@@ -740,11 +740,7 @@ mod tests {
                 row: 0,
             },
             region: region(0, 0, width, height),
-            plates: vec![Plate {
-                name: "F".to_string(),
-                equivalent: None,
-                samples: vec![200; pixels],
-            }],
+            plates: vec![Plate::new("F", None, vec![200; pixels])],
             lines: None,
             ring: None,
         };

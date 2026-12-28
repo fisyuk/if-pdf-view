@@ -775,6 +775,16 @@ pub(crate) struct Overview {
     pub source: Weak<ViewImage>,
 }
 
+/// The color of an ink's square in the list.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Swatch {
+    pub(crate) rgb: [u8; 3],
+    pub(crate) lab: [f32; 3],
+    /// The solid of the color the file gives the ink on the page shown last with it; else that of
+    /// its CMYK, which gives way to such a one.
+    pub(crate) own: bool,
+}
+
 /// The view of one window.
 #[derive(Clone, Debug)]
 pub struct View {
@@ -839,10 +849,10 @@ pub struct View {
     /// The embedded profiles of CMYK objects: the window's choice, at first the setting's
     /// ([`crate::profiles`]).
     pub(crate) profiles: ObjectProfiles,
-    /// The swatches and their Lab known, by ink name, so each is computed once a document.
-    pub(crate) swatches: HashMap<String, ([u8; 3], [f32; 3])>,
-    /// The shades near the substrate and their Lab, by ink name, computed with the swatches.
-    ///
+    /// The swatches known, by ink name: of an ink not on the page shown the one known last.
+    pub(crate) swatches: HashMap<String, Swatch>,
+    /// The shades near the substrate and their Lab, by ink name, computed with the swatches, each
+    /// anew with its own.
     pub(crate) shades: HashMap<String, ([u8; 3], [f32; 3])>,
     /// What the inks are printed on.
     pub(crate) substrate: ViewSubstrate,

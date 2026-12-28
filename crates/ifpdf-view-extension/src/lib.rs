@@ -2769,11 +2769,11 @@ pub struct Piece {
     pub plates: Vec<String>,
     pub reader: Reader,
     /// One more plate after the named ones, its ink empty: the page's reflectance in red light
-    /// over the region, the red channel of the inks of the plates View renders there summed as
-    /// CMYK, not of the picture shown: each ink but the Technical ones, whatever its eye,
-    /// in the window's print order with its color and opacity; the front side; the substrate. It
-    /// is decoded from sRGB to linear light, 255 a reflectance of 1. Only of a
-    /// piece the extension reads.
+    /// over the region, the red channel of the plates View renders there composed as the picture
+    /// on the screen is, each spot ink in the color and the tints the file gives it: each
+    /// ink but the Technical ones, whatever its eye, in the window's print order with its color
+    /// and opacity; the front side; the substrate. It is decoded from sRGB to linear light, 255 a
+    /// reflectance of 1. Only of a piece the extension reads.
     #[serde(default)]
     pub red: bool,
 }

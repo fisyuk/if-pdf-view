@@ -26,11 +26,7 @@ fn tile(black: u8, lines: bool) -> Tile {
         let four = [ground, line, line, 0];
         four.repeat(WIDTH as usize / 4)
     };
-    let plate = |name: &str, equivalent, samples| Plate {
-        name: name.to_string(),
-        equivalent: Some(equivalent),
-        samples,
-    };
+    let plate = |name: &str, equivalent, samples| Plate::new(name, Some(equivalent), samples);
     Tile {
         key: TileKey {
             hash: [0; 32],
@@ -304,10 +300,7 @@ fn a_tile_is_its_place_of_the_page_in_one_piece() {
                     samples[to..to + width].copy_from_slice(&of.samples[from..from + width]);
                 }
             }
-            Plate {
-                samples,
-                ..plate.clone()
-            }
+            plate.like(samples)
         });
         let page = Tile {
             key: tiles[0].key,

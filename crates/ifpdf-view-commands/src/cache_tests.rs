@@ -314,11 +314,7 @@ fn a_poll_evicts_without_a_reclaim() {
                 width: SIDE,
                 height: SIDE,
             },
-            plates: vec![Plate {
-                name: String::new(),
-                equivalent: None,
-                samples: vec![0; TILE as usize],
-            }],
+            plates: vec![Plate::new("", None, vec![0; TILE as usize])],
             lines: None,
             ring: None,
         }));
@@ -366,11 +362,7 @@ fn a_warning_shrinks_the_memory_cache_once() {
             height: SIDE,
         };
         let samples = vec![0; TILE as usize];
-        let plates = vec![Plate {
-            name: String::new(),
-            equivalent: None,
-            samples,
-        }];
+        let plates = vec![Plate::new("", None, samples)];
         drop::<Arc<Tile>>(cache.put(Tile {
             key: key(column),
             region,
@@ -443,11 +435,7 @@ fn closing_a_document_drops_off_thread_and_triggers_reclaim_after_drop() {
                 width: SIDE,
                 height: SIDE,
             },
-            plates: vec![Plate {
-                name: String::new(),
-                equivalent: None,
-                samples: vec![0; size],
-            }],
+            plates: vec![Plate::new("", None, vec![0; size])],
             lines: None,
             ring: None,
         });
@@ -687,11 +675,7 @@ fn free_on_close_setting_persists_and_controls_tile_forgetting() {
             width: 256,
             height: 256,
         },
-        plates: vec![Plate {
-            name: String::new(),
-            equivalent: None,
-            samples: vec![0; 1024],
-        }],
+        plates: vec![Plate::new("", None, vec![0; 1024])],
         lines: None,
         ring: None,
     });

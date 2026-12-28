@@ -264,11 +264,10 @@ impl Render for Stub {
                 };
                 rows.flat_map(line).collect()
             };
-            let plates = painted.iter().zip(INKS).map(|(plate, name)| Plate {
-                name: name.to_string(),
-                equivalent: Some([0, 0, 0, 32760]),
-                samples: samples(plate),
-            });
+            let plates = painted
+                .iter()
+                .zip(INKS)
+                .map(|(plate, name)| Plate::new(name, Some([0, 0, 0, 32760]), samples(plate)));
             Tile {
                 key: TileKey {
                     hash: document.hash(),
@@ -1838,12 +1837,12 @@ fn codes_settings_from_before() {
     }
 }
 
-/// the red light is that of the inks summed as CMYK, not of the
-/// picture shown. A solid orange over Magenta at 50 % is 227 in sRGB's red by the sum, 196 in
-/// linear light, and 166 by the picture. Defect: a code's contrast
-/// moved with the picture, by up to 28 points of 100, and nothing says so.
+/// The red light is that of the picture shown. A solid orange over Magenta at 50 % is 211 in sRGB's
+/// red there, 166 in linear light; by the inks summed as CMYK it would be 196.
+/// Defect: a code's contrast is taken from another
+/// picture than the one on the screen, up to 28 points of 100 apart.
 #[test]
-fn the_red_light_is_that_of_the_summed_inks() {
+fn the_red_light_is_that_of_the_picture() {
     let orange = separation("Orange", [0.0, 0.6, 1.0, 0.0]);
     let resources = format!(
         "<< /ColorSpace << /Orange {orange} >> \
@@ -1886,5 +1885,5 @@ fn the_red_light_is_that_of_the_summed_inks() {
     };
     let red = super::red_light(&tiles, region, &document, &shown, &EngineRender);
     let middle = red.expect("the red light")[20 * 40 + 20];
-    assert!(middle.abs_diff(196) <= 1, "{middle}");
+    assert!(middle.abs_diff(166) <= 1, "{middle}");
 }

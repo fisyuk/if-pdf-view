@@ -47,10 +47,12 @@ fn tile(plates: &[(&str, &dyn Fn(usize) -> u8)]) -> Tile {
             height: side,
         },
         plates: (plates.iter())
-            .map(|(name, sample)| Plate {
-                name: (*name).to_string(),
-                equivalent: Some(equivalent(name)),
-                samples: (0..SIDE * SIDE).map(sample).collect(),
+            .map(|(name, sample)| {
+                Plate::new(
+                    *name,
+                    Some(equivalent(name)),
+                    (0..SIDE * SIDE).map(sample).collect(),
+                )
             })
             .collect(),
         lines: None,

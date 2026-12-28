@@ -470,7 +470,7 @@ pub(crate) fn everything() -> Pages {
 
 /// The pages of which the layer inks may lack something: all, without the list or
 /// past a limit; the unread ones; those whose run with every layer shown failed; and those with a
-/// JPEG 2000 image, which the engine leaves out where it has no `/ColorSpace`.
+/// JPEG 2000 image, which the engine leaves out where it cannot read the color of its data.
 pub(crate) fn unknown(data: &info::Data, notes: &[info::Note]) -> Pages {
     let limited = notes.iter().any(|note| note.code == LIMIT);
     let (false, Some(_), Some(features)) = (limited, &data.layer_inks, features_shown(data)) else {

@@ -503,11 +503,7 @@ impl Finer {
                     patch.reduce(name, &mut samples, region);
                 }
             }
-            plates.push(Plate {
-                name: plate.name.clone(),
-                equivalent: plate.equivalent,
-                samples,
-            });
+            plates.push(plate.like(samples));
         }
         Tile {
             key: self.key,
@@ -698,12 +694,14 @@ mod tests {
     fn put(cache: &TileCache, key: TileKey, raster: (u32, u32), plates: &[Painted]) {
         let region = tile_region(key.column, key.row, raster);
         let plates = (plates.iter())
-            .map(|(name, value)| Plate {
-                name: (*name).to_string(),
-                equivalent: None,
-                samples: (region.y..region.y + region.height)
-                    .flat_map(|y| (region.x..region.x + region.width).map(move |x| value(x, y)))
-                    .collect(),
+            .map(|(name, value)| {
+                Plate::new(
+                    *name,
+                    None,
+                    (region.y..region.y + region.height)
+                        .flat_map(|y| (region.x..region.x + region.width).map(move |x| value(x, y)))
+                        .collect(),
+                )
             })
             .collect();
         drop(cache.put(Tile {
@@ -808,11 +806,7 @@ mod tests {
         let plate = vec![7u8; (TILE_SIDE * TILE_SIDE) as usize];
         for (column, row) in whole(fine) {
             let plates = (0..65)
-                .map(|at| Plate {
-                    name: format!("P{at}"),
-                    equivalent: None,
-                    samples: plate.clone(),
-                })
+                .map(|at| Plate::new(format!("P{at}"), None, plate.clone()))
                 .collect();
             let tile = Tile {
                 key: key(&one, (1, 144), &drawn, (column, row, 1)),
@@ -952,11 +946,7 @@ mod tests {
             let raster = self.sheet.raster(&self.document, 1, of.1).unwrap();
             for &(column, row) in cells {
                 let key = key(&self.document, of, layers, (column, row, k));
-                let plate = |index: usize| Plate {
-                    name: index.to_string(),
-                    equivalent: None,
-                    samples: Vec::new(),
-                };
+                let plate = |index: usize| Plate::new(index.to_string(), None, Vec::new());
                 drop(self.cache.put(Tile {
                     key,
                     region: tile_region(column, row, raster),

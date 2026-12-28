@@ -881,11 +881,7 @@ pub fn moved<'a>(
     {
         let is_shown = shown.inks.iter().any(|ink| ink.name == plate.name);
         if is_shown && !plates.iter().any(|known| known.name == plate.name) {
-            plates.push(Plate {
-                name: plate.name.clone(),
-                equivalent: plate.equivalent,
-                samples: vec![0; pixels],
-            });
+            plates.push(plate.like(vec![0; pixels]));
         }
     }
     let mut ways: Vec<[i32; 2]> = Vec::new();
@@ -1045,10 +1041,8 @@ mod tests {
             .into_iter()
             .map(|(column, row)| {
                 let region = tile_region(column, row, RASTER);
-                let plate = |(name, samples): (&str, &Vec<u8>)| Plate {
-                    name: name.to_string(),
-                    equivalent: None,
-                    samples: cut(region, samples),
+                let plate = |(name, samples): (&str, &Vec<u8>)| {
+                    Plate::new(name, None, cut(region, samples))
                 };
                 Tile {
                     key: key(column, row),
@@ -1254,11 +1248,7 @@ mod tests {
         let tile = Tile {
             key: TileKey { k: 2, ..key(0, 0) },
             region: region([0, 0, 200, 200]),
-            plates: vec![Plate {
-                name: "Cyan".into(),
-                equivalent: None,
-                samples: vec![102; 200 * 200],
-            }],
+            plates: vec![Plate::new("Cyan", None, vec![102; 200 * 200])],
             lines: None,
             ring: None,
         };
@@ -1307,11 +1297,7 @@ mod tests {
                         samples.push(of(region.x + i, region.y + j));
                     }
                 }
-                Plate {
-                    name: name.into(),
-                    equivalent: None,
-                    samples,
-                }
+                Plate::new(name, None, samples)
             };
             out.push(Tile {
                 key: TileKey {
@@ -1525,11 +1511,7 @@ mod tests {
                         ..key(column, row)
                     },
                     region: at,
-                    plates: vec![Plate {
-                        name: "Cyan".into(),
-                        equivalent: None,
-                        samples,
-                    }],
+                    plates: vec![Plate::new("Cyan", None, samples)],
                     lines: None,
                     ring: None,
                 }

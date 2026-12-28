@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
 
+use crate::colors::OwnColor;
 use crate::compose::ShownInks;
 use crate::cover::laid;
 use crate::field::{Field, Repeat};
@@ -199,13 +200,48 @@ pub struct TileKey {
 }
 
 /// One plate of a tile: its colorant name (the engine's text of the PDF name,
-/// `ifpdf_info::name`), its CMYK equivalent (frac 0…32760, as `ifpdf_render::Plane::equivalent`)
-/// and its 8-bit samples, row by row.
+/// `ifpdf_info::name`), its CMYK equivalent (frac 0…32760, as `ifpdf_render::Plane::equivalent`),
+/// its 8-bit samples, row by row, and the ink's own color ([`Plate::own`]). Made by [`Plate::new`],
+/// or by [`Plate::like`] where it is another's ink: a copy by its fields would lose the color.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plate {
     pub name: String,
     pub equivalent: Option<[u16; 4]>,
     pub samples: Vec<u8>,
+    own: Option<OwnColor>,
+}
+
+impl Plate {
+    /// A plate of an ink without a color of its own.
+    pub fn new(name: impl Into<String>, equivalent: Option<[u16; 4]>, samples: Vec<u8>) -> Plate {
+        Plate {
+            name: name.into(),
+            equivalent,
+            samples,
+            own: None,
+        }
+    }
+
+    /// The plate of the same ink with other samples.
+    pub fn like(&self, samples: Vec<u8>) -> Plate {
+        Plate {
+            name: self.name.clone(),
+            equivalent: self.equivalent,
+            samples,
+            own: self.own.clone(),
+        }
+    }
+
+    /// The color the file gives the ink, a spot one; `None` for a process ink, and where the file
+    /// gives none.
+    pub fn own(&self) -> Option<&OwnColor> {
+        self.own.as_ref()
+    }
+
+    /// Gives the plate its ink's own color: of a tile the engine drew, or read from the disk.
+    pub(crate) fn set_own(&mut self, own: Option<OwnColor>) {
+        self.own = own;
+    }
 }
 
 /// How many pixels about it a tile of smoothed plates has with it ([`Ring`]): one for each pass of
@@ -301,7 +337,8 @@ pub struct Tile {
 }
 
 impl Tile {
-    /// The bytes of the samples, the lines' and the ring's among them.
+    /// The bytes of the samples, the lines' and the ring's among them. The own colors of the inks are
+    /// not counted, as their names are not: 1.5 KB each, shared by the tiles of a call.
     pub fn bytes(&self) -> u64 {
         let plates = self.plates.iter().map(|plate| plate.samples.len());
         let ring = (self.ring.iter()).flat_map(|ring| ring.samples.iter().map(Vec::len));
@@ -351,11 +388,7 @@ impl Tile {
                 let at = first + y * stride;
                 samples.get_mut(at..at + width)?.copy_from_slice(row);
             }
-            plates.push(Plate {
-                name: plate.name.clone(),
-                equivalent: plate.equivalent,
-                samples,
-            });
+            plates.push(plate.like(samples));
         }
         Some(Tile {
             key: self.key,
@@ -1694,10 +1727,12 @@ pub(crate) mod tests {
                         },
                         region,
                         plates: (0..self.planes)
-                            .map(|index| Plate {
-                                name: format!("P{index}"),
-                                equivalent: Some([32760, 0, 0, 0]),
-                                samples: vec![7; pixels],
+                            .map(|index| {
+                                Plate::new(
+                                    format!("P{index}"),
+                                    Some([32760, 0, 0, 0]),
+                                    vec![7; pixels],
+                                )
                             })
                             .collect(),
                         lines: None,
@@ -1963,11 +1998,7 @@ pub(crate) mod tests {
                 width: 4,
                 height: 4,
             },
-            plates: vec![Plate {
-                name: String::new(),
-                equivalent: None,
-                samples: vec![0; 16],
-            }],
+            plates: vec![Plate::new("", None, vec![0; 16])],
             lines: None,
             ring: None,
         }

@@ -81,11 +81,11 @@ pub struct ListedInk {
     pub listed: bool,
     /// Whether the page shown uses it, on a hidden layer too; listed dimmed else.
     pub on_page: bool,
-    /// Its own screen color: its CMYK equivalent as the composite adds it, through the
-    /// engine's link. `None` while unknown: an ink with no equivalent in the file information
-    /// whose plate no drawn page has given yet.
+    /// Its own screen color: the solid of the color the composite shows it in, that the file
+    /// gives it on the page, else that of its CMYK equivalent. `None` while unknown: an ink with
+    /// neither, whose plate no drawn page has given yet.
     pub swatch: Option<[u8; 3]>,
-    /// Its own color in Lab (`to_lab` of the swatch).
+    /// The Lab of the swatch (`to_lab`), a color of sRGB: not the Lab the file may give the ink.
     pub lab: Option<[f32; 3]>,
     /// The shade near the substrate and its Lab: `Some` when the swatch lies near
     /// it; the own color while the ink's kind is Opaque, Technical or Varnish.

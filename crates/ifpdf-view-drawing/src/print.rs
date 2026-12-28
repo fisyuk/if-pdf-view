@@ -51,13 +51,11 @@ pub fn print(tile: &Tile, shown: &ShownInks, by: &Print) -> Option<Tile> {
         key: tile.key,
         region: tile.region,
         plates: plates()
-            .map(|plate| Plate {
-                name: plate.name.clone(),
-                equivalent: plate.equivalent,
-                samples: match by.table(&plate.name) {
+            .map(|plate| {
+                plate.like(match by.table(&plate.name) {
                     Some(table) => plate.samples.iter().map(|v| printed(table, *v)).collect(),
                     None => plate.samples.clone(),
-                },
+                })
             })
             .collect(),
         lines: tile.lines.as_ref().map(|lines| Lines {

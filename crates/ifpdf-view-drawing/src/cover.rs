@@ -366,11 +366,7 @@ pub fn cover(tile: &Tile, shown: &ShownInks) -> Option<Covered> {
         if !step.laid && tile.lines.is_none() {
             continue;
         }
-        plates.push(Plate {
-            name: plate.name.clone(),
-            equivalent: plate.equivalent,
-            samples: step.changed.take().unwrap_or_else(|| plate.samples.clone()),
-        });
+        plates.push(plate.like(step.changed.take().unwrap_or_else(|| plate.samples.clone())));
     }
     // The ground is covered as a tile of its own: its values stay.
     let lines = tile.lines.as_ref().map(|lines| Lines {
@@ -468,14 +464,16 @@ mod tests {
             },
             plates: plates
                 .iter()
-                .map(|(name, samples)| Plate {
-                    name: (*name).to_string(),
-                    equivalent: Some(if *name == "White" {
-                        [0; 4]
-                    } else {
-                        [0, 0, 0, 32760]
-                    }),
-                    samples: samples.to_vec(),
+                .map(|(name, samples)| {
+                    Plate::new(
+                        *name,
+                        Some(if *name == "White" {
+                            [0; 4]
+                        } else {
+                            [0, 0, 0, 32760]
+                        }),
+                        samples.to_vec(),
+                    )
                 })
                 .collect(),
             lines: None,

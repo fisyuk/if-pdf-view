@@ -109,12 +109,14 @@ fn expected(bench: &Bench, stand: &ViewImage) -> Vec<u8> {
         ((at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1) + 2) / 4) as u8
     };
     let plates = testing::page_inks(1).into_iter().enumerate();
-    let plates = plates.map(|(index, (name, equivalent))| Plate {
-        name: name.to_string(),
-        equivalent: Some(equivalent),
-        samples: (region.y..region.y + region.height)
-            .flat_map(|y| (region.x..region.x + region.width).map(move |x| mean(index, x, y)))
-            .collect(),
+    let plates = plates.map(|(index, (name, equivalent))| {
+        Plate::new(
+            name,
+            Some(equivalent),
+            (region.y..region.y + region.height)
+                .flat_map(|y| (region.x..region.x + region.width).map(move |x| mean(index, x, y)))
+                .collect(),
+        )
     });
     let (column, row) = cell(stand);
     let tile = Arc::new(Tile {

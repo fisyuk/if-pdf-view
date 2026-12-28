@@ -67,11 +67,7 @@ pub fn plates(
                             samples.push(if missed { 0 } else { value });
                         }
                     }
-                    Plate {
-                        name: (*name).to_string(),
-                        equivalent: Some(*equivalent),
-                        samples,
-                    }
+                    Plate::new(*name, Some(*equivalent), samples)
                 })
                 .collect();
             Tile {

@@ -20,13 +20,13 @@ use std::time::{Duration, Instant};
 use ifpdf_host::Cancel;
 use ifpdf_view_document::{Document, InkKind, PROCESS};
 use ifpdf_view_drawing::{
-    Beneath, Composite, Covered, Cut, DrawError, Field, Finer, GAP, Look, OVERLAP, Offsets, Part,
-    Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInks, Substrate, TILE_SIDE, Tile,
-    TileCache, TileKey, TrialLevels, ViewImage, apply_levels, apply_trial, cells_area, center_out,
-    cover, even_covered, fade_over, faults, fetch, finer, ground_ppi, in_memory, lines_over,
-    lookup, mark_over, moved, on_substrate, outline_over, part, print, printed, printed_cells,
-    quick_first, render_around, render_level, render_map, render_missing, simulate, tile_cells,
-    tile_region, trial_levels, trial_split,
+    Beneath, Composite, Covered, Cut, DrawError, Field, Finer, GAP, Look, OVERLAP, Offsets,
+    OwnColor, Part, Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInks, Substrate, TILE_SIDE,
+    Tile, TileCache, TileKey, TrialLevels, ViewImage, apply_levels, apply_trial, cells_area,
+    center_out, cover, even_covered, fade_over, faults, fetch, finer, ground_ppi, in_memory,
+    lines_over, lookup, mark_over, moved, on_substrate, outline_over, part, print, printed,
+    printed_cells, quick_first, render_around, render_level, render_map, render_missing, simulate,
+    tile_cells, tile_region, trial_levels, trial_split,
     work::{Budget, Strips, with_call_want, with_strips},
 };
 
@@ -47,7 +47,7 @@ use crate::prepare::{Ended, PREPARE_DISK_SHARE, PREPARE_KEPT_BYTES, Prepare};
 use crate::split::{CallMark, MarkBy, Pass};
 use crate::substrate::ViewSubstrate;
 use crate::view::{
-    COMPOSITES_KEPT_BYTES, DrawState, GroundTiles, Held, Need, Partial, Printed, Standing,
+    COMPOSITES_KEPT_BYTES, DrawState, GroundTiles, Held, Need, Partial, Printed, Standing, Swatch,
     Treatment, View, contains, ppi_of,
 };
 
@@ -395,6 +395,13 @@ impl Session {
         seed_partial(view, &need);
         view.state = DrawState::Drawing;
         let found = hold_found(view, &cache, &document, &need, ceiling);
+        if found.as_ref().is_none_or(|found| !found.is_empty()) {
+            // Before the composites of these tiles; no job may come after them.
+            self.refresh_inks(window);
+        }
+        let Some(view) = self.views.get_mut(&window) else {
+            return;
+        };
         if found.is_none() {
             // Every cell found: the need is complete, its image made at this poll.
             view.in_flight = None;
@@ -2974,9 +2981,10 @@ impl Session {
 
     /// Lists the view's inks: the document's from the file information when ready, the
     /// four process inks always among them, listed only where the document has them; else the
-    /// current page's plates, all in use; a plate no ink matches appended. Each swatch is
-    /// the first definition's equivalent through the render's link, else the plate's once a
-    /// plate of the ink is drawn; computed once per document.
+    /// current page's plates, all in use; a plate no ink matches appended. Each swatch is the solid
+    /// of the color the file gives the ink on this page, by the plates held; until they come, and
+    /// without such a color, the first definition's equivalent through the render's link, else the
+    /// plate's. It is computed anew only where it changes, and its shade with it.
     pub(crate) fn refresh_inks(&mut self, window: WindowId) {
         let Some(view) = self.views.get(&window) else {
             return;
@@ -2988,7 +2996,8 @@ impl Session {
             return;
         };
         let page = view.page;
-        let plates: Vec<(String, Option<[u16; 4]>)> = view
+        type Known = (String, Option<[u16; 4]>, Option<[u8; 3]>);
+        let plates: Vec<Known> = view
             .held
             .as_ref()
             .filter(|held| held.need.page == page)
@@ -2996,7 +3005,10 @@ impl Session {
             .map(|tile| {
                 tile.plates
                     .iter()
-                    .map(|plate| (plate.name.clone(), plate.equivalent))
+                    .map(|plate| {
+                        let own = plate.own().map(OwnColor::solid);
+                        (plate.name.clone(), plate.equivalent, own)
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -3025,13 +3037,13 @@ impl Session {
                 }
             }
             None => {
-                for (name, _) in &plates {
+                for (name, ..) in &plates {
                     let process = PROCESS.contains(&name.as_str());
                     rows.push((name.clone(), !process, [true; 2], None));
                 }
             }
         }
-        for (name, _) in &plates {
+        for (name, ..) in &plates {
             if !rows.iter().any(|row| row.0 == *name) {
                 rows.push((name.clone(), true, [true; 2], None));
             }
@@ -3044,28 +3056,32 @@ impl Session {
         let substrate = view.substrate.drawn();
         let mut list = Vec::with_capacity(rows.len());
         for (name, spot, [listed, on_page], equivalent) in rows {
-            let equivalent = equivalent.or_else(|| {
-                plates
-                    .iter()
-                    .find(|(plate, _)| *plate == name)
-                    .and_then(|(_, equivalent)| *equivalent)
-            });
-            if !view.swatches.contains_key(&name)
-                && let Some(equivalent) = equivalent
-                && let Ok(swatch) = guarded(|| render.swatch(&document, equivalent))
-                && let Ok(lab) = guarded(|| render.to_lab(&document, swatch))
+            let plate = plates.iter().find(|(plate, ..)| *plate == name);
+            let known = view.swatches.get(&name);
+            let found = match (plate.and_then(|(.., own)| *own), known) {
+                (Some(rgb), Some(known)) if known.own && known.rgb == rgb => None,
+                (Some(rgb), _) => Some((rgb, true)),
+                (None, Some(_)) => None,
+                (None, None) => equivalent
+                    .or_else(|| plate.and_then(|(_, equivalent, _)| *equivalent))
+                    .and_then(|cmyk| guarded(|| render.swatch(&document, cmyk)).ok())
+                    .map(|rgb| (rgb, false)),
+            };
+            if let Some((rgb, own)) = found
+                && let Ok(lab) = guarded(|| render.to_lab(&document, rgb))
             {
-                view.swatches.insert(name.clone(), (swatch, lab));
-                if let Some(shade) = shade_of(swatch, &substrate)
+                view.swatches.insert(name.clone(), Swatch { rgb, lab, own });
+                view.shades.remove(&name);
+                if let Some(shade) = shade_of(rgb, &substrate)
                     && let Ok(lab) = guarded(|| render.to_lab(&document, shade))
                 {
                     view.shades.insert(name.clone(), (shade, lab));
                 }
             }
-            let own = view.swatches.get(&name);
+            let known = view.swatches.get(&name);
             list.push(ListedInk {
-                swatch: own.map(|(swatch, _)| *swatch),
-                lab: own.map(|(_, lab)| *lab),
+                swatch: known.map(|swatch| swatch.rgb),
+                lab: known.map(|swatch| swatch.lab),
                 shade: view.shades.get(&name).copied(),
                 name,
                 spot,
@@ -3223,8 +3239,8 @@ impl Session {
         let shades = view
             .swatches
             .iter()
-            .filter_map(|(name, (swatch, _))| {
-                let shade = shade_of(*swatch, &substrate)?;
+            .filter_map(|(name, swatch)| {
+                let shade = shade_of(swatch.rgb, &substrate)?;
                 let lab = guarded(|| render.to_lab(&document, shade)).ok()?;
                 Some((name.clone(), (shade, lab)))
             })
@@ -3844,11 +3860,7 @@ impl Moves {
                             else {
                                 continue;
                             };
-                            let plates = vec![Plate {
-                                name: OUTLINES.to_owned(),
-                                equivalent: None,
-                                samples: mask,
-                            }];
+                            let plates = vec![Plate::new(OUTLINES, None, mask)];
                             let cell = (key.column, key.row);
                             out.push((
                                 cell,

@@ -91,7 +91,7 @@ mod wide;
 mod wire;
 pub mod work;
 
-pub use colors::{Conversion, PictureProfile, prepare, simulation_sha256};
+pub use colors::{Conversion, OwnColor, PictureProfile, prepare, simulation_sha256};
 pub use compose::{
     Beneath, Composite, Look, OVER, ShownInk, ShownInks, ViewImage, apply_trial, black, blend,
     fade_over, fold, mark_over, on_substrate, outline_over, trial_split,
@@ -464,18 +464,6 @@ pub trait Render: Send + Sync {
         tile: &Tile,
         shown: &ShownInks,
     ) -> Result<Composite, DrawError>;
-    /// The same with the inks without a color of the person's summed as CMYK, a spot ink by its
-    /// equivalent: a barcode's contrast is taken from it, not from the picture.
-    /// A stand-in without its own gives its
-    /// [`Self::composite`].
-    fn summed(
-        &self,
-        document: &Document,
-        tile: &Tile,
-        shown: &ShownInks,
-    ) -> Result<Composite, DrawError> {
-        self.composite(document, tile, shown)
-    }
     /// The screen color of an ink alone at 100 %, from its CMYK equivalent.
     fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError>;
     /// A Lab D50 color in the display's sRGB.
@@ -640,7 +628,12 @@ pub fn engine_boxes(document: &Document, page: usize) -> Result<PageBoxes, DrawE
 }
 
 /// The process planes as the engine names them.
-const PROCESS: [&[u8]; 4] = [b"Cyan", b"Magenta", b"Yellow", b"Black"];
+const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
+
+/// Whether the plate is of a process ink.
+fn process(plate: &Plate) -> bool {
+    PROCESS.contains(&plate.name.as_str())
+}
 
 /// The first shown ink alone in black.
 fn alone_in_black(tile: &Tile, shown: &ShownInks) -> Composite {
@@ -648,29 +641,32 @@ fn alone_in_black(tile: &Tile, shown: &ShownInks) -> Composite {
     black(tile, name)
 }
 
-/// The plates of `tile` whose inks are shown without a color of the person's, as the engine takes
-/// them.
-fn laid_plates(tile: &Tile, shown: &ShownInks) -> Plates {
+/// The plates of `tile` whose inks are shown without a color of the person's and change the picture:
+/// a plane without a sample changes no color, and a page may have 68.
+fn laid_plates<'a>(tile: &'a Tile, shown: &ShownInks) -> Vec<&'a Plate> {
     let own: Vec<&str> = (shown.inks.iter())
         .filter(|ink| ink.color.is_none())
         .map(|ink| ink.name.as_str())
         .collect();
-    let planes: Vec<Plane> = (tile.plates.iter())
-        // A plane without a sample changes no color, and a page may have 68.
+    (tile.plates.iter())
         .filter(|plate| own.contains(&plate.name.as_str()) && cover::laid(&plate.samples))
-        .map(|plate| Plane {
-            name: ifpdf_model::Name::new(plate.name.as_bytes()),
-            samples: ifpdf_render::Samples::U8(plate.samples.clone()),
-            equivalent: plate.equivalent,
-        })
-        .collect();
+        .collect()
+}
+
+/// `plates` of `tile` as the engine takes them.
+fn engine_plates(tile: &Tile, plates: &[&Plate]) -> Plates {
+    let planes = plates.iter().map(|plate| Plane {
+        name: ifpdf_model::Name::new(plate.name.as_bytes()),
+        samples: ifpdf_render::Samples::U8(plate.samples.clone()),
+        equivalent: plate.equivalent,
+    });
     Plates {
         width: tile.region.width,
         height: tile.region.height,
         bits: ifpdf_render::Bits::Eight,
-        capacity: planes.len().saturating_sub(4),
+        capacity: plates.len().saturating_sub(4),
         free: 0,
-        planes,
+        planes: planes.collect(),
         shared: None,
     }
 }
@@ -726,59 +722,32 @@ impl Render for EngineRender {
         }
         let colors = colors(document)?;
         let plates = laid_plates(tile, shown);
-        let process = |plane: &Plane| PROCESS.contains(&plane.name.as_bytes());
-        let tables = (plates.planes.iter())
-            .map(|plane| match plane.equivalent {
-                Some(equivalent) if !process(plane) => colors.table(equivalent).map(Some),
-                _ => Ok(None),
+        // What each spot ink is shown by: its own color, else that of its CMYK.
+        let tables = (plates.iter())
+            .map(|plate| match (plate.own(), plate.equivalent) {
+                _ if process(plate) => Ok(None),
+                (Some(own), _) => Ok(Some(own.clone())),
+                (None, Some(equivalent)) => colors.table(equivalent).map(Some),
+                (None, None) => Ok(None),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let show: Vec<Show<'_>> = (plates.planes.iter().zip(&tables))
-            .map(|(plane, table)| match table {
-                Some(table) => Show::Colour(table),
-                None if process(plane) => Show::Process,
-                // A spot ink without an equivalent has no color to show.
+        let show: Vec<Show<'_>> = (plates.iter().zip(&tables))
+            .map(|(plate, table)| match table {
+                Some(table) => Show::Colour(table.table()),
+                None if process(plate) => Show::Process,
+                // A spot ink without either has no color to show.
                 None => Show::Hidden,
             })
             .collect();
         let mut wide = vec![0; tile.region.width as usize * tile.region.height as usize * 4];
         (colors.screen)
-            .compose(&plates, &show, &mut wide)
+            .compose(&engine_plates(tile, &plates), &show, &mut wide)
             .map_err(preview_error)?;
         Ok(finished(wide::srgb(&wide), tile, shown))
     }
 
-    fn summed(
-        &self,
-        document: &Document,
-        tile: &Tile,
-        shown: &ShownInks,
-    ) -> Result<Composite, DrawError> {
-        if shown.black {
-            return Ok(alone_in_black(tile, shown));
-        }
-        let plates = laid_plates(tile, shown);
-        let composed = ifpdf_preview::compose(&plates, 1, plates.width, plates.height, false);
-        let rgb = (colors(document)?.link)
-            .convert(&composed.cmyk)
-            .map_err(preview_error)?;
-        let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
-        for [r, g, b] in rgb.as_chunks::<3>().0 {
-            rgba.extend_from_slice(&[*r, *g, *b, 255]);
-        }
-        Ok(finished(rgba, tile, shown))
-    }
-
     fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        let cmyk =
-            equivalent.map(|e| u8::try_from((255 * u32::from(e) / 32760).min(255)).unwrap_or(255));
-        let rgb = (colors(document)?.link)
-            .convert(&cmyk)
-            .map_err(preview_error)?;
-        match rgb.as_slice() {
-            [r, g, b] => Ok([*r, *g, *b]),
-            _ => Err(refused("draw.swatch", "the link gave no color")),
-        }
+        Ok(colors(document)?.table(equivalent)?.solid())
     }
 
     fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
@@ -842,6 +811,13 @@ enum Failure {
 }
 
 impl Failure {
+    fn of_engine(error: ifpdf_render::Error) -> Failure {
+        match error {
+            ifpdf_render::Error::Limit { what: "spots", .. } => Failure::Spots(engine_error(error)),
+            error => Failure::Other(engine_error(error)),
+        }
+    }
+
     fn error(self) -> DrawError {
         match self {
             Failure::Spots(error) | Failure::Other(error) => error,
@@ -980,29 +956,39 @@ impl EngineRender {
         let walk = walk.as_deref();
         // The call's threads from the process's budget, held for its whole run; they
         // leave the budget's counts once the call's flag is set.
-        let Some(threads) = threads else {
-            let budget = work::Budget::process();
-            let grant = budget.call(budget.threads(), &request.cancel);
-            let parts = strips::cut(region, work::strips_most(), grant.threads());
-            let (drawn, strips) = strips::run(
-                region,
-                &parts,
-                grant.threads(),
-                || canceled(&request.cancel),
-                |region, threads| {
-                    self.plates_in(document, &page, raster, (request, walk), region, threads)
-                },
-            );
-            work::went_in(strips);
-            let mut drawn = drawn?.into_iter();
-            let (mut tiles, mut notes) = drawn.next().unwrap_or_default();
-            for (more, noted) in drawn {
-                tiles.extend(more);
-                notes.union(&noted);
+        let budget = work::Budget::process();
+        let grant;
+        let (mut tiles, mut notes, threads) = match threads {
+            Some(threads) => {
+                let drawn =
+                    self.plates_in(document, &page, raster, (request, walk), region, threads);
+                let (tiles, notes) = drawn?;
+                (tiles, notes, threads)
             }
-            return Ok((tiles, notes));
+            None => {
+                grant = budget.call(budget.threads(), &request.cancel);
+                let parts = strips::cut(region, work::strips_most(), grant.threads());
+                let (drawn, strips) = strips::run(
+                    region,
+                    &parts,
+                    grant.threads(),
+                    || canceled(&request.cancel),
+                    |region, threads| {
+                        self.plates_in(document, &page, raster, (request, walk), region, threads)
+                    },
+                );
+                work::went_in(strips);
+                let mut drawn = drawn?.into_iter();
+                let (mut tiles, mut notes) = drawn.next().unwrap_or_default();
+                for (more, noted) in drawn {
+                    tiles.extend(more);
+                    notes.union(&noted);
+                }
+                (tiles, notes, grant.threads())
+            }
         };
-        self.plates_in(document, &page, raster, (request, walk), region, threads)
+        notes.union(&give_own(document, &page, request, threads, &mut tiles)?);
+        Ok((tiles, notes))
     }
 
     /// One engine call: the tiles and the notes of `region`, on the tile grid within the request's,
@@ -1027,38 +1013,14 @@ impl EngineRender {
             None => region,
         };
         let colors = colors(document)?;
-        let mut options = preview_options(
-            request.ppi,
-            region,
-            request.kept.as_ref(),
-            &request.cancel,
-            &colors.profiles,
-            threads,
-        )?;
-        options.render.layers = request.drawn.layers.engine();
-        options.render.image_filter = match request.drawn.images {
-            ImageFilter::Document => ifpdf_render::ImageFilter::Document,
-            ImageFilter::Off => ifpdf_render::ImageFilter::Off,
-        };
-        options.render.icc_cmyk = match request.drawn.profiles {
-            ObjectProfiles::Used => ifpdf_render::IccCmyk::Convert,
-            ObjectProfiles::Ignored => ifpdf_render::IccCmyk::Device,
-        };
-        options.render.keys.force.opaque = request.drawn.opaque;
-        if let Some(spots) = request.spots {
-            options.render.color.spots = spots;
-        }
-        options.render.rough_window = request.rough;
+        let options = request_options(request, region, &colors.profiles, threads)?;
         let preview = ifpdf_preview::preview_plates_max_k(
             engine_of(document)?,
             page,
             &options,
             request.max_k,
         )
-        .map_err(|error| match error {
-            ifpdf_render::Error::Limit { what: "spots", .. } => Failure::Spots(engine_error(error)),
-            error => Failure::Other(engine_error(error)),
-        })?;
+        .map_err(Failure::of_engine)?;
         let engine = engine_of(document)?;
         let layer = |id| notes::layer_name(engine, id);
         let notes = PageNotes::of_engine(
@@ -1185,6 +1147,87 @@ pub(crate) fn grown(region: Region, by: u32, raster: (u32, u32)) -> Region {
         width: end(region.x, region.width, raster.0).saturating_sub(x),
         height: end(region.y, region.height, raster.1).saturating_sub(y),
     }
+}
+
+/// Gives the spot plates of `tiles`, all the tiles of `request`, their inks' own colors, and tells
+/// what the engine warns of them. Asked once a request, not once a strip: the colors depend neither
+/// on the window nor on k, and with a store the reading the plates left there serves the call.
+fn give_own(
+    document: &Document,
+    page: &ifpdf_model::Page<'_>,
+    request: &PlatesRequest,
+    threads: usize,
+    tiles: &mut [Tile],
+) -> Result<PageNotes, Failure> {
+    let colors = colors(document)?;
+    let options = request_options(request, request.region, &colors.profiles, threads)?;
+    let engine = engine_of(document)?;
+    let mut given =
+        ifpdf_preview::spot_colours(engine, page, &options).map_err(Failure::of_engine)?;
+    let own: Vec<Option<OwnColor>> = (given.colours.into_iter())
+        .map(|(_, color)| color.map(OwnColor::new))
+        .collect();
+    for tile in tiles.iter_mut() {
+        let spots = tile.plates.iter_mut().filter(|plate| !process(plate));
+        let spots: Vec<&mut Plate> = spots.collect();
+        if spots.len() != own.len() {
+            let message = format!("{} colors for {} spot plates", own.len(), spots.len());
+            return Err(refused("draw.colors", message).into());
+        }
+        // Both are in the order of the render's spot planes.
+        for (plate, own) in spots.into_iter().zip(&own) {
+            plate.set_own(own.clone());
+        }
+    }
+    // The engine warns of each ink it gives no color, in their order, that the picture is without
+    // it. One with a CMYK equivalent View shows by that.
+    let mut shown = (tiles.iter().take(1))
+        .flat_map(|tile| tile.plates.iter())
+        .filter(|plate| !process(plate) && plate.own().is_none())
+        .map(|plate| plate.equivalent.is_some());
+    (given.warnings).retain(|warning| {
+        warning.code != ifpdf_preview::NO_EQUIVALENT || !shown.next().unwrap_or(false)
+    });
+    Ok(PageNotes::of_engine(
+        &given.warnings,
+        |id| notes::layer_name(engine, id),
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+    ))
+}
+
+/// The options of both engine calls of `request`, its plates in `region` and its inks' colors: they
+/// share a reading of the content only by the same ones.
+fn request_options(
+    request: &PlatesRequest,
+    region: Region,
+    profiles: &Profiles,
+    threads: usize,
+) -> Result<PreviewOptions, DrawError> {
+    let mut options = preview_options(
+        request.ppi,
+        region,
+        request.kept.as_ref(),
+        &request.cancel,
+        profiles,
+        threads,
+    )?;
+    options.render.layers = request.drawn.layers.engine();
+    options.render.image_filter = match request.drawn.images {
+        ImageFilter::Document => ifpdf_render::ImageFilter::Document,
+        ImageFilter::Off => ifpdf_render::ImageFilter::Off,
+    };
+    options.render.icc_cmyk = match request.drawn.profiles {
+        ObjectProfiles::Used => ifpdf_render::IccCmyk::Convert,
+        ObjectProfiles::Ignored => ifpdf_render::IccCmyk::Device,
+    };
+    options.render.keys.force.opaque = request.drawn.opaque;
+    if let Some(spots) = request.spots {
+        options.render.color.spots = spots;
+    }
+    options.render.rough_window = request.rough;
+    Ok(options)
 }
 
 /// The options of a preview or its plates: `ppi` alone (no `resolution`), the limits of that

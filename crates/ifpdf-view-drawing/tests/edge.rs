@@ -8,7 +8,7 @@ use ifpdf_preview::PreviewOptions;
 use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{
-    Beneath, Covered, Drawn, EngineRender, InkKind, Overlay, Plate, PlatesRequest, ROUGH_K, Region,
+    Beneath, Covered, Drawn, EngineRender, InkKind, Overlay, PlatesRequest, ROUGH_K, Region,
     Render, ShownInk, ShownInks, Substrate, SubstrateKind, Tile, cover, even_covered, on_substrate,
     shaded, simulate,
 };
@@ -86,10 +86,7 @@ fn joined(tiles: &[Tile]) -> Tile {
                     samples[place(tile, at, side)] = *v;
                 }
             }
-            Plate {
-                samples,
-                ..plate.clone()
-            }
+            plate.like(samples)
         })
         .collect();
     Tile {
@@ -200,9 +197,8 @@ fn apart(one: [u8; 3], other: [u8; 3]) -> u8 {
     r.max(g).max(b)
 }
 
-/// The engine's own picture of the page at `k`: all inks summed as CMYK, no rule of the edges. View's
-/// composite is another one, but the colors of the test that takes this are the same by
-/// both.
+/// The engine's own picture of the page at `k`, without the rule of the edges. It lays spot inks
+/// otherwise than View, but the colors of the test that takes this are the same by both.
 fn engines(document: &Document, k: u8) -> Vec<[u8; 3]> {
     let engine = document.engine().expect("a PDF");
     let page = engine.page(1).expect("page 1").expect("page 1");

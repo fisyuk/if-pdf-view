@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use ifpdf_host::Cancel;
 
 use crate::Region;
+use crate::colors::OwnColor;
 use crate::lines::Lines;
 use crate::notes::{CmykProfile, Kind, PageNote, PageNotes, Record, Told};
 use crate::tiles::{Plate, Ring, Tile, TileKey, tile_region};
@@ -57,7 +58,10 @@ const MOST_FILES: u64 = 262_144;
 
 
 
-pub const TILE_FORMAT: u32 = 15;
+
+
+
+pub const TILE_FORMAT: u32 = 17;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");
@@ -1781,6 +1785,10 @@ fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
             }
             None => out.extend_from_slice(&[0; 9]),
         }
+        out.push(u8::from(plate.own().is_some()));
+        if let Some(own) = plate.own() {
+            encode_own(&mut out, own);
+        }
     }
     let count = u32::try_from(notes.notes().len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&count.to_le_bytes());
@@ -1851,6 +1859,48 @@ fn decode_samples(at: &mut Cursor, pixels: usize) -> Option<Vec<u8>> {
     let mut samples = vec![0; pixels];
     let given = lz4_flex::block::decompress_into(block, &mut samples).ok()?;
     (given == pixels).then_some(samples)
+}
+
+/// The bytes of a table of 256 tones of three words.
+const OWN_BYTES: usize = 256 * 3 * 2;
+
+/// The table of an ink's own color, as a block of [`encode_samples`]: for each channel the
+/// difference of each tone from the one before it, wrapping, the small ones of either sign made
+/// small numbers (zigzag), the low bytes of all, then the high ones. LZ4 makes the words as they
+/// stand no shorter.
+fn encode_own(out: &mut Vec<u8>, own: &OwnColor) {
+    let mut words = Vec::with_capacity(OWN_BYTES / 2);
+    for channel in 0..3 {
+        let mut before = 0;
+        for tone in own.tints().iter().filter_map(|tone| tone.get(channel)) {
+            let by = tone.wrapping_sub(before).cast_signed();
+            words.push(((by << 1) ^ (by >> 15)).cast_unsigned());
+            before = *tone;
+        }
+    }
+    let bytes: Vec<[u8; 2]> = words.into_iter().map(u16::to_le_bytes).collect();
+    let low = bytes.iter().map(|[low, _]| *low);
+    let high = bytes.iter().map(|[_, high]| *high);
+    encode_samples(out, &low.chain(high).collect::<Vec<u8>>());
+}
+
+/// The color of [`encode_own`]; `None` for a block of another length than a table's.
+fn decode_own(at: &mut Cursor) -> Option<OwnColor> {
+    let bytes = decode_samples(at, OWN_BYTES)?;
+    let (low, high) = bytes.split_at(OWN_BYTES / 2);
+    let mut words = low.iter().zip(high).map(|(low, high)| {
+        let word = u16::from_le_bytes([*low, *high]);
+        (word >> 1) ^ (word & 1).wrapping_neg()
+    });
+    let mut tints = [[0; 3]; 256];
+    for channel in 0..3 {
+        let mut tone = 0u16;
+        for to in tints.iter_mut().filter_map(|to| to.get_mut(channel)) {
+            tone = tone.wrapping_add(words.next()?);
+            *to = tone;
+        }
+    }
+    Some(OwnColor::of_tints(tints))
 }
 
 /// The bit of a record's flag: it has bounds.
@@ -2103,7 +2153,12 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
             }
             _ => return None,
         };
-        heads.push((name, equivalent));
+        let own = match at.array::<1>()?[0] {
+            0 => None,
+            1 => Some(decode_own(&mut at)?),
+            _ => return None,
+        };
+        heads.push((name, equivalent, own));
     }
     let mut notes = Vec::new();
     for _ in 0..at.u32()? {
@@ -2161,12 +2216,10 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
     };
     let plates = heads
         .into_iter()
-        .map(|(name, equivalent)| {
-            Some(Plate {
-                name,
-                equivalent,
-                samples: decode_samples(&mut at, pixels)?,
-            })
+        .map(|(name, equivalent, own)| {
+            let mut plate = Plate::new(name, equivalent, decode_samples(&mut at, pixels)?);
+            plate.set_own(own);
+            Some(plate)
         })
         .collect::<Option<Vec<_>>>()?;
     let lines = match ground {
@@ -2328,8 +2381,17 @@ mod tests {
         .unwrap();
         assert_eq!(render.calls(), 2, "the files were rewritten");
 
-        // Files of a right CRC whose last block is not the plate's.
+        // Files of a right CRC whose last block is not the plate's. The ink of one plate has a color
+        // of its own, whose channels go apart, one of them not one way.
         let mut tile = a[0].clone();
+        tile.plates[0].set_own(Some(OwnColor::of_tints(std::array::from_fn(|tone| {
+            let tone = tone as u16;
+            [
+                u16::MAX - 5 * tone,
+                u16::MAX - 257 * tone,
+                40_000 ^ (tone * tone),
+            ]
+        }))));
         tile.plates[0].samples = noise(1, tile.plates[0].samples.len());
         let path = store.0.path(&tile.key);
         store.write(Arc::new(tile.clone()), Arc::default(), 4);
@@ -2652,11 +2714,7 @@ mod tests {
                     row,
                 },
                 region,
-                plates: vec![Plate {
-                    name: "P0".to_owned(),
-                    equivalent: None,
-                    samples: samples.to_vec(),
-                }],
+                plates: vec![Plate::new("P0", None, samples.to_vec())],
                 lines: None,
                 ring: Ring::read(region, (2048, 2048), 1, about),
             }
@@ -3250,11 +3308,11 @@ mod tests {
                 row: 0,
             },
             region: tile_region(column, 0, (2048, 2048)),
-            plates: vec![Plate {
-                name: "P0".to_owned(),
-                equivalent: None,
-                samples: vec![7; (TILE_SIDE * TILE_SIDE) as usize],
-            }],
+            plates: vec![Plate::new(
+                "P0",
+                None,
+                vec![7; (TILE_SIDE * TILE_SIDE) as usize],
+            )],
             lines: None,
             ring: None,
         })

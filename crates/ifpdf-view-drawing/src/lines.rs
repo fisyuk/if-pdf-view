@@ -14,7 +14,7 @@ use crate::cover::{CHECKER_CELL, CHECKER_DARK, SubstrateKind, checker};
 use crate::fills::{Covered, covered};
 use crate::format::Plane;
 use crate::geometry::Painted;
-use crate::tiles::{LineWeight, Plate, Tile};
+use crate::tiles::{LineWeight, Tile};
 use crate::wire::{segment, segments};
 use crate::{DrawError, Region};
 
@@ -401,11 +401,7 @@ impl Tile {
                 height: 1,
             },
             plates: (self.plates.iter().zip(&lines.ground))
-                .map(|(plate, sample)| Plate {
-                    name: plate.name.clone(),
-                    equivalent: plate.equivalent,
-                    samples: vec![*sample],
-                })
+                .map(|(plate, sample)| plate.like(vec![*sample]))
                 .collect(),
             lines: None,
             ring: None,
@@ -500,10 +496,12 @@ mod tests {
             key,
             region,
             plates: PLATES
-                .map(|(name, ground, line)| Plate {
-                    name: name.to_owned(),
-                    equivalent: None,
-                    samples: row(&|share| if share > 0 { line } else { ground }),
+                .map(|(name, ground, line)| {
+                    Plate::new(
+                        name,
+                        None,
+                        row(&|share| if share > 0 { line } else { ground }),
+                    )
                 })
                 .to_vec(),
             lines: Some(Lines {

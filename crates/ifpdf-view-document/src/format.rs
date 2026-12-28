@@ -184,6 +184,7 @@ impl Document {
                 trapped: None,
             },
             output_intents: Vec::new(),
+            page_output_intents: Vec::new(),
             layers: Vec::new(),
             layer_config: None,
             alternate_configs: Vec::new(),

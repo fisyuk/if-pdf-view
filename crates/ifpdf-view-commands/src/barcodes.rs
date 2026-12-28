@@ -458,9 +458,8 @@ struct FrameInput {
 /// Draws a region of a frame's page into the bits.
 type Draw<'a> = dyn Fn(Region, &mut Vec<(String, Bits)>) -> Result<(), JobError> + 'a;
 /// The page's reflectance in red light over `region`: the red channel of the
-/// composite of `tiles` by `shown` with the inks summed as CMYK ([`Render::summed`]), not that of
-/// the picture on the screen, decoded from sRGB to
-/// linear light (IEC 61966-2-1), 255 a reflectance of 1. The tiles are composited on the threads of
+/// composite of `tiles` by `shown`, as the screen shows it, decoded from sRGB to linear
+/// light (IEC 61966-2-1), 255 a reflectance of 1. The tiles are composited on the threads of
 /// a composite job's grant, in runs of neighbors,
 /// and laid in their order, so the bytes are those of one thread; the
 /// first tile refused, in their order, is the error.
@@ -490,7 +489,7 @@ pub(super) fn red_light(
                 scope.spawn(move || {
                     let mut out = Vec::with_capacity(run.len());
                     for tile in run {
-                        let composite = guarded(|| render.summed(document, tile, shown))?;
+                        let composite = guarded(|| render.composite(document, tile, shown))?;
                         let reds = composite.rgba.as_chunks::<4>().0.iter();
                         // Every byte has its place in `linear`: the 255 is never taken.
                         let light = |red: &u8| linear.get(usize::from(*red)).copied();

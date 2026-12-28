@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use ifpdf_host::Cancel;
 use ifpdf_preview::PreviewOptions;
-use ifpdf_render::{Options, Profiles};
+use ifpdf_render::{Options, Profiles, Samples};
 use ifpdf_view_document::testing::{names_pdf, pages_pdf, separation};
 use ifpdf_view_document::{Document, inks};
 use ifpdf_view_drawing::{
@@ -183,8 +183,6 @@ impl Render for Recording {
 
 
 
-
-
 fn t_d1_pdf() -> Vec<u8> {
     let height = 560.0;
     let mut content = String::from("/GS0 gs\n");
@@ -199,10 +197,12 @@ fn t_d1_pdf() -> Vec<u8> {
 }
 
 /// the left column fetched, then the whole page (a second `plates` call, of columns 1–4 of 256);
-/// every tile's inks summed as CMYK ([`Render::summed`]), every ink shown, placed into one image, are
-/// the engine's preview of the whole page, byte for byte.
+/// the composites of the tiles, each with its ring, placed into one image, are the composite of the
+/// engine's plates of the whole page as one tile, byte for byte. Both sides are View's composite, so
+/// this holds the seams alone, the cut into tiles, the fetch in two calls and the rings, and checks
+/// no color.
 #[test]
-fn the_composite_of_all_inks_is_the_preview() {
+fn the_tiles_compose_to_the_whole_page() {
     let document = Document::open(t_d1_pdf()).expect("the page opens");
     let raster = EngineRender.raster(&document, 1, 72).expect("the raster");
     assert_eq!(raster, (1100, 560));
@@ -256,7 +256,9 @@ fn the_composite_of_all_inks_is_the_preview() {
     assert_eq!(names, ["Cyan", "Magenta", "Yellow", "Black", "S1", "S2"]);
     let every = all(&names);
     let shown = image_by(1, raster, &tiles, |tile| {
-        EngineRender.summed(&document, tile, &every)
+        let ringed = tile.with_ring(&every).expect("the ring");
+        let composite = EngineRender.composite(&document, &ringed, &every)?;
+        Ok(composite.crop(tile))
     });
 
     let page = document
@@ -273,27 +275,35 @@ fn the_composite_of_all_inks_is_the_preview() {
         render,
         ..PreviewOptions::default()
     };
-    let preview =
-        ifpdf_preview::preview_max_k(document.engine().expect("a PDF"), &page, &options, 4)
-            .expect("the preview");
-    assert_eq!((preview.width, preview.height, preview.k), (1100, 560, 4));
-    let rgb: Vec<u8> = shown
-        .rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|[r, g, b, _]| [*r, *g, *b])
-        .collect();
-    let differ = rgb
-        .iter()
-        .zip(&preview.rgb)
-        .position(|(ours, engine)| ours != engine);
+    let engine = document.engine().expect("a PDF");
+    let plates = ifpdf_preview::preview_plates_max_k(engine, &page, &options, 4)
+        .expect("the plates of the page");
+    assert_eq!(plates.k, 4);
+    let planes = tiles[0].plates.iter().zip(plates.plates.planes);
+    let one = Tile {
+        region: whole(raster),
+        plates: planes
+            .map(|(plate, plane)| match plane.samples {
+                Samples::U8(samples) => plate.like(samples),
+                Samples::U16(_) => panic!("16-bit plates"),
+            })
+            .collect(),
+        lines: None,
+        ring: None,
+        key: tiles[0].key,
+    };
+    let page = EngineRender.composite(&document, &one, &every);
+    let page = page.expect("the page's composite");
+    let pixels = |rgba: &[u8]| rgba.as_chunks::<4>().0.to_vec();
+    let differ = (pixels(&shown.rgba).iter())
+        .zip(&pixels(&page.rgba))
+        .position(|(tiles, page)| tiles != page);
     assert_eq!(
-        differ.map(|at| (at / 3 % 1100, at / 3 / 1100)),
+        differ.map(|at| (at % 1100, at / 1100)),
         None,
         "the first pixel that differs"
     );
-    assert_eq!(rgb.len(), preview.rgb.len());
+    assert_eq!(shown.rgba.len(), page.rgba.len());
 }
 
 
@@ -466,10 +476,27 @@ fn the_shown_inks_of_a_composite() {
     }
 }
 
-
-
+/// One tile of fields side by side, in process inks and the spot inks Orange and Teal, each
+/// its fills one over another: its document and the tile.
 fn mixes(fields: &[&[&str]]) -> (Document, Tile) {
-    let (width, height) = (20.0 + 30.0 * fields.len() as f32, 40.0);
+    let spaces = [
+        ("Orange", separation("Orange", [0.0, 0.6, 1.0, 0.0])),
+        ("Teal", separation("Teal", [0.9, 0.0, 0.2, 0.1])),
+    ];
+    let (document, mut tiles) = fields_of(&spaces, fields, 20.0 + 30.0 * fields.len() as f32, 1);
+    assert_eq!(tiles.len(), 1);
+    (document, tiles.remove(0))
+}
+
+/// A page `width` points wide of fields side by side, each its fills one over another in the inks of
+/// `spaces`, by name: its document and its tiles at up to `max_k`.
+fn fields_of(
+    spaces: &[(&str, String)],
+    fields: &[&[&str]],
+    width: f32,
+    max_k: u8,
+) -> (Document, Vec<Tile>) {
+    let height = 40.0;
     let mut content = String::from("/GS0 gs\n");
     for (field, fills) in fields.iter().enumerate() {
         for paint in *fills {
@@ -477,19 +504,17 @@ fn mixes(fields: &[&[&str]]) -> (Document, Tile) {
             content += &fill(paint, [left, 10.0, 30.0, 20.0], height);
         }
     }
-    let resources = format!(
-        "<< /ColorSpace << /Orange {} /Teal {} >> {OVERPRINT} >>",
-        separation("Orange", [0.0, 0.6, 1.0, 0.0]),
-        separation("Teal", [0.9, 0.0, 0.2, 0.1]),
-    );
+    let spaces: String = (spaces.iter())
+        .map(|(name, space)| format!("/{name} {space} "))
+        .collect();
+    let resources = format!("<< /ColorSpace << {spaces}>> {OVERPRINT} >>");
     let pdf = pages_pdf(width, height, &[(resources, content.into_bytes())]);
     let document = Document::open(pdf).expect("the page opens");
     let raster = EngineRender.raster(&document, 1, 72).expect("the raster");
-    let mut tiles = EngineRender
-        .plates(&document, &request(1, whole(raster), 1))
+    let tiles = EngineRender
+        .plates(&document, &request(1, whole(raster), max_k))
         .expect("the plates");
-    assert_eq!(tiles.len(), 1);
-    (document, tiles.remove(0))
+    (document, tiles)
 }
 
 /// The color in the middle of field `field` of [`mixes`].
@@ -498,7 +523,7 @@ fn field(picture: &Composite, field: usize) -> [u8; 3] {
     picture.rgba[at..at + 3].try_into().expect("a pixel")
 }
 
-/// a spot ink over a process ink is the product of the two in
+/// A spot ink over a process ink is the product of the two in
 /// the engine's wide RGB, the process inks go through the profile together, and a spot ink alone
 /// has its own color. Defects: the spot ink still in the sum of CMYK, 37 levels off; process inks
 /// multiplied one by one, 30 off; one ink given another's table.
@@ -535,10 +560,8 @@ fn a_spot_ink_is_multiplied_over_what_lies_under_it() {
         );
     }
 
-    let sum = EngineRender
-        .summed(&document, &tile, &shown)
-        .expect("the sum");
-    let (ours, theirs) = (field(&picture, 3), field(&sum, 3));
+    let blue = EngineRender.swatch(&document, [32760, 32760, 0, 0]);
+    let (ours, theirs) = (field(&picture, 3), blue.expect("the color of the CMYK"));
     assert!(
         near(ours, theirs),
         "Cyan with Magenta: {ours:?}, {theirs:?}"
@@ -557,7 +580,68 @@ fn a_spot_ink_is_multiplied_over_what_lies_under_it() {
     }
 }
 
-/// a solid plate without an equivalent changes nothing. Defect: shown as a process one, it is
+/// A Separation color space `name` over `alternate`, from its paper to its solid by a tint
+/// transform of the exponent `n`.
+fn curved(name: &str, alternate: &str, [paper, solid]: [&str; 2], n: f32) -> String {
+    format!(
+        "[/Separation /{name} {alternate} << /FunctionType 2 /Domain [0 1] /C0 [{paper}] \
+         /C1 [{solid}] /N {n} >>]"
+    )
+}
+
+/// A spot ink is shown in the color and by the tint curve the file defines it with (ISO
+/// 32000-2:2020, 8.6.6.4), not by the nearest CMYK of its solid: one given in Lab outside the CMYK
+/// has that Lab's color, and one of CMYK with a curved tint is at 50 % the process fill its tint
+/// transform gives. So in the tile and in the tile with its ring. Defects: the colors not asked, not
+/// given to the plates or given to another ink; the solid alone taken, its tints straight; the color
+/// lost where the ring joins the tile.
+#[test]
+fn a_spot_ink_has_the_files_own_color_and_tints() {
+    const LAB: &str = "[/Lab << /WhitePoint [0.9642 1 0.8249] /Range [-128 127 -128 127] >>]";
+    let spaces = [
+        (
+            "Orange",
+            curved("Orange", LAB, ["100 0 0", "62 65 70"], 0.6),
+        ),
+        (
+            "Teal",
+            curved("Teal", "/DeviceCMYK", ["0 0 0 0", "0.9 0 0.2 0.1"], 0.5),
+        ),
+    ];
+    let fields: [&[&str]; 3] = [
+        &["/Orange cs 1 scn"],
+        &["/Teal cs 0.5 scn"],
+        // The solid of Teal by the square root of a half.
+        &["0.6364 0 0.1414 0.0707 k"],
+    ];
+    let near =
+        |one: [u8; 3], other: [u8; 3]| one.iter().zip(other).all(|(a, b)| a.abs_diff(b) <= 2);
+    for max_k in [1, 4] {
+        // Wider than a tile: a tile that is the whole page has no ring.
+        let (document, tiles) = fields_of(&spaces, &fields, 300.0, max_k);
+        let first = &tiles[0];
+        let names: Vec<&str> = (first.plates.iter())
+            .map(|plate| plate.name.as_str())
+            .collect();
+        let shown = all(&names);
+        let ringed = first.with_ring(&shown);
+        assert_eq!(ringed.is_some(), max_k == 4);
+        let picture = EngineRender
+            .composite(&document, ringed.as_ref().unwrap_or(first), &shown)
+            .expect("the composite");
+        let lab = EngineRender
+            .from_lab(&document, [62.0, 65.0, 70.0])
+            .expect("the color of the Lab");
+        let [orange, teal, process] = [0, 1, 2].map(|at| field(&picture, at));
+        assert!(near(orange, lab), "k {max_k}: {orange:?}, its Lab {lab:?}");
+        assert!(
+            near(teal, process),
+            "k {max_k}: {teal:?}, its CMYK {process:?}"
+        );
+    }
+}
+
+/// A solid plate without an equivalent changes nothing. Defect: shown as a process one, it is
 /// refused by the engine and the tile is lost.
 #[test]
 fn a_plate_without_an_equivalent_changes_nothing() {
@@ -569,12 +653,46 @@ fn a_plate_without_an_equivalent_changes_nothing() {
             .expect("the composite")
     };
     let before = picture(&tile);
-    tile.plates.push(Plate {
-        name: "Nameless".to_string(),
-        equivalent: None,
-        samples: vec![255; before.rgba.len() / 4],
-    });
+    tile.plates.push(Plate::new(
+        "Nameless",
+        None,
+        vec![255; before.rgba.len() / 4],
+    ));
     assert!(picture(&tile) == before);
+}
+
+/// The page's notes name the inks the picture is without, and no other: an ink whose tint transform
+/// fails at a light tone alone has no color of its own, but a CMYK, by which it is shown. Defect: the
+/// engine's warning passed on for that ink too.
+#[test]
+fn only_an_ink_without_any_color_is_noted() {
+    // A tint outside `domain` counts as its end, and 0.01 to the power of -30 is no number.
+    let space = |name: &str, domain: &str| {
+        format!(
+            "[/Separation /{name} /DeviceCMYK << /FunctionType 2 /Domain [{domain}] \
+             /C0 [0 0 0 0] /C1 [0 0.6 1 0] /N -30 >>]"
+        )
+    };
+    let spaces = [
+        ("Faulty", space("Faulty", "0.01 1")),
+        ("Colorless", space("Colorless", "0 0.01")),
+    ];
+    let fields: [&[&str]; 2] = [&["/Faulty cs 1 scn"], &["/Colorless cs 1 scn"]];
+    let (document, _) = fields_of(&spaces, &fields, 80.0, 1);
+    let raster = EngineRender.raster(&document, 1, 72).expect("the raster");
+    let (tiles, notes) = EngineRender
+        .plates_noted(&document, &request(1, whole(raster), 1))
+        .expect("the plates");
+    let noted = |name: &str| {
+        (notes.notes().iter())
+            .any(|note| note.code() == ifpdf_preview::NO_EQUIVALENT && note.text().contains(name))
+    };
+    for (name, has_cmyk) in [("Faulty", true), ("Colorless", false)] {
+        let plate = tiles[0].plate(name).expect("its plate");
+        assert!(plate.own().is_none(), "{name} has a color of its own");
+        assert_eq!(plate.equivalent.is_some(), has_cmyk, "{name}");
+        assert_eq!(noted(name), !has_cmyk, "{name}: {notes:?}");
+    }
 }
 
 
@@ -956,7 +1074,7 @@ fn a_new_scale_takes_the_pages_ink_list() {
             .expect("the plates");
         hits.push(kept.census_hits());
     }
-    assert_eq!(hits, [0, 1, 2, 3, 4]);
+    assert_eq!(hits, [1, 3, 5, 7, 9]);
 }
 
 /// the engine's record of `omissions_pdf`'s six pages through the

@@ -157,10 +157,9 @@ mod tests {
         [red, green, blue, u16::MAX]
     }
 
-    /// what the engine brings from sRGB into the wide RGB comes
-    /// back the same, and a run of pixels is the same by blocks and one by one, its first block of
-    /// one color and its last a shorter one. Defects: the matrix by columns in place of rows, the
-    /// last block left out.
+    /// What the engine brings from sRGB into the wide RGB comes back the same, and a run of pixels
+    /// is the same by blocks and one by one, its first block of one color and its last a shorter
+    /// one. Defects: the matrix by columns in place of rows, the last block left out.
     #[test]
     fn a_color_of_srgb_comes_back() {
         let step = |at: u32| u8::try_from(at % 18 * 15).expect("a step");
