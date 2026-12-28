@@ -219,6 +219,13 @@ impl FileInfo {
         self.configurations_left
     }
 
+    /// Whether the engine left out configurations at a limit of its own: how many, its note alone
+    /// tells, by its beginning.
+    pub fn configurations_cut(&self) -> bool {
+        let mut notes = self.report.iter().flat_map(|report| &report.notes);
+        notes.any(|note| note.code == "info.limit" && note.text.starts_with("/Configs:"))
+    }
+
     /// The file's ink values.
     pub fn values(&self) -> &FileValues {
         &self.values
@@ -236,16 +243,33 @@ impl FileInfo {
     /// engine's hundredth note is not here, while a page not read is in [`FileInfo::unread`] all
     /// the same. None on a refusal.
     pub fn gaps(&self) -> impl Iterator<Item = String> {
-        use ifpdf_model::ErrorKind::{Encrypted, Limit, Malformed, Unsupported};
-        let errors = [Malformed, Unsupported, Limit, Encrypted].map(ifpdf_model::ErrorKind::code);
         (self.report.iter())
             .flat_map(|report| &report.notes)
-            .filter(move |note| note.code == "info.limit" || errors.contains(&&*note.code))
-            .map(move |note| {
-                (errors.iter()).fold(note.text.clone(), |text, code| {
-                    text.replace(&format!("{code}: "), "")
-                })
-            })
+            .filter(|note| note.code == "info.limit" || error_codes().contains(&&*note.code))
+            .map(|note| without_codes(&note.text))
+    }
+
+    /// The engine's texts of all this information lacks, each once: of the parts it refused, in the
+    /// order of the PDF/X claims, the output intents, the report and the layers, then
+    /// [`FileInfo::gaps`]. A refusal a note tells in more words is that note's alone.
+    pub fn lacks(&self) -> Vec<String> {
+        let notes: Vec<String> = self.gaps().collect();
+        let refused = [
+            self.claims.as_ref().err(),
+            self.output_intents().err(),
+            self.report.as_ref().err(),
+            self.layers().err(),
+        ];
+        let refused = (refused.into_iter().flatten())
+            .map(|refused| without_codes(&refused.message))
+            .filter(|text| !notes.iter().any(|note| note.contains(text)));
+        let mut texts = Vec::new();
+        for text in refused.chain(notes.iter().cloned()) {
+            if !texts.contains(&text) {
+                texts.push(text);
+            }
+        }
+        texts
     }
 
     /// The pages the engine could not read (`data.unread`); empty on a refusal.
@@ -254,6 +278,19 @@ impl FileInfo {
             .as_ref()
             .map_or(&[], |report| report.data.unread.as_slice())
     }
+}
+
+/// The engine's codes of what it could not read.
+fn error_codes() -> [&'static str; 4] {
+    use ifpdf_model::ErrorKind::{Encrypted, Limit, Malformed, Unsupported};
+    [Malformed, Unsupported, Limit, Encrypted].map(ifpdf_model::ErrorKind::code)
+}
+
+/// An engine's text without those codes, wherever they stand in it.
+fn without_codes(text: &str) -> String {
+    (error_codes().iter()).fold(text.to_string(), |text, code| {
+        text.replace(&format!("{code}: "), "")
+    })
 }
 
 /// The features of each page with every layer shown, `None` where they are not known: the first

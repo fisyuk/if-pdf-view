@@ -18,13 +18,14 @@ use ifpdf_view_extension as wire;
 use ifpdf_view_extension::{Level, PLACES_MAX, REMARKS_MAX, disturbs};
 use serde_json::json;
 
+use crate::error::{info_refused, refused_args};
 use crate::panels::{WRONG_ICON, error_text, unread_words};
 use crate::session::object_profiles::{ObjectProfile, PROFILES_USED};
 use crate::session::omitted::at_least;
 use crate::session::places::{remark_run, turn_note};
 use crate::session::{Session, WindowId, meter};
 use crate::view::apply;
-use crate::{Content, Error, InfoState, Invocation, PageRect, Text, TextKey, units};
+use crate::{Content, InfoState, Invocation, PageRect, Text, TextKey, units};
 
 /// The heading of the remarks in Messages, by its text key: what the sign at the page opens
 /// Messages at.
@@ -468,15 +469,12 @@ fn of_info(state: &InfoState) -> Option<Remark> {
         InfoState::Reading => return None,
         InfoState::Failed(error) => error_text(error),
         InfoState::Ready(info) => match (&info.report, &info.intents_refused) {
-            (Err(refused), _) => {
-                error_text(&Error::new("info.read").arg("reason", &refused.message))
-            }
+            (Err(refused), _) => error_text(&info_refused(refused)),
             (Ok(_), refused) => {
                 let intents = || {
-                    let reason = refused.as_ref()?.message.clone();
                     let words = Text::Message {
                         key: TextKey::message("info-refused"),
-                        args: vec![("reason", reason)],
+                        args: refused_args(refused.as_ref()?),
                     };
                     Some(Text::Join(vec![key("info-intent"), plain(": "), words]))
                 };

@@ -371,7 +371,7 @@ fn a_profile_of_the_walk_stands_once() {
 }
 
 /// The profiles the walk of a hostile file found: no more than 16 are tried, the pages of the others
-/// are told as not read; the reading ends where it is stopped, not where the walk gives way; and the
+/// are told as not checked; the reading ends where it is stopped, not where the walk gives way; and the
 /// walk has their bytes until the reading ends, and no longer.
 #[test]
 fn the_reading_of_the_walks_profiles_is_bounded_and_stopped() {
@@ -418,6 +418,8 @@ fn the_reading_of_the_walks_profiles_is_bounded_and_stopped() {
     stop.give_way();
     let found = read(&|| stop.is_stopped()).expect("a walk that gives way goes on");
     assert_eq!(found.list.len(), 16);
+    let unchecked = ifpdf_view_document::NotRead::Unchecked;
+    assert!(found.unread.iter().all(|(of, _)| of.cause == unchecked));
     let unread = found.unread.iter().flat_map(|(_, pages)| pages);
     assert_eq!(unread.map(|[first, last]| last - first + 1).sum::<u32>(), 2);
     assert_eq!(held(), 0);
@@ -426,7 +428,7 @@ fn the_reading_of_the_walks_profiles_is_bounded_and_stopped() {
 }
 
 /// A profile the walk did not read, here one of another size than its header says, is told as such:
-/// in Messages, by an entry without a name in Document and by the choice about it, never as a file
+/// in Messages, by an entry with the cause in Document and by the choice about it, never as a file
 /// without profiles.
 #[test]
 fn a_profile_not_read_is_not_the_absence_of_profiles() {
@@ -469,11 +471,31 @@ fn a_profile_not_read_is_not_the_absence_of_profiles() {
         ]
     );
     let told = bench.session.profiles_told(window).expect("a list");
-    let others: Vec<_> = (told.others.iter())
-        .map(|of| (of.description.as_deref(), of.pages.as_slice()))
+    assert_eq!(told.others, []);
+    let unread: Vec<_> = (told.unread.iter())
+        .map(|of| (of.cause, of.pages.as_slice()))
         .collect();
-    assert_eq!(others, [(None, &[[2, 2]][..])]);
+    assert_eq!(unread, [("damaged", &[[2, 2]][..])]);
+    let rows = |bench: &Bench| {
+        let lines = bench.panel(window, crate::DOCUMENT);
+        let from = (lines.iter()).position(|line| line.starts_with("Profiles of objects"));
+        lines[from.expect("the profiles")..].to_vec()
+    };
+    let rows_of = |mark: &str, state: &str| {
+        [
+            "Profiles of objects (1)",
+            &format!("{mark} Use embedded profiles of CMYK objects"),
+            "-",
+            "  Not read: damaged",
+            state,
+            "page 2",
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    assert_eq!(rows(&bench), rows_of("[x]", "! May be converted"));
     bench.run(PROFILES_USED.as_str(), json!({ "on": false }));
+    assert_eq!(rows(&bench), rows_of("[ ]", "Ignored"));
     assert!(bench.session.profile_remarks(window).is_empty());
     assert!(bench.session.profiles_status(window).is_some());
 }

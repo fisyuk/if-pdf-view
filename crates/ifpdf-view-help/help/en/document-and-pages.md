@@ -11,7 +11,7 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 
 ## How to use
 
-1. Open {panel:view.document} from the left edge: the file's name and size, its PDF version, its PDF/X claim, its output intents with their conditions and profiles, its **Simulation profile**, its color spaces and the profiles of its objects.
+1. Open {panel:view.document} from the left edge: the file's name and size, its PDF version, its PDF/X claim, its output intents and, under **Output intents of pages**, those of single pages, with their conditions and profiles, its **Simulation profile**, its color spaces and the profiles of its objects.
 2. A long list ends with "… and more". {cmd:view.info.whole} shows it whole while this document stays.
 3. Open {panel:view.pages} (1): the page's size, rotation and user unit, its **Media**, **Crop**, **Bleed**, **Trim** and **Art** boxes with their sizes, and the bleed margins.
 4. Turn on **Show boxes on the page** (2) to draw the boxes over the page, each in its color: {cmd:view.boxes}.
@@ -36,15 +36,15 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 - Through the file's profile, RGB, Lab and ICC-based colors are converted to its printing condition, so their ink values differ from those through ISO Coated v2. An object tagged with that same profile keeps its numbers. A CMYK object with another embedded profile is converted too, while {cmd:profiles.used} is on. DeviceCMYK, DeviceGray and spot values stay as the file has them, with two exceptions where they can differ: DeviceCMYK for which the file sets a DefaultCMYK color space with another profile, and objects inside a transparency group of another color space.
 - RGB, Lab and ICC-based colors are converted with black point compensation, so dark shades stay apart, in the ink values and on screen alike. Where the file turns it on or off for an object, the file's choice is used. DeviceCMYK and spot values are not changed by it, but for the two exceptions above.
 - {cmd:profiles.used} is there when the file has a CMYK object with an embedded profile other than the **Simulation profile**. It acts on the picture of the page, its separations, total ink coverage and {tool:view.meter} alike; the file does not change. Pictures of pages in {panel:view.pages} always use the profiles.
-- Under **Profiles of objects** each profile has its name and, under it, **Converted** or **Ignored** with its pages. A profile that is not CMYK, or is the **Simulation profile** itself, has neither word. Embedded profiles that could not be read, being too large, too many or damaged, stand there together as one row without a name, with their pages.
+- Under **Profiles of objects** each profile has its name and, under it, **Converted** or **Ignored** with its pages. A profile that is not CMYK, or is the **Simulation profile** itself, has neither word. Embedded profiles that could not be read or were not checked stand there as one row for each cause, with its pages: **Not read: too large**, **Not read: too many profiles**, **Not read: damaged** or **Not checked: too many profiles**. Such a row says **May be converted** while the profiles are used, and **Ignored** while they are ignored.
 - While the profiles are ignored, the status line says "Embedded CMYK profiles ignored" in yellow. An ignored profile leaves the object as DeviceCMYK, overprint mode 1 included, so more than the ink values may change.
 - With the file's profile the status line says "sRGB preview by the output intent": the screen is still no proof of color.
-- There is no switch to another profile. Output intents that PDF 2.0 gives single pages are not read.
+- There is no switch to another profile. The output intents that PDF 2.0 gives single pages are listed with their pages, but neither the picture nor the ink values go through them.
 - A box the file does not set is shown as the box it falls back to, such as "not set, as Media".
 - Sizes follow the units of the window: {cmd:view.units}.
 - The sizes at the boxes come only while the boxes are drawn and the pointer is at one of their lines. They show each drawn box's name and size, as {panel:view.pages} gives them, at the bottom left inside the outer box, and stay in view when that corner is scrolled out of it. Clicks and the wheel go through them to the page.
-- A part of the file that cannot be read says so in its line; the rest is shown.
-- Where something in the file could not be read, a line in {panel:view.document} says "The file was not read in full", or names the pages not read. Rest the pointer on that line to see why: the first ten messages of the engine, in its own words.
+- A part of the file that cannot be read says so in its line, with the reason; the rest is shown.
+- Where something in the file could not be read, a line in {panel:view.document} says "The file was not read in full", or names the pages not read. Rest the pointer on that line to see why, in the engine's own words: first what it said of the parts it refused, then its other messages, ten at most, and how many more there are.
 - Under **All pages** the page in the window is highlighted; the list scrolls to it when the window goes to another page.
 - Only the pictures in view are drawn, after the page in the window. Until then, or where a page cannot be drawn or is too large for a small picture, its place stays white.
 - In a document of more than 4,096 pages the drawer opens before the sizes of all pages are read. Until they are, each page after the 4,096th is taken to have the size of the 4,096th and has no picture; then the list stays where it was.

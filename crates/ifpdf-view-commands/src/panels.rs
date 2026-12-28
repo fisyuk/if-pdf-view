@@ -18,6 +18,7 @@ use ifpdf_view_extension::Level;
 
 use crate::Error;
 use crate::WindowId;
+use crate::error::refused_args;
 use crate::extension::{
     Content, Fact, Hover, Invocation, Lead, Panel, PanelSpec, PanelView, PickOption, Registrar,
     Text, TreeItem,
@@ -392,10 +393,7 @@ fn ink_details(cx: &PanelView<'_>) -> Content {
         Some(info) => match info.inks() {
             Ok(data) => (Some(info), data),
             Err(error) => {
-                rows.push(label(message(
-                    "ink-details-refused",
-                    vec![("reason", error.message.clone())],
-                )));
+                rows.push(label(message("ink-details-refused", refused_args(error))));
                 (None, &[][..])
             }
         },
@@ -767,7 +765,7 @@ fn lpi(ruling: f64) -> Text {
 /// A dot as the file names it, or "own dot function".
 fn dot_words(dot: &Dot) -> Text {
     match dot {
-        Dot::Name(name) => plain(name.clone()),
+        Dot::Name(name) => plain(name.as_ref()),
         Dot::Function => key("screen-function"),
     }
 }
@@ -861,12 +859,10 @@ fn layers(cx: &PanelView<'_>) -> Content {
         Some(InfoState::Ready(info)) => match info.configuration(picked) {
             // The report refused: drawn as printed, as with the gathering failed.
             Err(refused) if info.report.is_err() => {
-                let reason = vec![("reason", refused.message.clone())];
-                return Content::Note(message("layers-info-refused", reason));
+                return Content::Note(message("layers-info-refused", refused_args(refused)));
             }
             Err(refused) => {
-                let reason = vec![("reason", refused.message.clone())];
-                return Content::Note(message("layers-refused", reason));
+                return Content::Note(message("layers-refused", refused_args(refused)));
             }
             Ok(layers) if layers.items.is_empty() => return Content::Label(key("layers-none")),
             Ok(layers) => (info, layers),
@@ -898,11 +894,12 @@ fn layers(cx: &PanelView<'_>) -> Content {
 }
 
 /// The line "Configuration", `picked` the one
-/// shown: the default first, its own name beside it, then the others; none in a file without
-/// another one.
+/// shown: the default first, its own name beside it, then the others, and last that there are more;
+/// none in a file without another one.
 fn configuration_line(info: &FileInfo, picked: usize) -> Option<Content> {
     let others = info.configurations();
-    if others.is_empty() {
+    let cut = info.configurations_cut();
+    if others.is_empty() && !cut {
         return None;
     }
     let option = |place: usize, name: Text, note: Text, enabled: bool| PickOption {
@@ -925,8 +922,11 @@ fn configuration_line(info: &FileInfo, picked: usize) -> Option<Content> {
         option(place, name, plain(""), true)
     }));
     let left = info.configurations_left();
-    if left > 0 {
-        let more = message("info-more", vec![("n", left.to_string())]);
+    let more = match cut {
+        true => Some(key("layers-configuration-cut")),
+        false => (left > 0).then(|| message("info-more", vec![("n", left.to_string())])),
+    };
+    if let Some(more) = more {
         options.push(option(options.len() + 1, more, plain(""), false));
     }
     Some(Content::Pick {
@@ -1809,13 +1809,9 @@ fn pages(cx: &PanelView<'_>) -> Content {
     match view.page_boxes() {
         Some(Ok(boxes)) => box_rows(view, boxes, &mut own),
         Some(Err(error)) => {
-            own.push(label(message(
-                "pages-boxes-refused",
-                vec![(
-                    "reason",
-                    error.get("message").unwrap_or_default().to_string(),
-                )],
-            )));
+            let arg = |name| error.get(name).unwrap_or_default().to_string();
+            let args = vec![("reason", arg("message")), ("why", arg("why"))];
+            own.push(label(message("pages-boxes-refused", args)));
             units_button(view, &mut own);
         }
         None => units_button(view, &mut own),

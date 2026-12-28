@@ -5,9 +5,31 @@
 
 use std::sync::Arc;
 
-/// The answer is a `Vec<String>`: the engine's texts of what it could not read of the window's file,
-/// or left unread at a limit; empty while the information is not there.
+use ifpdf_view_extension::Intent;
+
+/// The answer is an `Arc<Beyond>`, of the window's file; empty while its information is not there.
 pub struct GapsAsk(pub u64);
+
+/// What a file's information tells beyond [`ifpdf_view_extension::FileFacts`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Beyond {
+    /// The engine's texts of what it refused, could not read or left unread at a limit.
+    pub lacks: Vec<String>,
+    /// Why a part was refused, the word by which the texts choose the sentence (`read-why`): the
+    /// PDF/X claim, the output intents, and the report with all its lists.
+    pub claim: Option<&'static str>,
+    pub intents: Option<&'static str>,
+    pub report: Option<&'static str>,
+    /// The output intents of pages, which stand there in place of the document's.
+    pub pages: Vec<PageIntents>,
+}
+
+/// The pages that have one set of output intents of their own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageIntents {
+    pub pages: Vec<[u32; 2]>,
+    pub intents: Vec<Intent>,
+}
 
 /// The answer is an `Option<ObjectProfiles>`, of the window: none while no CMYK object of the
 /// document is known to have a profile other than the simulation profile.
@@ -22,6 +44,16 @@ pub struct ObjectProfiles {
     pub listed: Vec<Option<ObjectProfile>>,
     /// Those the drawing found and the information does not name.
     pub others: Vec<ObjectProfile>,
+    /// Those not read, or not checked, one a cause.
+    pub unread: Vec<NotRead>,
+}
+
+/// The profiles that were not read for one cause: whether they convert anything is not known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotRead {
+    /// The end of the message of the cause, `info-profiles-unread-…`.
+    pub cause: &'static str,
+    pub pages: Vec<[u32; 2]>,
 }
 
 /// A profile the choice is about.

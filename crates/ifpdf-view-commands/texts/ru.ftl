@@ -425,7 +425,7 @@ panel-messages-none = Сообщений нет
 panel-document-file = Файл
 panel-document-page = Страница
 info-reading = Чтение сведений о файле…
-info-refused = не удалось прочитать: { $reason }
+info-refused = не удалось прочитать: { read-why }
 info-none = нет
 info-unnamed = без имени
 info-more = … и ещё { $n }
@@ -440,6 +440,7 @@ info-claim-unrecognized = не распознан: { $value }
 info-claims-several = { $names } (указано несколько)
 info-intent = Output Intent
 info-intents = Output Intent ({ $n })
+info-intents-pages = Output Intent отдельных страниц ({ $n })
 info-profile = Профиль
 info-profile-nodesc = без описания
 info-profile-external = внешняя ссылка
@@ -458,7 +459,12 @@ info-spaces-title = Цветовые пространства
 info-spaces = Цветовые пространства ({ $n })
 info-profiles-title = Профили объектов
 info-profiles = Профили объектов ({ $n })
+info-profiles-unread-large = Не прочитан: слишком большой
+info-profiles-unread-many = Не прочитаны: слишком много
+info-profiles-unread-damaged = Не прочитан: повреждён
+info-profiles-unread-unchecked = Не проверены: слишком много
 info-profile-converted = Пересчитано
+info-profile-may = Может быть пересчитано
 info-profile-ignored = Не учитывается
 info-icc = ICC { $version }
 info-profiles-use = Учитывать встроенные профили объектов CMYK
@@ -472,7 +478,7 @@ info-values-differ = значения различаются, ни одно не
 info-process-ignored = к триадной краске не применяется
 info-unread = Не удалось прочитать страницы: { $list }. Списки неполные.
 info-partly = Файл прочитан не полностью
-fonts-refused = Не удалось прочитать шрифты: { $reason }
+fonts-refused = Не удалось прочитать шрифты: { read-why }
 fonts-none = Шрифтов нет
 fonts-count-one = Шрифтов: { $n }, не встроено: { $m }
 fonts-count = Шрифтов: { $n }, не встроено: { $m }
@@ -534,7 +540,7 @@ pages-user-unit = UserUnit
 pages-margins = Вылеты
 pages-show-boxes = Показывать рамки на странице
 pages-title-all = Все страницы
-pages-boxes-refused = Не удалось прочитать рамки страницы: { $reason }
+pages-boxes-refused = Не удалось прочитать рамки страницы: { read-why }
 box-media = MediaBox
 box-crop = CropBox
 box-bleed = BleedBox
@@ -880,12 +886,13 @@ status-repeat-wait = { command-repeat-on }: ещё не показана
 layers-configuration = Конфигурация
 layers-configuration-default = По умолчанию
 layers-configuration-unnamed = Конфигурация { $n }
+layers-configuration-cut = … и другие, не прочитаны
 layers-printed = Слои как в печати
 layers-differs = Слои, которые при печати включены или выключены не так, как при открытии файла ({ $n }): { $names }.
 layers-differs-configuration = Слои, которые при печати включены или выключены не так, как задано в этой конфигурации ({ $n }): { $names }.
 layers-none = В этом документе нет слоёв.
-layers-info-refused = Не удалось прочитать слои: { $reason }
-layers-refused = Не удалось прочитать слои: { $reason }. Показано всё содержимое.
+layers-info-refused = Не удалось прочитать слои: { read-why }
+layers-refused = Не удалось прочитать слои: { read-why }. Показано всё содержимое.
 layers-all = Показать все слои
 layers-outside = Нет в списке слоёв файла ({ $n })
 layers-show = Показать «{ $layer }»
@@ -1260,7 +1267,7 @@ ink-details-ink-list = Список красок
 ink-details-order = Порядок наложения
 ink-details-dropped = Не показана на страницах
 ink-details-all = все краски
-ink-details-refused = Не удалось прочитать краски файла: { $reason }
+ink-details-refused = Не удалось прочитать краски файла: { read-why }
 ink-details-color = Цвет
 ink-details-screening = Растрирование
 ink-details-angle = Угол растра
@@ -1395,6 +1402,13 @@ pdf-why-encrypted = файл зашифрован, а такие файлы по
 pdf-why-unsupported = в файле есть то, что пока не поддерживается
 pdf-why-bomb = файл не укладывается в ограничения защиты от PDF-бомб
 pdf-why-large = файл слишком большой или слишком сложный
+read-why =
+    { $why ->
+        [feature] в файле есть то, что пока не поддерживается
+        [damaged] данные повреждены
+        [complex] файл слишком большой или слишком сложный
+       *[other] { $reason }
+    }
 pdf-why-bomb-advice = Если вы доверяете файлу, отключите защиту на панели «{ panel-view-debug }» (её включает флажок «{ command-app-debug }» в настройках, на вкладке «{ settings-tab-log }»), откройте файл ещё раз и снова включите защиту.
 error-structure-read = Не удалось прочитать страницу: { $reason }.
 error-file-reveal = Не удалось показать файл в файловом менеджере. Файл: { $path }
@@ -1412,7 +1426,7 @@ error-draw-page =
        *[other] Не удалось показать страницу: { $message }.
     }
 error-draw-empty = На странице нечего показать: { $message }.
-error-info-read = Не удалось прочитать сведения о файле: { $reason }.
+error-info-read = Не удалось прочитать сведения о файле: { read-why }.
 error-comments-read = Не удалось прочитать замечания: { $reason }.
 error-comments-reading = Замечания ещё читаются.
 error-comments-none = { comments-none }
@@ -2484,6 +2498,7 @@ update-lost-hidden = { $number ->
     [few] { $number } скрытые краски
    *[other] { $number } скрытых красок
     }
+update-lost-configuration = конфигурация слоёв «{ $name }»
 update-lost-layers = { $number ->
     [one] { $number } слой с изменённой видимостью
     [few] { $number } слоя с изменённой видимостью

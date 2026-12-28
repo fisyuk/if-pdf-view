@@ -797,15 +797,13 @@ impl Session {
                         profiles = read;
                         InfoState::Ready(information)
                     }
-                    Err(_) => InfoState::Failed(Error::new("info.read").arg("reason", "")),
+                    Err(_) => InfoState::Failed(super::not_the_information()),
                 },
                 Err(JobError::Stopped) => {
                     self.reload_ended(window, "the reload is stopped");
                     return true;
                 }
-                Err(error) => {
-                    InfoState::Failed(Error::new("info.read").arg("reason", error.to_error().code))
-                }
+                Err(error) => InfoState::Failed(super::not_gathered(&error)),
             };
             reload.phase = Phase::Ready(opened, Some(Arrived { state, profiles }));
             return true;

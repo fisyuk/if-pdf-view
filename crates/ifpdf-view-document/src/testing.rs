@@ -3256,7 +3256,7 @@ pub fn sourced_screens() -> Screens {
     let lines = |angle: f64, dot: &str| ScreenLabel::Lines {
         ruling: if dot == "C" { 150.0 } else { 120.0 },
         angle,
-        dot: Some(Dot::Name(dot.to_string())),
+        dot: Some(Dot::Name(dot.into())),
     };
     let mut screens = Screens::default();
     for (ink, labels) in [

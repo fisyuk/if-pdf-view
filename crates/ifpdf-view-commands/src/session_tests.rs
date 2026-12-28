@@ -2753,10 +2753,8 @@ fn the_file_information_in_the_panels() {
         ]
     );
     assert_eq!(document[5], "PDF/X claim: PDF/X-3:2002", "{document:#?}");
-    assert!(
-        document[7].starts_with("Output intent: could not be read: "),
-        "{document:#?}"
-    );
+    let refused = "Output intent: could not be read: the data is damaged";
+    assert_eq!(document[7], refused, "{document:#?}");
     assert!(
         document.contains(&"Profiles of objects (1)".to_string()),
         "{document:#?}"
@@ -2766,6 +2764,59 @@ fn the_file_information_in_the_panels() {
     assert!(inks[2].starts_with("# "), "{inks:#?}");
     let fonts = bench.document(three).1;
     assert_eq!(fonts[..2], [unread, "1 font, 1 not embedded".to_string()]);
+}
+
+/// the output intents of pages stand under a heading of their own with their pages, beside
+/// the document's, and beside its "none". Defects: a page's set told as the document's; its pages
+/// lost; the document's "none" gone.
+#[test]
+fn the_output_intents_of_pages() {
+    use ifpdf_view_document::testing::objects_pages_pdf;
+    let intent = |name: &str| {
+        format!(
+            "/OutputIntents [<< /Type /OutputIntent /S /GTS_PDFX \
+             /OutputConditionIdentifier ({name}) >>]"
+        )
+    };
+    let folder = Folder::new("page-intents");
+    let shown = |catalog: &str, own: [&str; 3]| {
+        let pages = own.map(|entries| [entries.to_string(), "<< >>".into(), String::new()]);
+        let mut bench = Bench::new(Stub::new(A4, false), 2);
+        bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+        bench.open(&folder.file("a.pdf", &objects_pages_pdf(catalog, Vec::new(), &pages)));
+        bench.session.settle(&bench.jobs);
+        let lines = bench.document(bench.window).0;
+        let lines: Vec<&str> = (lines.iter().map(|line| line.trim()))
+            .filter(|line| *line != "-")
+            .collect();
+        let at = |begins: &str| lines.iter().position(|line| line.starts_with(begins));
+        let from = at("Output intent").expect("the intents");
+        let to = at("Simulation profile").expect("the profile after them");
+        Vec::from_iter(lines[from..to].iter().map(ToString::to_string))
+    };
+    let own = intent("Page");
+    let of_pages = |on: &str| {
+        [
+            "Output intents of pages (1)",
+            "Page · PDF/X",
+            on,
+            "Profile: none embedded",
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    let document = [
+        "Output intent",
+        "Document · PDF/X",
+        "Profile: none embedded",
+    ];
+    let both = [document.map(String::from).to_vec(), of_pages("pages 2–3")];
+    assert_eq!(shown(&intent("Document"), ["", &own, &own]), both.concat());
+    let none = vec!["Output intent: none".to_string()];
+    assert_eq!(
+        shown("", ["", "", &own]),
+        [none, of_pages("page 3")].concat()
+    );
 }
 
 /// A stub `Render` whose information is the engine's with a constructed refusal of the output
@@ -5569,6 +5620,62 @@ fn a_page_not_drawn_is_told_without_the_engines_code() {
             .error(&crate::Language::ENGLISH, &error);
         assert_eq!(words, says);
     }
+}
+
+/// a part of the file's information that was not read says why in words, in the seven
+/// texts of it and both languages; the engine's text only where no word fits. Without a word, as a
+/// panic leaves none, it is that case.
+#[test]
+fn a_refusal_is_told_in_words() {
+    let mut registrar = crate::Registrar::new();
+    (registrar.add(&crate::ViewExtension)).expect("View's extension registers");
+    let engines = "the engine's text";
+    let refused = |code: &str| ifpdf_view_document::Refused {
+        code: code.to_string(),
+        message: engines.to_string(),
+    };
+    let rows = [
+        (
+            "pdf.unsupported",
+            "it uses a part of PDF that is not supported yet",
+            "в файле есть то, что пока не поддерживается",
+        ),
+        ("pdf.malformed", "the data is damaged", "данные повреждены"),
+        (
+            "pdf.limit",
+            "it is too large or too complex",
+            "файл слишком большой или слишком сложный",
+        ),
+        ("conform.guard", engines, engines),
+    ];
+    let texts = [
+        "error-info-read",
+        "info-refused",
+        "ink-details-refused",
+        "layers-info-refused",
+        "layers-refused",
+        "pages-boxes-refused",
+        "fonts-refused",
+    ];
+    let say = |language: &str, text: &str, args: Vec<(&'static str, String)>| {
+        let language = crate::Language::new(language);
+        (registrar.text_tables())
+            .get(&language, &crate::TextKey::message(text), &args)
+            .expect("a text")
+    };
+    for (code, english, russian) in rows {
+        for text in texts {
+            for (language, words) in [("en", english), ("ru", russian)] {
+                let said = say(language, text, crate::error::refused_args(&refused(code)));
+                assert!(said.contains(words), "{language}, {text}: {said}");
+                let shown = words == engines;
+                assert_eq!(said.contains(engines), shown, "{language}, {text}: {said}");
+                assert!(!said.contains(code), "{language}, {text}: {said}");
+            }
+        }
+    }
+    let said = say("en", "fonts-refused", vec![("reason", engines.to_string())]);
+    assert_eq!(said, format!("The fonts could not be read: {engines}"));
 }
 
 /// The timing log's events.

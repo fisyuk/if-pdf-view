@@ -2828,16 +2828,18 @@ fn messages_say_why_the_information_was_not_read() {
         change(&mut info, refused());
         InfoState::Ready(Arc::new(info))
     };
-    let whole = "The file information could not be read: a loop.";
     for (state, says) in [
         (
             InfoState::Failed(crate::Error::new("info.read").arg("reason", "a loop")),
-            whole,
+            "The file information could not be read: a loop.",
         ),
-        (read(|info, refused| info.report = Err(refused)), whole),
+        (
+            read(|info, refused| info.report = Err(refused)),
+            "The file information could not be read: the data is damaged.",
+        ),
         (
             read(|info, refused| info.intents_refused = Some(refused)),
-            "Output intent: could not be read: a loop",
+            "Output intent: could not be read: the data is damaged",
         ),
     ] {
         bench.session.info.insert(id, state);
@@ -2854,6 +2856,74 @@ fn tipped(bench: &Bench, panel: &str) -> Vec<(String, String)> {
         })
         .collect()
 }
+
+/// a refused part says why in words, and the engine's text of it stays in the tooltip of
+/// Document's line alone, once, also where a note tells it in more words. Defects: the reason gone
+/// from the sentence and nowhere else; a refusal without a note leaves no line.
+#[test]
+fn document_keeps_the_engines_text_of_a_refusal() {
+    let file = ifpdf_view_document::testing::info_pdf();
+    let mut bench = Bench::of("refused-parts", Arc::new(Noted::default()), &file);
+    let id = (bench.session.view(bench.window))
+        .and_then(crate::View::document)
+        .expect("the document");
+    let read = (Document::open(file).expect("the file opens")).info(&Cancel::new());
+    let refused = |message: &str| ifpdf_view_document::Refused {
+        code: "pdf.malformed".to_string(),
+        message: message.to_string(),
+    };
+    let partly = "The file was not read in full".to_string();
+    let mut show = |info| {
+        let info = InfoState::Ready(Arc::new(info));
+        bench.session.info.insert(id, info);
+        let labels = |panel| {
+            let labels = bench
+                .content(panel)
+                .into_iter()
+                .filter_map(|row| match row {
+                    Content::Label(label) => Some(bench.say(&label)),
+                    Content::Value { label, value } => {
+                        Some(format!("{}: {}", bench.say(&label), bench.say(&value)))
+                    }
+                    _ => None,
+                });
+            Vec::from_iter(labels)
+        };
+        let shown = [crate::DOCUMENT, crate::FONTS].map(labels);
+        assert_eq!(tipped(&bench, crate::FONTS), []);
+        (shown, tipped(&bench, crate::DOCUMENT))
+    };
+
+    let mut whole = read.clone();
+    whole.claims = Err(refused("a loop"));
+    whole.report = Err(refused("a loop"));
+    whole.layers = Err(refused("a loop"));
+    let ([document, fonts], tip) = show(whole);
+    assert_eq!(tip, [(partly.clone(), "a loop".to_string())]);
+    let words = "could not be read: the data is damaged";
+    for part in [
+        "PDF/X claim",
+        "Output intent",
+        "Color spaces",
+        "Profiles of objects",
+    ] {
+        let line = format!("{part}: {words}");
+        assert!(document.contains(&line), "{line}: {document:#?}");
+    }
+    assert_eq!(fonts, [format!("The fonts {words}")]);
+
+    let mut layers = read;
+    layers.layers = Err(refused("no /D"));
+    let note = "/OCProperties is refused (no /D): read as absent";
+    let report = layers.report.as_mut().expect("the report stands");
+    report.notes = vec![ifpdf_view_document::info::Note {
+        page: None,
+        code: "pdf.malformed".into(),
+        text: note.to_string(),
+    }];
+    assert_eq!(show(layers).1, [(partly, note.to_string())]);
+}
+
 
 
 
@@ -2882,7 +2952,7 @@ fn the_pages_not_read_say_why() {
         .insert(id, InfoState::Ready(Arc::new(info)));
 
     let unread = "Pages not read: 2, 4–5. The lists are incomplete.".to_string();
-    let why = format!("{}\n… and 1 more", texts[..10].join("\n"));
+    let why = format!("{unread}\n{}\n… and 1 more", texts[..10].join("\n"));
     assert_eq!(tipped(&bench, crate::DOCUMENT), [(unread.clone(), why)]);
     let bare = (bench.content(crate::DOCUMENT).iter())
         .any(|row| matches!(row, Content::Label(label) if bench.say(label) == unread));

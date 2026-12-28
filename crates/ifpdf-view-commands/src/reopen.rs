@@ -334,9 +334,15 @@ impl Session {
             let inks = &view.inks;
             let substrate = view.substrate() != ViewSubstrate::default();
             let host = self.source_path(document).is_none();
+            let layers = self.layers_of(*window).and_then(Result::ok);
+            let configuration = layers.and_then(|layers| view.layers.picked(layers));
             let lost = [
                 count("update-lost-kinds", inks.own_values()),
                 count("update-lost-hidden", inks.hidden_count()),
+                configuration.map(|name| Text::Message {
+                    key: TextKey::message("update-lost-configuration"),
+                    args: vec![("name", name)],
+                }),
                 count("update-lost-layers", view.layers.changes.len()),
                 substrate.then(|| Text::Key(TextKey::message("update-lost-substrate"))),
                 count("update-lost-points", view.meter.points().len()),

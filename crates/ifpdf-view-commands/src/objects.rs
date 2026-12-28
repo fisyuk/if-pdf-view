@@ -109,7 +109,7 @@ fn ready(info: &InfoState) -> Option<Result<Arc<ifpdf_view_document::FileInfo>, 
         InfoState::Reading => None,
         InfoState::Failed(error) => Some(Err(error.clone())),
         InfoState::Ready(info) => Some(match &info.report {
-            Err(refused) => Err(Error::new("info.read").arg("reason", &refused.message)),
+            Err(refused) => Err(crate::error::info_refused(refused)),
             Ok(_) => Ok(info.clone()),
         }),
     }

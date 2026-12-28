@@ -89,9 +89,26 @@ pub struct WalkProfile {
     pub description: Option<String>,
 }
 
-/// A profile the walk did not read: its digest, none where its bytes were not decoded. The engine may
-/// read it all the same, and tell it by the digest.
-pub type UnreadProfile = Option<[u8; 32]>;
+/// A profile that was not read. The engine may read it all the same, and tell it by the digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct UnreadProfile {
+    /// Its digest, none where its bytes were not decoded.
+    pub sha256: Option<[u8; 32]>,
+    pub cause: NotRead,
+}
+
+/// Why a profile was not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NotRead {
+    /// It has more bytes than one may have.
+    TooLarge,
+    /// The bytes of all or their number were spent before it.
+    TooMany,
+    /// Another size than its header says.
+    Damaged,
+    /// The walk did read it, and who asks the walk tried no conversion by it: so many were before.
+    Unchecked,
+}
 
 /// The facts of a page.
 #[derive(Clone, Debug, Default)]
@@ -306,6 +323,12 @@ enum Found {
     Unread(UnreadProfile),
 }
 
+impl Found {
+    fn unread(sha256: Option<[u8; 32]>, cause: NotRead) -> Found {
+        Found::Unread(UnreadProfile { sha256, cause })
+    }
+}
+
 /// The bounds of the profiles of a walk.
 #[derive(Debug)]
 struct Bounds {
@@ -348,6 +371,15 @@ impl Profiles {
         let held: usize = self.bytes.values().map(|bytes| bytes.len()).sum();
         let left = self.bounds.bytes.saturating_sub(held);
         left.min(self.bounds.of_one)
+    }
+
+    /// Why a profile past `room` is not read.
+    fn past(&self, room: usize) -> NotRead {
+        if room < self.bounds.of_one {
+            NotRead::TooMany
+        } else {
+            NotRead::TooLarge
+        }
     }
 }
 
@@ -596,9 +628,11 @@ impl ColorWalk {
         if let Some(found) = profiles.read.get(&id) {
             return Some(found.clone());
         }
-        let found = match decoded(&self.engine, id, profiles.room()) {
-            Ok(bytes) => self.keep(&mut profiles, Cow::Owned(bytes)),
-            Err(found) => found,
+        let room = profiles.room();
+        let found = match decoded(&self.engine, id, room) {
+            Ok(Some(bytes)) => self.keep(&mut profiles, Cow::Owned(bytes)),
+            Ok(None) => Found::unread(None, profiles.past(room)),
+            Err(NoProfile) => Found::Nothing,
         };
         profiles.read.insert(id, found.clone());
         Some(found)
@@ -610,20 +644,20 @@ impl ColorWalk {
             return Found::Nothing;
         }
         if bytes.len() > profiles.bounds.of_one {
-            return Found::Unread(None);
+            return Found::unread(None, NotRead::TooLarge);
         }
         let sha256 = crate::sha256(&bytes);
         // ICC.1:2022, 7.2.2: the field is the exact size of the profile. With another one its tables
         // are read wrong, as an output intent's are (`intent_profile.rs`).
         let size = (bytes.first_chunk::<4>()).map(|size| u32::from_be_bytes(*size));
         if size.map(u64::from) != u64::try_from(bytes.len()).ok() {
-            return Found::Unread(Some(sha256));
+            return Found::unread(Some(sha256), NotRead::Damaged);
         }
         if let Some(kept) = profiles.kept.get(&sha256) {
             return Found::Profile(Arc::clone(kept));
         }
         if bytes.len() > profiles.room() || profiles.kept.len() >= profiles.bounds.number {
-            return Found::Unread(Some(sha256));
+            return Found::unread(Some(sha256), NotRead::TooMany);
         }
         let hex: String = sha256.iter().map(|byte| format!("{byte:02x}")).collect();
         let description = match self.described.get(&hex) {
@@ -1119,21 +1153,28 @@ impl Sink for Paints<'_> {
     }
 }
 
-/// The bytes of the profile's stream, `most` at most; else what is known of it without them.
-fn decoded(engine: &ifpdf_model::Document, id: ObjId, most: usize) -> Result<Vec<u8>, Found> {
+/// An object that is no stream, or one that cannot be read.
+struct NoProfile;
+
+/// The bytes of the profile's stream; none where it has more than `most`.
+fn decoded(
+    engine: &ifpdf_model::Document,
+    id: ObjId,
+    most: usize,
+) -> Result<Option<Vec<u8>>, NoProfile> {
     if most == 0 {
-        return Err(Found::Unread(None));
+        return Ok(None);
     }
-    let value = engine.value(id).ok().flatten().ok_or(Found::Nothing)?;
-    let stream = value.stream().ok_or(Found::Nothing)?;
+    let value = engine.value(id).ok().flatten().ok_or(NoProfile)?;
+    let stream = value.stream().ok_or(NoProfile)?;
     let mut bytes = Vec::new();
     let mut work = Work::new(most);
     match engine.decode(stream, most, &mut work, |block| {
         bytes.extend_from_slice(block);
     }) {
-        Ok(_) => Ok(bytes),
-        Err(error) if error.kind == ifpdf_model::ErrorKind::Limit => Err(Found::Unread(None)),
-        Err(_) => Err(Found::Nothing),
+        Ok(_) => Ok(Some(bytes)),
+        Err(error) if error.kind == ifpdf_model::ErrorKind::Limit => Ok(None),
+        Err(_) => Err(NoProfile),
     }
 }
 
@@ -1145,8 +1186,8 @@ mod tests {
     use ifpdf_host::Cancel;
 
     use super::{
-        Bounds, ColorClass, ColorFacts, ColorWalk, ObjectKind, PageColors, WalkEnd, WalkProfile,
-        WalkStop, locked, numbers,
+        Bounds, ColorClass, ColorFacts, ColorWalk, NotRead, ObjectKind, PageColors, WalkEnd,
+        WalkProfile, WalkStop, locked, numbers,
     };
     use crate::info::Context;
     use crate::testing::{
@@ -1398,8 +1439,11 @@ mod tests {
 
     /// The pages `1` to `4`, each painted by a spot ink over a CMYK profile of its own, the last
     /// over the bytes of the first once more: what is found within `bounds`, by the pages with a
-    /// profile and the pages with one not read.
-    fn bounded(profiles: [Vec<u8>; 3], bounds: Bounds) -> [Vec<u32>; 2] {
+    /// profile and the pages with one not read, by the cause.
+    fn bounded(
+        profiles: [Vec<u8>; 3],
+        bounds: Bounds,
+    ) -> (Vec<u32>, BTreeMap<NotRead, BTreeSet<u32>>) {
         let again = profiles[0].clone();
         let objects = (profiles.iter().chain([&again]))
             .map(|profile| icc_stream(profile))
@@ -1425,12 +1469,16 @@ mod tests {
         let read = facts.profiles().flat_map(|(_, pages)| numbers(&pages));
         let mut read: Vec<u32> = read.collect();
         read.sort_unstable();
-        let unread = (facts.unread_profiles()).flat_map(|(_, pages)| numbers(&pages));
-        [read, unread.collect::<BTreeSet<_>>().into_iter().collect()]
+        let mut unread: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for (of, pages) in facts.unread_profiles() {
+            unread.entry(of.cause).or_default().extend(numbers(&pages));
+        }
+        (read, unread)
     }
 
     /// The profiles of a hostile file: past the bytes of one, of all or the number, and with another
-    /// size than its header says, a profile is told as not read, and those before it stay.
+    /// size than its header says, a profile is told as not read by its cause, and those before it
+    /// stay.
     #[test]
     fn the_profiles_past_a_bound_are_told_as_not_read() {
         let same = || ["A", "B", "C"].map(cmyk_profile);
@@ -1440,7 +1488,9 @@ mod tests {
             of_one: usize::MAX,
             number: usize::MAX,
         };
-        assert_eq!(bounded(same(), open()), [vec![1, 2, 3, 4], vec![]]);
+        assert_eq!(bounded(same(), open()), (vec![1, 2, 3, 4], BTreeMap::new()));
+        let unread =
+            |cause, pages: &[u32]| BTreeMap::from([(cause, pages.iter().copied().collect())]);
 
         let mut large = same();
         large[1] = cmyk_profile(&"B".repeat(100));
@@ -1448,26 +1498,30 @@ mod tests {
             of_one: size,
             ..open()
         };
-        assert_eq!(bounded(large, of_one), [vec![1, 3, 4], vec![2]]);
+        let large = bounded(large, of_one);
+        assert_eq!(large, (vec![1, 3, 4], unread(NotRead::TooLarge, &[2])));
         // Of the second page's profile one byte has no room any more.
         let bytes = Bounds {
             bytes: 2 * size - 1,
             ..open()
         };
-        assert_eq!(bounded(same(), bytes), [vec![1], vec![2, 3, 4]]);
+        let spent = unread(NotRead::TooMany, &[2, 3, 4]);
+        assert_eq!(bounded(same(), bytes), (vec![1], spent));
         // The first profile once more is no other one.
         let number = Bounds {
             number: 2,
             ..open()
         };
-        assert_eq!(bounded(same(), number), [vec![1, 2, 4], vec![3]]);
+        let many = unread(NotRead::TooMany, &[3]);
+        assert_eq!(bounded(same(), number), (vec![1, 2, 4], many));
 
         let mut longer = same();
         longer[1].extend([0; 4]);
         let mut cut = same();
         cut[1].truncate(size - 4);
         for damaged in [longer, cut] {
-            assert_eq!(bounded(damaged, open()), [vec![1, 3, 4], vec![2]]);
+            let two = unread(NotRead::Damaged, &[2]);
+            assert_eq!(bounded(damaged, open()), (vec![1, 3, 4], two));
         }
     }
 }

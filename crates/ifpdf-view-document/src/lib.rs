@@ -78,8 +78,8 @@ pub mod testing;
 mod values;
 
 pub use color_walk::{
-    Begun, ColorClass, ColorFacts, ColorWalk, ObjectKind, PageColors, UnreadProfile, WalkEnd,
-    WalkProfile, WalkStop,
+    Begun, ColorClass, ColorFacts, ColorWalk, NotRead, ObjectKind, PageColors, UnreadProfile,
+    WalkEnd, WalkProfile, WalkStop,
 };
 pub use file_info::{Claims, FileInfo, Refused};
 pub use format::{FormatError, FormatFile, FormatInfo, FormatInk, FormatPage, format_hash};

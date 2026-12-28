@@ -17,7 +17,7 @@ use ifpdf_view_extension::{
 use ifpdf_view_guests::units;
 use serde_json::json;
 
-use crate::ask::{GapsAsk, ObjectProfiles, ProfilesAsk};
+use crate::ask::{Beyond, GapsAsk, ObjectProfiles, ProfilesAsk};
 use crate::{about, out_of_place, shows};
 
 /// The Document drawer's id, its extension's too.
@@ -151,9 +151,16 @@ fn line(name: Text, value: Text, warn: bool) -> Fact {
     Fact::Line { name, value, warn }
 }
 
-/// "could not be read: <the engine's text>".
-fn refused(reason: &str) -> Text {
-    Text::message("info-refused", vec![("reason", reason.to_string())])
+/// The arguments of a text on a refused part: why in words, and the engine's own text for where no
+/// word fits.
+fn refused_args(reason: &str, why: Option<&str>) -> Vec<(&'static str, String)> {
+    let why = why.unwrap_or("other").to_string();
+    vec![("reason", reason.to_string()), ("why", why)]
+}
+
+/// "could not be read: <why>".
+fn refused(reason: &str, why: Option<&str>) -> Text {
+    Text::message("info-refused", refused_args(reason, why))
 }
 
 /// The window's file information, `None` with no document.
@@ -173,11 +180,11 @@ fn objects(reach: &mut dyn Reach, window: u64) -> Result<Option<ObjectProfiles>,
     }
 }
 
-/// The engine's texts of what the file's information lacks.
-fn gaps(reach: &mut dyn Reach, window: u64) -> Result<Vec<String>, Failure> {
+/// What the file's information tells beyond its facts.
+fn beyond(reach: &mut dyn Reach, window: u64) -> Result<Arc<Beyond>, Failure> {
     match reach.ask(Query::Native(Native::new(GapsAsk(window))))? {
         Answer::Native(answer) => {
-            (answer.of::<Vec<String>>().cloned()).ok_or_else(|| out_of_place(DOCUMENT, "gaps"))
+            (answer.of::<Arc<Beyond>>().cloned()).ok_or_else(|| out_of_place(DOCUMENT, "gaps"))
         }
         _ => Err(out_of_place(DOCUMENT, "gaps")),
     }
@@ -227,12 +234,23 @@ fn states(info: Info, rows: &mut Vec<Content>) -> Option<Arc<FileFacts>> {
 
 /// Document's line that something of the file was not read, its tooltip the engine's texts
 /// of it, the first [`GAPS_MAX`], a line each: the line [`states`] put last where pages were not
-/// read (`unread`), else a line of its own. Fonts has no such line.
+/// read (`unread`), whose tooltip begins with the line itself, as a long one is cut in the drawer;
+/// else a line of its own. Fonts has no such line.
 fn gaps_row(unread: bool, gaps: &[String], rows: &mut Vec<Content>) {
     if gaps.is_empty() {
         return;
     }
     let mut lines = Vec::new();
+    let said = match rows.pop() {
+        Some(Content::Label(said)) if unread => {
+            lines.push(said.clone());
+            said
+        }
+        other => {
+            rows.extend(other);
+            key("info-partly")
+        }
+    };
     for gap in gaps.iter().take(GAPS_MAX) {
         if !lines.is_empty() {
             lines.push(plain("\n"));
@@ -243,13 +261,6 @@ fn gaps_row(unread: bool, gaps: &[String], rows: &mut Vec<Content>) {
         let more = (gaps.len() - GAPS_MAX).to_string();
         lines.extend([plain("\n"), Text::message("info-more", vec![("n", more)])]);
     }
-    let said = match rows.pop() {
-        Some(Content::Label(said)) if unread => said,
-        other => {
-            rows.extend(other);
-            key("info-partly")
-        }
-    };
     // Not a row's tooltip: the toolkit asks a row for none.
     rows.push(Content::Tipped {
         label: said,
@@ -309,10 +320,10 @@ fn version_text(facts: &FileFacts) -> Text {
 }
 
 /// The PDF/X claim by the engine's recognition, never a verdict.
-fn claim_text(facts: &FileFacts) -> Text {
+fn claim_text(facts: &FileFacts, why: Option<&str>) -> Text {
     let claims = match &facts.claims {
         Part::Read(claims) => claims,
-        Part::Refused(reason) => return refused(reason),
+        Part::Refused(reason) => return refused(reason, why),
     };
     match claims.as_slice() {
         [] => match &facts.given {
@@ -340,7 +351,8 @@ fn description(description: Option<&String>) -> Text {
     description.map_or_else(|| key("info-profile-nodesc"), |name| plain(name.clone()))
 }
 
-fn intent_entry(intent: &Intent) -> Content {
+/// An output intent; one of pages alone with those (`on`).
+fn intent_entry(intent: &Intent, on: Option<Text>) -> Content {
     let name = intent_name(intent);
     let title = match intent.subtype.as_deref() {
         Some(subtype) => {
@@ -349,7 +361,7 @@ fn intent_entry(intent: &Intent) -> Content {
         }
         None => name.clone(),
     };
-    let mut rows = Vec::new();
+    let mut rows: Vec<Content> = on.into_iter().map(note).collect();
     if let Some(condition) = &intent.condition
         && name != plain(condition.clone())
     {
@@ -368,6 +380,48 @@ fn intent_entry(intent: &Intent) -> Content {
         rows.push(note(named("info-registry", plain(registry.clone()))));
     }
     entry(title, rows)
+}
+
+/// The output intents: the document's, then those of pages under a heading of their own, which stand
+/// on their pages in place of the document's (ISO 32000-2, 7.7.3.3, Table 31, and 14.11.5). One cap
+/// and one switch for both.
+fn intent_rows(
+    facts: &FileFacts,
+    beyond: &Beyond,
+    pages: usize,
+    whole: &Whole,
+    rows: &mut Vec<Content>,
+) {
+    let list = match &facts.intents {
+        Part::Refused(reason) => {
+            rows.push(value("info-intent", refused(reason, beyond.intents)));
+            &[][..]
+        }
+        Part::Read(list) => {
+            rows.push(match list.len() {
+                0 => value("info-intent", key("info-none")),
+                1 => note(key("info-intent")),
+                n => note(Text::message("info-intents", vec![("n", n.to_string())])),
+            });
+            list
+        }
+    };
+    let of_pages: usize = beyond.pages.iter().map(|own| own.intents.len()).sum();
+    let entries = (list.iter().map(|intent| intent_entry(intent, None))).chain(
+        beyond.pages.iter().flat_map(|own| {
+            let entry = |intent| intent_entry(intent, Some(units::pages(&own.pages, pages)));
+            own.intents.iter().map(entry)
+        }),
+    );
+    let (mut entries, more) = capped(whole, List::Intents, list.len() + of_pages, entries);
+    let own = entries.split_off(list.len().min(entries.len()));
+    rows.extend(entries);
+    if of_pages > 0 {
+        let n = vec![("n", of_pages.to_string())];
+        rows.push(note(Text::message("info-intents-pages", n)));
+        rows.extend(own);
+    }
+    rows.extend(more);
 }
 
 /// The profile the pictures are shown through, with the mark of the file's own, and why the file's is
@@ -446,7 +500,7 @@ fn profile_entry(
 }
 
 /// The profiles of objects under their heading: those of the information, then those the drawing
-/// alone found; with the window's choice about them.
+/// alone found, then those not read, an entry a cause; with the window's choice about them.
 fn profile_rows(
     list: &[ProfileUse],
     objects: Option<&ObjectProfiles>,
@@ -455,7 +509,8 @@ fn profile_rows(
     rows: &mut Vec<Content>,
 ) {
     let others = objects.map_or(&[][..], |objects| &objects.others);
-    let total = list.len() + others.len();
+    let unread = objects.map_or(&[][..], |objects| &objects.unread);
+    let total = list.len() + others.len() + unread.len();
     if total == 0 {
         rows.push(value("info-profiles-title", key("info-none")));
         return;
@@ -490,7 +545,19 @@ fn profile_rows(
         let name = of.description.as_ref();
         profile_entry(name, (&of.pages, pages), Some(of.converted), Vec::new())
     });
-    listed(whole, List::Profiles, total, known.chain(found), rows);
+    let used = objects.is_some_and(|objects| objects.used);
+    let unread = unread.iter().map(|of| {
+        // What Messages says of them: more is not known while the profiles are used.
+        let state = match used {
+            true => Content::Warning(key("info-profile-may")),
+            false => note(key("info-profile-ignored")),
+        };
+        let on = gray(vec![units::pages(&of.pages, pages)]);
+        let name = key(&format!("info-profiles-unread-{}", of.cause));
+        entry(name, [state].into_iter().chain(on).collect())
+    });
+    let entries = known.chain(found).chain(unread);
+    listed(whole, List::Profiles, total, entries, rows);
 }
 
 fn space_entry(space: &ifpdf_view_extension::ColorSpace, pages: usize) -> Content {
@@ -514,6 +581,7 @@ fn space_entry(space: &ifpdf_view_extension::ColorSpace, pages: usize) -> Conten
 /// which is what the window shows.
 fn document_rows(
     facts: &FileFacts,
+    beyond: &Beyond,
     objects: Option<&ObjectProfiles>,
     pages: usize,
     whole: &Whole,
@@ -545,25 +613,16 @@ fn document_rows(
         }
     } else {
         rows.push(value("info-version", version_text(facts)));
-        rows.push(value("info-claim", claim_text(facts)));
+        rows.push(value("info-claim", claim_text(facts, beyond.claim)));
     }
     rows.push(Content::Rule);
-    match &facts.intents {
-        Part::Refused(reason) => rows.push(value("info-intent", refused(reason))),
-        Part::Read(list) if list.is_empty() => rows.push(value("info-intent", key("info-none"))),
-        Part::Read(list) => {
-            rows.push(note(match list.len() {
-                1 => key("info-intent"),
-                n => Text::message("info-intents", vec![("n", n.to_string())]),
-            }));
-            let entries = list.iter().map(intent_entry);
-            listed(whole, List::Intents, list.len(), entries, rows);
-        }
-    }
+    intent_rows(facts, beyond, pages, whole, rows);
     simulation_rows(&facts.simulation, rows);
     rows.push(Content::Rule);
     match &facts.spaces {
-        Part::Refused(reason) => rows.push(value("info-spaces-title", refused(reason))),
+        Part::Refused(reason) => {
+            rows.push(value("info-spaces-title", refused(reason, beyond.report)));
+        }
         Part::Read(list) if list.is_empty() => {
             rows.push(value("info-spaces-title", key("info-none")));
         }
@@ -576,7 +635,9 @@ fn document_rows(
     }
     rows.push(Content::Rule);
     match &facts.profiles {
-        Part::Refused(reason) => rows.push(value("info-profiles-title", refused(reason))),
+        Part::Refused(reason) => {
+            rows.push(value("info-profiles-title", refused(reason, beyond.report)));
+        }
         Part::Read(list) => profile_rows(list, objects, pages, whole, rows),
     }
 }
@@ -601,11 +662,12 @@ fn document(reach: &mut dyn Reach, window: u64) -> Result<Content, Failure> {
         rows.push(value("panel-document-page", plain(page)));
     }
     if let Some(facts) = states(info, &mut rows) {
-        gaps_row(!facts.unread.is_empty(), &gaps(reach, window)?, &mut rows);
+        let beyond = beyond(reach, window)?;
+        gaps_row(!facts.unread.is_empty(), &beyond.lacks, &mut rows);
         let pages = shown.map_or(0, |shown| shown.pages);
         let objects = objects(reach, window)?;
         let whole = whole(reach, window)?;
-        document_rows(&facts, objects.as_ref(), pages, &whole, &mut rows);
+        document_rows(&facts, &beyond, objects.as_ref(), pages, &whole, &mut rows);
     }
     Ok(Content::List(rows))
 }
@@ -678,8 +740,8 @@ fn fonts(reach: &mut dyn Reach, window: u64) -> Result<Content, Failure> {
     };
     let list = match &facts.fonts {
         Part::Refused(reason) => {
-            let reason = vec![("reason", reason.clone())];
-            rows.push(label(Text::message("fonts-refused", reason)));
+            let args = refused_args(reason, beyond(reach, window)?.report);
+            rows.push(label(Text::message("fonts-refused", args)));
             return Ok(Content::List(rows));
         }
         Part::Read(list) if list.is_empty() => {

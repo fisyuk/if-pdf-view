@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ifpdf_view_document::info::{Context, Pages};
-use ifpdf_view_document::{ColorFacts, ColorWalk, Document, FileInfo, UnreadProfile};
+use ifpdf_view_document::{ColorFacts, ColorWalk, Document, FileInfo, NotRead, UnreadProfile};
 use ifpdf_view_drawing::{
     Conversion, Drawn, ImageFilter, LayerChoice, LineWeight, ObjectProfiles, TileCache,
     simulation_sha256,
@@ -110,7 +110,9 @@ pub(crate) fn walked(
         let description = profile.description.clone();
         readings.take(profile.sha256, description, pages.clone(), conversion);
         if past {
-            unread.push((Some(profile.sha256), pages));
+            let sha256 = Some(profile.sha256);
+            let cause = NotRead::Unchecked;
+            unread.push((UnreadProfile { sha256, cause }, pages));
         }
     }
     walk.release_profiles();
@@ -215,8 +217,9 @@ pub(crate) struct Known {
     walked: Vec<Read>,
     /// Those the walk did not read.
     not_read: Vec<(UnreadProfile, Pages)>,
-    /// The pages with one of them that nothing else names.
-    unread: Pages,
+    /// The pages with one of them that nothing else names, by the cause, and those of any.
+    unread: BTreeMap<NotRead, Pages>,
+    unread_pages: Pages,
     told: BTreeMap<[u8; 32], Told>,
     /// Those with the earlier page first.
     list: Vec<ObjectProfile>,
@@ -248,7 +251,7 @@ impl Known {
 
     /// Whether no profile is known, and none is known to be there unread.
     fn is_empty(&self) -> bool {
-        self.list.is_empty() && self.unread.is_empty()
+        self.list.is_empty() && self.unread_pages.is_empty()
     }
 
     /// Takes the engine's answers to the drawings of `document` under `layers`, its lines of the
@@ -331,17 +334,21 @@ impl Known {
         }));
         // One the walk did not read may be known all the same, by the information or by a drawing that
         // converts by it: it does so on the walk's pages too.
-        let mut unread = Pages::new();
-        for (sha256, pages) in &self.not_read {
-            match list.iter_mut().find(|of| Some(of.sha256) == *sha256) {
+        let mut unread: BTreeMap<NotRead, Pages> = BTreeMap::new();
+        for (not_read, pages) in &self.not_read {
+            match (list.iter_mut()).find(|of| Some(of.sha256) == not_read.sha256) {
                 Some(of) => {
                     of.pages.extend(pages);
                     of.pages = ranges(std::mem::take(&mut of.pages));
                 }
-                None => unread.extend(pages),
+                None => unread.entry(not_read.cause).or_default().extend(pages),
             }
         }
-        self.unread = ranges(unread);
+        for pages in unread.values_mut() {
+            *pages = ranges(std::mem::take(pages));
+        }
+        self.unread_pages = ranges(unread.values().flatten().copied().collect());
+        self.unread = unread;
         list.sort_by_key(|of| of.pages.first().copied());
         self.list = list;
     }
@@ -380,7 +387,7 @@ impl Session {
         let honored =
             (self.views.get(&window)).is_some_and(|view| view.profiles == ObjectProfiles::Used);
         let known = self.object_profiles(window).filter(|_| honored);
-        known.map_or(&[], |known| known.unread.as_slice())
+        known.map_or(&[], |known| known.unread_pages.as_slice())
     }
 
     /// The profiles that convert objects in `window` now: none while they are ignored.
@@ -414,17 +421,22 @@ impl Session {
             let sha256 = digest(&used.profile.sha256)?;
             list.iter().find(|of| of.sha256 == sha256).map(told)
         });
-        // One entry without a name stands for those not read, or the list would say that there are none.
-        let unread = (!known.unread.is_empty()).then(|| ifpdf_view_browse::ObjectProfile {
-            description: None,
-            pages: known.unread.clone(),
-            converted: used,
+        // Those not read are told too, or the list would say that there are none.
+        let unread = (known.unread.iter()).map(|(cause, pages)| ifpdf_view_browse::NotRead {
+            cause: match cause {
+                NotRead::TooLarge => "large",
+                NotRead::TooMany => "many",
+                NotRead::Damaged => "damaged",
+                NotRead::Unchecked => "unchecked",
+            },
+            pages: pages.clone(),
         });
         let others = list.iter().filter(|of| !of.by_info).map(told);
         (!known.is_empty()).then(|| ifpdf_view_browse::ObjectProfiles {
             used,
             listed: listed.collect(),
-            others: others.chain(unread).collect(),
+            others: others.collect(),
+            unread: unread.collect(),
         })
     }
 
@@ -514,7 +526,7 @@ impl Command for Used {
                 Some(InfoState::Failed(error)) => error.clone(),
                 Some(InfoState::Ready(info)) => match info.profiles() {
                     Ok(_) => Error::new("profiles.none"),
-                    Err(refused) => Error::new("info.read").arg("reason", &refused.message),
+                    Err(refused) => crate::error::info_refused(refused),
                 },
             });
         }

@@ -18,6 +18,8 @@ use crate::file_info::features_shown;
 
 /// The code of the engine's note of a limit reached: what is past it is not in the data.
 const LIMIT: &str = "info.limit";
+/// The code of the note that says how many notes were cut.
+const CUT: &str = "info.messages";
 
 /// The most page ranges and steps the paintings may take to work out: the engine bounds its list
 /// by its length (`ifpdf_info::LAYER_ITEMS`), and a set of many layers on many pages is their
@@ -470,17 +472,40 @@ pub(crate) fn everything() -> Pages {
 
 /// The pages of which the layer inks may lack something: all, without the list or
 /// past a limit; the unread ones; those whose run with every layer shown failed; and those with a
-/// JPEG 2000 image, which the engine leaves out where it cannot read the color of its data.
+/// JPEG 2000 image from [`jpx_refused`] on.
 fn unknown(data: &info::Data, notes: &[info::Note]) -> Pages {
     let limited = notes.iter().any(|note| note.code == LIMIT);
     let (false, Some(_), Some(features)) = (limited, &data.layer_inks, features_shown(data)) else {
         return everything();
     };
-    let lacking = features.filter(|(_, features)| {
-        features.is_none_or(|features| features.iter().any(|feature| feature == "image_jpx"))
+    let refused = jpx_refused(notes);
+    let lacking = features.flat_map(|(pages, features)| {
+        let from = match features {
+            None => Some(1),
+            Some(features) if features.iter().any(|feature| feature == "image_jpx") => refused,
+            Some(_) => None,
+        };
+        let pages = from.map(|from| {
+            (pages.iter())
+                .filter(move |[_, last]| from <= *last)
+                .map(move |[first, last]| [from.max(*first), *last])
+        });
+        pages.into_iter().flatten()
     });
-    let pages = lacking.flat_map(|(pages, _)| pages).chain(&data.unread);
-    joined(pages.copied().collect())
+    joined(lacking.chain(data.unread.iter().copied()).collect())
+}
+
+/// The first page of a JPEG 2000 image without `/ColorSpace` whose color the engine could not read
+/// from its data: such an image is in no list. The engine notes it once, at its first page, in
+/// words alone, so a page before is whole and a later one may have the same image. Page 1 where
+/// notes were cut, `None` where no image was refused.
+fn jpx_refused(notes: &[info::Note]) -> Option<u32> {
+    let refused = notes.iter().filter_map(|note| {
+        let told =
+            note.text.contains("JPEG 2000 image ") && note.text.contains(" without /ColorSpace: ");
+        (told || note.code == CUT).then(|| note.page.unwrap_or(1))
+    });
+    refused.min()
 }
 
 /// `pages` ascending, the ranges that meet as one.
@@ -572,7 +597,10 @@ mod tests {
     use ifpdf_host::Cancel;
 
     use super::{Layers, Node};
-    use crate::testing::{configurations_pdf, layers_heavy_pdf, layers_pdf, layers_pdf_unordered};
+    use crate::testing::{
+        Jp2Color, configurations_pdf, jpeg2000, layers_heavy_pdf, layers_pdf, layers_pdf_unordered,
+        objects_pages_pdf,
+    };
     use crate::{Document, info};
 
     fn gathered(bytes: Vec<u8>) -> crate::FileInfo {
@@ -808,8 +836,23 @@ mod tests {
         let mut shown = data.clone();
         shown.features_shown = Some(vec![entry(None)]);
         assert_eq!(known(&shown, &[]), [false, true], "the run failed");
-        shown.features_shown = Some(vec![entry(Some(&["image", "image_jpx"]))]);
-        assert_eq!(known(&shown, &[]), [false, true], "a JPEG 2000 image");
+        // An image of JPEG 2000 data is in the lists but where its color could not be read, which
+        // the engine notes once, at the first page the image is on.
+        let note = |page: Option<u32>, code: &'static str, text: &str| info::Note {
+            page,
+            code: code.into(),
+            text: text.to_string(),
+        };
+        let refused = "page 2: JPEG 2000 image 8 0 without /ColorSpace: constructed";
+        let refused = [note(Some(2), "info.value", refused)];
+        let cut = [note(None, "info.messages", "3 more notes are not shown")];
+        shown.features_shown = Some(vec![info::ShownFeatures {
+            pages: vec![[1, 2]],
+            ..entry(Some(&["image", "image_jpx"]))
+        }]);
+        assert_eq!(known(&shown, &[]), [true, true], "a JPEG 2000 image");
+        assert_eq!(known(&shown, &refused), [true, false], "one refused");
+        assert_eq!(known(&shown, &cut), [false, false], "notes are cut");
         let mut own = data.clone();
         own.features_shown = Some(Vec::new());
         for page in &mut own.pages {
@@ -817,7 +860,37 @@ mod tests {
                 page.features = Some(vec![String::from("image_jpx")]);
             }
         }
-        assert_eq!(known(&own, &[]), [true, false], "in the page's own list");
+        assert_eq!(known(&own, &[]), [true, true], "in the page's own list");
+        assert_eq!(known(&own, &refused), [true, false], "one refused there");
+        assert_eq!(known(&own, &cut), [true, false], "notes are cut there");
+    }
+
+    /// A layer that paints a JPEG 2000 image alone, by the engine's words on real files: a sound
+    /// one is known and painted; of one whose data cannot be read nothing is known, on its first
+    /// page and on a later one.
+    #[test]
+    fn a_layer_of_a_jpeg_2000_image() {
+        let sound = jpeg2000(3, &Jp2Color::Enumerated(16), 0);
+        let mut broken = sound.clone();
+        // The marker that begins the code stream.
+        let at = (broken.windows(4))
+            .position(|bytes| bytes == b"\xff\x4f\xff\x51")
+            .expect("a code stream");
+        broken[at] = 0;
+        let read = |image: Vec<u8>| {
+            let group = b"<< /Type /OCG /Name (Picture) >>".to_vec();
+            let catalog = "/OCProperties << /OCGs [4 0 R] /D << /Order [4 0 R] >> >>";
+            let resources = "<< /XObject << /I 3 0 R >> /Properties << /P 4 0 R >> >>";
+            let drawn = "/OC /P BDC q 50 0 0 50 0 0 cm /I Do Q EMC";
+            let pages = ["0 0 0 1 k 0 0 9 9 re f", drawn, drawn]
+                .map(|content| [String::new(), resources.to_string(), content.to_string()]);
+            let info = gathered(objects_pages_pdf(catalog, vec![image, group], &pages));
+            let layers = info.layers().expect("the layers");
+            [1, 2, 3].map(|page| (layers.known(page), layers.painted(0, page)))
+        };
+        let painted = (true, true);
+        assert_eq!(read(sound), [(true, false), painted, painted]);
+        assert_eq!(read(broken).map(|(known, _)| known), [true, false, false]);
     }
 
     /// Writes `layers.pdf` and `layers_heavy.pdf` into the folder `IFPDF_VIEW_PROBE_DIR` names.

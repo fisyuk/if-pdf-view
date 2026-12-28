@@ -184,9 +184,7 @@ impl ViewLayers {
     /// the default prints.
     pub fn status(&self, layers: &Layers) -> Vec<StatusPart> {
         let mut parts = Vec::new();
-        if self.configuration > 0 {
-            let place = || (self.configuration + 1).to_string();
-            let name = named(layers).map_or_else(place, str::to_string);
+        if let Some(name) = self.picked(layers) {
             parts.push(("status-layers-configuration", vec![("name", name)]));
         }
         if self.all {
@@ -198,6 +196,13 @@ impl ViewLayers {
             parts.push(("status-layers-changed", vec![("changed", changed)]));
         }
         parts
+    }
+
+    /// The name of the configuration picked, whose are `layers`, or its place in the list; none for
+    /// the default.
+    pub(crate) fn picked(&self, layers: &Layers) -> Option<String> {
+        let place = || (self.configuration + 1).to_string();
+        (self.configuration > 0).then(|| named(layers).map_or_else(place, str::to_string))
     }
 
     /// Back to what the configuration picked prints.

@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use ifpdf_view_document::Refused;
+
 /// An error of a command, a registration or a text table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
@@ -53,6 +55,33 @@ impl fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+/// Why the engine refused, by its code: the word by which the texts choose the sentence (`read-why`,
+/// `error-draw-page`), as the engine's own text is English and for its developer.
+pub(crate) fn why(code: &str) -> &'static str {
+    match code {
+        "render.not_ready" | "pdf.unsupported" | "pdf.encrypted" => "feature",
+        "pdf.malformed" => "damaged",
+        "render.limit" | "pdf.limit" => "complex",
+        _ => "other",
+    }
+}
+
+/// The arguments of a text with `read-why`, of a refused part of the file's information.
+pub(crate) fn refused_args(refused: &Refused) -> Vec<(&'static str, String)> {
+    vec![
+        ("reason", refused.message.clone()),
+        ("why", why(&refused.code).to_string()),
+    ]
+}
+
+/// The error of an information whose reading the engine refused.
+pub(crate) fn info_refused(refused: &Refused) -> Error {
+    Error {
+        code: "info.read",
+        args: refused_args(refused),
+    }
+}
 
 /// Every error code of this crate; each has the message `error-<code, '.' replaced by '-'>` in
 /// English and Russian.

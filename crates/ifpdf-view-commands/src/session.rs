@@ -3521,9 +3521,7 @@ impl Session {
                     profiles = read;
                     InfoState::Ready(info)
                 }
-                Err(_) => {
-                    InfoState::Failed(Error::new("info.read").arg("reason", "not the information"))
-                }
+                Err(_) => InfoState::Failed(not_the_information()),
             },
             Err(JobError::Stopped) => {
                 // Only a forgotten document's gathering is stopped; read again if it is not.
@@ -3532,10 +3530,7 @@ impl Session {
                 }
                 return false;
             }
-            Err(JobError::Panicked(message)) => {
-                InfoState::Failed(Error::new("info.read").arg("reason", message))
-            }
-            Err(JobError::Failed(error)) => InfoState::Failed(error),
+            Err(error) => InfoState::Failed(not_gathered(&error)),
         };
         if let (InfoState::Ready(info), Some(open)) = (&*state, self.documents.get_mut(&id))
             && open.take_info(info, profiles)
@@ -4948,6 +4943,19 @@ fn refuse_page(view: &mut View, error: &DrawError) {
     }
 }
 
+/// The error of a gathering that gave another thing than an information, which no file causes.
+fn not_the_information() -> Error {
+    Error::new("info.read").arg("reason", "not the information")
+}
+
+/// The error of a gathering that ended without an information: its own, else the panic's words.
+fn not_gathered(error: &JobError) -> Error {
+    match error {
+        JobError::Panicked(message) => Error::new("info.read").arg("reason", message),
+        other => other.to_error(),
+    }
+}
+
 /// The error a person reads for a refusal of the drawing: `draw.empty` for a page with nothing
 /// to draw, `draw.page` for every other, with the engine's code, its message without that code, and
 /// `why`, by which the texts choose the sentence.
@@ -4959,14 +4967,10 @@ pub(crate) fn draw_error(error: &DrawError) -> Error {
                 .unwrap_or(message);
             let told =
                 |error: &'static str| Error::new(error).arg("code", code).arg("message", message);
-            let why = match *code {
-                "draw.empty" => return told("draw.empty"),
-                "render.not_ready" | "pdf.unsupported" | "pdf.encrypted" => "feature",
-                "pdf.malformed" => "damaged",
-                "render.limit" | "pdf.limit" => "complex",
-                _ => "other",
-            };
-            told("draw.page").arg("why", why)
+            if *code == "draw.empty" {
+                return told("draw.empty");
+            }
+            told("draw.page").arg("why", crate::error::why(code))
         }
         DrawError::Reader { code, args } => Error {
             code,

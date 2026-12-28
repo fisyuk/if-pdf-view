@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::info::FormOc;
-use ifpdf_view_document::testing::{configurations_pdf, layers_pdf};
+use ifpdf_view_document::testing::{configurations_pdf, layers_pdf, objects_pages_pdf};
 use ifpdf_view_document::{Document, FileInfo, Layers, Refused, info};
 use ifpdf_view_drawing::{
     Composite, DrawError, LayerChoice, OwnColor, PageBoxes, PlatesRequest, Render, ShownInks, Tile,
@@ -478,7 +478,7 @@ fn the_layer_state() {
     assert_eq!(choice(&bench), LayerChoice::Document);
     assert_eq!(
         bench.panel(bench.window, crate::panels::LAYERS),
-        ["The layers could not be read: a stub's refused report"]
+        ["The layers could not be read: the data is damaged"]
     );
     bench.drain(&stub);
 }
@@ -537,6 +537,13 @@ fn a_configuration_of_the_layers() {
     visible(&mut bench, "Images", false);
     assert!(bench.view().layers().switched(), "an eye clicked");
     assert_eq!(status(&bench), format!("{said} | Layers: 1 changed"));
+    let texts = bench.registrar.text_tables();
+    let lost = bench.session.not_kept();
+    let lost: Vec<_> = (lost.iter())
+        .map(|line| line.words(Some(texts), &Language::ENGLISH))
+        .collect();
+    let said_lost = "the layer configuration “Deutsch”, 1 layer switched";
+    assert_eq!(lost, [format!("configurations.pdf: {said_lost}")]);
     let before = bench.view().layers().clone();
     for place in [0, 4] {
         let error = pick(&mut bench, place).unwrap_err();
@@ -558,6 +565,36 @@ fn a_configuration_of_the_layers() {
     bench.drain(&stub);
     assert_eq!(bench.view().layers().configuration(), 0);
     assert_eq!(choice(&bench), LayerChoice::Document);
+}
+
+/// More layers in the configurations than the engine reads: the list ends by saying so, without a
+/// number and not to be picked, also where no other configuration was read.
+#[test]
+fn configurations_the_engine_leaves_out() {
+    const LAYERS: usize = 1000;
+    let folder = Folder::new("layer-configurations-left-out");
+    let ocgs: String = (3..3 + LAYERS).map(|id| format!("{id} 0 R ")).collect();
+    let configs = "<< >> ".repeat(1001);
+    let catalog = format!("/OCProperties << /OCGs [{ocgs}] /D << >> /Configs [{configs}] >>");
+    let layer = b"<< /Type /OCG /Name (Layer) >>".to_vec();
+    let page = ["", "<< >>", "0 0 9 9 re f"].map(String::from);
+    let pdf = objects_pages_pdf(&catalog, vec![layer; LAYERS], &[page]);
+    let path = folder.file("many.pdf", &pdf);
+    let none: fn(&mut FileInfo) = |info| info.configurations.clear();
+    for (edit, before) in [
+        (none, "(Default)"),
+        (|_| (), "Configuration 999, Configuration 1000"),
+    ] {
+        let stub = Stub::inks();
+        let mut bench = Bench::new(Edited::new(&stub, edit, false, true), 2);
+        bench.open(&path);
+        bench.drain(&stub);
+        let lines = bench.panel(bench.window, crate::panels::LAYERS);
+        let list = &lines[0];
+        assert!(list.starts_with("Configuration: (Default)"), "{list}");
+        let end = format!("{before}, -… and more, not read-");
+        assert!(list.ends_with(&end), "{list}");
+    }
 }
 
 /// whether the layers shown hide a form, by its optional content's entries: each line

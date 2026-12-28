@@ -2,7 +2,8 @@
 //! for each page, each listed ink painted there and the distinct labels of the halftones
 //! it is painted under, from the engine's `Data::screening` (`Screening::Pages`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::info::{ComponentHalftone, HalftoneData, ScreenData, SpotFunction, Tree};
 
@@ -12,12 +13,17 @@ pub(crate) const EXTENSION: &str = "Esko_ExtHT";
 /// The dot name entry of that dictionary: the dot the user set, a name.
 pub(crate) const DOT_NAME: &str = "DotName";
 
+/// The names of an array of spot functions a dot's text has at most.
+const NAMES_MAX: usize = 8;
+/// The characters of a dot's text at most, the "…" of a cut one among them.
+const DOT_MAX: usize = 120;
+
 /// A screen's dot as the file sets it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dot {
     /// A name exactly as written: the private dot name, a predefined spot function, or an
-    /// array of them joined with "/".
-    Name(String),
+    /// array of them joined with "/"; cut to a bound, then ending with "…".
+    Name(Arc<str>),
     /// A spot function given as a function.
     Function,
 }
@@ -78,13 +84,18 @@ impl Screens {
 pub(crate) fn read(screening: Option<&[ScreenData]>, listed: &[&str]) -> Screens {
     let mut screens = Screens::default();
     for screen in screening.unwrap_or(&[]) {
+        // Made once a halftone, of type 5 once a component: a file has as many inks and pages under
+        // one as it likes.
+        let mut labels = HashMap::new();
         for page in &screen.pages {
             for ink in &page.inks {
                 if !listed.contains(&ink.name.as_str()) {
                     continue;
                 }
-                let label = label(screen, ink.component.as_deref());
-                screens.add(page.page, &ink.name, label);
+                let component =
+                    (ink.component.as_deref()).filter(|_| screen.halftone.halftone_type == Some(5));
+                let label = (labels.entry(component)).or_insert_with(|| label(screen, component));
+                screens.add(page.page, &ink.name, label.clone());
             }
         }
     }
@@ -143,12 +154,12 @@ fn typed(halftone: &ComponentHalftone, dict: Option<&[(String, Tree)]>) -> Scree
                 Some(extension) => entries(extension)
                     .and_then(|entries| get(entries, DOT_NAME))
                     .and_then(|name| match name {
-                        Tree::Name(name) => Some(Dot::Name(name.clone())),
+                        Tree::Name(name) => Some(dot(std::slice::from_ref(name))),
                         _ => None,
                     }),
                 None => halftone.spot_function.as_ref().map(|spot| match spot {
-                    SpotFunction::Name(name) => Dot::Name(name.clone()),
-                    SpotFunction::Names(names) => Dot::Name(names.join("/")),
+                    SpotFunction::Name(name) => dot(std::slice::from_ref(name)),
+                    SpotFunction::Names(names) => dot(names),
                     SpotFunction::Function => Dot::Function,
                 }),
             };
@@ -162,6 +173,20 @@ fn typed(halftone: &ComponentHalftone, dict: Option<&[(String, Tree)]>) -> Scree
         Some(other) => ScreenLabel::Type(other),
         None => ScreenLabel::Unread,
     }
+}
+
+/// The dot of `names` joined with "/", its text built no further than its bound.
+fn dot(names: &[String]) -> Dot {
+    let more = if names.len() > NAMES_MAX { "/…" } else { "" };
+    let mut chars = (names.iter().take(NAMES_MAX).enumerate())
+        .flat_map(|(at, name)| (at > 0).then_some('/').into_iter().chain(name.chars()))
+        .chain(more.chars());
+    let mut text: String = chars.by_ref().take(DOT_MAX).collect();
+    if chars.next().is_some() {
+        text.pop();
+        text.push('…');
+    }
+    Dot::Name(text.into())
 }
 
 /// The entries of a dictionary or a stream's dictionary.
@@ -186,13 +211,14 @@ mod tests {
 
     use super::*;
     use crate::Document;
+    use crate::info::{InkScreen, ScreenPage};
     use crate::testing::screens_pdf;
 
     fn lines(ruling: f64, angle: f64, dot: Option<&str>) -> ScreenLabel {
         ScreenLabel::Lines {
             ruling,
             angle,
-            dot: dot.map(|name| Dot::Name(name.to_string())),
+            dot: dot.map(|name| Dot::Name(name.into())),
         }
     }
 
@@ -244,5 +270,65 @@ mod tests {
                 .values()
                 .all(|labels| labels == &[ScreenLabel::Default])
         );
+    }
+
+    /// A dot's text is bounded and made once a halftone, whatever the file has in it: of an array
+    /// of 10,000 names, of a name of 10,000 characters, set as the standard says and in the private
+    /// extension.
+    #[test]
+    fn a_dots_text_is_bounded_and_shared() {
+        let long = "x".repeat(10_000);
+        let read = |spot: Option<SpotFunction>, tree: Option<Tree>| {
+            let ink = |name: &str| InkScreen {
+                name: name.to_string(),
+                component: None,
+            };
+            let page = |page| ScreenPage {
+                page,
+                inks: vec![ink("Cyan"), ink("Black")],
+                placed: None,
+            };
+            let screen = ScreenData {
+                halftone: HalftoneData {
+                    default: false,
+                    halftone_type: Some(1),
+                    frequency: Some(100.0),
+                    angle: Some(45.0),
+                    spot_function: spot,
+                    transfer: None,
+                    components: Vec::new(),
+                },
+                objects: Vec::new(),
+                tree,
+                pages: vec![page(1), page(2)],
+            };
+            let screens = super::read(Some(&[screen]), &["Cyan", "Black"]);
+            let dots = [(1, "Cyan"), (1, "Black"), (2, "Cyan"), (2, "Black")].map(|(page, ink)| {
+                match screens.labels(page, ink) {
+                    [
+                        ScreenLabel::Lines {
+                            dot: Some(Dot::Name(name)),
+                            ..
+                        },
+                    ] => Arc::clone(name),
+                    other => panic!("{other:?}"),
+                }
+            });
+            assert!(dots.iter().all(|dot| Arc::ptr_eq(dot, &dots[0])));
+            dots[0].to_string()
+        };
+        let names = |name: &str, count| vec![name.to_string(); count];
+        let of = |names| read(Some(SpotFunction::Names(names)), None);
+        assert_eq!(of(names("Round", 8)), names("Round", 8).join("/"));
+        assert_eq!(
+            of(names("Round", 10_000)),
+            names("Round", 8).join("/") + "/…"
+        );
+        let cut = "x".repeat(DOT_MAX - 1) + "…";
+        assert_eq!(of(names(&long, 10_000)), cut);
+        assert_eq!(read(Some(SpotFunction::Name(long.clone())), None), cut);
+        let own = vec![(DOT_NAME.to_string(), Tree::Name(long))];
+        let own = Tree::Dict(vec![(EXTENSION.to_string(), Tree::Dict(own))]);
+        assert_eq!(read(None, Some(own)), cut);
     }
 }

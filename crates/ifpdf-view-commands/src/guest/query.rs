@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use ifpdf_view_browse::{Beyond, PageIntents};
 use ifpdf_view_document::{FileInfo, NotUsed};
 use ifpdf_view_drawing::{Overlay, PictureProfile, WideColor};
 use ifpdf_view_extension as wire;
@@ -373,12 +374,31 @@ fn printed(session: &Session, window: WindowId) -> Option<wire::Printed> {
 #[derive(Default)]
 pub(crate) struct Shared {
     curve: Mutex<Option<(StoredCurve, Arc<wire::PressCurve>)>>,
-    facts: Mutex<HashMap<DocumentId, Facts>>,
+    facts: Mutex<OfInfo<wire::FileFacts>>,
+    beyond: Mutex<OfInfo<Beyond>>,
 }
 
-/// A document's file information and what it was converted to; its profile of the picture is the
-/// same as long as it is open.
-type Facts = (Arc<FileInfo>, Arc<wire::FileFacts>);
+/// By document, its file information and what that was converted to; its profile of the picture is
+/// the same as long as it is open.
+type OfInfo<T> = HashMap<DocumentId, (Arc<FileInfo>, Arc<T>)>;
+
+/// What `file`, the information of `document`, is converted to by `make`, made once.
+fn once<T>(
+    kept: &Mutex<OfInfo<T>>,
+    document: DocumentId,
+    file: &Arc<FileInfo>,
+    make: impl FnOnce() -> T,
+) -> Arc<T> {
+    let mut kept = kept.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((of, made)) = kept.get(&document)
+        && Arc::ptr_eq(of, file)
+    {
+        return Arc::clone(made);
+    }
+    let made = Arc::new(make());
+    kept.insert(document, (Arc::clone(file), Arc::clone(&made)));
+    made
+}
 
 impl Shared {
     /// The curve loaded, made at the first ask after it was: another one is another `Arc`.
@@ -426,20 +446,14 @@ impl Shared {
         file: &Arc<FileInfo>,
         picture: Option<&PictureProfile>,
     ) -> Arc<wire::FileFacts> {
-        let mut kept = self.facts.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((of, made)) = kept.get(&document)
-            && Arc::ptr_eq(of, file)
-        {
-            return Arc::clone(made);
-        }
-        let made = Arc::new(facts(file, picture, 1));
-        kept.insert(document, (Arc::clone(file), Arc::clone(&made)));
-        made
+        once(&self.facts, document, file, || facts(file, picture, 1))
     }
 
     /// Lets go the facts of the documents no view shows.
     pub(crate) fn drop_unused(&mut self, shown: &[DocumentId]) {
         let kept = self.facts.get_mut();
+        (kept.unwrap_or_else(PoisonError::into_inner)).retain(|id, _| shown.contains(id));
+        let kept = self.beyond.get_mut();
         (kept.unwrap_or_else(PoisonError::into_inner)).retain(|id, _| shown.contains(id));
     }
 }
@@ -663,6 +677,36 @@ fn info(session: &Session, window: WindowId) -> Option<wire::Info> {
     })
 }
 
+/// What the information of the window's document tells beyond its facts, made at the first ask after
+/// it was read; empty while it is not there.
+pub(super) fn beyond(session: &Session, window: WindowId) -> Arc<Beyond> {
+    use crate::info::InfoState;
+    let document = session.view(window).and_then(|view| view.document);
+    let info = document.and_then(|id| Some((id, session.file_info(id)?)));
+    let Some((document, InfoState::Ready(file))) = info else {
+        return Arc::default();
+    };
+    once(&session.shared.beyond, document, file, || {
+        let why = |refused: &ifpdf_view_document::Refused| crate::error::why(&refused.code);
+        let own = file
+            .report
+            .iter()
+            .flat_map(|report| &report.data.page_output_intents);
+        Beyond {
+            lacks: file.lacks(),
+            claim: file.claims.as_ref().err().map(why),
+            intents: file.output_intents().err().map(why),
+            report: file.report.as_ref().err().map(why),
+            pages: own
+                .map(|own| PageIntents {
+                    pages: own.pages.clone(),
+                    intents: own.output_intents.iter().map(intent).collect(),
+                })
+                .collect(),
+        }
+    })
+}
+
 /// A part of the file information, read or refused.
 fn part<T, U>(
     read: Result<&[T], &ifpdf_view_document::Refused>,
@@ -671,6 +715,18 @@ fn part<T, U>(
     match read {
         Ok(list) => wire::Part::Read(list.iter().map(each).collect()),
         Err(refused) => wire::Part::Refused(refused.message.clone()),
+    }
+}
+
+/// An output intent as the guest's.
+fn intent(intent: &ifpdf_view_document::info::IntentData) -> wire::Intent {
+    wire::Intent {
+        condition_identifier: intent.condition_identifier.clone(),
+        condition: intent.condition.clone(),
+        subtype: intent.subtype.clone(),
+        profile: intent.profile.as_ref().map(profile),
+        profile_ref: intent.profile_ref,
+        registry_name: intent.registry_name.clone(),
     }
 }
 
@@ -728,16 +784,7 @@ fn facts(file: &FileInfo, picture: Option<&PictureProfile>, page: usize) -> wire
             Err(refused) => wire::Part::Refused(refused.message.clone()),
         },
         given,
-        intents: part(file.output_intents(), |intent: &info::IntentData| {
-            wire::Intent {
-                condition_identifier: intent.condition_identifier.clone(),
-                condition: intent.condition.clone(),
-                subtype: intent.subtype.clone(),
-                profile: intent.profile.as_ref().map(profile),
-                profile_ref: intent.profile_ref,
-                registry_name: intent.registry_name.clone(),
-            }
-        }),
+        intents: part(file.output_intents(), intent),
         spaces: part(file.color_spaces(), |space: &info::ColorSpaceData| {
             wire::ColorSpace {
                 family: space.family.clone(),

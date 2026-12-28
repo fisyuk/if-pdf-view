@@ -423,7 +423,7 @@ panel-messages-none = No messages
 panel-document-file = File
 panel-document-page = Page
 info-reading = Reading the file information…
-info-refused = could not be read: { $reason }
+info-refused = could not be read: { read-why }
 info-none = none
 info-unnamed = unnamed
 info-more = … and { $n } more
@@ -438,6 +438,7 @@ info-claim-unrecognized = unrecognized: { $value }
 info-claims-several = { $names } (several claims)
 info-intent = Output intent
 info-intents = Output intents ({ $n })
+info-intents-pages = Output intents of pages ({ $n })
 info-profile = Profile
 info-profile-nodesc = no description
 info-profile-external = external reference
@@ -456,7 +457,12 @@ info-spaces-title = Color spaces
 info-spaces = Color spaces ({ $n })
 info-profiles-title = Profiles of objects
 info-profiles = Profiles of objects ({ $n })
+info-profiles-unread-large = Not read: too large
+info-profiles-unread-many = Not read: too many profiles
+info-profiles-unread-damaged = Not read: damaged
+info-profiles-unread-unchecked = Not checked: too many profiles
 info-profile-converted = Converted
+info-profile-may = May be converted
 info-profile-ignored = Ignored
 info-icc = ICC { $version }
 info-profiles-use = Use embedded profiles of CMYK objects
@@ -470,7 +476,7 @@ info-values-differ = values differ, none applied
 info-process-ignored = not applied to a process ink
 info-unread = Pages not read: { $list }. The lists are incomplete.
 info-partly = The file was not read in full
-fonts-refused = The fonts could not be read: { $reason }
+fonts-refused = The fonts could not be read: { read-why }
 fonts-none = No fonts
 fonts-count-one = { $n } font, { $m } not embedded
 fonts-count = { $n } fonts, { $m } not embedded
@@ -531,7 +537,7 @@ pages-user-unit = User unit
 pages-margins = Bleed margins
 pages-show-boxes = Show boxes on the page
 pages-title-all = All pages
-pages-boxes-refused = The page boxes could not be read: { $reason }
+pages-boxes-refused = The page boxes could not be read: { read-why }
 box-media = Media
 box-crop = Crop
 box-bleed = Bleed
@@ -886,12 +892,13 @@ status-repeat-wait = { command-repeat-on }: not shown yet
 layers-configuration = Configuration
 layers-configuration-default = Default
 layers-configuration-unnamed = Configuration { $n }
+layers-configuration-cut = … and more, not read
 layers-printed = As printed
 layers-differs = { $n } layers print otherwise than the file's default view: { $names }.
 layers-differs-configuration = { $n } layers print otherwise than this configuration's default view: { $names }.
 layers-none = This document has no layers.
-layers-info-refused = The layers could not be read: { $reason }
-layers-refused = The layers could not be read: { $reason }. All content is drawn.
+layers-info-refused = The layers could not be read: { read-why }
+layers-refused = The layers could not be read: { read-why }. All content is drawn.
 layers-all = Show all layers
 layers-outside = Not in the file's layer list ({ $n })
 layers-show = Show { $layer }
@@ -1263,7 +1270,7 @@ ink-details-ink-list = Ink list
 ink-details-order = Print order
 ink-details-dropped = Dropped on
 ink-details-all = all inks
-ink-details-refused = The file's inks could not be read: { $reason }
+ink-details-refused = The file's inks could not be read: { read-why }
 ink-details-color = Color
 ink-details-screening = Screening
 ink-details-angle = Angle
@@ -1398,6 +1405,13 @@ pdf-why-encrypted = it is encrypted, and such files are not supported yet
 pdf-why-unsupported = it uses a part of PDF that is not supported yet
 pdf-why-bomb = it goes beyond the limits of the PDF bomb protection
 pdf-why-large = it is too large or too complex to open
+read-why =
+    { $why ->
+        [feature] it uses a part of PDF that is not supported yet
+        [damaged] the data is damaged
+        [complex] it is too large or too complex
+       *[other] { $reason }
+    }
 pdf-why-bomb-advice = If you trust the file, turn the protection off (Settings › { settings-tab-log } › { command-app-debug }, then the { panel-view-debug } drawer), open the file again, then turn the protection back on.
 error-structure-read = The page could not be read: { $reason }.
 error-file-reveal = The file manager did not show the file. The file: { $path }
@@ -1415,7 +1429,7 @@ error-draw-page =
        *[other] The page cannot be drawn: { $message }.
     }
 error-draw-empty = The page has nothing to draw: { $message }.
-error-info-read = The file information could not be read: { $reason }.
+error-info-read = The file information could not be read: { read-why }.
 error-comments-read = The comments could not be read: { $reason }.
 error-comments-reading = The comments are still being read.
 error-comments-none = { comments-none }
@@ -2477,6 +2491,7 @@ update-lost-hidden = { $number ->
     [one] { $number } hidden ink
    *[other] { $number } hidden inks
     }
+update-lost-configuration = the layer configuration “{ $name }”
 update-lost-layers = { $number ->
     [one] { $number } layer switched
    *[other] { $number } layers switched
