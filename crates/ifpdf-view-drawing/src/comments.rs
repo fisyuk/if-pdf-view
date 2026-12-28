@@ -16,7 +16,8 @@ const EQUAL: u8 = 2;
 
 /// How far out of its rectangle a comment without an appearance may be drawn, in points: where the
 /// engine tells no boxes, the places of the comments are grown by it. The most of the types of
-/// comments with a border of 1 pt.
+/// comments with a border of 1 pt. Text that runs past
+/// its rectangle is not bounded by it, see [`CommentLayer`].
 pub const MARGIN: f64 = 19.0;
 
 /// The pixels a side by which the engine's boxes are grown, as `ifpdf_geometry::markup_on_screen`
@@ -112,8 +113,10 @@ const BARE: Pixel = Pixel {
 ///   what the profile mixes: 10 to 15 levels over a photo's tint;
 /// - an opaque white comment on a colored substrate is seen only where the artwork is: the bare
 ///   paper about it keeps its color; on such a substrate a comment has its tint, as an ink has;
-/// - where the engine names no boxes, a comment without an appearance and with a border thicker than
-///   1 pt, or a line under or through letters higher than 60 pt, may be cut at [`MARGIN`].
+/// - where the engine names no boxes, a comment without an appearance may be cut at [`MARGIN`]: one
+///   with a border thicker than 1 pt, a line under or through letters higher than 60 pt, or a
+///   FreeText whose text runs past its rectangle (large letters or many lines: the engine does not
+///   clip it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommentLayer {
     region: Region,
