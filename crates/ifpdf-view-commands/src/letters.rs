@@ -310,6 +310,8 @@ mod tests {
         LetterRun {
             font: 0,
             size: 1.0,
+            x_height: None,
+            cap_height: None,
             corners,
         }
     }

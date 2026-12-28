@@ -10,8 +10,8 @@ use std::time::Duration;
 use ifpdf_view_document::testing::{
     EDGES_LAYER, EDGES_MY, EDGES_PANEL, EDGES_TURNED, EDGES_X, OVERHANG_PAGE, OVERHANG_TRIM,
     SEAMLESS_PAGE, SEAMLESS_STEP, SEAMLESS_TRIM, SNAPS_CREASE, SNAPS_DISC, SNAPS_INSET, SNAPS_PAGE,
-    SNAPS_UPRIGHT, SNAPS_WIDE, STAGGERED_DIE, edges_pdf, edges_turn, overhang_pdf, pages_pdf,
-    seamless_pdf, snaps_pdf, staggered_pdf,
+    SNAPS_UPRIGHT, SNAPS_WIDE, STAGGERED_DIE, crop_rotated_pdf, edges_pdf, edges_turn,
+    overhang_pdf, pages_pdf, seamless_pdf, snaps_pdf, staggered_pdf,
 };
 use ifpdf_view_document::{Document, MadeOf};
 use ifpdf_view_drawing::{CUT_PAGE_BYTES, EngineRender, KEPT_BYTES, Kept};
@@ -474,7 +474,8 @@ fn one_walk_of_a_page() {
 fn snap(bench: &Bench, meant: [f64; 2], by: [f64; 2]) -> Option<[f64; 2]> {
     let px = pixel(bench);
     let at = [meant[0] + by[0] * px, meant[1] + by[1] * px];
-    bench.session.snap_place(bench.window, at, None)
+    let place = bench.session.snap_place(bench.window, at, None);
+    place.map(|place| place.at)
 }
 
 #[track_caller]
@@ -559,11 +560,16 @@ fn places_of_a_measure() {
     stands(snap(&bench, on, [0.0, -4.0]), on, "no crossing");
 }
 
-/// Before the page's walk is done its edge and its boxes answer alone.
+/// Before the page's walk is done its edge and its boxes answer alone, an end's question and a line's;
+/// the page's edge after a strip given up too. No side past the stage is caught.
 #[test]
 fn boxes_before_the_walk() {
     let folder = Folder::new("snap-before-the-walk");
     let mut bench = opened(&folder, &snaps_pdf());
+    let px = pixel(&bench);
+    let foot = [100.0, SNAPS_PAGE[1] - 3.0 * px];
+    let given_up = (bench.session).edge_within(bench.window, foot, 0.0, &mut 0);
+    near(given_up, SNAPS_PAGE[1], 1e-9, "no work left");
     bench.run("view.boxes", json!({}));
     bench.session.with_view(bench.window, |view| {
         view.geometry = Default::default();
@@ -575,6 +581,44 @@ fn boxes_before_the_walk() {
     stands(snap(&bench, [w, h], [-3.0, -3.0]), [w, h], "the page");
     let crossing = [SNAPS_UPRIGHT.0[0], h - SNAPS_CREASE.1];
     assert_eq!(snap(&bench, crossing, [4.0, -4.0]), None, "no lines yet");
+
+    let edge = |bench: &Bench, at, angle| bench.session.gauge_edge(bench.window, at, angle);
+    let (below, beside) = ([100.0, top + 3.0 * px], [left - 3.0 * px, 80.0]);
+    near(edge(&bench, below, 0.0), top, 1e-9, "the trim box, level");
+    near(
+        edge(&bench, beside, 90.0),
+        left,
+        1e-9,
+        "the trim box, upright",
+    );
+    near(edge(&bench, foot, 0.0), h, 1e-9, "the page's edge");
+    bench.run("view.boxes", json!({}));
+    assert_eq!(edge(&bench, below, 0.0), None, "the boxes hidden");
+    near(edge(&bench, foot, 0.0), h, 1e-9, "the page's edge still");
+    bench.run("repeat.on", json!({ "on": true }));
+    assert!(bench.view().repetition().is_some());
+    assert_eq!(edge(&bench, foot, 0.0), None, "the page repeated");
+
+    // The MediaBox reaches 30 points past the page shown: over its left, for the page is turned.
+    let mut bench = opened(&folder, &crop_rotated_pdf());
+    bench.run("view.boxes", json!({}));
+    let px = pixel(&bench);
+    let page = [0.0, 100.0];
+    near(edge(&bench, page, 90.0), 0.0, 1e-9, "the page's edge");
+    let media = shown(&bench, [150.0, 0.0]);
+    assert!(media[0] < -20.0, "{media:?}");
+    let at = [media[0] + 3.0 * px, media[1]];
+    assert_eq!(edge(&bench, at, 90.0), None, "a side past the stage");
+
+    // An A4 whose height the engine rounds to `f32`: the page's top stands past the stage by that.
+    let a4 = pages_pdf(595.32, 841.92, &[(String::from("<< >>"), Vec::new())]);
+    let bench = opened(&folder, &a4);
+    let at = [100.0, 3.0 * pixel(&bench)];
+    near(edge(&bench, at, 0.0), 0.0, 1e-9, "a rounded page's top");
+    let top = [100.0, 0.0];
+    stands(snap(&bench, top, [0.0, 3.0]), top, "its top, for an end");
+    let corner = [0.0, 0.0];
+    stands(snap(&bench, corner, [3.0, 3.0]), corner, "its corner");
 }
 
 /// a line the frame cuts at the seam has no end there.

@@ -102,12 +102,18 @@ fn a_late_catch() {
     near(found, y, 0.01, "the x, late");
     rests(&mut bench, "answered");
     let window = bench.window;
+    let snap = |bench: &Bench, at| {
+        bench
+            .session
+            .snap_place(window, at, None)
+            .map(|place| place.at)
+    };
     let places = |bench: &Bench, work, at| {
-        let asks = || bench.session.snap_place(window, at, None);
+        let asks = || snap(bench, at);
         gives(bench, work, at, Instant::now(), asks)
     };
     let foot = [x + 2.0 * px, y + 2.0 * px];
-    let meant = bench.session.snap_place(window, foot, None);
+    let meant = snap(&bench, foot);
     assert!(meant.is_some(), "a place of the x");
     assert_eq!(places(&bench, Frame, foot), (None, true));
     comes(&mut bench);
@@ -220,6 +226,32 @@ fn a_late_catch() {
             settle(&mut bench);
         }
     }
+
+    // An upright line between the panel's left side and the page's, 5 pixels apart and both in reach:
+    // with no work it stays on the panel's while that is the nearer.
+    let zoom = |bench: &mut Bench, scale: f64| {
+        bench.run("view.zoom.set", json!({ "scale": scale }));
+        settle(bench);
+    };
+    zoom(&mut bench, 0.5);
+    let wide = pixel(&bench);
+    let middle = shown(&bench, [left, f64::midpoint(EDGES_PANEL[1], top)]);
+    let upright = |bench: &Bench, work, off: f64| {
+        let at = [middle[0] - off * wide, middle[1]];
+        let asks = || bench.session.gauge_edge(window, at, 90.0);
+        gives(bench, work, at, Instant::now(), asks)
+    };
+    upright(&bench, Frame, 1.0);
+    comes(&mut bench);
+    let (found, open) = upright(&bench, Kept, 1.0);
+    assert!(!open);
+    near(found, left, 0.25 * wide, "the panel's side");
+    for (off, meant) in [(1.5, found), (2.0, found), (3.0, Some(0.0))] {
+        let held = upright(&bench, Later, off);
+        assert_eq!(held, (meant, true), "{off} pixels off the panel");
+    }
+    bench.session.catch_dropped(window);
+    zoom(&mut bench, 300.0 / 72.0);
 
     // The user's stop while it flies closes the question; the job itself may have ended before it.
     assert!(lines(&bench, Frame, at).1);

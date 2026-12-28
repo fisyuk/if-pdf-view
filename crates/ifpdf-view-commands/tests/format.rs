@@ -3358,7 +3358,8 @@ fn a_page_of_lines_is_drawn_once_and_a_pdf_as_ever() {
         ] {
             let at = [place[0] + dx / scale, place[1] + dy / scale];
             let found = (bench.session.snap_place(w, at, None))
-                .unwrap_or_else(|| panic!("{what} at {scale}: nothing"));
+                .unwrap_or_else(|| panic!("{what} at {scale}: nothing"))
+                .at;
             let off = (found[0] - place[0]).hypot(found[1] - place[1]);
             assert!(off < 0.001, "{what} at {scale}: {found:?} for {place:?}");
         }

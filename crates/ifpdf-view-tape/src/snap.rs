@@ -2,7 +2,7 @@
 //! [`Query::Snap`] in a window during one request, the answer kept under the key it was asked by,
 //! and the switch, one for the application.
 
-use ifpdf_view_extension::{Answer, Failure, PagePoint, Query, Reach};
+use ifpdf_view_extension::{Answer, Failure, PagePoint, Query, Reach, SnapPlace};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -44,7 +44,7 @@ pub(crate) struct Places<'a> {
 impl Places<'_> {
     /// The place near the shown point `at`, with `along` on the line at that many degrees alone;
     /// none with nothing near.
-    pub(crate) fn near(&mut self, at: [f64; 2], along: Option<f64>) -> Option<[f64; 2]> {
+    pub(crate) fn near(&mut self, at: [f64; 2], along: Option<f64>) -> Option<SnapPlace> {
         if self.failed.is_some() {
             return None;
         }
@@ -89,9 +89,9 @@ pub(crate) struct SnapKey {
 }
 
 /// A kept answer, `None` free. Caught: where the end stands, or the move that brings an end of the
-/// line there; then the place itself. Shown points.
+/// line there; then the place itself and what is there. Shown points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Snapped {
     pub key: SnapKey,
-    pub answer: Option<([f64; 2], [f64; 2])>,
+    pub answer: Option<([f64; 2], SnapPlace)>,
 }

@@ -1,7 +1,7 @@
 ---
 covers: tool:view.gauge
 related: tape-measure, deeper-zoom
-words: caliper, gauge, type size, x-height, font size, minimum text size, legibility, height, width, live text, font name, hidden text
+words: caliper, gauge, type size, x-height, cap height, snap to edges, page box, font size, minimum text size, legibility, height, width, live text, font name, hidden text
 ---
 # Size Gauge
 
@@ -29,7 +29,7 @@ words: caliper, gauge, type size, x-height, font size, minimum text size, legibi
 | degrees | The field beside ∠: the band's angle in effect, counterclockwise from the level; empty while the angle is taken from the artwork. | degrees |
 | Size | The band's size, or **Free**. | a length in the window's units |
 | Sizes | Your saved sizes. | **Save**, **Name**, **Remove** |
-| Snap to edges | A line under the pointer stops on the nearest edge of the artwork. | on at first |
+| Snap to edges | A line under the pointer stops on the nearest edge of the artwork, on the page's edge or on a page box drawn on the page. | on at first |
 | Type size estimate | Adds the type size to the label of a band under an inch. | off at first |
 | Mark in | The color of the band's lines: the swatch left of **Fading**, which opens the color picker. | any color; blue at first |
 | Fading | How pale the page outside the band is: 0 keeps its colors, 100 makes a white sheet. | 0 to 100 %, 50 at first |
@@ -38,10 +38,12 @@ words: caliper, gauge, type size, x-height, font size, minimum text size, legibi
 ## Good to know
 
 - To place or move a line freely for a moment, hold Cmd on macOS or Ctrl on Windows and Linux.
+- A small hourglass at the pointer marks a line that has snapped to an edge.
 - The ± beside the size tells how exactly the lines could be placed at that zoom. Zoom in and place them again for a smaller one.
 - The list of the **Size** field also opens from the keyboard: with the cursor in the field, hold Alt (Option on the Mac) and press {key:Down}.
-- While no band follows the pointer, point at live text: a box beside it gives the font and the type size in points, and says if the font is not embedded. Text wholly under a solid fill, for example a white box, or under an opaque image is not read. Under a gradient, a pattern or a transparent object, and on a very complex page, the box may still appear, so it does not prove that the text is visible.
+- While no band follows the pointer, point at live text: a box beside it gives the font and the type size in points, and says if the font is not embedded. Under them are **x-height** and **Cap height** in the units of the window ({cmd:view.units}), measured on the letters of the embedded font. A height is left out if the font has no suitable letter for it. Both are left out if the font is not embedded, or if the file does not say which characters its glyphs stand for. Text wholly under a solid fill, for example a white box, or under an opaque image is not read. Under a gradient, a pattern or a transparent object, and on a very complex page, the box may still appear, so it does not prove that the text is visible.
 - Write where a saved size of your own is from in its note: **Where it is from**.
-- **Snap to edges** finds the edges from the vectors of the file; under **Staggered cut** of {cmd:repeat.on} it does not snap. In a very dense place of the artwork a line may snap a moment after the pointer stops: wait for it before you click or let go of the button.
-- If you choose {cmd:view.draw.stop} while the edges and the text of a heavy page are still being read, the lines do not snap and the box with the font does not appear until you change the view or pick another tool. Turning {cmd:gauge.snap} off and on brings back the snapping alone.
+- Page boxes catch only while they are drawn: {cmd:view.boxes}. With {cmd:repeat.on}, the page's own edge does not catch.
+- **Snap to edges** finds the edges of the artwork from the vectors of the file; under **Staggered cut** of {cmd:repeat.on} a line does not snap to the artwork. In a very dense place of the artwork a line may snap a moment after the pointer stops: wait for it before you click or let go of the button.
+- If you choose {cmd:view.draw.stop} while the edges and the text of a heavy page are still being read, the lines do not snap to the artwork and the box with the font does not appear until you change the view or pick another tool. Turning {cmd:gauge.snap} off and on brings back the snapping alone.
 - Hold Alt for {cmd:tool.deeper}: see {page:deeper-zoom}.

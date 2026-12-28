@@ -12,7 +12,7 @@ words: ruler, measure distance, length, angle, dimension, tape, trap width, snap
 ## How to use
 
 1. Pick {tool:view.tape} (1). Its options bar holds **Snap to edges** and the readings to show; a hint stands under it.
-2. Drag from one point to the other, or click both ends (2). Near a line or a corner an end snaps to it, and a small square marks the moving end while it is caught.
+2. Drag from one point to the other, or click both ends (2). Near a line or a corner an end snaps to it, and a small sign on the moving end shows what it has caught.
 3. Hold Shift to keep the line at steps of 45°; an end then snaps only to a place in that direction.
 4. Read the distance and the angle in the label by the line. In the options bar, turn on **Width and height** or **Ends** to see more, and **Clockwise angle** to count the angle the other way.
 5. Drag the line with the right mouse button to move it whole: whichever end has the closer place to snap to brings the line there.
@@ -31,6 +31,7 @@ words: ruler, measure distance, length, angle, dimension, tape, trap width, snap
 
 ## Good to know
 
+- The sign on a caught end is a square on the end of a line, a diamond on a corner, a cross where lines cross and an hourglass on a line. An end that stays in place has a square.
 - An end snaps to what is within 6 pixels of the pointer on the screen. A corner, a line end or a crossing wins over a line, unless the line is clearly nearer.
 - A line up to 12 pixels wide on the screen catches by its middle, so the distance from one crease to another is exact; a thin dashed line catches in its gaps too. Zoom in until a line is wider, and its sides and corners catch as well, the outer tip of a sharp corner among them. Where View cannot tell a line's width, as with a line scaled more in one direction than the other, that tip may not catch.
 - To place or move an end freely for a moment, hold Cmd on macOS or Ctrl on Windows and Linux.

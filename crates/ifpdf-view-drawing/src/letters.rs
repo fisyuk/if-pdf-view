@@ -6,7 +6,7 @@
 //! [`DrawError::Canceled`].
 
 use ifpdf_host::Cancel;
-use ifpdf_text::{AnnotationChoice, Glyph, Options, PageText, Run, page_text};
+use ifpdf_text::{AnnotationChoice, Glyph, Height, HeightFrom, Options, PageText, Run, page_text};
 use ifpdf_view_document::Document;
 
 use crate::{DrawError, LayerChoice, canceled, engine_of, page_of, refused};
@@ -45,6 +45,10 @@ pub struct Letters {
 pub struct LetterRun {
     pub font: usize,
     pub size: f64,
+    /// The heights of a lower case letter and of a capital, points as `size`, where they are measured
+    /// on a letter of the run's own font: neither what its descriptor claims nor a substitute's.
+    pub x_height: Option<f64>,
+    pub cap_height: Option<f64>,
     pub corners: [[f64; 2]; 4],
 }
 
@@ -93,7 +97,12 @@ impl Letters {
 
     /// the runs kept, in the engine's order, and every font with its index.
     fn of(text: &PageText) -> Letters {
-        let runs = text.runs.iter().flat_map(kept).collect();
+        let runs = (text.runs.iter())
+            .flat_map(|run| {
+                let font = text.fonts.get(run.font);
+                kept(run, font.is_some_and(|font| font.substitute.is_none()))
+            })
+            .collect();
         let fonts = (text.fonts.iter())
             .map(|font| LetterFont {
                 name: font.plain_name.clone(),
@@ -107,11 +116,17 @@ impl Letters {
 /// A run as View keeps it, one for each stretch of its glyphs that show ([`hidden`]); none for one
 /// that paints nothing (mode 3), one of a tiling pattern (its place repeats over an area the list
 /// does not give), one whose size is not finite and a stretch with no glyph box that gives
-/// directions (Type 3, `Tz 0`, `Tf 0`, a space).
-fn kept(run: &Run) -> impl Iterator<Item = LetterRun> + '_ {
+/// directions (Type 3, `Tz 0`, `Tf 0`, a space). `own`: the engine draws with the run's own font.
+fn kept(run: &Run, own: bool) -> impl Iterator<Item = LetterRun> + '_ {
+    let [x_height, cap_height] = [run.x_height, run.cap_height].map(|height: Option<Height>| {
+        height
+            .filter(|height| own && matches!(height.from, HeightFrom::Outline(_)))
+            .map(|height| height.points)
+            .filter(|points| points.is_finite() && *points > 0.0)
+    });
     let keeps = !run.invisible() && run.pattern.is_none() && run.size.height.is_finite();
     let stretches = run.glyphs.split(hidden);
-    stretches.filter(move |_| keeps).filter_map(|glyphs| {
+    stretches.filter(move |_| keeps).filter_map(move |glyphs| {
         let quads: Vec<[[f64; 2]; 4]> = (glyphs.iter())
             .filter_map(|glyph| glyph.quad)
             .filter(|quad| quad.iter().flatten().all(|v| v.is_finite()))
@@ -119,6 +134,8 @@ fn kept(run: &Run) -> impl Iterator<Item = LetterRun> + '_ {
         Some(LetterRun {
             font: run.font,
             size: run.size.height,
+            x_height,
+            cap_height,
             corners: boxed(&quads)?,
         })
     })
@@ -177,7 +194,7 @@ fn boxed(quads: &[[[f64; 2]; 4]]) -> Option<[[f64; 2]; 4]> {
 #[cfg(test)]
 mod tests {
     use ifpdf_view_document::testing::{
-        HIDDEN_LETTERS_BOX, LETTERS_SLANT, hidden_letters_pdf, letters_pdf,
+        HIDDEN_LETTERS_BOX, LETTERS_SLANT, heights_pdf, hidden_letters_pdf, letters_pdf,
     };
 
     use super::*;
@@ -208,6 +225,8 @@ mod tests {
         assert!((text.runs[0].size.width - 4.0).abs() < 1e-9);
         let font = &letters.fonts[kind.font];
         assert_eq!((font.name.as_str(), font.embedded), ("Helvetica", false));
+        // Drawn with a substitute, whose letters are not the named font's.
+        assert_eq!((kind.x_height, kind.cap_height), (None, None));
         // "slant": its box turned 30° in default user space, though the page turned by
         // `/Rotate 90` gives its run another angle.
         assert!(
@@ -273,5 +292,24 @@ mod tests {
             "{right:?}"
         );
         assert_eq!(shown.runs[3], all.runs[3], "half covered, whole");
+    }
+
+
+
+    #[test]
+    fn letters_that_measure() {
+        let document = Document::open(heights_pdf()).expect("heights_pdf opens");
+        let letters = Letters::new(&document, 1, &LayerChoice::Document, &Cancel::new());
+        let letters = letters.expect("a list");
+        let [both, small] = letters.runs.as_slice() else {
+            panic!("two runs: {:?}", letters.runs)
+        };
+        let is = |found: Option<f64>, meant: f64| found.is_some_and(|h| (h - meant).abs() < 1e-9);
+        assert!(
+            is(both.x_height, 5.0) && is(both.cap_height, 7.0),
+            "{both:?}"
+        );
+        assert!(is(small.x_height, 5.0), "{small:?}");
+        assert_eq!(small.cap_height, None, "claimed alone");
     }
 }

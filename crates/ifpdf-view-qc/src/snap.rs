@@ -47,6 +47,23 @@ pub struct Spot {
     pub pixel: f64,
 }
 
+/// What a place is, in the order a place that is several is told by: what one line has of itself
+/// before what two lines make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PlaceKind {
+    End,
+    Corner,
+    Crossing,
+    Line,
+}
+
+/// Where an end snaps, shown points, and what is there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub at: [f64; 2],
+    pub kind: PlaceKind,
+}
+
 /// What a line is of. `Edge`: a fill's, a text's, an image's, a page box's. The number pairs a
 /// stroke's middle with its sides: one for each object, copy of the repeat and shift.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,12 +321,12 @@ impl Lines<'_> {
     }
 
     /// The ends of the open lines and the vertices where a line turns by `TURN` or more, in reach.
-    fn ends_and_corners(&self, out: &mut Vec<[f64; 2]>) {
+    fn ends_and_corners(&self, out: &mut Vec<Place>) {
         let same = SAME * self.spot.pixel;
         for (line, (points, near)) in self.points.iter().zip(self.lines).enumerate() {
-            let mut put = |at: usize, place: [f64; 2]| {
+            let mut put = |kind: PlaceKind, at: usize, place: [f64; 2]| {
                 if self.reaches(place) && self.counts(line, at, 1, place) {
-                    out.push(place);
+                    out.push(Place { at: place, kind });
                 }
             };
             let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
@@ -320,7 +337,7 @@ impl Lines<'_> {
                 if let (Some(&next), Some(&before)) = (points.get(1), points.iter().rev().nth(1))
                     && turns(before, first, next)
                 {
-                    put(0, first);
+                    put(PlaceKind::Corner, 0, first);
                 }
             } else {
                 for (at, end) in [(0, first), (points.len() - 1, last)] {
@@ -328,7 +345,7 @@ impl Lines<'_> {
                         .asked
                         .is_some_and(|asked| on_boundary(end, asked, same));
                     if !cut {
-                        put(at, end);
+                        put(PlaceKind::End, at, end);
                     }
                 }
             }
@@ -336,7 +353,7 @@ impl Lines<'_> {
                 if let &[before, at, next] = three
                     && turns(before, at, next)
                 {
-                    put(index + 1, at);
+                    put(PlaceKind::Corner, index + 1, at);
                 }
             }
         }
@@ -344,7 +361,7 @@ impl Lines<'_> {
 
     /// The crossings in reach of the `segments`, at `TURN` or more between them, but of a line's
     /// neighbors; none of more than [`CROSSED`].
-    fn crossings(&self, segments: &[Segment], out: &mut Vec<[f64; 2]>) {
+    fn crossings(&self, segments: &[Segment], out: &mut Vec<Place>) {
         if segments.len() > CROSSED {
             return;
         }
@@ -370,7 +387,8 @@ impl Lines<'_> {
                     && self.counts(one.line, one.index, 2, place)
                     && self.counts(two.line, two.index, 2, place)
                 {
-                    out.push(place);
+                    let kind = PlaceKind::Crossing;
+                    out.push(Place { at: place, kind });
                 }
             }
         }
@@ -413,7 +431,10 @@ fn turns(before: [f64; 2], at: [f64; 2], next: [f64; 2]) -> bool {
 /// Free, the nearest point within `REACH` where it is at most `LEAD` farther than the nearest place
 /// on a line, else that place. Along a ray, the nearest within `REACH` of the places where the ray
 /// crosses a line and of the feet on it of the points within `SAME` of it.
-pub fn snapped(lines: &[Near], spot: &Spot, stage: [f64; 4]) -> Option<[f64; 2]> {
+///
+/// Its kind is that of the points within `SAME` of it, along a ray by the feet of those that count
+/// there: rounding decides which of a corner and a crossing on one place is the nearer.
+pub fn snapped(lines: &[Near], spot: &Spot, stage: [f64; 4]) -> Option<Place> {
     placed(lines, spot, stage).unwrap_or_else(|| {
         let lines: Vec<Near> = (lines.iter())
             .filter(|line| !matches!(line.of, Of::Side(_)))
@@ -424,7 +445,7 @@ pub fn snapped(lines: &[Near], spot: &Spot, stage: [f64; 4]) -> Option<[f64; 2]>
 }
 
 /// [`snapped`] by all the `lines`; `None` where their sides ask for more work than [`SIDES`].
-fn placed(lines: &[Near], spot: &Spot, stage: [f64; 4]) -> Option<Option<[f64; 2]>> {
+fn placed(lines: &[Near], spot: &Spot, stage: [f64; 4]) -> Option<Option<Place>> {
     let mut middles: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (index, line) in lines.iter().enumerate() {
         if let Of::Middle(number) = line.of {
@@ -449,19 +470,25 @@ fn placed(lines: &[Near], spot: &Spot, stage: [f64; 4]) -> Option<Option<[f64; 2
     near.ends_and_corners(&mut found);
     near.crossings(&segments, &mut found);
     let pixel = spot.pixel;
+    let told = |points: &[Place], at: [f64; 2]| {
+        let same = |point: &&Place| length(less(point.at, at)) <= SAME * pixel;
+        let kinds = points.iter().filter(same).map(|point| point.kind);
+        let kind = kinds.min().unwrap_or(PlaceKind::Line);
+        Place { at, kind }
+    };
     let Some(angle) = spot.along else {
         let on = (segments.iter())
             .map(|segment| (segment, foot(spot.at, segment.a, segment.b)))
             .filter(|(on, place)| near.counts(on.line, on.index, 2, *place))
             .map(|(_, place)| place);
         let line = near.nearest(on);
-        let point = near.nearest(found);
+        let point = near.nearest(found.iter().map(|point| point.at));
         let place = match (point, line) {
             (Some((far, point)), Some((close, _))) if far <= close + LEAD * pixel => Some(point),
             (Some((_, point)), None) => Some(point),
             (_, line) => line.map(|(_, place)| place),
         };
-        return near.left.get().map(|_| place);
+        return near.left.get().map(|_| place.map(|at| told(&found, at)));
     };
     // Off the ray and along it, from the spot.
     let [nx, ny] = normal(angle);
@@ -469,10 +496,14 @@ fn placed(lines: &[Near], spot: &Spot, stage: [f64; 4]) -> Option<Option<[f64; 2
     let off = |place: [f64; 2]| dot(less(place, spot.at), [nx, ny]);
     let on_ray = |t: f64| [spot.at[0] + t * way[0], spot.at[1] + t * way[1]];
     let along = |place: [f64; 2]| dot(less(place, spot.at), way);
-    let mut places: Vec<[f64; 2]> = (found.iter())
-        .filter(|point| off(**point).abs() <= SAME * pixel)
-        .map(|point| on_ray(along(*point)))
+    let feet: Vec<Place> = (found.iter())
+        .filter(|point| off(point.at).abs() <= SAME * pixel)
+        .map(|point| Place {
+            at: on_ray(along(point.at)),
+            kind: point.kind,
+        })
         .collect();
+    let mut places: Vec<[f64; 2]> = feet.iter().map(|foot| foot.at).collect();
     for segment in &segments {
         let (a, b) = (off(segment.a), off(segment.b));
         if (a - b).abs() <= PARALLEL * length(less(segment.b, segment.a)) || a * b > 0.0 {
@@ -486,7 +517,7 @@ fn placed(lines: &[Near], spot: &Spot, stage: [f64; 4]) -> Option<Option<[f64; 2
         }
     }
     let place = near.nearest(places).map(|(_, place)| place);
-    near.left.get().map(|_| place)
+    near.left.get().map(|_| place.map(|at| told(&feet, at)))
 }
 
 
@@ -525,7 +556,7 @@ mod tests {
             along,
             pixel: 1.0,
         };
-        snapped(lines, &spot, STAGE)
+        snapped(lines, &spot, STAGE).map(|place| place.at)
     }
 
     #[track_caller]
@@ -561,6 +592,82 @@ mod tests {
         // Past the reach nothing, on a line at the reach that line.
         assert_eq!(free(&[line(&[[-13.0, 6.1], [13.0, 6.1]])]), None);
         near(free(&[line(&[[-13.0, 6.0], [13.0, 6.0]])]), [0.0, 6.0]);
+    }
+
+
+
+    #[test]
+    fn what_a_place_is() {
+        use PlaceKind::{Corner, Crossing, End, Line};
+        let level = |y: f64, to: f64| line(&[[-13.0, y], [to, y]]);
+        let upright = |x: f64| line(&[[x, -13.0], [x, 13.0]]);
+        let cornered = |x: f64, y: f64| line(&[[x, 13.0], [x, y], [13.0, y]]);
+        let ring = |[x0, y0]: [f64; 2], [x1, y1]: [f64; 2]| {
+            line(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]])
+        };
+        type Case = (&'static str, Vec<Near>, Option<f64>, [f64; 2], PlaceKind);
+        let cases: [Case; 8] = [
+            ("an end", vec![level(2.0, 3.0)], None, [3.0, 2.0], End),
+            (
+                "a corner",
+                vec![cornered(3.0, 2.0)],
+                None,
+                [3.0, 2.0],
+                Corner,
+            ),
+            (
+                "a crossing",
+                vec![level(2.0, 13.0), upright(3.0)],
+                None,
+                [3.0, 2.0],
+                Crossing,
+            ),
+            ("a line", vec![level(2.0, 13.0)], None, [0.0, 2.0], Line),
+            // The crossing is the nearer, and it is an end that meets a line.
+            (
+                "an end just past the line it meets",
+                vec![level(2.0, 3.3), upright(3.0)],
+                None,
+                [3.0, 2.0],
+                End,
+            ),
+            // Their sides cross there too.
+            (
+                "a corner of two rings",
+                vec![
+                    ring([3.0, 3.0], [13.0, 13.0]),
+                    ring([3.0, 3.0], [-9.0, -9.0]),
+                ],
+                None,
+                [3.0, 3.0],
+                Corner,
+            ),
+            (
+                "a corner beside the ray",
+                vec![cornered(4.0, 0.4)],
+                Some(0.0),
+                [4.0, 0.0],
+                Corner,
+            ),
+            // Its end 3 off the ray has its foot on the very place.
+            (
+                "a line across the ray",
+                vec![line(&[[2.0, -3.0], [2.0, 13.0]])],
+                Some(0.0),
+                [2.0, 0.0],
+                Line,
+            ),
+        ];
+        for (what, lines, along, meant, kind) in cases {
+            let spot = Spot {
+                at: [0.0, 0.0],
+                along,
+                pixel: 1.0,
+            };
+            let place = snapped(&lines, &spot, STAGE).expect(what);
+            near(Some(place.at), meant);
+            assert_eq!(place.kind, kind, "{what}");
+        }
     }
 
     /// What is no point: a slight turn, a flattened curve once and twice over itself, a cut of the
@@ -776,7 +883,10 @@ mod tests {
             pixel: 1.0,
         };
         let corner = [line(&[[2.0, 13.0], [2.0, 3.0], [13.0, 3.0]])];
-        let to = |right: f64| snapped(&corner, &spot, [-100.0, -100.0, right, 100.0]);
+        let to = |right: f64| {
+            let place = snapped(&corner, &spot, [-100.0, -100.0, right, 100.0]);
+            place.map(|place| place.at)
+        };
         near(to(2.0 - 1e-7), [2.0, 3.0]);
         assert_eq!(to(1.9), None);
     }

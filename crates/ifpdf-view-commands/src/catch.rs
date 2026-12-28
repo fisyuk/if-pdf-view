@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_drawing::Painted;
+use ifpdf_view_qc::snap::Place;
 use ifpdf_view_qc::{BUDGET, LATE_BUDGET, MOVE_BUDGET, REACH};
 
 use super::geometry::{Basis, Work};
@@ -75,7 +76,9 @@ impl Ask {
     fn from(&self, found: Found) -> f64 {
         match (*self, found) {
             (Ask::Edge { at, angle }, Found::Edge(place)) => (place - along(at, angle)).abs(),
-            (Ask::Snap { at, .. }, Found::Place([x, y])) => (x - at[0]).hypot(y - at[1]),
+            (Ask::Snap { at, .. }, Found::Place(place)) => {
+                (place.at[0] - at[0]).hypot(place.at[1] - at[1])
+            }
             _ => f64::INFINITY,
         }
     }
@@ -85,7 +88,8 @@ impl Ask {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Found {
     Edge(f64),
-    Place([f64; 2]),
+    /// Where an end snaps, and what is there.
+    Place(Place),
 }
 
 /// A question with the answer that work gave it, which may be none, and whether it gave up.
@@ -331,9 +335,14 @@ impl Session {
             return found;
         }
         given.questions.push(Question { ask, found, open });
-        if open && found.is_none() {
+        // A side of the page or of a box is found with no work, so a line's edge is weighed with it: of
+        // two in reach the line takes the nearer. An end takes a point before a nearer line, so what
+        // is found for it stands.
+        if open && (found.is_none() || matches!(ask, Ask::Edge { .. })) {
             let of = catches.windows.get(&window);
-            return holds(of.and_then(|of| of.answered.as_ref()), &basis, ask);
+            let held = holds(of.and_then(|of| of.answered.as_ref()), &basis, ask);
+            let both = held.into_iter().chain(found);
+            return both.min_by(|one, other| ask.from(*one).total_cmp(&ask.from(*other)));
         }
         found
     }

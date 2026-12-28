@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use ifpdf_view_document::testing::{SNAPS_CREASE, SNAPS_PAGE, SNAPS_UPRIGHT, inks_pdf, snaps_pdf};
+use ifpdf_view_document::testing::{
+    SNAPS_CREASE, SNAPS_INSET, SNAPS_PAGE, SNAPS_UPRIGHT, inks_pdf, snaps_pdf,
+};
 use ifpdf_view_drawing::{EngineRender, PageBoxes};
 use serde_json::{Value, json};
 
@@ -18,7 +20,7 @@ use crate::extension::{
 use crate::keys::{Key, Mods};
 use crate::tape::{TAPE, measure};
 use crate::units::{Units, length};
-use ifpdf_view_extension as wire;
+use ifpdf_view_extension::{self as wire, SnapKind};
 
 /// The stub's page: A4, user y up, `device` [1, 0, 0, −1, 0, 842].
 const SIZE: [f64; 2] = [595.0, 842.0];
@@ -1153,44 +1155,72 @@ impl Snaps {
         }
     }
 
-    /// The places of the page under the overlay's squares.
-    fn squares(&self) -> Vec<PagePoint> {
+    /// The places of the page under the overlay's signs, and what each says.
+    fn signs(&self) -> Vec<(PagePoint, SnapKind)> {
         let marks = overlay(&self.bench, &self.tool);
-        let centers = marks.iter().filter_map(|mark| match mark.shape {
-            Shape::Rectangle {
-                left,
-                bottom,
-                right,
-                top,
-            } => Some([(left + right) / 2.0, (bottom + top) / 2.0]),
-            _ => None,
-        });
-        (centers.map(|at| self.bench.view().user_point(at)))
-            .map(|point| point.expect("on the page"))
+        let middle = |a: [f64; 2], b: [f64; 2]| [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+        let on_surface = marks.iter().filter(|mark| mark.space == Space::Surface);
+        let mut strokes: Vec<[[f64; 2]; 2]> = Vec::new();
+        let mut signs = Vec::new();
+        for mark in on_surface {
+            match &mark.shape {
+                Shape::Rectangle {
+                    left,
+                    bottom,
+                    right,
+                    top,
+                } => signs.push((middle([*left, *bottom], [*right, *top]), SnapKind::End)),
+                // A diamond's first corner is over its middle, an hourglass has two there.
+                Shape::Polygon(corners) => {
+                    let [a, b, c, d] = corners[..] else {
+                        panic!("four corners: {corners:?}")
+                    };
+                    signs.push(if a[1] == b[1] {
+                        (middle(a, d), SnapKind::Line)
+                    } else {
+                        assert_eq!(b[1], d[1], "a diamond");
+                        (middle(a, c), SnapKind::Corner)
+                    });
+                }
+                Shape::Line(from, to) => strokes.push([*from, *to]),
+                _ => {}
+            }
+        }
+        for pair in strokes.chunks(2) {
+            let [one, other] = pair else {
+                panic!("a cross: {pair:?}")
+            };
+            assert_eq!(middle(one[0], one[1]), middle(other[0], other[1]));
+            signs.push((middle(one[0], one[1]), SnapKind::Crossing));
+        }
+        let page = |at| self.bench.view().user_point(at).expect("on the page");
+        signs
+            .into_iter()
+            .map(|(at, kind)| (page(at), kind))
             .collect()
     }
 
-    /// The aim stands at the shown place `meant`, with a square there.
+    /// The aim stands at the shown place `meant`, with the sign of its `kind` there and no other.
     #[track_caller]
-    fn caught(&self, meant: [f64; 2], what: &str) -> PagePoint {
+    fn caught(&self, meant: [f64; 2], kind: SnapKind, what: &str) -> PagePoint {
         let aim = self.aim();
         assert!(by_the_engine(aim, self.user(meant)), "{what}: {aim:?}");
-        let squares = self.squares();
-        assert!(
-            squares.iter().any(|at| near(*at, aim)),
-            "{what}: {squares:?}"
-        );
+        let signs = self.signs();
+        let there: Vec<_> = (signs.iter().filter(|(at, _)| near(*at, aim)))
+            .map(|(_, kind)| *kind)
+            .collect();
+        assert_eq!(there, [kind], "{what}: {signs:?}");
         aim
     }
 
-    /// The aim is the pointer's own place, with no square there.
+    /// The aim is the pointer's own place, with no sign there.
     #[track_caller]
     fn free(&self, at: [f64; 2], what: &str) {
         let aim = self.aim();
         let own = self.bench.view().user_point(at).expect("on the page");
         assert!(near(aim, own), "{what}: {aim:?}, the pointer's {own:?}");
-        let squares = self.squares();
-        assert!(!squares.iter().any(|at| near(*at, aim)), "{what}");
+        let signs = self.signs();
+        assert!(!signs.iter().any(|(at, _)| near(*at, aim)), "{what}");
     }
 }
 
@@ -1213,9 +1243,11 @@ fn crossings() -> [[f64; 2]; 2] {
 
 
 
+
 #[test]
 fn an_end_snaps_where_it_is_shown() {
     use PointerKind::{Down, Move, Up};
+    use SnapKind::Crossing;
     let mut s = Snaps::new("tape-snaps");
     let [one, two] = crossings();
     let (left, right) = (Button::Primary, Button::Secondary);
@@ -1226,11 +1258,17 @@ fn an_end_snaps_where_it_is_shown() {
     // By clicks: the first end, then the second on its ray: 40 mm apart, level to the last bit.
     let at = s.beside(one, [4.0, -4.0]);
     s.to(PLAIN, at);
-    let first = s.caught(one, "the first end");
+    let first = s.caught(one, Crossing, "the first end");
     assert_eq!(s.click(left, PLAIN, at), Reply::Handled);
     let at = s.beside(two, [3.0, 2.0]);
     s.to(SHIFT, at);
-    let second = s.caught(two, "the second end, on its ray");
+    let second = s.caught(two, Crossing, "the second end, on its ray");
+    let stands = s.signs().into_iter().find(|(at, _)| near(*at, first));
+    assert_eq!(
+        stands.map(|(_, kind)| kind),
+        Some(SnapKind::End),
+        "an end that stands keeps the square"
+    );
     let shown = drawn(&s.bench, &s.tool);
     assert_eq!(
         (shown.from, shown.to),
@@ -1250,7 +1288,7 @@ fn an_end_snaps_where_it_is_shown() {
     let side = [74.0, 94.0];
     let to = s.beside(side, [3.0, 1.0]);
     s.to(SHIFT, to);
-    let end = s.caught(side, "on a ray of 45°");
+    let end = s.caught(side, SnapKind::Line, "on a ray of 45°");
     let (_, _, said) = label(&overlay(&s.bench, &s.tool)).expect("a label");
     assert_eq!(said[1], "Angle 45.00°");
     let (from, put) = ends(&s.go(Up, Some(left), SHIFT, to));
@@ -1262,7 +1300,7 @@ fn an_end_snaps_where_it_is_shown() {
         s.go(Down, Some(button), PLAIN, at);
         let to = s.beside(gap, [0.0, 4.0]);
         s.to(PLAIN, to);
-        let moved = s.caught(gap, "an end taken");
+        let moved = s.caught(gap, SnapKind::Line, "an end taken");
         assert_eq!(drawn(&s.bench, &s.tool).from, moved);
         assert_eq!(ends(&s.go(Up, Some(button), PLAIN, to)).0, moved);
         s.bench
@@ -1277,8 +1315,8 @@ fn an_end_snaps_where_it_is_shown() {
     s.go(Down, Some(right), PLAIN, at);
     let to = s.beside(one, [-4.0, 3.0]);
     s.to(PLAIN, to);
-    let first = s.caught(one, "the first end moved");
-    assert_eq!(s.squares().len(), 1, "no line yet");
+    let first = s.caught(one, Crossing, "the first end moved");
+    assert_eq!(s.signs().len(), 1, "no line yet");
     assert_eq!(s.go(Up, Some(right), PLAIN, to), Reply::Handled);
     assert_eq!(drawn(&s.bench, &s.tool).from, first);
     s.click(right, PLAIN, s.beside(clear, [0.0, 0.0]));
@@ -1288,7 +1326,15 @@ fn an_end_snaps_where_it_is_shown() {
     s.go(Move, None, PLAIN, s.beside(clear, [0.0, 0.0]));
     let line = drawn(&s.bench, &s.tool);
     assert!(by_the_engine(line.from, s.user(two)), "{line:?}");
-    assert_eq!(s.squares().len(), 1, "the free end has no square");
+    assert_eq!(s.signs().len(), 1, "the free end has no sign");
+    s.go(Up, Some(left), PLAIN, s.beside(clear, [0.0, 0.0]));
+
+    // A corner of the trim box, the boxes shown.
+    s.bench.run("tape.clear", json!({}));
+    s.bench.run("view.boxes", json!({}));
+    let corner = [SNAPS_INSET[0], SNAPS_INSET[1]];
+    s.to(PLAIN, s.beside(corner, [3.0, 3.0]));
+    s.caught(corner, SnapKind::Corner, "the trim box");
 }
 
 /// Test 3, what frees an end and what moves none: Primary, the switch, an arrow's place; a click on
@@ -1311,7 +1357,7 @@ fn an_end_is_let_go() {
     s.free(at, "the switch off");
     s.bench.run("tape.snap", json!({ "on": true }));
     s.to(PLAIN, at);
-    s.caught(one, "on again");
+    s.caught(one, SnapKind::Crossing, "on again");
 
     // An arrow takes a caught end on from where it stands, and leaves it free there.
     let step = Nudge {
@@ -1332,7 +1378,7 @@ fn an_end_is_let_go() {
     s.to(PLAIN, far);
     s.click(left, PLAIN, far);
     s.to(PLAIN, at);
-    s.caught(one, "the second end");
+    s.caught(one, SnapKind::Crossing, "the second end");
     let asked = |s: &Snaps| {
         let guests = s.bench.registrar.guests();
         let tape = guests.iter().find(|hosted| hosted.id() == TAPE);
@@ -1387,7 +1433,7 @@ fn shown_of(bench: &Bench, at: PagePoint) -> [f64; 2] {
         .expect("the page's boxes")
 }
 
-/// Test 3, the line carried whole: the end nearer to its line stands on it, with a square there
+/// Test 3, the line carried whole: the end nearer to its line stands on it, with the sign there
 /// alone, and every reading stays to the last bit; with Shift along its axis.
 #[test]
 fn a_carried_line_snaps_by_an_end() {
@@ -1414,7 +1460,7 @@ fn a_carried_line_snaps_by_an_end() {
         let end = shown_of(&s.bench, line.to);
         assert!((end[0] - two[0]).abs() <= 0.005, "{end:?}");
         assert!((end[1] - to[1] - down * px).abs() <= 1e-6, "{end:?}");
-        assert!(matches!(s.squares()[..], [at] if near(at, line.to)));
+        assert!(matches!(s.signs()[..], [(at, SnapKind::Line)] if near(at, line.to)));
         let m = measure(device, stage, line.from, line.to);
         assert_eq!(
             (m.distance, m.angle, m.width, m.height),

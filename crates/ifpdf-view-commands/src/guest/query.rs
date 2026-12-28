@@ -9,6 +9,7 @@ use ifpdf_view_document::{FileInfo, NotUsed};
 use ifpdf_view_drawing::{Overlay, PictureProfile, WideColor};
 use ifpdf_view_extension as wire;
 use ifpdf_view_qc::Of;
+use ifpdf_view_qc::snap::PlaceKind;
 use serde_json::Value;
 
 use super::{failure, page_point, shows, unit, view_point, wire_text};
@@ -88,11 +89,22 @@ pub(super) fn look(
             wire::Answer::Edge(session.gauge_edge(of(window), at, along))
         }
         wire::Query::Snap { window, at, along } => {
-            wire::Answer::Snap(session.snap_place(of(window), at, along))
+            let place = session.snap_place(of(window), at, along);
+            wire::Answer::Snap(place.map(|place| wire::SnapPlace {
+                at: place.at,
+                kind: match place.kind {
+                    PlaceKind::End => wire::SnapKind::End,
+                    PlaceKind::Corner => wire::SnapKind::Corner,
+                    PlaceKind::Crossing => wire::SnapKind::Crossing,
+                    PlaceKind::Line => wire::SnapKind::Line,
+                },
+            }))
         }
         wire::Query::Letter { window, at } => wire::Answer::Letter(
             (session.gauge_letter(of(window), at)).map(|(run, font, target)| wire::Letter {
                 size: run.size,
+                x_height: run.x_height,
+                cap_height: run.cap_height,
                 corners: run.corners,
                 font: font.name,
                 embedded: font.embedded,

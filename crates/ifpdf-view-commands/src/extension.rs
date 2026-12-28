@@ -418,8 +418,8 @@ pub enum Style {
     Selection,
     Warning,
     /// Strokes in a color of its own, sRGB, over white as the others: a [`Shape::Band`], a
-    /// [`Shape::Ring`], a [`Shape::Frame`], a [`Shape::Line`], a [`Shape::Lines`] or a
-    /// [`Shape::Rectangle`] alone.
+    /// [`Shape::Ring`], a [`Shape::Frame`], a [`Shape::Line`], a [`Shape::Lines`], a
+    /// [`Shape::Rectangle`] or a [`Shape::Polygon`] alone.
     ///
     Color([u8; 3]),
     /// A [`Shape::Line`] or [`Shape::Lines`] dashed in a color of its own, sRGB, over white as

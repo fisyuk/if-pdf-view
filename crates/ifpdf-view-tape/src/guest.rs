@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use ifpdf_view_extension::{
     About, Aim, Answer, CommandDecl, Content, Declaration, Failure, Guest, Icon, Invocation,
     KeyEvent, Mark, Mods, PagePoint, PointerButton, PointerEvent, PointerKind, PointerShape, Query,
-    Reach, Read, Reply, Request, Response, Shape, Shows, Space, Style, Text, ToolDecl,
+    Reach, Read, Reply, Request, Response, Shape, Shows, SnapPlace, Space, Style, Text, ToolDecl,
     ToolbarPlace, Unit, apply, invert, length,
 };
 use schemars::JsonSchema;
@@ -35,8 +35,6 @@ pub const TAPE_ICON: &str = "M2 17L17 2L22 7L7 22ZM6 13L8 15M9.5 9.5L12.5 12.5M1
 const CLICK: f64 = 3.0;
 /// A press at most this far (logical pixels) from a held end's place grabs that end.
 const GRAB: f64 = 6.0;
-/// The side of an end's handle, and of the sign that a moving end is caught, logical pixels.
-const HANDLE: f64 = 7.0;
 
 /// A held line, its ends in the default user space of one page.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -196,6 +194,7 @@ fn run(id: &str, settings: Value) -> Invocation {
     }
 }
 
+use ifpdf_view_guests::signs;
 use ifpdf_view_guests::units::in_unit;
 
 /// The label's lines: the distance and the angle, then the width and height and the ends
@@ -721,21 +720,22 @@ impl Carried {
         (self.cut(by), along)
     }
 
-    /// The move that brings an end to what it is near after the move `free`, and its place: each
+    /// The move that brings an end to what it is near after the move `free`, its place and what is
+    /// there: each
     /// end asks where it stands so, the one whose catch is nearer leads, `to` at a tie. None where
     /// the line so moved would leave the stage.
     fn caught(
         &self,
         places: &mut Places<'_>,
         (free, along): ([f64; 2], Option<f64>),
-    ) -> Option<([f64; 2], [f64; 2])> {
-        let mut best: Option<(f64, [f64; 2], [f64; 2])> = None;
+    ) -> Option<([f64; 2], SnapPlace)> {
+        let mut best: Option<(f64, [f64; 2], SnapPlace)> = None;
         for end in self.ends {
             let stands = [end[0] + free[0], end[1] + free[1]];
             let Some(place) = places.near(stands, along) else {
                 continue;
             };
-            let mut by = [place[0] - end[0], place[1] - end[1]];
+            let mut by = [place.at[0] - end[0], place.at[1] - end[1]];
             // With Shift the other part stays none at all.
             match along {
                 Some(0.0) => by[1] = 0.0,
@@ -744,14 +744,17 @@ impl Carried {
             }
             let way = (by[0] - free[0]).hypot(by[1] - free[1]);
             if best.is_none_or(|(least, ..)| way <= least) {
-                best = Some((way, by, end));
+                best = Some((way, by, SnapPlace { at: end, ..place }));
             }
         }
         let (_, by, end) = best?;
         let cut = self.cut(by);
         // Under what rounding makes of a place on the stage's edge itself.
         let whole = (0..2).all(|i| (cut[i] - by[i]).abs() <= 1e-6);
-        whole.then_some((cut, [end[0] + cut[0], end[1] + cut[1]]))
+        whole.then(|| {
+            let at = [end.at[0] + cut[0], end.at[1] + cut[1]];
+            (cut, SnapPlace { at, ..end })
+        })
     }
 }
 
@@ -837,7 +840,7 @@ impl TapeMeasure {
 
     /// The kept answer where it is `asked`'s, with the pointer at `at`, through the view as it is
     /// now: [`Snapped::answer`].
-    fn caught(&self, view: &Sight, at: [f64; 2], asked: Asked) -> Option<([f64; 2], [f64; 2])> {
+    fn caught(&self, view: &Sight, at: [f64; 2], asked: Asked) -> Option<([f64; 2], SnapPlace)> {
         let kept = self.snapped?;
         kept.answer
             .filter(|_| TapeMeasure::snap_key(view, at, asked) == Some(kept.key))
@@ -892,13 +895,13 @@ impl TapeMeasure {
                 .and_then(|(free, along)| {
                     let place = places.near(free, along)?;
                     // On the ray to the last bit, so that the angle reads a whole 45°.
-                    let place = if shift {
+                    let at = if shift {
                         let fixed = fixed?;
-                        on_ray(view.shown_point(fixed.x, fixed.y)?, place, view.stage()?).0
+                        on_ray(view.shown_point(fixed.x, fixed.y)?, place.at, view.stage()?).0
                     } else {
-                        place
+                        place.at
                     };
-                    Some((place, place))
+                    Some((at, SnapPlace { at, ..place }))
                 }),
             (
                 Asked::Whole { taken, shift },
@@ -1016,7 +1019,7 @@ impl TapeMeasure {
                 How::Grab
             }
             (None, None) => {
-                // The place the overlay's square and the aim showed.
+                // The place the overlay's sign and the aim showed.
                 let caught = self.caught(view, at, FIRST);
                 let first = caught.and_then(|(place, _)| view.end_of(place));
                 self.fixed = Some(first.unwrap_or(page));
@@ -1338,13 +1341,11 @@ impl TapeMeasure {
             }
             return out;
         }
-        // An end that follows the pointer has its square only while it is caught: the first end,
-        // before the press that puts it too, is the square alone, no line yet.
-        let square = self.square(view);
-        if (!current || self.moving_first())
-            && let Some(at) = square
-        {
-            mark(at, &mut out);
+        // An end that follows the pointer has the sign of what it caught while it is caught: the
+        // first end, before the press that puts it too, is the sign alone, no line yet.
+        let sign = self.sign(view);
+        if !current || self.moving_first() {
+            out.extend(sign.iter().flatten().cloned());
         }
         if current && self.moving_first() {
             return out;
@@ -1358,23 +1359,25 @@ impl TapeMeasure {
             return out;
         };
         let moves = |end: PagePoint| current && (self.carrying() || Some(end) != self.fixed);
-        let squares = [line.from, line.to]
+        let handles = [line.from, line.to]
             .into_iter()
             .filter(|end| !moves(*end))
             .filter_map(|end| end_place(view, end))
-            .chain(square.filter(|_| current));
-        line_marks(view, line, unit, squares.collect(), &mut out);
+            .map(|at| signs::square(at, Style::Measure))
+            .chain(sign.filter(|_| current).into_iter().flatten());
+        line_marks(view, line, unit, handles.collect(), &mut out);
         out
     }
 
-    /// Where the caught place of what follows the pointer stands on the surface.
-    fn square(&self, view: &Sight) -> Option<[f64; 2]> {
+    /// The sign at the caught place of what follows the pointer.
+    fn sign(&self, view: &Sight) -> Option<Vec<Mark>> {
         let at = match (self.doing, self.moving) {
             (Some(_), Some((at, _))) => at,
             _ => view.pointer_at()?.0,
         };
         let (_, place) = self.caught(view, at, self.asked(view, at)?)?;
-        view.area_point(place)
+        let at = view.area_point(place.at)?;
+        Some(signs::sign(place.kind, at, Style::Measure))
     }
 }
 
@@ -1434,37 +1437,14 @@ fn takes_whole(view: &Sight, line: TapeLine, at: [f64; 2], by_end: bool) -> bool
     off <= GRAB && (!by_end || (1.0 / 3.0..=2.0 / 3.0).contains(&along))
 }
 
-/// An end's handle: a `HANDLE` square on the surface, centered on the end's place.
+/// The handle of an end that stands: the square on its place.
 fn handle(view: &Sight, end: PagePoint, out: &mut Vec<Mark>) {
-    if let Some(at) = end_place(view, end) {
-        mark(at, out);
-    }
+    out.extend(end_place(view, end).map(|at| signs::square(at, Style::Measure)));
 }
 
-/// The same square at a place of the surface.
-fn mark([x, y]: [f64; 2], out: &mut Vec<Mark>) {
-    let half = HANDLE / 2.0;
-    out.push(Mark {
-        space: Space::Surface,
-        shape: Shape::Rectangle {
-            left: x - half,
-            bottom: y + half,
-            right: x + half,
-            top: y - half,
-        },
-        style: Style::Measure,
-    });
-}
-
-/// The marks of a line: the line in the page's space, its `squares` on the
-/// surface, the label at `to`.
-fn line_marks(
-    view: &Sight,
-    line: TapeLine,
-    unit: Unit,
-    squares: Vec<[f64; 2]>,
-    out: &mut Vec<Mark>,
-) {
+/// The marks of a line: the line in the page's space, its `ends`' handles and
+/// sign on the surface, the label at `to`.
+fn line_marks(view: &Sight, line: TapeLine, unit: Unit, ends: Vec<Mark>, out: &mut Vec<Mark>) {
     let Some((device, stage)) = view.frame() else {
         return;
     };
@@ -1474,9 +1454,7 @@ fn line_marks(
         shape: Shape::Line([line.from.x, line.from.y], [line.to.x, line.to.y]),
         style: Style::Measure,
     });
-    for at in squares {
-        mark(at, out);
-    }
+    out.extend(ends);
     let m = measure(device, stage, line.from, line.to);
     out.push(Mark {
         space: Space::Page(page),

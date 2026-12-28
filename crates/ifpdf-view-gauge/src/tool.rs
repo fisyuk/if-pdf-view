@@ -5,10 +5,11 @@
 use ifpdf_view_extension::{
     Aim, Answer, Content, Estimate, Failure, GivenSize, Icon, Invocation, KeyEvent, Letter, Mark,
     MenuEntry, Mods, PagePoint, PointerButton, PointerEvent, PointerKind, PointerShape, Popup,
-    Query, Reach, Reply, Shape, Shows, SizeTable, Space, Style, Takes, Text, Unit, apply, invert,
-    length,
+    Query, Reach, Reply, Shape, Shows, SizeTable, SnapKind, Space, Style, Takes, Text, Unit, apply,
+    invert, length,
 };
 use ifpdf_view_guests::look::look_line;
+use ifpdf_view_guests::signs;
 use ifpdf_view_guests::units::in_unit;
 use ifpdf_view_tape::{angle_of, angle_text, end_point};
 use serde_json::json;
@@ -617,10 +618,6 @@ fn pixel(view: &Sight) -> f64 {
     72.0 * view.display() / f64::from(view.ppi())
 }
 
-/// The side of the square that says a line stands on an edge, logical pixels: the
-/// tape's handle, `tape::HANDLE`.
-const SQUARE: f64 = 7.0;
-
 /// each line of `band` asks at the pointer's foot on it, `at`; the one whose catch is
 /// nearer to its own place moves the band by that much across, `to` at a tie. The move and the
 /// caught line's place; none where the band so moved is not whole on the stage.
@@ -968,22 +965,12 @@ impl SizeGauge {
 
 
 
-    fn square(&self, view: &Sight, color: [u8; 3]) -> Option<Mark> {
+    fn sign(&self, view: &Sight, color: [u8; 3]) -> Option<Vec<Mark>> {
         let (at, mods) = view.pointer_at()?;
         let (asked, angle) = self.asked(view, mods)?;
         let (_, foot) = self.placed(view, at, angle, asked)?;
-        let [x, y] = view.area_point(foot?)?;
-        let half = SQUARE / 2.0;
-        Some(Mark {
-            space: Space::Surface,
-            shape: Shape::Rectangle {
-                left: x - half,
-                bottom: y + half,
-                right: x + half,
-                top: y - half,
-            },
-            style: Style::Color(color),
-        })
+        let at = view.area_point(foot?)?;
+        Some(signs::sign(SnapKind::Line, at, Style::Color(color)))
     }
     fn idle(&mut self) {
         self.doing = None;
@@ -1847,10 +1834,8 @@ impl SizeGauge {
             marks(kept, view, &drawn, out);
         }
         // a line that stands on an edge.
-        let square = (!aside).then(|| self.square(view, kept.look.color));
-        if let Some(square) = square.flatten() {
-            out.push(square);
-        }
+        let sign = (!aside).then(|| self.sign(view, kept.look.color));
+        out.extend(sign.flatten().into_iter().flatten());
         // The handle, over the band's strokes.
         let ring = (!aside).then(|| self.ringed(view)).flatten();
         if let Some(at) = ring.and_then(|band| handle(view, &band)) {
@@ -1974,8 +1959,9 @@ impl SizeGauge {
 
     /// The box over live text: with the gauge in hand,
     /// nothing in progress and no band of a set size hanging on the pointer, the font and the size
-    /// of the run under the pointer (View's `Query::Letter`), beside the run's box. The size is
-    /// in points whatever the unit in effect: type is sized in points.
+    /// of the run under the pointer (View's `Query::Letter`), beside the run's box; under them the
+    /// heights of its letters ([`height_rows`]). The size is in points whatever the unit in effect:
+    /// type is sized in points.
     pub(crate) fn popup(
         &self,
         view: &Sight,
@@ -1989,13 +1975,15 @@ impl SizeGauge {
         if held(view).is_none() && matches!(self.drawn(view), Some(Drawn::Band(_))) {
             return None;
         }
+        let letter = letter(stands(view, at)?)?;
+        let heights = height_rows(&letter, view.units());
         let Letter {
             size,
             font,
             embedded,
             target,
             ..
-        } = letter(stands(view, at)?)?;
+        } = letter;
         let size = length(size, Unit::Points);
         let id = match embedded {
             true => "gauge-letter",
@@ -2010,21 +1998,39 @@ impl SizeGauge {
             ]),
             false => message(id, vec![("font", font), ("size", size)]),
         };
-        let row = Content::Row {
-            items: vec![Content::Label(text)],
-            selected: false,
-            dimmed: false,
-            tooltip: None,
-            run: None,
-            context: None,
-            tree: None,
-            hover: None,
-        };
         Some(Popup {
-            rows: Content::List(vec![row]),
+            rows: Content::List([letter_row(text)].into_iter().chain(heights).collect()),
             width: LETTER_POPUP,
             target,
             clear: vec![target],
         })
     }
+}
+
+/// A row of the box over live text.
+fn letter_row(text: Text) -> Content {
+    Content::Row {
+        items: vec![Content::Label(text)],
+        selected: false,
+        dimmed: false,
+        tooltip: None,
+        run: None,
+        context: None,
+        tree: None,
+        hover: None,
+    }
+}
+
+/// A row for each height of the letters there is, the x-height first, in the unit in effect, as the
+/// rules that set a least height give it.
+fn height_rows(letter: &Letter, unit: Unit) -> Vec<Content> {
+    let heights = [
+        ("gauge-x-height", letter.x_height),
+        ("gauge-cap-height", letter.cap_height),
+    ];
+    let rows = heights.into_iter().filter_map(|(id, height)| {
+        let text = in_unit(id, unit, vec![("d", length(height?, unit))]);
+        Some(letter_row(text))
+    });
+    rows.collect()
 }

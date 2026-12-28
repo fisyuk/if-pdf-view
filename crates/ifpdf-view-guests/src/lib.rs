@@ -2,7 +2,8 @@
 //! pure formatting the moved functions use, over the interface's [`Unit`] and [`Text`]. View's
 //! core formats by the same functions (`ifpdf-view-commands`, `units.rs`), so a length or a page
 //! list reads alike wherever it is shown. And the one stored look of a tool's marks ([`look`]),
-//! which every built-in extension that marks places reads and writes alike.
+//! which every built-in extension that marks places reads and writes alike. And the signs of a caught
+//! place ([`signs`]).
 
 #![forbid(unsafe_code)]
 
@@ -200,6 +201,59 @@ pub mod units {
     pub const ARGUMENTS: [&str; 10] = [
         "a", "w", "h", "v", "left", "right", "top", "bottom", "list", "n",
     ];
+}
+
+pub mod signs {
+    //! The signs of what an end or a line caught, the Tape Measure's and the Size Gauge's alike,
+    //! in logical pixels of the surface.
+
+    use ifpdf_view_extension::{Mark, Shape, SnapKind, Space, Style};
+
+    /// Half the side of [`square`].
+    const HALF: f64 = 3.5;
+
+    /// The square, 7 across, about the surface's place `at`: the handle of an end that stands, and the
+    /// sign of a caught end.
+    pub fn square([x, y]: [f64; 2], style: Style) -> Mark {
+        surface(
+            Shape::Rectangle {
+                left: x - HALF,
+                bottom: y + HALF,
+                right: x + HALF,
+                top: y - HALF,
+            },
+            style,
+        )
+    }
+
+    /// The sign of the caught place `at` of the surface by its kind: a square, a diamond, a diagonal
+    /// cross, an hourglass. The cross is two `Line`s: a `Lines` equals only itself, so the overlay
+    /// would be new at every look.
+    pub fn sign(kind: SnapKind, at: [f64; 2], style: Style) -> Vec<Mark> {
+        let to = |[x, y]: [f64; 2]| [at[0] + x, at[1] + y];
+        let polygon = |corners: [[f64; 2]; 4]| {
+            let corners = corners.map(to).to_vec();
+            vec![surface(Shape::Polygon(corners), style)]
+        };
+        let line = |from: [f64; 2], end: [f64; 2]| surface(Shape::Line(to(from), to(end)), style);
+        match kind {
+            SnapKind::End => vec![square(at, style)],
+            SnapKind::Corner => polygon([[0.0, -5.5], [5.5, 0.0], [0.0, 5.5], [-5.5, 0.0]]),
+            SnapKind::Crossing => vec![
+                line([-4.5, -4.5], [4.5, 4.5]),
+                line([-4.5, 4.5], [4.5, -4.5]),
+            ],
+            SnapKind::Line => polygon([[-4.5, -5.5], [4.5, -5.5], [-4.5, 5.5], [4.5, 5.5]]),
+        }
+    }
+
+    fn surface(shape: Shape, style: Style) -> Mark {
+        Mark {
+            space: Space::Surface,
+            shape,
+            style,
+        }
+    }
 }
 
 pub mod look {

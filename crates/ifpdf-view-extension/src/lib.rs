@@ -347,7 +347,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 28);
+pub const INTERFACE: (u16, u16) = (0, 29);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -2562,9 +2562,10 @@ pub enum Query {
     /// The plates' values at a point or over an area of the window's page; answered by
     /// [`Answer::Reading`]. An area is read in a job of View's, its end told by [`Request::Read`].
     Reading { window: u64, at: ReadAt },
-    /// The painted edge across a line at `along` degrees through `at` (shown points); answered by
-    /// [`Answer::Edge`]. Asks [`Read::Geometry`]. In a move the answer may be none or the last
-    /// place, and the same move then comes once more.
+    /// The edge across a line at `along` degrees through `at` (shown points): the artwork's, the
+    /// page's or that of a box shown; answered by [`Answer::Edge`]. The artwork's edges ask
+    /// [`Read::Geometry`]; without it the page's edge and boxes answer alone. In a move the answer
+    /// may be none or the last place, and the same move then comes once more.
     Edge {
         window: u64,
         at: [f64; 2],
@@ -2577,7 +2578,7 @@ pub enum Query {
     /// edge and its boxes shown are among the lines. With `along`, on the line through `at` at
     /// that many degrees alone, as [`Query::Edge`]'s. Answered by [`Answer::Snap`]. The artwork's
     /// lines ask [`Read::Geometry`]; without it the page's edge and boxes answer alone.
-    /// The answer is in the shown points of `at`; `None` says that nothing is near to snap to, and
+    /// The answer is in the shown points of `at`, with what is there; `None` says that nothing is near to snap to, and
     /// is no refusal. In a move the answer may be none or the last place, and the same move then
     /// comes once more.
     Snap {
@@ -2671,7 +2672,7 @@ pub enum Answer {
     Inks(Option<Inks>),
     Reading(Reading),
     Edge(Option<f64>),
-    Snap(Option<[f64; 2]>),
+    Snap(Option<SnapPlace>),
     Letter(Option<Letter>),
     Checked(bool),
     Info(Option<Info>),
@@ -3424,13 +3425,36 @@ pub enum InkKind {
     Varnish,
 }
 
+/// Where an end of a measure snaps, shown points, and what is there.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapPlace {
+    pub at: [f64; 2],
+    pub kind: SnapKind,
+}
+
+/// What a place is: an end of a line, a corner, a crossing of two lines, the nearest place on a
+/// line. One that is several is the first of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SnapKind {
+    End,
+    Corner,
+    Crossing,
+    Line,
+}
+
 /// The live text under a point: its run's size and corners (points of the page as shown), its font
 /// and whether that is embedded, and the run's box on the surface (left, top, right, bottom,
-/// logical pixels).
+/// logical pixels). The heights of a lower case letter and of a capital at that size, points, are
+/// those measured on a letter of that very font; none where the file only claims one or the font is
+/// drawn with a substitute.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Letter {
     pub size: f64,
+    pub x_height: Option<f64>,
+    pub cap_height: Option<f64>,
     pub corners: [[f64; 2]; 4],
     pub font: String,
     pub embedded: bool,

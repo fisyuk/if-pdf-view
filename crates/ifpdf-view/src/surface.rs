@@ -2070,8 +2070,8 @@ pub(crate) fn paint_cut_lines(
 /// The segments of a tool's marks on the surface: a `Space::Page` mark of the page
 /// shown by its `device` then `map` (the map the boxes are stroked by), a `Space::Surface` one as
 /// it is; clipped as the boxes are. A `Polygon` is a closed outline; a `Label` and a `Number`
-/// are not strokes; a `Lines` is [`mark_paths`]', a `Rectangle` in a color of its own
-/// [`mark_squares`]'.
+/// are not strokes; a `Lines` is [`mark_paths`]', a `Rectangle` or a `Polygon` in a color of
+/// its own [`mark_squares`]'.
 pub(crate) fn mark_strokes(
     marks: &[Mark],
     page: usize,
@@ -2102,14 +2102,15 @@ fn mark_paths(
         .collect()
 }
 
-/// A `Rectangle` in `Style::Color`: the Size Gauge's square that says a line stands on an edge;
-/// a `Line` or a `Lines` in `Style::Color` or
+/// A `Polygon` in `Style::Color`: the Size Gauge's sign that says a line stands on an edge;
+/// a `Rectangle` in it, and a `Line` or a `Lines` in `Style::Color` or
 /// `Style::Dashed`: an extension's own. Its color, and whether it is dashed.
 fn square(mark: &Mark) -> Option<(Color, bool)> {
     match (&mark.shape, mark.style) {
-        (Shape::Rectangle { .. } | Shape::Line(..) | Shape::Lines(_), Style::Color([r, g, b])) => {
-            Some((Color::from_rgb8(r, g, b), false))
-        }
+        (
+            Shape::Rectangle { .. } | Shape::Polygon(_) | Shape::Line(..) | Shape::Lines(_),
+            Style::Color([r, g, b]),
+        ) => Some((Color::from_rgb8(r, g, b), false)),
         (Shape::Line(..) | Shape::Lines(_), Style::Dashed([r, g, b])) => {
             Some((Color::from_rgb8(r, g, b), true))
         }
@@ -2179,7 +2180,7 @@ impl Strokes {
     }
 }
 
-/// What is stroked of each `Rectangle`, `Line` or `Lines` in a color of its own, with that color
+/// What is stroked of each `Rectangle`, `Polygon`, `Line` or `Lines` in a color of its own, with that color
 /// and whether it is dashed (4 logical pixels on, 3 off), as [`mark_strokes`] and [`mark_paths`]
 /// give the rest.
 fn mark_squares(
@@ -4127,8 +4128,9 @@ mod tests {
         Arc::new(image)
     }
 
-    /// the square of a caught line, a `Rectangle` in `Style::Color` on a
-    /// white page: its edge in that color, not in the tape's, white beyond it and inside it.
+    /// a `Rectangle` in `Style::Color` on a white page: its edge in that
+    /// color, not in the tape's, white beyond it and inside it.
+    ///
     #[test]
     fn a_caught_square() {
         assert!(
@@ -4155,6 +4157,18 @@ mod tests {
             },
             style: Style::Color(color),
         };
+        // The hourglass of `signs::sign` about the same place, 9 by 11.
+        let [left, top, right, bottom] = [295.5, 194.5, 304.5, 205.5];
+        let sign = Mark {
+            space: Space::Surface,
+            shape: Shape::Polygon(vec![
+                [left, top],
+                [right, top],
+                [left, bottom],
+                [right, bottom],
+            ]),
+            style: Style::Color(color),
+        };
         let mut params = TestHarnessParams::default();
         params.window_size = (600, 400).into();
         let mut harness = TestHarness::create_with(
@@ -4162,7 +4176,7 @@ mod tests {
             NewWidget::new(Surface::default()),
             params,
         );
-        let shown = Shown {
+        let mut shown = Shown {
             document: true,
             pictures: vec![white],
             ppi: 72,
@@ -4186,6 +4200,20 @@ mod tests {
             assert_eq!(rgb(x, y), color, "the edge at ({x}, {y})");
         }
         for (x, y) in [(294, 200), (306, 200), (300, 194), (300, 206), (300, 200)] {
+            assert_eq!(rgb(x, y), [255, 255, 255], "white at ({x}, {y})");
+        }
+        shown.overlay = vec![sign];
+        harness.edit_root_widget(|mut root| Surface::set(&mut root, &shown, &Texts::new()));
+        let frame = harness.render();
+        let rgb = |x: u32, y: u32| -> [u8; 3] {
+            let pixel = frame.get_pixel(x, y).0;
+            [pixel[0], pixel[1], pixel[2]]
+        };
+        // Its two level sides, on whole pixels as well; its other two cross in the middle.
+        for (x, y) in [(300, 194), (300, 205)] {
+            assert_eq!(rgb(x, y), color, "the sign's edge at ({x}, {y})");
+        }
+        for (x, y) in [(296, 200), (303, 200), (300, 192), (300, 207)] {
             assert_eq!(rgb(x, y), [255, 255, 255], "white at ({x}, {y})");
         }
     }

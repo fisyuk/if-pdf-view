@@ -5288,7 +5288,7 @@ mod tests {
                     [shown[0], line.expect("an edge")]
                 } else {
                     let place = session.snap_place(self.window, shown, None);
-                    place.expect("a place")
+                    place.expect("a place").at
                 };
                 view.area_point(place).expect("shown")
             }

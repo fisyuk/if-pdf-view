@@ -3675,6 +3675,137 @@ pub fn hidden_letters_pdf() -> Vec<u8> {
 /// spaces around it (the widths of Helvetica).
 pub const HIDDEN_LETTERS_BOX: [f64; 2] = [31.8, 46.9];
 
+/// Text in two embedded fonts whose heights are known,
+/// MediaBox `[0 0 200 100]`, at 10 pt: "xH" ([`HEIGHTS_BOTH`]) in one with both letters, "xx"
+/// ([`HEIGHTS_X`]) in one with "x" alone. The descriptor of each claims a `/CapHeight` of 650. Each font is
+/// a simple TrueType one made here ([`boxes_font`]), "x" 500 high and "H" 700 in an em of 1000.
+pub fn heights_pdf() -> Vec<u8> {
+    let content = format!(
+        "BT /F1 10 Tf {} {} Td (xH) Tj ET\nBT /F2 10 Tf {} {} Td (xx) Tj ET\n",
+        HEIGHTS_BOTH[0], HEIGHTS_BOTH[1], HEIGHTS_X[0], HEIGHTS_X[1],
+    );
+    let mut objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] \
+          /Resources << /Font << /F1 5 0 R /F2 8 0 R >> >> /Contents 4 0 R >>"
+            .to_vec(),
+        stream("", content.as_bytes()),
+    ];
+    let (x, capital) = ((b'x', 500), (b'H', 700));
+    let widths = vec!["500"; usize::from(b'x' - b'H') + 1].join(" ");
+    for (name, letters) in [("Both", &[capital, x][..]), ("Small", &[x])] {
+        let at = objects.len() + 1;
+        let program = boxes_font(letters);
+        objects.extend([
+            format!(
+                "<< /Type /Font /Subtype /TrueType /BaseFont /{name} /Encoding /WinAnsiEncoding \
+                 /FirstChar {} /LastChar {} /Widths [{widths}] /FontDescriptor {} 0 R >>",
+                b'H',
+                b'x',
+                at + 1,
+            )
+            .into_bytes(),
+            format!(
+                "<< /Type /FontDescriptor /FontName /{name} /Flags 32 /FontBBox [0 0 500 700] \
+                 /ItalicAngle 0 /Ascent 700 /Descent 0 /CapHeight 650 /StemV 80 \
+                 /FontFile2 {} 0 R >>",
+                at + 2,
+            )
+            .into_bytes(),
+            stream(&format!("/Length1 {}", program.len()), &program),
+        ]);
+    }
+    assemble(&objects, "")
+}
+
+/// The origins of "xH" and of "xx" in [`heights_pdf`].
+pub const HEIGHTS_BOTH: [f64; 2] = [20.0, 60.0];
+pub const HEIGHTS_X: [f64; 2] = [20.0, 20.0];
+
+/// A TrueType program of 1000 units per em with the tables a PDF asks of one (ISO 32000-2:2020,
+/// Table 124) and a (3, 1) `cmap`: glyph 0 empty, then each of `letters`, a character in ascending order
+/// and its height, as a straight box 400 wide on the baseline; every advance 500.
+fn boxes_font(letters: &[(u8, i16)]) -> Vec<u8> {
+    let words = |words: &[i32]| -> Vec<u8> {
+        (words.iter())
+            .flat_map(|word| (*word as u16).to_be_bytes())
+            .collect()
+    };
+    let longs =
+        |longs: &[u32]| -> Vec<u8> { longs.iter().flat_map(|long| long.to_be_bytes()).collect() };
+    let count = letters.len() as i32;
+    let (mut glyf, mut loca) = (Vec::new(), vec![0, 0]);
+    for (_, high) in letters {
+        let high = i32::from(*high);
+        // One contour of four points, its box, no instructions; every point on the curve, its
+        // coordinates as words from the point before.
+        glyf.extend(words(&[1, 50, 0, 450, high, 3, 0]));
+        glyf.extend([1u8; 4]);
+        glyf.extend(words(&[50, 0, 400, 0, 0, high, 0, -high]));
+        loca.push(glyf.len() as u32);
+    }
+    let segments = 2 * (count + 1);
+    let ends: Vec<i32> = (letters.iter())
+        .map(|(letter, _)| i32::from(*letter))
+        .chain([0xffff])
+        .collect();
+    let mut deltas: Vec<i32> = (ends.iter().zip(1..))
+        .map(|(letter, glyph)| glyph - letter)
+        .collect();
+    // The last segment gives glyph 0.
+    if let Some(last) = deltas.last_mut() {
+        *last = 1;
+    }
+    let power = 2 << (count + 1).ilog2();
+    let mut map = words(&[0, 1, 3, 1, 0, 12]);
+    map.extend(words(&[4, 16 + 4 * segments, 0, segments]));
+    map.extend(words(&[
+        power,
+        (count + 1).ilog2() as i32,
+        segments - power,
+    ]));
+    map.extend(words(&ends));
+    map.extend(words(&[0]));
+    map.extend(words(&ends));
+    map.extend(words(&deltas));
+    map.extend(words(&vec![0; ends.len()]));
+    let mut head = longs(&[0x10000, 0x10000, 0, 0x5f0f_3cf5]);
+    head.extend(words(&[0, 1000, 0, 0, 0, 0, 0, 0, 0, 0]));
+    head.extend(words(&[0, 0, 450, 700, 0, 8, 2, 1, 0]));
+    let mut hhea = longs(&[0x10000]);
+    hhea.extend(words(&[700, 0, 0, 500, 0, 0, 450, 1]));
+    hhea.extend(words(&[0, 0, 0, 0, 0, 0, 0, count + 1]));
+    let mut maxp = longs(&[0x10000]);
+    maxp.extend(words(&[count + 1, 4, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0]));
+    let mut hmtx = words(&[500, 0]);
+    letters.iter().for_each(|_| hmtx.extend(words(&[500, 50])));
+    let tables: [(&[u8; 4], Vec<u8>); 7] = [
+        (b"cmap", map),
+        (b"glyf", glyf),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", longs(&loca)),
+        (b"maxp", maxp),
+    ];
+    let mut out = longs(&[0x10000]);
+    out.extend(words(&[7, 64, 2, 48]));
+    let mut body = Vec::new();
+    for (tag, mut table) in tables {
+        let length = table.len() as u32;
+        table.resize(table.len().next_multiple_of(4), 0);
+        let sum = (table.as_chunks::<4>().0.iter())
+            .map(|four| u32::from_be_bytes(*four))
+            .fold(0, u32::wrapping_add);
+        out.extend(tag);
+        out.extend(longs(&[sum, (12 + 7 * 16 + body.len()) as u32, length]));
+        body.extend(table);
+    }
+    out.extend(body);
+    out
+}
+
 /// The keys of a layout program's data that [`layout_pdf`] writes, by our own names: the caller
 /// gives the format's literal keys, so this crate holds none of them.
 #[derive(Clone, Copy, Debug)]

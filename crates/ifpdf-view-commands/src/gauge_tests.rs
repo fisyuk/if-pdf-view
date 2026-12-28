@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::testing::{
-    EDGES_PANEL, EDGES_TURNED, EDGES_X, edges_pdf, edges_turn, inks_pdf, letters_pdf,
+    EDGES_PAGE, EDGES_PANEL, EDGES_TURNED, EDGES_X, HEIGHTS_BOTH, HEIGHTS_X, edges_pdf, edges_turn,
+    heights_pdf, inks_pdf, letters_pdf,
 };
 use ifpdf_view_drawing::{EngineRender, LayerChoice, LetterRun, Letters};
 use serde_json::{Value, json};
@@ -1872,17 +1873,17 @@ fn a_rule_in_effect() {
     assert_eq!(stored(frame).gauge_sizes[0].note, "é".repeat(120));
 }
 
-/// The level line drawn now and the square's middle, surface places: the line's y, the square's.
+/// The level line drawn now and the middle of its sign, surface places: the line's y, the sign's.
 fn caught_line(hand: &Hand) -> (f64, Option<[f64; 2]>) {
     let (lines, ..) = hand.drawn().expect("a line");
     let square = hand.marks().into_iter().find_map(|mark| match mark.shape {
-        Shape::Rectangle {
-            left,
-            bottom,
-            right,
-            top,
-        } if matches!(mark.style, Style::Color(_)) => {
-            Some([(left + right) / 2.0, (top + bottom) / 2.0])
+        Shape::Polygon(corners) if matches!(mark.style, Style::Color(_)) => {
+            let of = |i: usize| corners.iter().map(move |corner| corner[i]);
+            let middle = |i| {
+                let most = of(i).fold(f64::NEG_INFINITY, f64::max);
+                (of(i).fold(f64::INFINITY, f64::min) + most) / 2.0
+            };
+            Some([middle(0), middle(1)])
         }
         _ => None,
     });
@@ -2105,6 +2106,23 @@ fn an_edge_caught() {
     );
     let y = first_line(&hand);
     assert!((y - on[1]).abs() <= 0.01 * scale, "the first line caught");
+    hand.escape();
+    // By the page's lower edge, where nothing is painted: the line put stands on it.
+    let view = hand.bench.view();
+    let [x, y] = [100.0, EDGES_PAGE[1]];
+    let (on, at) = (
+        view.area_point([x, y]),
+        view.area_point([x, y - 3.0 * 0.24]),
+    );
+    let (on, at) = (on.unwrap(), at.unwrap());
+    hand.moved(at);
+    let (line, square) = caught_line(&hand);
+    assert!((line - on[1]).abs() < 1e-6 && square.is_some());
+    hand.click(at);
+    assert!(
+        (first_line(&hand) - on[1]).abs() < 1e-6,
+        "on the page's edge"
+    );
     hand.escape();
     // A zoom about the resting pointer, a whole device pixel kept: the line free, no square. At
     // the panel's top edge across the page's middle, where neither zoom meets a pan limit.
@@ -2360,18 +2378,32 @@ impl Hand {
     }
 }
 
-/// The one row of a letter's box: its message's id and arguments.
-fn letter_row(popup: &Popup) -> (String, Vec<(&'static str, String)>) {
+/// A row of a letter's box: its message's id and arguments.
+type LetterRow = (String, Vec<(&'static str, String)>);
+
+/// The one row of a letter's box.
+#[track_caller]
+fn letter_row(popup: &Popup) -> LetterRow {
+    let mut rows = letter_rows(popup);
+    assert_eq!(rows.len(), 1, "one row: {rows:?}");
+    rows.remove(0)
+}
+
+/// The rows of a letter's box.
+fn letter_rows(popup: &Popup) -> Vec<LetterRow> {
     let Content::List(rows) = &popup.rows else {
         panic!("a list: {:?}", popup.rows)
     };
-    let [Content::Row { items, .. }] = rows.as_slice() else {
-        panic!("one row: {rows:?}")
+    let one = |row: &Content| {
+        let Content::Row { items, .. } = row else {
+            panic!("a row: {row:?}")
+        };
+        let [Content::Label(Text::Message { key, args })] = items.as_slice() else {
+            panic!("one message: {items:?}")
+        };
+        (key.id.clone(), args.clone())
     };
-    let [Content::Label(Text::Message { key, args })] = items.as_slice() else {
-        panic!("one message: {items:?}")
-    };
-    (key.id.clone(), args.clone())
+    rows.iter().map(one).collect()
 }
 
 /// The box `corners` on the surface: left, top, right, bottom.
@@ -2459,6 +2491,28 @@ fn type_size_under_the_pointer() {
     h.click(h.surface(over));
     h.moved(h.surface(over));
     assert_eq!(letter_row(&h.popup().expect("a band put")), loose);
+
+
+
+    let mut h = Hand::engine_on("gauge-heights", 1.0, ("heights.pdf", &heights_pdf()));
+    h.bench.run("tool.pick", json!({ "id": GAUGE }));
+    h.bench.drain(&h.stub);
+    let units = [("mm", ["1.76", "2.47"]), ("in", ["0.069", "0.097"])];
+    for (unit, [x, capital]) in units {
+        h.run("view.units", json!({ "unit": unit }));
+        let row = |id: &str, d: &str| (format!("{id}-{unit}"), vec![("d", d.to_string())]);
+        let (x, capital) = (row("gauge-x-height", x), row("gauge-cap-height", capital));
+        for ([left, baseline], font, heights) in [
+            (HEIGHTS_BOTH, "Both", vec![x.clone(), capital]),
+            (HEIGHTS_X, "Small", vec![x]),
+        ] {
+            h.moved(h.surface([left + 2.0, baseline + 2.0]));
+            let rows = letter_rows(&h.popup().expect("a box over the letters"));
+            let args = vec![("font", font.to_string()), ("size", "10.00".to_string())];
+            assert_eq!(rows[0], ("gauge-letter".to_string(), args));
+            assert_eq!(rows[1..], heights, "{font}, {unit}");
+        }
+    }
 
     // A fresh window with the snap off: the letters' job starts at a poll; its list, taken out and
     // given to the apply, reports a change. Its font's name cleared: the unnamed font's text, then

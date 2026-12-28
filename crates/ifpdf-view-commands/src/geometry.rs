@@ -20,8 +20,8 @@ use ifpdf_view_drawing::{
     wire_mask,
 };
 use ifpdf_view_extension::{AreaShapes, FillRule};
-use ifpdf_view_qc::snap::{FINE, Near, Of, Spot, middle_box, side_box, snapped};
-use ifpdf_view_qc::{Strip, TOLERANCE, caught, strip_box};
+use ifpdf_view_qc::snap::{FINE, Near, Of, Place, Spot, middle_box, side_box, snapped};
+use ifpdf_view_qc::{SHOWN_EPSILON, Strip, TOLERANCE, caught, strip_box};
 
 use super::catch::{Ask, Found};
 use super::meter::{meter_inks, shift_unknown, shown_shift};
@@ -368,9 +368,11 @@ impl Session {
     }
 
     /// The caught place across a line at `angle` (on the shown page) through `at` (shown
-    /// points), as `gauge::along` measures it; `None` with no catch, no geometry of the view's
-    /// key, a refusal, the shift not known, or a staggered cut. In a move the
-    /// answer may be none or the last place, and come with the move given once more ([`super::catch`]).
+    /// points), as `gauge::along` measures it; `None` with no catch. The page's own edge and its
+    /// declared boxes count as for [`Session::snap_place`]; the painted edges join them but with no
+    /// geometry of the view's key, a refusal, the shift not known, or a staggered cut.
+    /// In a move the answer may be none or the last place, and come with the move given once
+    /// more ([`super::catch`]).
     pub fn gauge_edge(&self, window: WindowId, at: [f64; 2], angle: f64) -> Option<f64> {
         match self.catch_asks(window, Ask::Edge { at, angle })? {
             Found::Edge(place) => Some(place),
@@ -379,16 +381,11 @@ impl Session {
     }
 
     /// The place an end of a measure snaps to near `at` (shown points), with `along` on the line
-    /// through `at` at that many degrees alone; `None` where nothing is near.
+    /// through `at` at that many degrees alone, and what is there; `None` where nothing is near.
     /// The page's own edge, while the window shows the
     /// page alone, and its declared boxes, while they are shown, need no geometry; the painted
     /// lines join where they are known. In a move as [`Session::gauge_edge`].
-    pub fn snap_place(
-        &self,
-        window: WindowId,
-        at: [f64; 2],
-        along: Option<f64>,
-    ) -> Option<[f64; 2]> {
+    pub fn snap_place(&self, window: WindowId, at: [f64; 2], along: Option<f64>) -> Option<Place> {
         match self.catch_asks(window, Ask::Snap { at, along })? {
             Found::Place(place) => Some(place),
             Found::Edge(_) => None,
@@ -429,6 +426,7 @@ impl Session {
         let painted = walk.and_then(|walk| walk.as_ref().ok());
         let shown = view.shown_inks().inks;
         let inks: Vec<String> = shown.iter().map(|ink| ink.name.clone()).collect();
+        let stage = view.stage();
         let boxes = view.boxes.as_ref().and_then(|boxes| boxes.as_ref().ok());
         let boxes = boxes.map_or_else(Vec::new, |boxes| {
             let alone = repeat.is_none().then_some(boxes.crop.rect);
@@ -436,6 +434,7 @@ impl Session {
             (alone.into_iter())
                 .chain(declared.map(|(_, rect)| rect))
                 .map(|rect| [rect.left, rect.top, rect.right, rect.bottom])
+                .map(|rect| stage.map_or(rect, |stage| on_the_stage(rect, stage)))
                 .collect()
         });
         Basis {
@@ -448,7 +447,7 @@ impl Session {
             shifts: shifts(view, &inks),
             inks,
             repeat: repeat.map(|repeat| (repeat.span(), repeat.offsets())),
-            stage: view.stage(),
+            stage,
             boxes,
         }
     }
@@ -472,7 +471,8 @@ pub(super) struct Basis {
     /// The span of a copy and the copies' offsets, where the window repeats its page.
     repeat: Option<([f64; 4], Vec<[f64; 2]>)>,
     stage: Option<[f64; 4]>,
-    /// The page's own edge, while the window shows the page alone, and its declared boxes shown.
+    /// The page's own edge, while the window shows the page alone, and its declared boxes shown, each
+    /// [`on_the_stage`].
     boxes: Vec<[f64; 4]>,
 }
 
@@ -509,7 +509,7 @@ impl Basis {
         self.painted.as_ref()?.upgrade()
     }
 
-    /// The answer of [`Session::gauge_edge`].
+    /// The answer of [`Session::gauge_edge`]; a give-up ends the painted lines alone.
     pub(super) fn edge(&self, at: [f64; 2], angle: f64, work: &mut Work<'_>) -> Option<f64> {
         let strip = Strip {
             foot: at,
@@ -518,9 +518,9 @@ impl Basis {
         };
         let tolerance = TOLERANCE * strip.pixel;
         let asked = (strip_box(&strip), tolerance, Strokes::Outline);
-        let lines: Vec<_> = (self.painted_lines(asked, work)?)
-            .into_iter()
-            .map(|line| line.points)
+        let painted = self.painted_lines(asked, work).unwrap_or_default();
+        let lines: Vec<_> = (painted.into_iter().map(|line| line.points))
+            .chain(sides(&self.boxes, self.stage))
             .collect();
         let u = caught(&lines, &strip)?;
         Some(along(at, angle) + u)
@@ -532,7 +532,7 @@ impl Basis {
         at: [f64; 2],
         along: Option<f64>,
         work: &mut Work<'_>,
-    ) -> Option<[f64; 2]> {
+    ) -> Option<Place> {
         let stage = self.stage?;
         let spot = Spot {
             at,
@@ -655,6 +655,43 @@ impl Basis {
         }
         Some(out)
     }
+}
+
+/// `rect` with each side that lies past the `stage` by no more than the engine's rounding of a page's
+/// side ([`SHOWN_EPSILON`]) taken as the stage's own: past it no tool catches a side or a corner.
+fn on_the_stage([x0, y0, x1, y1]: [f64; 4], [left, top, right, bottom]: [f64; 4]) -> [f64; 4] {
+    let on = |at: f64, from: f64, to: f64| {
+        let within = (from - SHOWN_EPSILON..=to + SHOWN_EPSILON).contains(&at);
+        if within { at.max(from).min(to) } else { at }
+    };
+    [
+        on(x0, left, right),
+        on(y0, top, bottom),
+        on(x1, left, right),
+        on(y1, top, bottom),
+    ]
+}
+
+/// The sides of `boxes`, each a line of two points cut to the `stage`; none past it, for a line
+/// clamped to the stage would stand elsewhere than its side.
+fn sides(boxes: &[[f64; 4]], stage: Option<[f64; 4]>) -> Vec<Vec<[f64; 2]>> {
+    let Some([left, top, right, bottom]) = stage else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for &[x0, y0, x1, y1] in boxes {
+        let (from, to) = (x0.max(left), x1.min(right));
+        let levels = [y0, y1].into_iter().filter(|y| (top..=bottom).contains(y));
+        if from < to {
+            out.extend(levels.map(|y| vec![[from, y], [to, y]]));
+        }
+        let (from, to) = (y0.max(top), y1.min(bottom));
+        let uprights = [x0, x1].into_iter().filter(|x| (left..=right).contains(x));
+        if from < to {
+            out.extend(uprights.map(|x| vec![[x, from], [x, to]]));
+        }
+    }
+    out
 }
 
 /// A painted line near what is asked, in shown points.
