@@ -2074,7 +2074,8 @@ pub struct ListedRemark {
     pub asks: bool,
 }
 
-/// The output of `remarks.list`.
+/// The output of `remarks.list`. A note says that the file's information was not read or not whole,
+/// and why where it failed as a whole or the output intents were refused.
 #[derive(Serialize, JsonSchema)]
 pub struct RemarksList {
     /// Whether the file's information is read: before, View's own warnings are not known. Later
@@ -2116,8 +2117,8 @@ impl Command for ListRemarks {
             Some(InfoState::Failed(_)) => (false, true),
             Some(InfoState::Reading) | None => (false, false),
         };
-        let profiles = session.profile_remarks(window);
-        let remarks = (session.remarks(window).iter().chain(&profiles).enumerate())
+        let (remarks, _) = session.listed_remarks(window);
+        let remarks = (remarks.iter().enumerate())
             .map(|(at, remark)| ListedRemark {
                 remark: at + 1,
                 level: match remark.level {

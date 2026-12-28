@@ -347,7 +347,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 29);
+pub const INTERFACE: (u16, u16) = (0, 30);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -2135,6 +2135,8 @@ pub enum Request {
     /// The finder's next piece of the frame held (left, top, right, bottom, points of the page as
     /// shown), or of the page when `frame` is none; answered by [`Response::Plan`], none when it
     /// is done, or, where the frame has something to show already, by [`Response::PlanShowing`].
+    /// Between two commands of the extension a piece is read once: planned again it is found as
+    /// [`Output::Again`], and the next is asked for at once.
     Plan {
         window: u64,
         finder: String,
@@ -2290,6 +2292,9 @@ pub enum Response {
     Note(Option<Text>),
     Takes(Option<Invocation>),
     Treatment(Option<Treatment>),
+    /// Of [`Request::Plan`]: the next piece. The answer to a piece found as [`Output::Again`] is
+    /// another piece, or none: the same one planned once more ends the search, or the frame, as
+    /// read.
     Plan(Option<Piece>),
     /// Of [`Request::Plan`] of the frame held: the next piece, as [`Response::Plan`], and the frame
     /// has something to show already, as [`Response::Showing`] says it of a piece found: its
@@ -3015,22 +3020,24 @@ pub enum Reader {
     /// another is planned with a region. What a reading makes comes back in
     /// [`Output::Native`]. After a command of the extension's a plan that no longer names the page
     /// in work stops it; a page that ended goes on only after such a command. Stop Drawing and the
-    /// switch off run the extension's command `<finder>.stop`, where it has one.
+    /// switch off run the extension's command `<finder>.stop`, where it has one. A long reading that
+    /// Stop Drawing or `<finder>.stop` stops begins again only once a command's plan names its page
+    /// with a region.
     Pass { key: String, pass: Native },
     /// The extension, in a job, with a native input: for a native one alone. View renders every
     /// plate of whole tiles around the region through a store of the finder's own, let go at the
     /// frame's end (but see `document_store`), and hands the piece over with the region of those
     /// tiles; [`Response::Native`] comes back in [`Output::Native`]. `key` tells what it looks for:
-    /// two pieces that differ never share it. `left`, of a frame: its pieces left as far as they
+    /// two pieces that differ never share it. A key is read once between two commands of the
+    /// extension at one place and resolution, and a frame and its page share it while the frame is
+    /// read: planned again, the piece is [`Output::Again`]. `left`, of a frame: its pieces left as far as they
     /// are known, this one among them; View tells its percent by them. `waits`, of a frame: while
     /// the memory is short it does not begin; one with a piece drawn is read on.
     ///
     /// A piece of an empty region (left at or past right, or top at or past bottom), which only
     /// counts, has nothing drawn for it: it comes with no plate, the red light's neither, and with
     /// the region as given, and is counted among those left. It needs no `waits`, and is not the
-    /// piece after which a frame is read on. A piece of a page planned beside a pass
-    /// ([`Reader::Pass`]) gives another empty region than `[0, 0, 0, 0]`: that one names no page
-    /// there, and the pass in work ends after a command of the extension's.
+    /// piece after which a frame is read on.
     ///
     /// `document_store`, of a frame: the piece is drawn through the document's own store, which
     /// holds what the window drew the page from, and what it adds stays for the frames after it.
@@ -3066,7 +3073,8 @@ pub trait TilePass: Send + Sync {
     /// The resolutions it works at, the finest first.
     fn ppis(&self) -> Vec<u32>;
     /// Whether a page of these pixels and plates fits the memory it allows itself. View takes the
-    /// first resolution that does; where none does, the last refusal is the page's end.
+    /// first resolution that does; where none does, the last refusal is the page's end. Before a
+    /// page begins it may be asked more than once, with other plates.
     fn fits(&self, raster: (u32, u32), plates: usize) -> Result<(), Failure>;
     /// The tiles of one block, across and down, for a page of `tiles` across and down. View cuts the
     /// page by them, row by row, a block at the right and lower edge smaller. It takes at least one
@@ -3215,6 +3223,9 @@ pub enum Output {
     Native(Native),
     /// A [`Reader::Native`] piece not rendered: over the bound of its memory.
     Memory,
+    /// A piece read since the extension's last command and planned again; it is not read a second
+    /// time, and what it gave came before.
+    Again,
 }
 
 /// Where a panel stands: a section of the side panel, or a drawer with its icon.

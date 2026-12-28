@@ -156,8 +156,9 @@ pub struct Hosted {
     /// commands makes them due again.
     searched: Mutex<std::collections::HashSet<(u64, crate::view::DocumentId, usize)>>,
     /// The pieces its finders read since its last command, each with its window
-    /// ([`finder::GuestFinder::piece_key`]): one planned again ends its reading.
-    read: Mutex<std::collections::HashSet<(u64, u64)>>,
+    /// ([`finder::GuestFinder::piece_key`]), and whether it was planned again since: it is told so
+    /// once, and the next time ends its reading.
+    read: Mutex<std::collections::HashMap<(u64, u64), bool>>,
     /// It shows marks whatever the tool ([`wire::Declaration::marks`]).
     marks: bool,
     /// It gives the Size Gauge sizes ([`wire::Declaration::sizes`]).
@@ -2677,7 +2678,8 @@ impl Proxies {
             // Its finders: their page readings by the core's reader are planned again after it.
             if let Some(window) = window {
                 for finder in &hosted.finders {
-                    finder::replan(&hosted, cx.session(), window, *finder);
+                    let stop = id.strip_suffix(".stop") == Some(finder.0);
+                    finder::replan(&hosted, cx.session(), window, *finder, stop);
                 }
             }
             // Done, it ends its window's message of an earlier refusal of the commands of its
@@ -2779,7 +2781,7 @@ impl Proxies {
                 // Another frame, its pieces read anew, the same as before or not.
                 (hosted.read.lock())
                     .unwrap_or_else(PoisonError::into_inner)
-                    .retain(|(shown, _)| *shown != window.0);
+                    .retain(|(shown, _), _| *shown != window.0);
             }
             Ok(serde_json::json!({}))
         });
@@ -3674,9 +3676,9 @@ impl Session {
         hosted.search_anew(window);
         (hosted.read.lock())
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(shown, _)| *shown != window.0);
+            .retain(|(shown, _), _| *shown != window.0);
         for finder in &hosted.finders {
-            finder::replan(&hosted, self, window, *finder);
+            finder::replan(&hosted, self, window, *finder, false);
         }
     }
 }

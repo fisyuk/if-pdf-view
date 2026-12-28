@@ -25,7 +25,7 @@ use ifpdf_view_drawing::{
     Substrate, TILE_SIDE, Tile, TileCache, TileKey, TrialLevels, ViewImage, WideColor,
     apply_levels, apply_trial, area_layer, area_planes, cells_area, center_out, cover,
     even_covered, fade_over, faults, fetch, finer, ground_ppi, in_memory, lines_over, lookup,
-    mark_over, moved, on_substrate, outline_over, part, picked_tints, print, printed,
+    mark_over, most_spots, moved, on_substrate, outline_over, part, picked_tints, print, printed,
     printed_cells, quick_first, render_around, render_level, render_map, render_missing, simulate,
     tile_cells, tile_region, trial_levels, trial_split,
     work::{Budget, Strips, with_call_want, with_strips},
@@ -375,6 +375,14 @@ pub(crate) fn census_spots(census: Option<&InfoState>, page: usize) -> Option<us
 /// colors where the census has them (`spots`), else the window's inks, at least four.
 pub(super) fn plates_counted(spots: Option<usize>, view: &View) -> usize {
     spots.map_or(view.inks.every().len().max(4), |spots| 4 + spots)
+}
+
+/// The plates a page may have at `ppi`: four and its spot colors where the census has them
+/// (`spots`), at most the engine's; else the engine's most, for the page may draw inks the window
+/// does not know.
+pub(super) fn plates_at(spots: Option<usize>, ppi: u32) -> usize {
+    let engine = most_spots(ppi);
+    4 + spots.map_or(engine, |spots| spots.min(engine))
 }
 
 fn units(equivalent: [f64; 4]) -> [u16; 4] {

@@ -17,10 +17,11 @@ use ifpdf_view_extension as wire;
 
 use super::barcodes::{User, bound, drawing, to_page, trim};
 use super::held_frame::{Find, Finder, read_error};
-use super::schedule::{census_spots, plates_counted, plates_request};
+use super::schedule::{census_spots, plates_at, plates_request};
 use super::timing::{CallLog, Value};
 use super::{Kind, Running, Session, WindowId, draw_error, guarded, resume};
 use crate::Error;
+use crate::info::InfoState;
 use crate::jobs::{Job, JobError, JobResult, JobStop, Jobs, panic_message};
 use crate::view::{DocumentId, DrawState, View};
 
@@ -98,8 +99,21 @@ pub(super) struct PageRun {
     /// Another each time the tiles go: what tells a block begun before that from one after.
     begun: Arc<()>,
     end: Option<End>,
+    /// A Stop ended its reading that is not urgent: none begins before a command of the extension
+    /// asks for the page. A page with this mark has ended.
+    halted: bool,
     to_page: [f64; 6],
     trim: Option<[f64; 4]>,
+}
+
+/// What asking a pass for its next reading came to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// A reading began, or a page ended.
+    Went,
+    /// Not asked now, or what is due waits for the reading that runs.
+    Waits,
+    Nothing,
 }
 
 /// What a window shows of a page.
@@ -177,18 +191,16 @@ fn pass_of(reader: &wire::Reader) -> Option<(&str, &Arc<dyn wire::TilePass>)> {
 }
 
 impl PageRun {
-    /// The record of a page of `plates` plates: at the first resolution of the pass that it says
-    /// fits. Where none does, or the page's size cannot be read, it has no blocks and has ended as
-    /// failed, with no engine call; the page asked again makes it anew.
-    pub(super) fn new(
+    /// The first resolution of the pass that it says fits a page of `spots` spot plates, the
+    /// engine's most by default, and the page's pixels at it.
+    fn chosen(
         (render, find): (&dyn Render, &dyn Find),
         pass: &dyn wire::TilePass,
         document: &Document,
         page: usize,
-        plates: usize,
-    ) -> Self {
+        spots: Option<usize>,
+    ) -> Result<(u32, (u32, u32)), Error> {
         let ppis = called(find, || pass.ppis()).unwrap_or_default();
-        let first = ppis.first().copied().unwrap_or(72);
         let none = || Error::new("extension.failed").arg("reason", "a pass at no resolution");
         let mut chosen = Err(none());
         for ppi in ppis.into_iter().filter(|ppi| *ppi > 0) {
@@ -199,7 +211,7 @@ impl PageRun {
                     break;
                 }
             };
-            chosen = match called(find, || pass.fits(raster, plates)) {
+            chosen = match called(find, || pass.fits(raster, plates_at(spots, ppi))) {
                 Ok(Ok(())) => Ok((ppi, raster)),
                 Ok(Err(refused)) => Err(find.failed(refused)),
                 Err(broke) => Err(broke),
@@ -208,6 +220,19 @@ impl PageRun {
                 break;
             }
         }
+        chosen
+    }
+
+    /// The record of a page at the resolution `chosen` ([`PageRun::chosen`]). Where none fits, or
+    /// the page's size cannot be read, it has no blocks and has ended as failed, with no engine
+    /// call; the page asked again makes it anew.
+    fn new(
+        (render, find): (&dyn Render, &dyn Find),
+        pass: &dyn wire::TilePass,
+        document: &Document,
+        page: usize,
+        chosen: Result<(u32, (u32, u32)), Error>,
+    ) -> Self {
         // The pass names its blocks and their order once, for the resolution chosen.
         let chosen = chosen.and_then(|(ppi, raster)| {
             let page = (raster.0.div_ceil(TILE_SIDE), raster.1.div_ceil(TILE_SIDE));
@@ -218,6 +243,8 @@ impl PageRun {
             Ok((ppi, raster, blocks)) => (ppi, raster, blocks, None),
             Err(error) => {
                 let none = (Arc::from([]), wire::BlockOrder::default());
+                let ppis = called(find, || pass.ppis()).unwrap_or_default();
+                let first = ppis.first().copied().unwrap_or(72);
                 (first, (0, 0), none, Some(End::Failed(error)))
             }
         };
@@ -229,6 +256,7 @@ impl PageRun {
             order,
             begun: Arc::default(),
             end,
+            halted: false,
             to_page: to_page(render, document, (page, ppi, raster)),
             trim: trim(render, document, page),
         }
@@ -611,7 +639,12 @@ impl Session {
                 let told = of.told(id, &how, page, Vec::new());
                 _ = called(find.as_ref(), || pass.forget(&told));
             } else {
-                pages.insert(page, PageRun { end: None, ..of });
+                let goes_on = PageRun {
+                    end: None,
+                    halted: false,
+                    ..of
+                };
+                pages.insert(page, goes_on);
             }
         }
         if another && !held {
@@ -629,9 +662,9 @@ impl Session {
     ) {
         let given = piece.and_then(|piece| pass_of(&piece.reader));
         let id = self.views.get(&window).and_then(|view| view.document);
-        // Beside a pass a piece of the extension's own names its page too.
+        // Beside a pass a piece of the extension's own names its page too, whatever its region.
         let page = piece
-            .filter(|piece| piece.region != [0; 4])
+            .filter(|piece| given.is_none() || piece.region != [0; 4])
             .filter(|_| given.is_some() || self.has_pass(id, finder))
             .map(|piece| piece.page);
         match page {
@@ -659,8 +692,25 @@ impl Session {
         whole && of.is_some_and(|of| of.end.is_some())
     }
 
-    /// A finder's pass goes on as planned: its readings, and its next block; the readings alone
-    /// where the piece's region is empty.
+    /// A finder's pass goes on by its readings alone ([`wire::Reader::Pass`] with an empty region):
+    /// whether anything began or changed, and whether the page has nothing more to ask, its reading
+    /// ended by a Stop and nothing else due.
+    pub(crate) fn read_on(
+        &mut self,
+        window: WindowId,
+        finder: Finder,
+        page: usize,
+        jobs: &Jobs,
+    ) -> (bool, bool) {
+        self.pass_done(window, finder);
+        let next = self.start_reading(window, finder, (None, page), jobs);
+        let view = self.views.get(&window);
+        let of = view.and_then(|view| self.page_run(view, finder, page));
+        let over = next == Next::Nothing && of.is_some_and(|of| of.halted);
+        (next == Next::Went, over)
+    }
+
+    /// A finder's pass goes on as planned: its readings, and its next block.
     pub(super) fn go_on_pass(
         &mut self,
         window: WindowId,
@@ -669,13 +719,9 @@ impl Session {
         jobs: &Jobs,
     ) -> bool {
         let page = piece.page;
-        if piece.region == [0; 4] {
-            self.pass_done(window, finder);
-            return self.start_reading(window, finder, (None, page), jobs);
-        }
         self.work_on(window, finder, (page, false), pass_of(&piece.reader));
         let begun = self.begin_page(window, finder, page);
-        let reads = self.start_reading(window, finder, (Some(page), page), jobs);
+        let reads = self.start_reading(window, finder, (Some(page), page), jobs) == Next::Went;
         self.start_block(window, finder, page, jobs) || reads || begun
     }
 
@@ -701,7 +747,9 @@ impl Session {
         }
     }
 
-    /// The record of a page of a pass, made where there is none: whether it was.
+    /// The record of a page of a pass, made where there is none: whether it was. A page waits for
+    /// the census, with no record, where its fewest plates and the most take it at different
+    /// resolutions: begun at one, it would go on at it.
     fn begin_page(&mut self, window: WindowId, finder: Finder, page: usize) -> bool {
         let (Some(view), Some(find)) = (self.views.get(&window), self.find(finder)) else {
             return false;
@@ -710,7 +758,11 @@ impl Session {
             return false;
         };
         let known = self.page_run(view, finder, page).is_some();
-        let plates = self.code_plates(view, page);
+        let spots = match self.info.get(&id) {
+            Some(InfoState::Ready(info)) => Some(info.spot_planes(page)),
+            Some(InfoState::Failed(_)) => Some(None),
+            Some(InfoState::Reading) | None => None,
+        };
         let runs = self.running.iter().any(|job| job.kind == Kind::Codes);
         let reads = (self.passes.reading.as_ref())
             .filter(|of| runs && of.urgent && of.of == (id, finder) && of.how == how)
@@ -724,7 +776,20 @@ impl Session {
         };
         if !known {
             let with = (render.as_ref(), find.as_ref());
-            let new = PageRun::new(with, run.pass.as_ref(), &open.document, page, plates);
+            let pass = run.pass.as_ref();
+            let of = |spots| PageRun::chosen(with, pass, &open.document, page, spots);
+            let chosen = match spots {
+                Some(spots) => of(spots),
+                None => {
+                    let least = of(Some(0));
+                    let ppi = |of: &Result<(u32, _), Error>| of.as_ref().ok().map(|of| of.0);
+                    if least.is_ok() && ppi(&least) != ppi(&of(None)) {
+                        return false;
+                    }
+                    least
+                }
+            };
+            let new = PageRun::new(with, pass, &open.document, page, chosen);
             if let Some(pages) = run.present(id, &how, find.as_ref()) {
                 pages.insert(page, new);
             }
@@ -762,7 +827,7 @@ impl Session {
         jobs: &Jobs,
     ) -> (bool, bool) {
         self.work_on(window, finder, (page, false), None);
-        let reads = self.start_reading(window, finder, (Some(page), page), jobs);
+        let reads = self.start_reading(window, finder, (Some(page), page), jobs) == Next::Went;
         (
             reads,
             self.search_may_start(window) && self.lets_draw(window),
@@ -782,31 +847,36 @@ impl Session {
     /// searched, or of one that has ended with something left to read. An urgent one comes first;
     /// one that is not runs of the page `planned` alone, and yields to an urgent one of its finder's:
     /// it is stopped, which stops nothing of the search, and asked for again after it.
-    ///
+    /// Of a page whose reading a Stop ended only an urgent one
+    /// runs; where that page is the one planned, the first other that has ended is read.
     fn start_reading(
         &mut self,
         window: WindowId,
         finder: Finder,
         (searched, planned): (Option<usize>, usize),
         jobs: &Jobs,
-    ) -> bool {
+    ) -> Next {
         let Some((view, find)) = self.views.get(&window).zip(self.find(finder)) else {
-            return false;
+            return Next::Waits;
         };
         let (Some(id), how) = (view.document, view.read_as()) else {
-            return false;
+            return Next::Waits;
         };
         let reads = self.running.iter().any(|job| job.kind == Kind::Codes);
         let yields = (self.passes.reading.as_ref()).is_some_and(|reading| {
             reading.window == window && reading.of == (id, finder) && !reading.urgent
         });
         if !self.search_rests() || (reads && !yields) {
-            return false;
+            return Next::Waits;
         }
         let Some(run) = self.pass_run(view, finder) else {
-            return false;
+            return Next::Waits;
         };
         let pass = Arc::clone(&run.pass);
+        let halted = |page: usize| {
+            let of = run.of(&how).and_then(|pages| pages.get(&page));
+            of.is_some_and(|of| of.halted)
+        };
         let mut pages: Vec<wire::PassPage> = (run.of(&how).into_iter().flatten())
             .filter(|(page, of)| Some(**page) == searched || of.end.is_some())
             .map(|(page, of)| of.told(id, &how, *page, of.seen(view, *page).blocks))
@@ -819,7 +889,10 @@ impl Session {
                     next = Some((told.page, read));
                     break;
                 }
-                Ok(Some(read)) if told.page == planned => next = Some((told.page, read)),
+                Ok(Some(_)) if halted(told.page) => {}
+                Ok(Some(read)) if told.page == planned || (next.is_none() && halted(planned)) => {
+                    next = Some((told.page, read));
+                }
                 Ok(_) => {}
                 Err(error) => broke = Some((told.page, error)),
             }
@@ -828,16 +901,16 @@ impl Session {
             if let Some(of) = self.page_run_mut((id, finder), &how, page) {
                 of.end = Some(End::Broken(error));
             }
-            return true;
+            return Next::Went;
         }
         let Some((page, wire::PassRead { urgent, run })) = next else {
-            return false;
+            return Next::Nothing;
         };
         if reads {
             if urgent {
                 self.stop_jobs(window, Some(Kind::Codes));
             }
-            return false;
+            return Next::Waits;
         }
         let of = (id, finder);
         self.passes.reading = Some(Reading {
@@ -868,7 +941,7 @@ impl Session {
             handle,
             log,
         });
-        true
+        Next::Went
     }
 
     /// Starts the next block of a page of a pass once nothing else asks for the engine.
@@ -1095,11 +1168,34 @@ impl Session {
     pub(crate) fn halt_passes(&mut self, window: WindowId) {
         let finders: Vec<Finder> = self.finders.iter().map(|entry| entry.finder).collect();
         for finder in finders {
-            if self.in_work(window, finder).is_some() {
+            let halted = self.halt_reading(window, finder);
+            if halted || self.in_work(window, finder).is_some() {
                 self.let_run_go(window, finder);
                 self.end_pass(window, finder);
             }
         }
+    }
+
+    /// A Stop, the search's own or Stop Drawing, ends the reading of a finder's pass that a window
+    /// runs, one that is not urgent, for good: its page is marked, and ends where it had not.
+    /// Whether one ran, told to stop already or not.
+    pub(crate) fn halt_reading(&mut self, window: WindowId, finder: Finder) -> bool {
+        let mut running = self.running.iter();
+        if !running.any(|job| job.window == window && job.kind == Kind::Codes) {
+            return false;
+        }
+        let of = (self.passes.reading.as_ref())
+            .filter(|of| of.window == window && of.of.1 == finder && !of.urgent)
+            .map(|of| (of.of, of.how.clone(), of.page));
+        let Some((of, how, page)) = of else {
+            return false;
+        };
+        self.stop_jobs(window, Some(Kind::Codes));
+        if let Some(of) = self.page_run_mut(of, &how, page) {
+            of.halted = true;
+            of.end.get_or_insert(End::Stopped);
+        }
+        true
     }
 
     /// Stops the reading of a finder's pass that a window runs, if `which` holds of it.
@@ -1160,13 +1256,6 @@ impl Session {
     /// Whether a finder has a page in work.
     pub(super) fn passes_work(&self) -> bool {
         self.passes.runs.values().any(|run| run.work.is_some())
-    }
-
-    /// The plates a page's memory is counted for: 4 and the spot plates of the page by the census;
-    /// the window's inks only while there is no census.
-    pub(super) fn code_plates(&self, view: &View, page: usize) -> usize {
-        let census = view.document.and_then(|id| self.info.get(&id));
-        plates_counted(census_spots(census, page), view)
     }
 
     /// A window that searched or held a frame closed or shows another document: the store of the

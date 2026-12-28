@@ -9262,14 +9262,19 @@ fn prepare_bench(
     Folder,
     Option<ifpdf_view_drawing::TileStore>,
 ) {
-    prepare_sized(name, prepare, (A4, side, share, store), before)
+    let setup = (A4, side, share, store);
+    let file = pdf(&[[595, 842], [595, 842]]);
+    prepare_sized(name, prepare, setup, &file, |stub| stub, before)
 }
 
-/// [`prepare_bench`] with the stub's pages of `size` points.
+/// [`prepare_bench`] with the stub's pages of `size` points, the file `bytes` and the render `make`
+/// gives of the stub.
 fn prepare_sized(
     name: &str,
     prepare: crate::Prepare,
     (size, side, share, store): ([f64; 2], f64, u64, bool),
+    bytes: &[u8],
+    make: impl FnOnce(Arc<Stub>) -> Arc<dyn Render>,
     before: impl FnOnce(&mut Bench),
 ) -> (
     Bench,
@@ -9278,9 +9283,9 @@ fn prepare_sized(
     Option<ifpdf_view_drawing::TileStore>,
 ) {
     let folder = Folder::new(name);
-    let path = folder.file("a.pdf", &pdf(&[[595, 842], [595, 842]]));
+    let path = folder.file("a.pdf", bytes);
     let stub = Stub::new(size, true);
-    let mut bench = Bench::new(stub.clone(), 12);
+    let mut bench = Bench::new(make(stub.clone()), 12);
     bench.folder = Some(folder.clone());
     let w = bench.window;
     let store = store
@@ -9836,6 +9841,10 @@ fn the_wait_ends_by_esc_and_a_failed_block_and_refuses_moves() {
     });
     bench.run("view.draw.stop", json!({}));
     assert!(!bench.view().opening(), "(a) Esc ends the wait");
+    // The refusal of a move ends at the next command, as the registry's does.
+    assert_eq!(bench.message(), Some("view.preparing"), "(e) it stands");
+    bench.session.drop_refusal(w);
+    assert_eq!(bench.message(), None, "(e) the next command ends it");
     let level = calls_at(&stub, (1, low));
     assert!(
         level.iter().all(|i| !stub.canceled(*i)),
@@ -10021,8 +10030,10 @@ fn the_level_at_rest_keeps_its_budget() {
 fn rest_order_case(name: &str, size: [f64; 2], side: f64, scale: f64, spent: bool) {
     let sharp = |bench: &mut Bench| bench.session.set_rest_order(crate::RestOrder::Sharp);
     {
+        let (off, setup) = (crate::Prepare::Off, (size, side, 64, true));
+        let file = pdf(&[[595, 842], [595, 842]]);
         let (mut bench, stub, _folder, _store) =
-            prepare_sized(name, crate::Prepare::Off, (size, side, 64, true), sharp);
+            prepare_sized(name, off, setup, &file, |stub| stub, sharp);
         let (low, high) = level_ppis(&bench);
         bench.run("view.zoom.set", json!({ "scale": scale }));
         bench.drain(&stub);
@@ -10122,6 +10133,41 @@ fn the_level_at_rest_starts_at_the_full_picture() {
     }
     bench.session.set_prepare(crate::Prepare::Off);
     bench.drain(&stub);
+}
+
+/// A level done is drawn ahead again after a switch of what its page is drawn with, a layer or the
+/// embedded profiles: known by page and ppi alone, it counted as done while no tile of it fitted.
+#[test]
+fn the_level_at_rest_follows_a_switch() {
+    use ifpdf_view_document::testing::{cmyk_profile, fields_pdf, layers_pdf};
+
+    let profile = cmyk_profile("Shop");
+    let profiles = fields_pdf(&[(&profile, "")], &[&["/P0 cs 0.2 0.4 0.6 0.1 sc"]]);
+    let layer = |bench: &Bench| {
+        let layers = bench.session.layers_of(bench.window);
+        let [number, generation] = layers.unwrap().unwrap().items[0].id;
+        json!({ "layer": format!("{number} {generation}"), "on": false })
+    };
+    let ignored = |_: &Bench| json!({ "on": false });
+    type Settings = fn(&Bench) -> Value;
+    let cases: [(&str, &[u8], &str, Settings); 2] = [
+        ("level-layer", &layers_pdf(), "layer.visible", layer),
+        ("level-profiles", &profiles, "profiles.used", ignored),
+    ];
+    for (name, file, command, settings) in cases {
+        let (rest, setup) = (crate::Prepare::Rest, (A4, 520.0, 64, true));
+        let (mut bench, stub, _folder, _store) =
+            prepare_sized(name, rest, setup, file, |stub| stub, |_| {});
+        let (low, _) = level_ppis(&bench);
+        bench.drain(&stub);
+        let made = calls_at(&stub, (1, low)).len();
+        assert!(made > 0, "{name}: the level is drawn ahead");
+        let settings = settings(&bench);
+        bench.run(command, settings);
+        bench.drain(&stub);
+        let again = calls_at(&stub, (1, low)).len() - made;
+        assert_eq!(again, made, "{name}: drawn ahead anew");
+    }
 }
 
 

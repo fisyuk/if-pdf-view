@@ -2,13 +2,16 @@
 
 
 
+use ifpdf_view_barcodes::Bits;
 use ifpdf_view_codes::barcodes::middle;
+use ifpdf_view_drawing::most_spots;
 
 use super::*;
 use crate::COVERAGE;
-use crate::session::DocumentId;
 use crate::session::barcodes::User;
-use crate::session::counting::{Look, PPI, Step, Trial};
+use crate::session::counting::{Look, OneRead, PPI, Step, Trial};
+use crate::session::schedule::{census_spots, plates_at};
+use crate::session::{DocumentId, Kind};
 
 /// The trial's search of the page shown.
 impl Bench {
@@ -484,22 +487,106 @@ fn the_tiles_of_a_page_that_ended_stay_for_an_urgent_reading_alone() {
     }
 }
 
-/// a long reading in work is stopped with the search, and the page asked again reads it.
+/// Polls until the long reading begins again or the session is idle: one of them comes, whether a
+/// command stopped the reading for good or not.
+fn begun_again(bench: &mut Bench, long: &OneRead) -> bool {
+    let start = crate::hang_tests::start();
+    let mut quiet = 0;
+    while long.begun() < 2 && quiet < 2 {
+        start.check("the reading again, or the rest");
+        bench.session.poll(&bench.jobs);
+        let waits = bench.session.busy() || bench.session.wake_at().is_some();
+        quiet = if waits { 0 } else { quiet + 1 };
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    long.begun() > 1
+}
+
+/// a long reading in work is stopped with the search, and the page asked again reads it. A
+/// command that is no Stop, and whose plan names the page by the readings alone, leaves it due.
 #[test]
 fn a_stop_in_a_long_reading_leaves_it_due() {
-    let (mut bench, trial) = trial("k4-long");
-    let pass = &trial.passes[0];
-    pass.long.once();
-    bench.find();
-    bench.until("the long reading", |_| pass.long.page() == 1);
+    for stop in [true, false] {
+        let (mut bench, trial) = trial(&format!("k4-long-{stop}"));
+        let pass = &trial.passes[0];
+        pass.long.once();
+        bench.find();
+        bench.until("the long reading", |_| pass.long.page() == 1);
+        match stop {
+            true => bench.run("barcodes.stop", json!({})),
+            false => bench.run("barcodes.read", json!({ "pages": [] })),
+        };
+        let again = begun_again(&mut bench, &pass.long);
+        assert_eq!(again, !stop, "stop {stop}: begun again");
+        pass.long.let_go();
+        if stop {
+            assert_eq!(pass.long.page(), 0, "it ended");
+            assert_eq!(pass.told().read, [""; 0]);
+            bench.find();
+        }
+        bench.settle();
+        assert_eq!(pass.told().read, [format!("{}/long", pass.key)]);
+        assert!(whole(&trial, 1), "no block drawn again");
+    }
+}
+
+/// The long reading of a page that has ended, no page in work, is stopped by the Stop of its search
+/// and by Stop Drawing for good, and holds nothing back; a page stopped so hides no other's.
+#[test]
+fn a_stop_ends_the_long_reading_of_a_page_not_in_work() {
+    let reads = |case: &str| {
+        let (mut bench, trial) = trial(&format!("k4-ended-{case}"));
+        trial.passes[0].long.once();
+        bring(&mut bench, &trial, wire::PassEnd::Stopped);
+        let long = Arc::clone(&trial.passes[0].long);
+        bench.until("the long reading", |_| long.page() == 1);
+        assert_eq!(bench.session.in_work(bench.window, Finder::BARCODES), None);
+        (bench, trial, long)
+    };
+    for stop in ["barcodes.stop", "view.draw.stop"] {
+        let (mut bench, _trial, long) = reads(stop);
+        bench.run(stop, json!({}));
+        // Not told to stop, it would be held for good.
+        let mut codes = (bench.session.running.iter()).filter(|job| job.kind == Kind::Codes);
+        assert!(codes.all(|job| job.log.stop.is_some()), "{stop}: stopped");
+        assert!(!begun_again(&mut bench, &long), "{stop}: begun again");
+        assert_eq!(long.page(), 0, "{stop}: it ended");
+        assert!(!bench.session.search_due(bench.window), "{stop}: searched");
+    }
+
+    let (mut bench, trial, long) = reads("other");
     bench.run("barcodes.stop", json!({}));
-    bench.until("it ends with nothing", |_| pass.long.page() == 0);
-    assert_eq!(pass.told().read, [""; 0]);
-    pass.long.let_go();
+    let reading = &trial.passes[0].reading;
+    reading.once();
+    bench.stub.let_through(2);
+    bench.run("barcodes.read", json!({ "page": 2 }));
+    // Held, the urgent reading of the first page keeps its tiles.
+    bench.until("the urgent reading", |_| reading.page() == 1);
+    held(&mut bench);
+    bench.run("barcodes.stop", json!({}));
+    assert_eq!(ended(&bench, 2), Some(wire::PassEnd::Stopped));
+    reading.let_go();
+    bench.until("the other page's long reading", |_| long.page() == 2);
+    long.let_go();
+}
+
+/// A piece of the extension's own of an empty region at the page's corner names its page: a command
+/// whose plan goes on with it leaves the page in work.
+#[test]
+fn a_native_piece_of_no_region_names_its_page() {
+    let (mut bench, trial) = trial("k7-empty");
     bench.find();
     bench.settle();
-    assert_eq!(pass.told().read, [format!("{}/long", pass.key)]);
-    assert!(whole(&trial, 1), "no block drawn again");
+    assert!(whole(&trial, 1));
+    let look = Look {
+        region: [0; 4],
+        ..look(false)
+    };
+    trial.looks.due.lock().unwrap().push(look);
+    bench.find();
+    // Before any poll: a poll puts the page back in work by the piece.
+    let work = bench.session.in_work(bench.window, Finder::BARCODES);
+    assert_eq!(work, Some(1));
 }
 
 /// a page is drawn at the first resolution its pass takes its own plates at, as many as stand
@@ -513,8 +600,9 @@ fn a_page_its_pass_finds_too_large_fails() {
     let (mut bench, trial) = trial_at("k4-plates", &[PPI, 200], pixels * 4);
     bench.run("barcodes.read", json!({ "pages": [3, 1] }));
     bench.settle();
-    let view = &bench.session.views[&bench.window];
-    let plates = [3, 1].map(|page| bench.session.code_plates(view, page));
+    let id = bench.session.views[&bench.window].document.unwrap();
+    let spots = |page| census_spots(bench.session.info.get(&id), page);
+    let plates = [3, 1].map(|page| plates_at(spots(page), PPI));
     assert!(plates[0] <= 4 && plates[1] > 4, "{plates:?}");
     assert_eq!([3, 1].map(|page| far(&bench, page).page.ppi), [PPI, 200]);
     let asked = [
@@ -534,6 +622,37 @@ fn a_page_its_pass_finds_too_large_fails() {
     bench.frame([17.0, 9.0, 52.0, 29.0]);
     bench.settle();
     assert_eq!(trial.looks.framed.lock().unwrap().len(), 1, "a frame reads");
+}
+
+/// A page whose own plates fit a higher resolution than the engine's most waits for the census as a
+/// large frame does, and begins once, by its own; after a census that failed it goes by the most.
+/// Where the most fits too it waits for nothing.
+#[test]
+fn a_page_waits_for_a_census_that_decides_its_resolution() {
+    let (wide, high) = raster(PAGE, PPI);
+    let most = u64::from(wide) * u64::from(high) * (4 + most_spots(PPI)) as u64;
+    let failed = || InfoState::Failed(crate::Error::new("info.read"));
+    let cases = [
+        ("reads", InfoState::Reading, most - 1),
+        ("failed", failed(), most - 1),
+        ("any", InfoState::Reading, u64::MAX),
+    ];
+    for (name, state, most) in cases {
+        let (mut bench, _trial) = trial_at(&format!("census-{name}"), &[PPI, 200], most);
+        let id = bench.session.views[&bench.window].document.unwrap();
+        let known = bench.session.info.insert(id, state).expect("gathered");
+        bench.find();
+        bench.settle();
+        if name == "reads" {
+            assert!(begun(&bench, 1).is_none(), "{name}: it waits");
+            assert_eq!(bench.stub.count(), 0, "{name}: no call");
+            bench.session.info.insert(id, known);
+            bench.settle();
+        }
+        let page = far(&bench, 1);
+        let at = if name == "failed" { 200 } else { PPI };
+        assert_eq!((page.page.ppi, page.next), (at, None), "{name}");
+    }
 }
 
 /// a run goes through the pages asked in their order, whatever page is shown meanwhile; one
@@ -830,6 +949,28 @@ fn a_native_piece_over_its_bound_is_not_drawn() {
         assert_eq!(came, want);
         assert_eq!(calls_at(&bench, 1200, 0).len(), 1, "one drawn");
     }
+}
+
+/// With no census to come a native piece counts the engine's most plates, not the window's inks: a
+/// page may draw inks the window does not know.
+#[test]
+fn a_native_piece_counts_the_most_plates_with_no_census() {
+    let (mut bench, trial) = trial("k7-most");
+    let look = look(false);
+    let [x0, y0, x1, y1] = look.region;
+    // The region is of whole tiles.
+    let most = Bits::most(x1 - x0, y1 - y0) * (4 + most_spots(look.ppi)) as u64;
+    let id = bench.session.views[&bench.window].document.unwrap();
+    let failed = InfoState::Failed(crate::Error::new("info.read"));
+    bench.session.info.insert(id, failed);
+    let open = bench.session.documents.get_mut(&id).unwrap();
+    open.codes.look_bits = Some(most - 1);
+    trial.looks.due.lock().unwrap().push(look);
+    bench.find();
+    bench.settle();
+    let came = trial.looks.came.lock().unwrap().clone();
+    assert_eq!(came, [("plain".to_string(), None)], "over the bound");
+    assert_eq!(calls_at(&bench, 1200, 0), [], "nothing drawn");
 }
 
 /// an ink's kind changed while a frame is read, or after it, brings the frame's piece again in

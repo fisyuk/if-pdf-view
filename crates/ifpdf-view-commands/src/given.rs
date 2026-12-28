@@ -278,7 +278,7 @@ impl Registry {
                         watched.refused = Some(error.clone());
                     }
                 }
-                cx.session.refuse(window, error);
+                cx.session.refuse_command(window, error);
             }
         }
         ran

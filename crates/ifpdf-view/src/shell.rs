@@ -542,8 +542,10 @@ pub(crate) struct Shell {
     copied: Option<String>,
     /// Whether a button of the pointer is down in a window of the program ([`Shell::pressing`]).
     pressing: bool,
-    /// The window told of a text not taken while the button is down: the click out of the field, whose
-    /// own command must not end the word it brought.
+    /// Whether a key's edit and its command run ([`Shell::keying`]).
+    keying: bool,
+    /// The window told of a refusal within the click or the key that runs now, whose own command must
+    /// not end the word it brought.
     told_pressed: Option<WindowId>,
     /// How many times a window was refused something.
     refusals: u64,
@@ -729,6 +731,7 @@ impl Shell {
             name: name.to_string(),
             copied: None,
             pressing: false,
+            keying: false,
             told_pressed: None,
             refusals: 0,
             in_focus: None,
@@ -1008,10 +1011,14 @@ impl Shell {
         self.session.set_site(present);
     }
 
-    /// A failure found after its round, told in `window`.
+    /// A command refused in `window`, or a failure found after its round:
+    /// told until the person's next command there, past the click or the key that brought it.
     pub(crate) fn refuse(&mut self, window: WindowId, error: Error) {
         self.refusals += 1;
-        self.session.refuse(window, error);
+        if self.pressing || self.keying {
+            self.told_pressed = Some(window);
+        }
+        self.session.refuse_command(window, error);
     }
 
     /// A button of the pointer goes down in a window, before its widgets hear of it, or has gone up,
@@ -1019,6 +1026,15 @@ impl Shell {
     pub(crate) fn pressing(&mut self, down: bool) {
         self.pressing = down;
         self.told_pressed = None;
+    }
+
+    /// The edit a key takes from its field begins, or the key's own command after it has run: the two
+    /// are one gesture, as a click is. A button held meanwhile stays held.
+    pub(crate) fn keying(&mut self, on: bool) {
+        self.keying = on;
+        if !self.pressing {
+            self.told_pressed = None;
+        }
     }
 
     /// How many refusals were told by now, for [`Shell::refuse_text`].
@@ -1030,17 +1046,16 @@ impl Shell {
     /// refused since `before`; it stands until the person's next command there.
     pub(crate) fn refuse_text(&mut self, window: WindowId, error: Error, before: u64) {
         if self.refusals == before {
-            self.told_pressed = self.pressing.then_some(window);
             self.refuse(window, error);
         }
     }
 
-    /// The person's command begins in `window`: the word of a save goes, and of a text not taken but by
-    /// this very click.
+    /// The person's command begins in `window`: the word of a save goes, and of a refusal but by this
+    /// very click or key.
     fn begins(&mut self, window: WindowId) {
         self.session.drop_saved_word(window);
         if self.told_pressed != Some(window) {
-            self.session.drop_refused_text(window);
+            self.session.drop_refusal(window);
         }
     }
 
@@ -5044,6 +5059,29 @@ mod tests {
         assert!(at(&check) > Some(refused), "{}", shown.status);
         let warned = shown.status_warning.expect("the profiles' warning");
         assert_eq!(&shown.status[warned], "Embedded CMYK profiles ignored");
+    }
+
+    /// The word of a refused command stands while nothing is asked, over polls and a pointer moving,
+    /// and goes at the person's next command. Defect: it stood until something drew or saved.
+    #[test]
+    fn a_refusal_ends_at_the_next_command() {
+        let (mut shell, window, _file) = opened("refusal-ends", Arc::new(Stub), &three_pages());
+        let pick = |shell: &mut Shell, id: &str| {
+            run(shell, window, "check.pick", json!({ "id": id }));
+        };
+        pick(&mut shell, "test.unknown");
+        let told = shell.shown(window).message;
+        assert!(!told.is_empty(), "the command is refused");
+        shell.poll();
+        let hover = Invocation {
+            id: "check.pick".to_string(),
+            settings: json!({ "id": ifpdf_view_commands::OVERLAP }),
+        };
+        shell.input(window, Input::Hover(hover));
+        shell.settle();
+        assert_eq!(shell.shown(window).message, told, "nothing was asked");
+        pick(&mut shell, ifpdf_view_commands::COVERAGE);
+        assert_eq!(shell.shown(window).message, "");
     }
 
     /// the session's measuring flag follows the window's tool, whatever

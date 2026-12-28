@@ -16,7 +16,7 @@ use super::barcodes::{BLOCK, Lit, User, bound, tiles_around};
 use super::meter::shown_rect;
 use super::places::Brought;
 use super::quality::key;
-use super::schedule::{census_spots, plates_counted, plates_request};
+use super::schedule::{census_spots, plates_at, plates_counted, plates_request};
 use super::{Kind, Pressure, Running, Session, WindowId, draw_error, guarded};
 use crate::extension::Tag;
 use crate::jobs::{Job, JobError, JobResult, Jobs};
@@ -1074,7 +1074,7 @@ impl Session {
         if native {
             if let Some((_, grid)) = ground {
                 let bits = Bits::most(grid.width, grid.height);
-                let plates = u64::try_from(self.code_plates(view, piece.page).max(1));
+                let plates = u64::try_from(plates_at(spots, piece.ppi));
                 let bits = bits.saturating_mul(plates.unwrap_or(u64::MAX));
                 over = bits.saturating_add(if piece.red { bytes } else { 0 }) > bound(limit);
             }

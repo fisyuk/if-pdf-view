@@ -2,7 +2,8 @@
 //! the remarks of an extension's `Made`, by level, errors first, known as the document opens. And of a
 //! PDF no extension made, View's own warnings of the colors it converts,
 //! known as its information arrives, after the first picture, and
-//! fuller once its pages are walked. The order
+//! fuller once its pages are walked; where that information was
+//! not read, or not whole, a note says so ([`of_info`]). The order
 //! and the limit are made once, as the maker's answer is taken ([`kept`]), so every reader of
 //! [`Session::remarks`] has them: Messages ([`messages`]), the status line
 //! ([`Session::remarks_status`]), the sign at the page ([`worst`]) and the log ([`count`]), which tells
@@ -17,13 +18,13 @@ use ifpdf_view_extension as wire;
 use ifpdf_view_extension::{Level, PLACES_MAX, REMARKS_MAX, disturbs};
 use serde_json::json;
 
-use crate::panels::WRONG_ICON;
+use crate::panels::{WRONG_ICON, error_text, unread_words};
 use crate::session::object_profiles::{ObjectProfile, PROFILES_USED};
 use crate::session::omitted::at_least;
 use crate::session::places::{REMARKS_SHOW, turn_note};
 use crate::session::{Session, WindowId, meter};
 use crate::view::apply;
-use crate::{Content, Invocation, PageRect, Text, TextKey, units};
+use crate::{Content, Error, InfoState, Invocation, PageRect, Text, TextKey, units};
 
 /// The heading of the remarks in Messages, by its text key: what the sign at the page opens
 /// Messages at.
@@ -460,6 +461,39 @@ fn named(name: &str) -> Option<String> {
     (!cut.is_empty()).then_some(cut)
 }
 
+/// The note that the file's information was not read, or not whole, in the words of the Document
+/// drawer; none while it is read, and of one read whole.
+fn of_info(state: &InfoState) -> Option<Remark> {
+    let text = match state {
+        InfoState::Reading => return None,
+        InfoState::Failed(error) => error_text(error),
+        InfoState::Ready(info) => match (&info.report, &info.intents_refused) {
+            (Err(refused), _) => {
+                error_text(&Error::new("info.read").arg("reason", &refused.message))
+            }
+            (Ok(_), refused) => {
+                let intents = || {
+                    let reason = refused.as_ref()?.message.clone();
+                    let words = Text::Message {
+                        key: TextKey::message("info-refused"),
+                        args: vec![("reason", reason)],
+                    };
+                    Some(Text::Join(vec![key("info-intent"), plain(": "), words]))
+                };
+                let partly = || info.gaps().next().map(|_| key("info-partly"));
+                (unread_words(info.unread()).or_else(partly)).or_else(intents)?
+            }
+        },
+    };
+    Some(Remark {
+        level: Level::Note,
+        text,
+        places: Vec::new(),
+        more: false,
+        asks: false,
+    })
+}
+
 /// How many of `remarks` are of `level`.
 pub(crate) fn count(remarks: &[Remark], level: Level) -> usize {
     (remarks.iter())
@@ -578,6 +612,23 @@ impl Session {
         let mut remarks = of_profiles(converting, picture, pages);
         remarks.extend(of_unread(self.unread_profiles(window), pages));
         remarks
+    }
+
+    /// The note on the information of the file `window` shows ([`of_info`]).
+    fn info_remark(&self, window: WindowId) -> Option<Remark> {
+        let id = self.view(window).and_then(crate::View::document)?;
+        of_info(self.file_info(id)?)
+    }
+
+    /// Every remark of `window` in the order of Messages, which numbers them: those about the file,
+    /// the note on its information, those of the profiles; and whether there are any of the last.
+    pub(crate) fn listed_remarks(&self, window: WindowId) -> (Vec<Remark>, bool) {
+        let profiles = self.profile_remarks(window);
+        let of_profiles = !profiles.is_empty();
+        let mut remarks = self.remarks(window).to_vec();
+        remarks.extend(self.info_remark(window));
+        remarks.extend(profiles);
+        (remarks, of_profiles)
     }
 
     /// The status line's part on the remarks of the PDF `window` shows: its errors, its warnings or

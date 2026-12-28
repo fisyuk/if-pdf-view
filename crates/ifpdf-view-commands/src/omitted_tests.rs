@@ -2686,7 +2686,7 @@ fn a_rough_call_has_not_looked() {
 fn document_says_what_was_not_read() {
     let undecodable = ifpdf_view_document::testing::Embedded::Undecodable;
     let file = ifpdf_view_document::testing::intents_pdf(&[("GTS_PDFX", undecodable)]);
-    let bench = Bench::of("partly", Arc::new(Noted::default()), &file);
+    let mut bench = Bench::of("partly", Arc::new(Noted::default()), &file);
     let id = bench
         .session
         .view(bench.window)
@@ -2699,6 +2699,64 @@ fn document_says_what_was_not_read() {
     let expected = [(partly.to_string(), gaps.join("\n"))];
     assert_eq!(tipped(&bench, crate::DOCUMENT), expected);
     assert_eq!(tipped(&bench, crate::FONTS), []);
+    assert_eq!(info_notes(&mut bench), [partly]);
+}
+
+/// The notes on the file's information in Messages, which `remarks.list` gives with the same words.
+fn info_notes(bench: &mut Bench) -> Vec<String> {
+    let list = listed(bench);
+    let notes = (list["remarks"].as_array().expect("a list").iter())
+        .filter(|remark| remark["level"] == "note")
+        .map(|remark| remark["text"].as_str().expect("a text").to_string());
+    let notes = Vec::from_iter(notes);
+    let rows = bench.content(crate::MESSAGES);
+    let shown = rows
+        .iter()
+        .map(Content::told)
+        .filter_map(|row| match row {
+            Content::Whole(text) => Some(bench.say(text)),
+            _ => None,
+        })
+        .filter(|text| notes.contains(text));
+    let shown = Vec::from_iter(shown);
+    assert_eq!(shown, notes, "Messages and the list");
+    notes
+}
+
+/// Messages and `remarks.list` say why the file's information was not read, or its output intents,
+/// and nothing of a file read whole. Defects: a state left out; a note on a clean file.
+#[test]
+fn messages_say_why_the_information_was_not_read() {
+    let file = ifpdf_view_document::testing::info_pdf();
+    let mut bench = Bench::of("info-notes", Arc::new(Noted::default()), &file);
+    assert_eq!(info_notes(&mut bench), [""; 0], "read whole");
+    let id = (bench.session.view(bench.window))
+        .and_then(crate::View::document)
+        .expect("the document");
+    let refused = || ifpdf_view_document::Refused {
+        code: "pdf.malformed".to_string(),
+        message: "a loop".to_string(),
+    };
+    let read = |change: fn(&mut ifpdf_view_document::FileInfo, ifpdf_view_document::Refused)| {
+        let mut info = (Document::open(file.clone()).expect("the file opens")).info(&Cancel::new());
+        change(&mut info, refused());
+        InfoState::Ready(Arc::new(info))
+    };
+    let whole = "The file information could not be read: a loop.";
+    for (state, says) in [
+        (
+            InfoState::Failed(crate::Error::new("info.read").arg("reason", "a loop")),
+            whole,
+        ),
+        (read(|info, refused| info.report = Err(refused)), whole),
+        (
+            read(|info, refused| info.intents_refused = Some(refused)),
+            "Output intent: could not be read: a loop",
+        ),
+    ] {
+        bench.session.info.insert(id, state);
+        assert_eq!(info_notes(&mut bench), [says]);
+    }
 }
 
 /// The lines of `panel` with a tooltip, each with it.
@@ -2721,7 +2779,7 @@ fn the_pages_not_read_say_why() {
     let texts: Vec<String> = (1..=11).map(|n| format!("the text {n}")).collect();
     let mut info = (Document::open(file).expect("the file opens")).info(&Cancel::new());
     let report = info.report.as_mut().expect("the report stands");
-    report.data.unread = vec![[2, 2]];
+    report.data.unread = vec![[2, 2], [4, 5]];
     report.notes = (texts.iter())
         .map(|text| ifpdf_view_document::info::Note {
             page: Some(2),
@@ -2737,12 +2795,13 @@ fn the_pages_not_read_say_why() {
         .info
         .insert(id, InfoState::Ready(Arc::new(info)));
 
-    let unread = "Pages not read: 2. The lists are incomplete.".to_string();
+    let unread = "Pages not read: 2, 4–5. The lists are incomplete.".to_string();
     let why = format!("{}\n… and 1 more", texts[..10].join("\n"));
     assert_eq!(tipped(&bench, crate::DOCUMENT), [(unread.clone(), why)]);
     let bare = (bench.content(crate::DOCUMENT).iter())
         .any(|row| matches!(row, Content::Label(label) if bench.say(label) == unread));
     assert!(!bare, "the same line twice");
+    assert_eq!(info_notes(&mut bench), [unread]);
 }
 
 /// `remarks.list` of `bench`, with the texts of its registrar.

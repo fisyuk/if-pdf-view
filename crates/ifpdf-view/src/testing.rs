@@ -703,6 +703,7 @@ impl Bench {
         chord: Chord,
         (key, repeat): (&KeyEvent, bool),
     ) -> bool {
+        self.shell.keying(true);
         let refused = match typed {
             Ok(run) => {
                 if let Some(run) = run {
@@ -717,6 +718,7 @@ impl Bench {
         if let Some(error) = refused {
             self.shell.refuse_text(self.window, error, before);
         }
+        self.shell.keying(false);
         closes
     }
 

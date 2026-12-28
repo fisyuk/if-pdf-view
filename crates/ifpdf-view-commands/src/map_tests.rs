@@ -146,6 +146,25 @@ fn pinned(bench: &Bench) -> (u64, u64) {
     )
 }
 
+/// After Clear the map is drawn again at the next rest, with the view where it stood. Defect: its plan,
+/// done, stood for tiles that were gone. The bound holds none of them, or no call would show.
+#[test]
+fn the_map_comes_again_after_a_clear() {
+    let folder = Folder::new("map-clear");
+    let tile = u64::from(ifpdf_view_drawing::TILE_SIDE).pow(2);
+    let (mut bench, stub) = bench_in(&folder.0, 1, 300.0, 16 * tile);
+    bench.session.set_map(true);
+    bench.run("view.zoom.set", json!({ "scale": 1.6 }));
+    let from = stub.calls();
+    rest(&mut bench, &stub, None);
+    let mapped = deep_cells(&bench, &stub, from);
+    assert!(!mapped.is_empty(), "the map is drawn");
+    bench.run("app.cache.clear", json!({}));
+    let from = stub.calls();
+    rest(&mut bench, &stub, None);
+    assert_eq!(deep_cells(&bench, &stub, from), mapped);
+}
+
 /// the map comes after all else of the view and the lens, gives way to their calls, and
 /// keeps its place against the ring by the tool.
 #[test]

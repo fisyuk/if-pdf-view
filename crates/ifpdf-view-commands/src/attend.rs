@@ -1105,7 +1105,7 @@ impl Registry {
             if let Err(error) = result {
                 tracing::warn!(command = %run.id, %error, "command refused");
                 if let Some(window) = window {
-                    cx.session.refuse(window, error);
+                    cx.session.refuse_command(window, error);
                 }
             }
         }

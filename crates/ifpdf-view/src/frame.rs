@@ -3787,6 +3787,7 @@ pub(crate) fn run_taken(
             (Some(text), Some(bound)) => typed_input(state, bound, &text, true),
             _ => None,
         };
+        shell.keying(true);
         match input {
             Some(Input::Refused(error)) => refused = Some(error),
             Some(input) => shell.input(window, input),
@@ -3803,6 +3804,7 @@ pub(crate) fn run_taken(
     if let Some(error) = refused {
         shell.refuse_text(window, error, before);
     }
+    shell.keying(false);
 }
 
 /// The action of the toolbar's zoom field or page field, `field`: Enter and leaving with a typed
@@ -17476,7 +17478,7 @@ pub(crate) mod tests {
                 assert_eq!(says, code.is_some(), "{text:?} by {by:?}");
             }
             let other = ifpdf_view_commands::Error::new("clipboard.refused");
-            bench.shell.refuse(bench.window, other);
+            bench.shell.session_mut().refuse(bench.window, other);
             run(&mut bench, "meter.limit", json!({ "percent": 280 }));
             assert_eq!(
                 message(&bench),
@@ -17499,6 +17501,131 @@ pub(crate) mod tests {
         assert_eq!(message(&bench), Some("number.whole"), "after the click");
         run(&mut bench, "meter.limit", json!({ "percent": 270 }));
         assert_eq!(message(&bench), None, "the next command");
+    }
+
+    /// A section with a field whose command takes no value typed into it: `check.pick` of an unknown
+    /// check.
+    struct Refusing;
+
+    impl Refusing {
+        fn run() -> Invocation {
+            invocation(CHECK_PICK.as_str(), json!({ "on": true }))
+        }
+    }
+
+    impl Panel for Refusing {
+        fn spec(&self) -> PanelSpec {
+            PanelSpec::side("test.refusing.all")
+        }
+
+        fn content(&self, _: &PanelView<'_>) -> Content {
+            Content::Entry {
+                label: plain("Check"),
+                list: plain("Checks"),
+                value: plain(""),
+                takes: ifpdf_view_commands::Takes::Words,
+                rows: Vec::new(),
+                tabs: None,
+                run: Refusing::run(),
+                key: "id".to_string(),
+                wide: false,
+                entered: None,
+                focus: false,
+            }
+        }
+    }
+
+    impl Extension for Refusing {
+        fn name(&self) -> &'static str {
+            "refusing"
+        }
+
+        fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+            r.panel(Box::new(Refusing))?;
+            r.texts(Language::ENGLISH, "panel-test-refusing-all = Refusing\n")
+        }
+    }
+
+    /// The word of a command refused by a field stands past the click or the key that left the field,
+    /// in the document window and in a panel's own, and goes at the next command. Defect: the
+    /// gesture's own command, which runs after the field's, wiped the word at once.
+    #[test]
+    fn a_refused_command_outlives_its_gesture() {
+        use ifpdf_view_commands::Chord;
+        use ifpdf_view_extension as wire;
+        use testing::{acme, chord_strokes};
+
+        let field = wire::Content::Entry {
+            label: wire::Text::Plain("Check".to_string()),
+            list: wire::Text::Plain("Checks".to_string()),
+            value: wire::Text::Plain(String::new()),
+            takes: wire::Takes::Words,
+            rows: Vec::new(),
+            tabs: None,
+            run: wire::Invocation {
+                id: CHECK_PICK.as_str().to_string(),
+                settings: Refusing::run().settings,
+            },
+            key: "id".to_string(),
+            wide: false,
+            entered: None,
+            focus: false,
+        };
+        let beside = acme::Beside::default();
+        *beside.lock().expect("whole") = Some(vec![field]);
+        let (mut registrar, _) = acme::registrar_with(Default::default(), beside);
+        registrar.add(&Refusing).expect("it registers");
+        let mut bench =
+            testing::bench_at("Acme", registrar, Arc::new(Stub), (1200, 1000), 1.0, None);
+        let file = File::in_folder("refused-command", "three", &three_pages());
+        open(&mut bench, &file);
+
+        let pick = |id: &str| invocation(CHECK_PICK.as_str(), json!({ "id": id, "on": true }));
+        let own = Refusing::run();
+        let entry = |bench: &Bench| {
+            let found = bench.find(&own.id, &own.settings);
+            *found.first().expect("the section's field")
+        };
+        let next = |bench: &mut Bench, by: &str| {
+            assert!(message(bench).is_some(), "after {by}");
+            run(bench, CHECK_PICK.as_str(), pick(COVERAGE).settings);
+            assert_eq!(message(bench), None, "the next command, after {by}");
+            ran(bench);
+        };
+        // A sign's chord: a field gives no other away.
+        let chord = Chord::new(Mods::PRIMARY, Key::Comma);
+        ran(&mut bench);
+
+        let at = entry(&bench);
+        bench.click(at);
+        bench.type_text("none");
+        let check = bench.find(CHECK_PICK.as_str(), &pick(OVERLAP).settings);
+        bench.click(*check.first().expect("the checkbox"));
+        assert_eq!(ran(&mut bench), [pick("none"), pick(OVERLAP)]);
+        next(&mut bench, "a click");
+
+        let at = entry(&bench);
+        bench.click(at);
+        bench.type_text("none");
+        for stroke in chord_strokes(chord) {
+            bench.key_event(stroke);
+        }
+        let ids = |ran: Vec<Invocation>| Vec::from_iter(ran.into_iter().map(|run| run.id));
+        let both = [CHECK_PICK.as_str(), "app.settings"];
+        assert_eq!(ids(ran(&mut bench)), both);
+        next(&mut bench, "a chord");
+
+        bench.run(acme::WINDOW, json!({}));
+        ran(&mut bench);
+        let mut window = bench.panel_window(acme::PANEL).expect("it is open");
+        let at = window.find(&own.id, &own.settings)[0];
+        window.click(at);
+        window.type_text("none");
+        for stroke in chord_strokes(chord) {
+            window.key_event(stroke);
+        }
+        assert_eq!(ids(ran(&mut bench)), both);
+        next(&mut bench, "a chord in a panel's own window");
     }
 
 

@@ -976,7 +976,6 @@ impl Session {
             view.line_width = width;
             if view.drawn().lines != before {
                 self.draw_anew(window, |_| {});
-                self.forget_prepared(window);
             }
         }
     }
@@ -1192,8 +1191,8 @@ impl Session {
 
     /// `app.cache.clear`: drops every tile no window holds from memory and every file of the
     /// disk store; what the windows show stays. The levels drawn ahead went with the
-    /// files: each window's are stopped and drawn again at rest, each document's
-    /// disk shares, the level's, the ring's and the map's, counted from nothing.
+    /// files: each window's are stopped and drawn again at rest, as its map is, each
+    /// document's disk shares, the level's, the ring's and the map's, counted from nothing.
     pub(crate) fn clear_tile_caches(&mut self) {
         let dropped = self.cache.trim_later();
         let off = dropped.len() > FREED_AT_ONCE;
@@ -1204,6 +1203,7 @@ impl Session {
         for window in self.windows.clone() {
             self.forget_prepared(window);
         }
+        self.stop_maps();
         for open in self.documents.values_mut() {
             (open.prepare_bytes, open.prepare_capped) = (0, false);
             (open.around_bytes, open.around_capped) = (0, false);

@@ -1,7 +1,7 @@
 //! The view's layers: `testing::layers_pdf()` through `run_json`,
 //! drawn by the stub of `session_tests.rs`, its layers the engine's information of the sample.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -15,7 +15,10 @@ use ifpdf_view_drawing::{
 };
 use serde_json::{Value, json};
 
-use super::{A4, Bench, Folder, Kind, Stub, a4_ground, bench_in_flight, release_until};
+use super::{
+    A4, Bench, Folder, Kind, Stub, a4_ground, a4_raster, bench_in_flight, calls_at, level_ppis,
+    poll_but, prepare_sized, release_until,
+};
 use crate::info::InfoState;
 use crate::{Content, DrawState, Language, Text, TextKey};
 
@@ -855,5 +858,59 @@ fn a_layer_change_stops_the_ground() {
             .lock()
             .unwrap()
     );
+    bench.drain(&stub);
+}
+
+/// A window that waits for its level when the information arrives and changes the choice of layers
+/// waits for the level of the new choice, all of it, and no longer. Defects: the wait ends by the
+/// blocks of the old choice; it never ends.
+#[test]
+fn a_waiting_window_opens_with_the_level_of_its_choice() {
+    let refuse = |info: &mut FileInfo| {
+        info.layers = Err(Refused {
+            code: "layers.read".to_string(),
+            message: "a stub's bad /OCProperties".to_string(),
+        });
+    };
+    let mut made = None;
+    let make = |stub: Arc<Stub>| -> Arc<dyn Render> {
+        let render = Edited::new(&stub, refuse, false, false);
+        made = Some(Arc::clone(&render));
+        render
+    };
+    let (open, setup) = (crate::Prepare::Open, (A4, 520.0, 64, true));
+    let (mut bench, stub, _folder, _store) =
+        prepare_sized("level-choice", open, setup, &layers_pdf(), make, |_| {});
+    let (w, (low, _)) = (bench.window, level_ppis(&bench));
+    let edited = made.expect("the render");
+    // A block of the old choice is done, others are at their gates.
+    poll_but(&mut bench, &stub, low, |_, stub| {
+        !calls_at(stub, (1, low)).is_empty()
+    });
+    stub.open(calls_at(&stub, (1, low))[0]);
+    edited.open();
+    let choice = |s: &crate::session::Session| s.view(w).map(|view| view.layers.choice.clone());
+    bench.poll_until(|s| choice(s) == Some(LayerChoice::Absent));
+    assert!(bench.session.waiting(w), "its level is not drawn");
+    let start = crate::hang_tests::start();
+    while bench.session.waiting(w) {
+        stub.open_all();
+        bench.session.poll(&bench.jobs);
+        start.check("the wait ends");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let raster = a4_raster(low);
+    let cells = |choice: LayerChoice| {
+        let calls = stub.calls.lock().unwrap();
+        let of = (calls.iter()).filter(|call| (call.page, call.ppi) == (1, low));
+        let of = of.filter(|call| call.layers == choice);
+        let cells = of.flat_map(|call| {
+            ifpdf_view_drawing::tile_cells(call.region, raster).expect("on the page")
+        });
+        cells.collect::<HashSet<_>>().len()
+    };
+    let side = |pixels: u32| pixels.div_ceil(ifpdf_view_drawing::TILE_SIDE) as usize;
+    assert_eq!(cells(LayerChoice::Absent), side(raster.0) * side(raster.1));
+    bench.session.set_prepare(crate::Prepare::Off);
     bench.drain(&stub);
 }

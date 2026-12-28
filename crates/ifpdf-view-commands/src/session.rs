@@ -695,6 +695,9 @@ pub struct Session {
     /// The last message an attendant told in a window, and its id: what it may take back while the
     /// window's message is still that one.
     told_by: HashMap<WindowId, (&'static str, Error)>,
+    /// The error of the last command refused in a window: its message goes at the person's next
+    /// command while it is still that one.
+    refused: HashMap<WindowId, Error>,
     /// The Flatpak sandbox the program runs in; none outside one.
     sandbox: Option<Arc<Sandbox>>,
     /// What each window's opening lacked to see its file.
@@ -929,6 +932,7 @@ impl Session {
             settings_asked: (0, None),
             controls_mouse: false,
             told_by: HashMap::new(),
+            refused: HashMap::new(),
             sandbox: None,
             unseen: HashMap::new(),
             settings_shown: None,
@@ -1240,17 +1244,15 @@ impl Session {
         (self.views.get(&window)).is_some_and(|view| view.prepare.waits.is_some())
     }
 
-    /// A change of a waiting window's view refused: `view.preparing` as its message, and
-    /// nothing changed. Whether it waits.
+    /// A change of a waiting window's view refused: `view.preparing` as its message, a
+    /// refusal as the registry's ([`Session::refuse_command`]), and nothing changed. Whether it
+    /// waits.
     pub(crate) fn refused_waiting(&mut self, window: WindowId) -> bool {
-        let Some(view) = self.views.get_mut(&window) else {
-            return false;
-        };
-        if view.prepare.waits.is_none() {
-            return false;
+        let waits = self.waiting(window);
+        if waits {
+            self.refuse_command(window, Error::new("view.preparing"));
         }
-        view.message = Some(Error::new("view.preparing"));
-        true
+        waits
     }
 
     /// Sets the order of the ring and the sharp pass at rest: it applies at the next
@@ -2434,6 +2436,7 @@ impl Session {
         self.remaking.remove(&id);
         self.asking.remove(&id);
         self.told_by.remove(&id);
+        self.refused.remove(&id);
         self.unseen.remove(&id);
         self.drop_unused_with(removed_view);
         self.windows.len() != before
@@ -2542,6 +2545,7 @@ impl Session {
     /// (a path that is not Unicode).
     pub fn refuse(&mut self, window: WindowId, error: Error) {
         self.told_by.remove(&window);
+        self.refused.remove(&window);
         if let Some(unseen) = self.unseen.get_mut(&window) {
             unseen.told = None;
         }
@@ -2550,11 +2554,23 @@ impl Session {
         }
     }
 
-    /// The word of a text a field did not take goes, a command of the person's running in the window; any
+    /// As [`Session::refuse`], of a command the window refused, or of a text a field did not take: it
+    /// stands until the person's next command ([`Session::drop_refusal`]).
+    pub fn refuse_command(&mut self, window: WindowId, error: Error) {
+        self.refuse(window, error.clone());
+        if self.views.contains_key(&window) {
+            self.refused.insert(window, error);
+        }
+    }
+
+    /// The word of the last refused command goes, a command of the person's running in the window; any
     /// other message stays.
-    pub fn drop_refused_text(&mut self, window: WindowId) {
+    pub fn drop_refusal(&mut self, window: WindowId) {
+        let Some(refused) = self.refused.remove(&window) else {
+            return;
+        };
         if let Some(view) = self.views.get_mut(&window)
-            && (view.message()).is_some_and(|told| told.code.starts_with("number."))
+            && view.message() == Some(&refused)
         {
             view.message = None;
         }
@@ -4567,7 +4583,7 @@ impl Session {
 
     /// Draws the view of a window again after `change` of what its page is drawn with: the picture
     /// generation raised, the shown image kept, a refused or stopped page asked again, the held
-    /// reading dropped.
+    /// reading dropped, the levels drawn ahead by the old way planned anew.
     pub(crate) fn draw_anew(&mut self, window: WindowId, change: impl FnOnce(&mut View)) {
         self.restart_picture(window, |view| {
             change(view);
@@ -4576,6 +4592,7 @@ impl Session {
             }
         });
         self.raise_meter(window);
+        self.forget_prepared(window);
     }
 
     /// Draws a window's view again after `change`: the picture generation raised,

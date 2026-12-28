@@ -19,12 +19,12 @@ use ifpdf_view_codes::barcodes::{
 use ifpdf_view_document::Document;
 use ifpdf_view_drawing::{
     DrawError, Drawn, InkKind, Kept, Overlay, Region, Render, ShownInk, ShownInks, TILE_SIDE, Tile,
-    most_spots, tile_region, work::Budget,
+    tile_region, work::Budget,
 };
 use ifpdf_view_extension as wire;
 
 use super::held_frame::{Calls, Finder, FrameState, HeldFrame, InkLook, PieceRead};
-use super::schedule::{census_spots, plates_request};
+use super::schedule::{census_spots, plates_at, plates_request};
 use super::{DocumentId, Kind, Pressure, Running, Session, WindowId, draw_error, guarded};
 use crate::Error;
 use crate::info::InfoState;
@@ -414,8 +414,7 @@ impl Session {
         for ppi in PPI {
             let raster = guarded(|| self.render.raster(&open.document, page, ppi))
                 .map_err(|error| draw_error(&error))?;
-            let engine = most_spots(ppi);
-            let plates = 4 + spots.map_or(engine, |spots| spots.min(engine)) as u64;
+            let plates = plates_at(spots, ppi) as u64;
             let within = frame.home.map(|side| side * f64::from(ppi) / 72.0);
             let more = AROUND * f64::from(ppi) / MM;
             let [x0, y0, x1, y1] = within;

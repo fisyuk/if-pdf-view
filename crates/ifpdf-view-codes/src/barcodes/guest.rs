@@ -346,6 +346,10 @@ impl FrameGuest {
             self.frames.region(window, of, read);
             return Ok(());
         }
+        // Read already: what it gave came before.
+        if matches!(output, wire::Output::Again) {
+            return Ok(());
+        }
         let work = work_of(piece)?;
         let looks = match (output, &work.again) {
             (wire::Output::Native(made), Again::Look(_)) => made.of::<Vec<Look>>().cloned(),

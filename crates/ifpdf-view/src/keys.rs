@@ -610,9 +610,15 @@ mod tests {
         assert_eq!(code(alone), Code::KeyT, "Dvorak's");
     }
 
-    /// every sign a key's or a chord's text can hold has a glyph in the font the windows
-    /// draw their texts in. The program ships no font, its texts are in the system's: so the signs
-    /// are those of the system the test runs on, and a letter is no sign.
+    /// The signs of the notes the engine gives, shown in Messages: those outside ASCII in the string
+    /// literals of the engine's crates at View's `rev`, its tools, tests and comments left out.
+    ///
+    const NOTE_SIGNS: &str = "§—–×…≠·→−³¹²½≥≤±∞⁵⁻⁸′⁶⁴⁷";
+
+    /// every sign a key's or a chord's text can hold, and every one of an engine's note, has
+    /// a glyph in the font the windows draw their texts in. The program ships no font, its texts are
+    /// in the system's: so the signs are those of the system the test runs on, and a letter is no
+    /// sign.
     #[test]
     fn every_key_sign_has_a_glyph() {
         // As the toolkit makes a window's fonts, and its default style, every text's but its size.
@@ -645,6 +651,7 @@ mod tests {
             };
             names.extend(Key::ALL.map(named));
         }
+        names.push(NOTE_SIGNS.to_string());
         for text in names {
             for sign in text.chars().filter(|sign| !sign.is_ascii()) {
                 let cx = &mut LayoutContext::new();

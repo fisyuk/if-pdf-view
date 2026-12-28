@@ -46,6 +46,8 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - Output intents differ when they embed different profiles or, without profiles, name different conditions. The warning names the one in use and the others, three at most by name; when none is in use, the ink values are for ISO Coated v2 (built-in).
 - Warnings about the file also put a yellow triangle at the page's corner, red where the file has an error or something is not drawn. The status line gives the number of warnings about the file, without those on embedded profiles.
 - After a click the rows of **Not Drawn** and **Repaired** stay where they are until you move the page yourself; a dimmed row has nothing in the window.
+- A note under **About This File** says when the file information could not be read, or not whole: pages not read, for example, or an output intent. Such a note puts no triangle on the page and is not counted in the status line.
+- The message of a refused command stays until your next command in the window.
 - The message of a save that failed goes once a later save in the window succeeds; the status line then tells the name of the saved file.
 - A page with an object the engine does not draw yet is drawn without it. Its row says the object is in the file and only the screen lacks it; it is not a fault of the file.
 - **Not Drawn** lists only what the window shows, and always an object whose place is unknown. Zoom away from an object and its row goes; pan onto it and it returns.

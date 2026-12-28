@@ -695,22 +695,18 @@ fn info_states<'a>(state: Option<&'a InfoState>, rows: &mut Vec<Content>) -> Opt
         }
         Some(InfoState::Ready(info)) => info.as_ref(),
     };
-    let unread = info.unread();
-    if !unread.is_empty() {
-        let list = unread
-            .iter()
-            .map(|[first, last]| {
-                if first == last {
-                    first.to_string()
-                } else {
-                    format!("{first}–{last}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        rows.push(label(message("info-unread", vec![("list", list)])));
-    }
+    rows.extend(unread_words(info.unread()).map(label));
     Some(info)
+}
+
+/// "Pages not read: 2, 4–5. …" of the pages the engine skipped; none where it read all.
+pub(crate) fn unread_words(unread: &[[u32; 2]]) -> Option<Text> {
+    let range = |[first, last]: &[u32; 2]| match first == last {
+        true => first.to_string(),
+        false => format!("{first}–{last}"),
+    };
+    let list = Vec::from_iter(unread.iter().map(range)).join(", ");
+    (!unread.is_empty()).then(|| message("info-unread", vec![("list", list)]))
 }
 
 /// The lines of an ink's screenings on the page, none where the file sets none:
@@ -1648,8 +1644,9 @@ fn not_checked(label: &str, value: String) -> Content {
 
 /// Messages: the window's last message; with a document, then the remarks about its file, a made
 /// PDF's maker's or View's own warnings of the colors it
-/// converts, then those of the embedded profiles of CMYK objects with
-/// their button, what the engine left out of the part of the page the
+/// converts, that its information was not read, or not whole, then
+/// those of the embedded profiles of CMYK objects with their button,
+/// what the engine left out of the part of the page the
 /// window shows and what it repaired there; with
 /// neither, "No messages".
 fn messages(cx: &PanelView<'_>) -> Content {
@@ -1658,12 +1655,9 @@ fn messages(cx: &PanelView<'_>) -> Content {
         rows.push(Content::Whole(error_text(error)));
     }
     let turn = cx.session().remark_turn(cx.window());
-    let profiles = cx.session().profile_remarks(cx.window());
-    rows.extend(crate::remarks::messages(
-        cx.session().remarks(cx.window()).iter().chain(&profiles),
-        turn,
-    ));
-    if !profiles.is_empty() {
+    let (remarks, profiles) = cx.session().listed_remarks(cx.window());
+    rows.extend(crate::remarks::messages(&remarks, turn));
+    if profiles {
         rows.push(crate::remarks::numbers_button());
     }
     match cx.session().omitted(cx.window()) {
@@ -1702,7 +1696,7 @@ fn label(text: Text) -> Content {
 }
 
 /// An error's own text.
-fn error_text(error: &Error) -> Text {
+pub(crate) fn error_text(error: &Error) -> Text {
     Text::Message {
         key: TextKey::error(error.code),
         args: error.args.clone(),

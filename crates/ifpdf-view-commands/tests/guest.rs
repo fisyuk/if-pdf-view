@@ -1795,6 +1795,8 @@ struct Searching {
     log: Arc<Mutex<Vec<&'static str>>>,
     /// The same piece each time, not the next one.
     same: bool,
+    /// Told that its piece was read already, it plans another from then on.
+    other: bool,
     /// Native pieces over one region: the first by a key of its own, then the same each time.
     native: bool,
     /// The work of a piece panics.
@@ -1823,7 +1825,12 @@ impl wire::Guest for Searching {
             wire::Request::Plan { .. } => {
                 log("plan");
                 let planned = self.log.lock().unwrap().len() as u32;
-                let left = if self.same { 0 } else { planned % 500 };
+                let other = self.other && self.log.lock().unwrap().contains(&"again");
+                let left = match self.same {
+                    true if other => 100,
+                    true => 0,
+                    false => planned % 500,
+                };
                 wire::Response::Plan(Some(wire::Piece {
                     page: 1,
                     region: [left, 0, left + 16, 16],
@@ -1848,8 +1855,10 @@ impl wire::Guest for Searching {
             }
             wire::Request::Work { .. } => wire::Response::Output(json!({})),
             wire::Request::Found { output, .. } => {
-                assert_eq!(matches!(output, wire::Output::Native(_)), self.native);
-                log("found");
+                let again = matches!(output, wire::Output::Again);
+                let native = matches!(output, wire::Output::Native(_));
+                assert!(again || native == self.native);
+                log(if again { "again" } else { "found" });
                 wire::Response::Done
             }
             wire::Request::Run { .. } => wire::Response::Output(json!({})),
@@ -1872,6 +1881,7 @@ fn a_hostile_search_waits_its_turn() {
             id: "searching",
             log: Arc::clone(&kept),
             same: false,
+            other: false,
             native: false,
             panics: false,
         })
@@ -1903,8 +1913,8 @@ fn a_hostile_search_waits_its_turn() {
     }
 }
 
-/// A guest planning without end the piece it has read ends its search there, and the finder after
-/// it gets its turn; after a command of the guest's the piece is read once more. A frame's reading
+/// A guest planning without end the piece it has read is told so once, and its second plan of it ends
+/// its search there: the finder after it gets its turn; after a command of the guest's the piece is read once more. A frame's reading
 /// ends the same way, and the same frame dragged again is read again.
 #[test]
 fn a_piece_planned_again_ends_the_search() {
@@ -1918,6 +1928,7 @@ fn a_piece_planned_again_ends_the_search() {
                 id,
                 log: Arc::clone(&kept),
                 same: true,
+                other: false,
                 native: id == "third",
                 panics: false,
             })
@@ -1932,10 +1943,11 @@ fn a_piece_planned_again_ends_the_search() {
     let jobs = Jobs::new(1, None);
     let source = ifpdf_view_commands::Source::Path(page.pdf.clone());
     session.open(w, source, &jobs);
-    let found = |at: usize| {
+    let count = |at: usize, what: &str| {
         let log = logs[at].lock().unwrap();
-        log.iter().filter(|entry| **entry == "found").count()
+        log.iter().filter(|entry| **entry == what).count()
     };
+    let found = |at: usize| count(at, "found");
     settle(&mut session, &jobs, &|_| found(2) >= 2, "the third's turn");
     let quiet = |s: &Session| !s.busy();
     settle(&mut session, &jobs, &quiet, "the searches end");
@@ -1962,6 +1974,46 @@ fn a_piece_planned_again_ends_the_search() {
         settle(&mut session, &jobs, &read, "the frame is read to its end");
         assert_eq!(found(at), times);
     }
+    // Once a page's search and once a frame.
+    assert_eq!([0, 1, 2].map(|at| count(at, "again")), [2, 3, 3]);
+}
+
+/// A guest told that the piece it plans was read already is asked for the next one in the same poll,
+/// for no later poll would come of it, and that piece is read.
+#[test]
+fn a_piece_planned_again_brings_the_next_one() {
+    let page = Page::new("again-other");
+    let mut r = view();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&log);
+    let make: ifpdf_view_commands::GuestMaker = Arc::new(move || {
+        Box::new(Searching {
+            id: "searching",
+            log: Arc::clone(&kept),
+            same: true,
+            other: true,
+            native: false,
+            panics: false,
+        })
+    });
+    r.guest_made(Origin::BuiltIn, make)
+        .expect("the searching guest registers");
+    let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+    r.give_points(&mut session).expect("the points hold");
+    let w = session.open_window();
+    session.set_area(w, 800.0, 600.0, 1.0);
+    let jobs = Jobs::new(1, None);
+    let source = ifpdf_view_commands::Source::Path(page.pdf.clone());
+    session.open(w, source, &jobs);
+    // The polls stop at the one that plans a second time.
+    let plans = |log: &[&str]| log.iter().filter(|entry| **entry == "plan").count();
+    let twice = |_: &Session| plans(&log.lock().unwrap()) >= 2;
+    settle(&mut session, &jobs, &twice, "planned again");
+    let told = log.lock().unwrap().clone();
+    assert_eq!(told, ["plan", "found", "plan", "again", "plan"]);
+    settle(&mut session, &jobs, &|s| !s.busy(), "the search ends");
+    let found = |log: &[&str]| log.iter().filter(|entry| **entry == "found").count();
+    assert_eq!(found(&log.lock().unwrap()), 2, "the next piece is read");
 }
 
 /// A panic in the work of a native piece, a file that breaks a look, ends that piece as an error:
@@ -1977,6 +2029,7 @@ fn a_panic_in_a_native_piece_stops_no_extension() {
                 id: "first",
                 log: Arc::default(),
                 same: true,
+                other: false,
                 native,
                 panics: true,
             })
@@ -2059,6 +2112,7 @@ fn an_extension_off_reads_no_frame() {
             id: "searching",
             log: Arc::clone(&kept),
             same: true,
+            other: false,
             native: false,
             panics: false,
         })

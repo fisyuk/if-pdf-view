@@ -4884,6 +4884,7 @@ impl AppDriver for Driver {
                             self.run_asked(id, run, ctx);
                         } else {
                             // The edit first, as the document window's field.
+                            self.shell.keying(true);
                             let refused = self.run_typed(id, ctx).err();
                             let before = self.shell.refusals();
                             let window = self.runs_in(id);
@@ -4891,6 +4892,7 @@ impl AppDriver for Driver {
                             if let Some((window, error)) = window.zip(refused) {
                                 self.shell.refuse_text(window, error, before);
                             }
+                            self.shell.keying(false);
                         }
                     }
                     Fields::Help => match self.kinds.help_step(id, chord) {

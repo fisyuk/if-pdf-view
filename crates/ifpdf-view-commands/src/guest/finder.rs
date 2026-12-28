@@ -4,7 +4,7 @@
 //! [`wire::Query::Canceled`] alone, and hands the output back by [`wire::Request::Found`] under
 //! the lock. The job itself is the core's ([`Session::read_piece`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -96,8 +96,44 @@ impl GuestFinder {
         Some((window.0, key.finish()))
     }
 
-    fn pieces_read(&self) -> std::sync::MutexGuard<'_, HashSet<(u64, u64)>> {
+    fn pieces_read(&self) -> std::sync::MutexGuard<'_, HashMap<(u64, u64), bool>> {
         (self.hosted.read.lock()).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hands a piece's output to the guest ([`wire::Request::Found`]): whether the reading goes on. A
+    /// failure, or an answer out of place, ends it.
+    fn hand(
+        &self,
+        session: &mut Session,
+        window: WindowId,
+        whole: bool,
+        piece: wire::Piece,
+        output: wire::Output,
+    ) -> bool {
+        let request = wire::Request::Found {
+            window: window.0,
+            finder: self.finder.0.to_string(),
+            piece,
+            output,
+        };
+        let mut reach = Look {
+            id: self.hosted.id,
+            session: &*session,
+        };
+        let error = match self.hosted.call(&mut reach, request) {
+            Ok(wire::Response::Done) => return true,
+            // Of a piece of a page's search it is `Done`.
+            Ok(wire::Response::Showing) => {
+                if !whole {
+                    session.show_frame(window);
+                }
+                return true;
+            }
+            Ok(_) => self.hosted.wrong("found"),
+            Err(error) => error,
+        };
+        self.ended(session, window, whole, FrameState::Failed(error));
+        false
     }
 
     /// A frame read: the first in its document puts on the check that holds the finder's tool,
@@ -188,54 +224,67 @@ impl Find for GuestFinder {
         if self.inks && !whole && session.frame_measured(window) {
             self.pieces_read().clear();
         }
-        let request = wire::Request::Plan {
-            window: window.0,
-            finder: self.finder.0.to_string(),
-            frame,
-        };
-        let mut reach = Look {
-            id: self.hosted.id,
-            session: &*session,
-        };
-        let planned = match self.hosted.call(&mut reach, request) {
-            Ok(response) => plan_of(response).ok_or_else(|| self.hosted.wrong("plan")),
-            Err(error) => Err(error),
-        };
-        // A piece's plates checked before anything renders: a hostile answer stops the guest.
-        let native = self.hosted.origin.native();
-        let fits = |piece: &wire::Piece| {
-            super::fits::reader(piece, native)
-                .and_then(|()| super::fits::plates(piece))
-                .and_then(|()| super::fits::reading(piece, whole))
-        };
-        let planned = planned.and_then(|(piece, shows)| match piece.as_ref().map(fits) {
-            Some(Err(reason)) => {
-                self.hosted.stop(reason);
-                Err(self.hosted.stopped_error())
-            }
-            _ => Ok((piece, shows)),
-        });
-        // Read since the guest's last command and planned again, a piece ends the reading: a guest
-        // planning it without end would keep View rendering, and the finders after it would never
-        // get their turn (principle 8).
-        let planned = planned.map(|(piece, shows)| {
-            let piece = piece.filter(|piece| {
-                let key = Self::piece_key(session, window, piece);
-                let again = key.is_some_and(|key| self.pieces_read().contains(&key));
-                if again {
-                    tracing::warn!(finder = self.finder.0, "a piece read planned again");
-                }
-                !again
-            });
-            (piece, shows)
-        });
-        // A frame that begins to show has changed even where no job starts: it may wait for the
-        // memory.
+        // A frame that begins to show, or a piece told of again, has changed something even where no
+        // job starts: a frame may wait for the memory.
         let mut begins = false;
-        let planned = planned.map(|(piece, shows)| {
-            begins = shows && !whole && session.show_frame(window);
-            piece
-        });
+        let planned = loop {
+            let request = wire::Request::Plan {
+                window: window.0,
+                finder: self.finder.0.to_string(),
+                frame,
+            };
+            let mut reach = Look {
+                id: self.hosted.id,
+                session: &*session,
+            };
+            let planned = match self.hosted.call(&mut reach, request) {
+                Ok(response) => plan_of(response).ok_or_else(|| self.hosted.wrong("plan")),
+                Err(error) => Err(error),
+            };
+            // A piece's plates checked before anything renders: a hostile answer stops the guest.
+            let native = self.hosted.origin.native();
+            let fits = |piece: &wire::Piece| {
+                super::fits::reader(piece, native)
+                    .and_then(|()| super::fits::plates(piece))
+                    .and_then(|()| super::fits::reading(piece, whole))
+            };
+            let (piece, shows) = match planned {
+                Ok((piece, shows)) => match piece.as_ref().map(fits) {
+                    Some(Err(reason)) => {
+                        self.hosted.stop(reason);
+                        break Err(self.hosted.stopped_error());
+                    }
+                    _ => (piece, shows),
+                },
+                Err(error) => break Err(error),
+            };
+            begins |= shows && !whole && session.show_frame(window);
+            let Some(piece) = piece else {
+                break Ok(None);
+            };
+            // Read since the guest's last command and planned again, a piece is told so and the next
+            // one asked for at once, for no poll would come of it. Planned once more, it ends the
+            // reading: a guest planning it without end would keep View here, and the finders after
+            // it would never get their turn (principle 8).
+            let key = Self::piece_key(session, window, &piece);
+            let told = key.and_then(|key| {
+                let mut read = self.pieces_read();
+                read.get_mut(&key).map(|told| std::mem::replace(told, true))
+            });
+            match told {
+                None => break Ok(Some(piece)),
+                Some(true) => {
+                    tracing::warn!(finder = self.finder.0, "a piece read planned again");
+                    break Ok(None);
+                }
+                Some(false) => {
+                    begins = true;
+                    if !self.hand(session, window, whole, piece, wire::Output::Again) {
+                        return true;
+                    }
+                }
+            }
+        };
         match planned {
             // A page of its pass that ended is asked again only after a command of the guest's.
             Ok(Some(piece)) if whole && session.pass_stands(window, self.finder, &piece) => {
@@ -243,6 +292,15 @@ impl Find for GuestFinder {
                     self.searched().insert(at);
                 }
                 return false;
+            }
+            // Its readings alone: a page whose reading a Stop ended has nothing more to give, and
+            // holds back neither the lens's map nor the finders after this one.
+            Ok(Some(piece)) if whole && only_reads(&piece) => {
+                let (went, over) = session.read_on(window, self.finder, piece.page, jobs);
+                if over && let Some(at) = Self::at(session, window) {
+                    self.searched().insert(at);
+                }
+                return went || begins;
             }
             Ok(Some(piece)) => match session.read_piece(window, self.finder, piece, whole, jobs) {
                 Ok(started) => return started || begins,
@@ -334,32 +392,9 @@ impl Find for GuestFinder {
         };
         let PieceRead { piece, output } = *read;
         if let Some(key) = Self::piece_key(session, window, &piece) {
-            self.pieces_read().insert(key);
+            self.pieces_read().insert(key, false);
         }
-        let request = wire::Request::Found {
-            window: window.0,
-            finder: self.finder.0.to_string(),
-            piece,
-            output,
-        };
-        let mut reach = Look {
-            id: self.hosted.id,
-            session: &*session,
-        };
-        match self.hosted.call(&mut reach, request) {
-            Ok(wire::Response::Done) => {}
-            // Of a piece of a page's search it is `Done`.
-            Ok(wire::Response::Showing) => {
-                if !whole {
-                    session.show_frame(window);
-                }
-            }
-            Ok(_) => {
-                let error = self.hosted.wrong("found");
-                self.ended(session, window, whole, FrameState::Failed(error));
-            }
-            Err(error) => self.ended(session, window, whole, FrameState::Failed(error)),
-        }
+        self.hand(session, window, whole, piece, output);
         true
     }
 
@@ -505,6 +540,11 @@ fn plan_of(response: wire::Response) -> Option<(Option<wire::Piece>, bool)> {
     }
 }
 
+/// Whether a piece asks for the readings of its pass alone.
+fn only_reads(piece: &wire::Piece) -> bool {
+    piece.region == [0; 4] && matches!(piece.reader, wire::Reader::Pass { .. })
+}
+
 /// A guest's failure as View's error, with no text of the guest's.
 fn failure_error(id: &str, reason: &str) -> Error {
     Error::new("extension.failed")
@@ -513,8 +553,18 @@ fn failure_error(id: &str, reason: &str) -> Error {
 }
 
 /// After a command of the guest's in `window`: the page in work of a pass of its
-/// ([`wire::Reader::Pass`]) is planned again at once, and stops unless the plan still names it.
-pub(super) fn replan(hosted: &Hosted, session: &mut Session, window: WindowId, finder: Finder) {
+/// ([`wire::Reader::Pass`]) is planned again at once, and stops unless the plan still names it. After
+/// its own `stop` the long reading that runs ends first, for good.
+pub(super) fn replan(
+    hosted: &Hosted,
+    session: &mut Session,
+    window: WindowId,
+    finder: Finder,
+    stop: bool,
+) {
+    if stop {
+        session.halt_reading(window, finder);
+    }
     // A pass is a native guest's alone.
     if session.pass_refused(window, finder) || !hosted.origin.native() {
         return;
