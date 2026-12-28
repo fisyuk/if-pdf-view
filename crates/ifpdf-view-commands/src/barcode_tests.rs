@@ -2023,3 +2023,29 @@ fn the_red_light_is_that_of_the_picture() {
     let middle = red.expect("the red light")[20 * 40 + 20];
     assert!(middle.abs_diff(166) <= 1, "{middle}");
 }
+
+/// a turn of Show Whole Media Box empties the list of the barcodes read, though the document
+/// stays: the frame is gone with them, and a frame drawn again reads them again.
+#[test]
+fn a_turn_of_the_area_empties_the_list() {
+    let page = [CodeDrawn::of(
+        SOUND,
+        "ean13",
+        [30.0, 40.0],
+        (0.33, 15.0),
+        0.0,
+    )];
+    let cut = (1.0, "/CropBox [14 14 269 382]");
+    let file = codes_page_pdf(&page, [100.0, 140.0], cut);
+    let stub = Arc::new(Stub::default());
+    let mut bench = Bench::with(Arc::new(EngineRender), stub, "area", &file);
+    for on in [true, false] {
+        bench.frame_page();
+        assert_eq!(codes(&bench.list()).len(), 1);
+        bench.run("view.media", json!({ "shown": on }));
+        assert_eq!(codes(&bench.list()), [""; 0], "{on}");
+        assert_eq!(bench.framed().0, "none", "{on}");
+        bench.settle();
+        assert_eq!(codes(&bench.list()), [""; 0], "{on}, at rest");
+    }
+}

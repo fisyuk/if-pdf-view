@@ -270,10 +270,8 @@ struct Open {
     source: Source,
     /// Its handle, by which the host is asked of it.
     handle: Handle,
-    /// It has no drawing copy that shows the whole media box: none is made again ([`area`]).
-    no_whole: bool,
-    /// The documents this one was made anew from, one after another, the last one last
-    /// ([`attend::News::Opened`]).
+    /// The documents this one was made anew from, and those it was before its area was turned
+    /// ([`area`]), one after another, the last one last ([`attend::News::Opened`]).
     anew_of: Vec<DocumentId>,
     /// The file no save replaces: the disk host's, whether a path or a handle opened it.
     file: Option<PathBuf>,
@@ -477,8 +475,6 @@ pub(crate) struct Opened {
     /// The answer it was made by, and what its maker asks about its file.
     pub answer: Option<serde_json::Value>,
     pub about: Option<serde_json::Value>,
-    /// The whole media box was asked for, and there is no copy that shows it ([`area`]).
-    pub no_whole: bool,
 }
 
 /// What an opening job gives in place of [`Opened`] where a PDF is to be made of the file: what the
@@ -508,8 +504,22 @@ enum Way {
     /// window keeps what holds there ([`View::reloaded`]); with its information where that is
     /// gathered.
     Version(Option<Arrived>),
-    /// It is the one shown by its other area ([`area`]): what is known of the file goes on.
-    Area,
+}
+
+/// What the view of a document has of it as it comes ([`Session::next_view`]).
+struct Next {
+    id: DocumentId,
+    name: String,
+    pages: usize,
+    means: bool,
+    lines: bool,
+    boxes: Option<Result<ifpdf_view_drawing::PageBoxes, Error>>,
+    given: Option<simulation::Gift>,
+    output: Option<[u8; 32]>,
+    /// [`Document::shows_media`].
+    media: bool,
+    /// Since when it waits for "Prepare on Open".
+    waits: Option<std::time::Instant>,
 }
 
 /// What the extensions that make PDFs are given beside the file, by the extension.
@@ -795,8 +805,6 @@ pub struct Session {
     /// The reductions in flight for the navigator, at most one a window; outside `running`, for
     /// no picture waits for them.
     overview_jobs: HashMap<WindowId, OverviewJob>,
-    /// The changes of the area shown, in flight ([`area`]).
-    area_jobs: HashMap<WindowId, area::AreaJob>,
     /// The profiles given for a window's document that are being read ([`simulation`]).
     gifts: HashMap<WindowId, simulation::GiftJob>,
     /// How a pass's cells go to engine calls.
@@ -998,7 +1006,6 @@ impl Session {
             comments: comments::Reading::default(),
             die_jobs: Vec::new(),
             overview_jobs: HashMap::new(),
-            area_jobs: HashMap::new(),
             gifts: HashMap::new(),
             call_rule: CallRule::default(),
             rough: ROUGH_FIRST,
@@ -2439,7 +2446,6 @@ impl Session {
         self.stop_jobs(id, None);
         self.running.retain(|job| job.window != id);
         self.overview_jobs.remove(&id);
-        self.end_area(id);
         self.end_gift(id);
         self.release_map(id);
         self.measuring.remove(&id);
@@ -2521,7 +2527,6 @@ impl Session {
             || self.comments.runs()
             || !self.die_jobs.is_empty()
             || !self.overview_jobs.is_empty()
-            || !self.area_jobs.is_empty()
             || !self.gifts.is_empty()
             || self.thumbnailing.runs()
             || self.curve.busy()
@@ -2880,6 +2885,8 @@ impl Session {
         let document = self.shown_document(window).map(attend::JobOf::Document);
         self.stop_attended(|_, of| of == attend::JobOf::Window(window) || Some(of) == document);
         self.note(attend::News::Stopped { window });
+        // The area wished while the file was read whose reading this stop ended.
+        self.turn_area(window);
     }
 
     /// Goes to the page `to` gives from the page shown and the page count; a page outside the
@@ -3283,7 +3290,6 @@ impl Session {
         changed |= self.check_by_itself(jobs);
         self.hand_over(jobs);
         changed |= self.poll_files(jobs);
-        changed |= self.poll_areas(jobs);
         changed |= self.poll_gifts(jobs);
         changed |= self.poll_reopening();
         changed |= self.poll_curve();
@@ -3924,6 +3930,7 @@ impl Session {
             return false;
         };
         view.coming = Coming::Makes;
+        self.turn_area(window);
         let shows = self.shows(window);
         let (render, beside) = (Arc::clone(&self.render), self.looks_beside());
         let handle = jobs.spawn_apart(Job::new(move |stop| {
@@ -3969,27 +3976,24 @@ impl Session {
                 Ok(opened) => *opened,
                 Err(_) => {
                     let error = Error::new("job.panicked").arg("message", "not a document");
-                    view.message = Some(error.clone());
-                    self.document_line(window, Some(&error));
-                    self.opening_ended(window, generation, Opening::Failed(error, generation));
+                    self.opening_failed(window, generation, error);
                     return true;
                 }
             },
             Err(JobError::Stopped) => {
                 self.opening_stopped(window);
+                self.turn_area(window);
                 self.opening_ended(window, generation, Opening::Left);
                 return false;
             }
             Err(error) => {
                 let error = error.to_error();
-                view.message = Some(error.clone());
                 if let Some(unseen) = self.unseen.get_mut(&window) {
                     let lacks = unseen.asked.get().copied();
                     unseen.told = lacks.map(|permission| (error.clone(), permission));
                     unseen.failed = lacks.map(|permission| (generation, permission));
                 }
-                self.document_line(window, Some(&error));
-                self.opening_ended(window, generation, Opening::Failed(error, generation));
+                self.opening_failed(window, generation, error);
                 return true;
             }
         };
@@ -4014,6 +4018,18 @@ impl Session {
         };
         self.opening_ended(window, generation, ended);
         installed
+    }
+
+    /// The opening `generation` of `window` ended with `error`: the document shown stays, by the area
+    /// wished while the file was read. It is turned before the error is told, for the turn takes the
+    /// view anew.
+    fn opening_failed(&mut self, window: WindowId, generation: u64, error: Error) {
+        self.document_line(window, Some(&error));
+        self.turn_area(window);
+        if let Some(view) = self.views.get_mut(&window) {
+            view.message = Some(error.clone());
+        }
+        self.opening_ended(window, generation, Opening::Failed(error, generation));
     }
 
     /// Whether `new` is the document `window` shows made anew ([`Open::is_made_anew`]) and the page
@@ -4048,21 +4064,21 @@ impl Session {
         // opens has its own.
         let gift = self.gift_for(window, &way);
         opened.seen_through(gift.as_ref());
-        let output = output_key(&opened.document);
+        // As the window wishes it now: the job that made it may have begun before.
+        let whole = (self.views.get(&window)).is_some_and(|view| view.whole_media);
+        opened.document = opened.document.by_media(whole);
+        let (output, media) = (output_key(&opened.document), opened.document.shows_media());
         // The old document may be at work: drawn, read, searched.
         self.stop_search(window);
         self.stop_searches();
         self.clear_frame(window);
-        // Another area of the document is no other file: a reload of it goes on.
-        let turned = matches!(way, Way::Area);
-        self.stop_kinds(window, |kind| !(turned && kind == Kind::Reload));
+        self.stop_jobs(window, None);
         let asked = match way {
             Way::Opening => None,
-            Way::Anew | Way::Version(_) | Way::Area => Some(self.asked_before(window)),
+            Way::Anew | Way::Version(_) => Some(self.asked_before(window)),
         };
         let made_anew = match way {
             Way::Opening => false,
-            Way::Area => true,
             _ => self.made_anew_alike(window, &opened.document),
         };
         // Another version, once it is not the same one made anew: what it is shown as is found while
@@ -4083,9 +4099,7 @@ impl Session {
             .flatten();
         self.release_map(window);
         self.near.remove(&window);
-        if !turned {
-            self.files.shows_another(window);
-        }
+        self.files.shows_another(window);
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
@@ -4158,7 +4172,6 @@ impl Session {
                 walked: None,
                 source,
                 handle: opened.handle.clone(),
-                no_whole: opened.no_whole,
                 anew_of,
                 file,
                 beside,
@@ -4168,13 +4181,8 @@ impl Session {
                 about: opened.about,
             },
         );
-        if let Some(old) = old.filter(|_| turned) {
-            self.carry_area(old, id);
-        }
         self.keep_open_tiles();
         match information {
-            // What was known of the file is there already.
-            None if self.info.contains_key(&id) => {}
             Some(Arrived { state, profiles }) => {
                 // Arrived with the version, not by the job of the information: the same warnings.
                 self.know(id, &state, profiles);
@@ -4192,85 +4200,24 @@ impl Session {
         let waits = (self.prepare == Prepare::Open && self.cache.store().is_some() && opens)
             .then(std::time::Instant::now);
         let mut old_view = None;
-        let profiles = self.opening_profiles();
-        let line_width = self.line_width();
-        if let Some(view) = self.views.get_mut(&window) {
-            let area = view.area;
-            let next = View {
-                document: Some(id),
-                name: Some(opened.name.clone()),
-                pages,
-                means,
-                lines,
-                line_width,
-                area,
-                picture_generation: view.picture_generation,
-                composite_generation: view.composite_generation,
-                trial_generation: view.trial_generation,
-                opening_generation: view.opening_generation,
-                ground: Ground {
-                    generation: view.ground.generation + 1,
-                    ..Ground::default()
-                },
-                boxes,
-                units: view.units,
-                smoothing: view.smoothing,
-                boxes_shown: view.boxes_shown,
-                whole_media: view.whole_media,
-                given: gift,
-                output,
-                mode: view.mode,
-                check: view.check,
-                repeat: view.repeat,
-                // A list shown whole stays with its document.
-                whole: [false; 4],
-                meter: meter::MeterState {
-                    mode: view.meter.mode,
-                    epoch: view.meter.epoch + 1,
-                    ..meter::MeterState::default()
-                },
-                meter_generation: view.meter_generation + 1,
-                // A job of the old document, stopped above, may still deliver: its number stays
-                // stale. `start_die` raises its own before use.
-                geometry: geometry::Geometry::after(&view.geometry),
-                letters: letters::HeldLetters::after(&view.letters),
-                held_frame: held_frame::FrameHeld {
-                    generation: view.held_frame.generation + 1,
-                    ..held_frame::FrameHeld::default()
-                },
-                deeper: deeper::Deeper::after(&view.deeper),
-                comment_layers: comment_pass::CommentLayers::after(&view.comment_layers),
-                map: crate::map::MapState {
-                    generation: view.map.generation + 1,
-                    ..crate::map::MapState::default()
-                },
-                die_generation: view.die_generation,
-                around: crate::around::AroundState {
-                    generation: view.around.generation + 1,
-                    ..crate::around::AroundState::default()
-                },
-                search: search::SearchState {
-                    generation: view.search.generation + 1,
-                    ..search::SearchState::default()
-                },
-                prepare: crate::prepare::PrepareState {
-                    generation: view.prepare.generation + 1,
-                    waits,
-                    ..crate::prepare::PrepareState::default()
-                },
-                // The window's display stays with the window, not the document: Natural Size and
-                // the real size's percent read it after an opening.
-                display: view.display.clone(),
-                display_ppi: view.display_ppi,
-                measure: view.measure,
-                inks: Inks::of(Arc::clone(&self.methods), view.inks.overlay),
-                profiles,
-                ..View::default()
-            };
+        let next = Next {
+            id,
+            name: opened.name.clone(),
+            pages,
+            means,
+            lines,
+            boxes,
+            given: gift,
+            output,
+            media,
+            waits,
+        };
+        if let Some(next) = self.next_view(window, next)
+            && let Some(view) = self.views.get_mut(&window)
+        {
             let crosses = crossing.is_some();
             let next = match crossing {
                 Some(crossing) => next.reloaded(view, crossing),
-                None if turned => next.of_other_area(view),
                 None if again => next.made_anew(view),
                 None => next,
             };
@@ -4282,10 +4229,7 @@ impl Session {
                 None => view.message = Some(Error::new("open.empty").arg("name", &opened.name)),
                 Some(Ok(size)) => {
                     view.size = Some(size);
-                    if turned {
-                        self.stay(window, place);
-                        self.drop_outside(window);
-                    } else if again {
+                    if again {
                         if view.repeats() {
                             self.treat(window);
                         }
@@ -4304,9 +4248,9 @@ impl Session {
         // since.
         self.ask_information(id);
         self.refresh_inks(window);
-        if reloads || turned {
+        if reloads {
             // The information may be there already: the first picture is drawn by it, and the
-            // engine's answers kept of this version or area are heard.
+            // engine's answers kept of this version are heard.
             self.hear_profiles(true);
             self.relayer(window);
         }
@@ -4325,18 +4269,91 @@ impl Session {
         };
         self.asks_anew(window, asked);
         self.tell_guests(window, news);
-        if turned {
-            // What a guest holds in the page's space holds still; the stage is another one.
-            self.tell_guests(window, |window| ifpdf_view_extension::Request::Frame {
-                window,
-            });
-        }
         if opens {
             self.unlink(window);
         } else {
             self.reloaded_linked(window);
         }
         true
+    }
+
+    /// The view of a document that comes into `window`, or stands there by its other area: with what
+    /// is the window's own, and nothing the person had in the old one. The numbers of what was in
+    /// flight are raised.
+    fn next_view(&self, window: WindowId, next: Next) -> Option<View> {
+        let view = self.views.get(&window)?;
+        Some(View {
+            document: Some(next.id),
+            name: Some(next.name),
+            pages: next.pages,
+            means: next.means,
+            lines: next.lines,
+            line_width: self.line_width(),
+            area: view.area,
+            picture_generation: view.picture_generation,
+            composite_generation: view.composite_generation,
+            trial_generation: view.trial_generation,
+            opening_generation: view.opening_generation,
+            ground: Ground {
+                generation: view.ground.generation + 1,
+                ..Ground::default()
+            },
+            boxes: next.boxes,
+            units: view.units,
+            smoothing: view.smoothing,
+            boxes_shown: view.boxes_shown,
+            whole_media: view.whole_media,
+            given: next.given,
+            output: next.output,
+            media: next.media,
+            mode: view.mode,
+            check: view.check,
+            repeat: view.repeat,
+            // A list shown whole stays with its document.
+            whole: [false; 4],
+            meter: meter::MeterState {
+                mode: view.meter.mode,
+                epoch: view.meter.epoch + 1,
+                ..meter::MeterState::default()
+            },
+            meter_generation: view.meter_generation + 1,
+            // A job of the old document, stopped above, may still deliver: its number stays
+            // stale. `start_die` raises its own before use.
+            geometry: geometry::Geometry::after(&view.geometry),
+            letters: letters::HeldLetters::after(&view.letters),
+            held_frame: held_frame::FrameHeld {
+                generation: view.held_frame.generation + 1,
+                ..held_frame::FrameHeld::default()
+            },
+            deeper: deeper::Deeper::after(&view.deeper),
+            comment_layers: comment_pass::CommentLayers::after(&view.comment_layers),
+            map: crate::map::MapState {
+                generation: view.map.generation + 1,
+                ..crate::map::MapState::default()
+            },
+            die_generation: view.die_generation,
+            around: crate::around::AroundState {
+                generation: view.around.generation + 1,
+                ..crate::around::AroundState::default()
+            },
+            search: search::SearchState {
+                generation: view.search.generation + 1,
+                ..search::SearchState::default()
+            },
+            prepare: crate::prepare::PrepareState {
+                generation: view.prepare.generation + 1,
+                waits: next.waits,
+                ..crate::prepare::PrepareState::default()
+            },
+            // The window's display stays with the window, not the document: Natural Size and
+            // the real size's percent read it after an opening.
+            display: view.display.clone(),
+            display_ppi: view.display_ppi,
+            measure: view.measure,
+            inks: Inks::of(Arc::clone(&self.methods), view.inks.overlay),
+            profiles: self.opening_profiles(),
+            ..View::default()
+        })
     }
 
     /// Starts what a window's view asks now, if anything (one engine call per window): a new
@@ -5626,6 +5643,8 @@ fn gathered(
         move || cancel.cancel()
     });
     let info = render.info(document, &cancel);
+    // Kept in the document: the switch of the area asks it on the interface's thread.
+    document.cropped();
     if stop.is_stopped() {
         return Err(JobError::Stopped);
     }
@@ -5698,11 +5717,7 @@ fn opened(
     if stop.is_stopped() {
         return Err(JobError::Stopped);
     }
-    let (document, no_whole) = area::drawn(document, shows.whole);
-    let document = document.under(shows.given);
-    if stop.is_stopped() {
-        return Err(JobError::Stopped);
-    }
+    let document = document.by_media(shows.whole).under(shows.given);
     // Here, off the interface's thread, which asks for swatches by the same link.
     let picture = ifpdf_view_drawing::prepare(&document);
     let kept = Kept::with_cut_pages(&document, shows.limit, CUT_PAGE_BYTES);
@@ -5718,7 +5733,6 @@ fn opened(
         remarks: made.remarks,
         answer: made.answer,
         about: made.about,
-        no_whole,
     }))
 }
 

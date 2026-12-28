@@ -3341,9 +3341,6 @@ impl Shell {
             if let Some(part) = self.session.omitted_status(window) {
                 status.push(crate::content::text_in(texts, &language, &part));
             }
-            if let Some(part) = self.session.media_status(window) {
-                status.push(crate::content::text_in(texts, &language, &part));
-            }
             if view.page_size().is_some() {
                 status.push(zoom_text(texts, &language, view.percent()));
             }

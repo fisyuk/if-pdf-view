@@ -13,7 +13,7 @@ use ifpdf_view_commands::{
     Live, News, Opening, Origin, Overlay, PagePoint, PanelView, PictureOf, Pressure, Registrar,
     RunContext, Session, Sign, Text, TextKey, ToolView, Turn, ViewExtension, WindowId, Zoom,
 };
-use ifpdf_view_document::testing::{pages_pdf, separation};
+use ifpdf_view_document::testing::{marked_sheet_pdf, pages_pdf, separation};
 use ifpdf_view_drawing::{
     Drawn, EngineRender, LayerChoice, LineWeight, Painted, PlatesRequest, ROUGH_K, Region, Render,
     Strokes, TILE_SIDE, Tile,
@@ -4155,17 +4155,14 @@ fn a_making_leaves_the_log_to_the_document_shown() {
     };
     let begun = |bench: &mut Bench, name: &str, makings: usize| {
         bench.open(w, name, &wrapped::wrap(&pdf_file()));
+        // Wished while the file is read: the document shown is turned as the making begins.
+        bench.run(w, "view.media", json!({}));
         bench.until("the making begins", |_| {
             switches.made.load(Ordering::SeqCst) == makings
         });
         last_action(&bench.session, "file.open")
     };
-    let plain = pages_pdf(
-        300.0,
-        280.0,
-        &[("<< >>".to_string(), b"0 0 90 90 re f".to_vec())],
-    );
-    bench.open(w, "a.pdf", &plain);
+    bench.open(w, "a.pdf", &marked_sheet_pdf());
     bench.settle();
     let plain = log_name(&bench, w);
     bench.run(w, "view.zoom.set", json!({ "scale": 16.0 }));
@@ -4175,6 +4172,7 @@ fn a_making_leaves_the_log_to_the_document_shown() {
 
     // (a) What the area asks for is the shown document's, not the opening's.
     let opening = begun(&mut bench, "b.wrapped", 1);
+    assert!(bench.shown(w).expect("a.pdf").shows_media());
     let pushed = bench.session.timing().pushed();
     bench.session.set_area(w, 1500.0, 1300.0, 1.0);
     bench.until("the greater area", drained);

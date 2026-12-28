@@ -331,6 +331,7 @@ impl Known {
                         comments: false,
                         lines,
                         output: output_key(document),
+                        media: document.shows_media(),
                     };
                     for (page, notes) in cache.drawn_notes(document, &drawn) {
                         for profile in notes.profiles() {

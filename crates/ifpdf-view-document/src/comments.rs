@@ -191,7 +191,11 @@ pub fn read(document: &Document, cancel: &Cancel) -> Result<Comments, Stopped> {
             comments.page_unread(number);
             continue;
         };
-        let reading = Reading { pdf, cancel };
+        let reading = Reading {
+            pdf,
+            media: document.shows_media(),
+            cancel,
+        };
         match reading.annots(&page) {
             Ok(Some(annots)) => {
                 let unread = comments.unread;
@@ -310,6 +314,8 @@ struct Threads {
 
 struct Reading<'a> {
     pdf: &'a ifpdf_model::Document,
+    /// The pages are shown by their media box ([`Document::by_media`]): a comment is cut by it.
+    media: bool,
     cancel: &'a Cancel,
 }
 
@@ -382,7 +388,10 @@ impl Reading<'_> {
         let mut order: Vec<usize> = (0..links.len()).filter(listed).collect();
         let head = |index: usize| threads.head.get(index).copied().unwrap_or(index);
         order.sort_by_key(|&index| head(index));
-        let page_box = page.crop_box();
+        let page_box = match self.media {
+            true => page.media_box(),
+            false => page.crop_box(),
+        };
         for thread in order.chunk_by(|&a, &b| head(a) == head(b)) {
             go_on(self.cancel)?;
             if comments.items.len() == COMMENTS {

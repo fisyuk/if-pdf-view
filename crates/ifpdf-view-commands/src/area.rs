@@ -1,28 +1,25 @@
 //! The area of the page a window shows: the crop box, or with "Show
-//! Whole Media Box" (`view.media`) the whole media box, through a drawing copy of the document
-//! ([`ifpdf_view_document::Document::whole`]). The wish is the window's, never stored. The copy is
-//! made in a job, in the opening's own where the window wishes it already, and shown by
-//! [`Way::Area`], which keeps what the person has there and what is known of the file.
+//! Whole Media Box" (`view.media`) the whole media box, of the same open document.
+//! The wish is the
+//! window's, never stored. A turn of the switch acts at once, or as soon as another file on its way
+//! into the window is read ([`Session::turn_area`]): it keeps what the person has there and what is
+//! known of the file.
 
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use ifpdf_view_document::{Document, GivenProfile};
 
 use super::meter::MeterMark;
 use super::{
-    DocumentId, InfoState, Job, JobError, JobHandle, JobResult, JobStop, Jobs, MadeBeside, Opened,
-    Session, Source, View, Way, WindowId, opened, panic_message,
+    DocumentId, Kind, Next, Open, Session, View, WindowId, draw_error, guarded, raise_picture,
+    refuse_page, trial,
 };
-use crate::extension::{PagePoint, Text};
+use crate::extension::PagePoint;
 use crate::history::Spot;
-use crate::texts::TextKey;
-use crate::timing::{CallLog, JobLog};
-use crate::view::Coming;
 
 /// What an opening's end needs of its window: how much a kept store may hold, whether the window
 /// wishes the whole media box, and the profile given for its document, which the first picture of
-/// that document made anew, read again or by its other area is drawn by.
+/// that document made anew or read again is drawn by.
 #[derive(Clone)]
 pub(crate) struct Shows {
     pub limit: u64,
@@ -30,39 +27,13 @@ pub(crate) struct Shows {
     pub given: Option<Arc<GivenProfile>>,
 }
 
-/// A change of the area shown, in flight, the window's one.
-pub(super) struct AreaJob {
-    /// The document shown it was started for.
-    of: DocumentId,
-    whole: bool,
-    handle: JobHandle,
-    log: JobLog,
-}
-
-/// `document` as the window is to show it, and whether the whole media box was asked for in vain: a
-/// document with no larger media box, and one whose copy the engine refuses. That is told in the log
-/// and fails no opening: the document stands by its crop boxes then.
-pub(super) fn drawn(document: Document, whole: bool) -> (Document, bool) {
-    if !whole {
-        return (document.file().clone(), false);
-    }
-    let copy = catch_unwind(AssertUnwindSafe(|| document.whole()));
-    let reason = match copy {
-        Ok(Ok(Some(copy))) => return (copy, false),
-        Ok(Ok(None)) => return (document, true),
-        Ok(Err(error)) => error.to_string(),
-        Err(payload) => format!("panicked: {}", panic_message(payload.as_ref())),
-    };
-    tracing::warn!(reason, "the media box cannot be shown: the crop box stays");
-    (document, true)
-}
-
 /// `view.media`'s act: the whole media box wished in the window as `shown` says, or the other way
-/// where it is left out. The next poll begins the change ([`Session::poll_areas`]).
+/// where it is left out.
 pub(crate) fn show_media(session: &mut Session, window: WindowId, shown: Option<bool>) {
     session.with_view(window, |view| {
         view.whole_media = shown.unwrap_or(!view.whole_media);
     });
+    session.turn_area(window);
 }
 
 impl View {
@@ -150,163 +121,132 @@ impl Session {
         }
     }
 
-    /// The change of the area due in `window`: the document shown, and the area wished, which is not
-    /// the one it is shown by. None while a document comes into the window, for the job that brings
-    /// it asks the wish itself, and none where there is no copy to show.
-    fn area_due(&self, window: WindowId) -> Option<(DocumentId, bool)> {
-        let view = self.views.get(&window)?;
-        let id = view.document.filter(|_| view.coming == Coming::Nothing)?;
-        let (open, whole) = (self.documents.get(&id)?, view.whole_media);
-        let other = whole != open.document.is_whole() && !(whole && open.no_whole);
-        other.then_some((id, whole))
-    }
-
-    /// Takes the changes of the area that are done, and starts those due; whether anything shown
-    /// changed. The window shows the old area, and works, until its job has ended.
-    pub(super) fn poll_areas(&mut self, jobs: &Jobs) -> bool {
-        let mut changed = false;
-        for window in self.windows.clone() {
-            let due = self.area_due(window);
-            if let Some(job) = self.area_jobs.get(&window) {
-                let comes = (self.views.get(&window)).is_some_and(|v| v.coming != Coming::Nothing);
-                if comes && self.still_wished(window, job) {
-                    continue;
-                }
-                if due != Some((job.of, job.whole)) {
-                    self.end_area(window);
-                } else if let Some(result) = job.handle.try_result()
-                    && let Some(job) = self.area_jobs.remove(&window)
-                {
-                    changed |= self.apply_area(window, &job, result);
-                }
-            }
-            if !self.area_jobs.contains_key(&window)
-                && let Some((id, whole)) = self.area_due(window)
-            {
-                self.start_area(window, id, whole, jobs);
-            }
-        }
-        changed
-    }
-
-    /// Whether the window shows the document of `job` and wishes the area it makes.
-    fn still_wished(&self, window: WindowId, job: &AreaJob) -> bool {
-        (self.views.get(&window))
-            .is_some_and(|view| view.document == Some(job.of) && view.whole_media == job.whole)
-    }
-
-    /// Starts the job of the change of `window` to the area `whole` tells: the document of it, with
-    /// all an opening gives, by what the opening of the one shown learned of the file. The disk is
-    /// asked for no file.
-    fn start_area(&mut self, window: WindowId, id: DocumentId, whole: bool, jobs: &Jobs) {
-        let (shows, beside) = (self.shows(window), self.looks_beside());
-        let name = (self.views.get(&window)).and_then(|view| view.name.clone());
-        let Some(open) = self.documents.get(&id) else {
-            return;
-        };
-        let of = (
-            name.unwrap_or_default(),
-            open.handle.clone(),
-            open.version.clone(),
-        );
-        let document = open.document.clone();
-        let handle = jobs.spawn_apart(Job::new(move |stop: &JobStop| {
-            opened(of, document, MadeBeside::default(), shows, &beside, stop)
-        }));
-        let log = self.job_spawned(Some(window), "area", Vec::new());
-        self.area_jobs.insert(
-            window,
-            AreaJob {
-                of: id,
-                whole,
-                handle,
-                log,
-            },
-        );
-        self.stages.spawned = true;
-    }
-
-    /// Shows the document a change of the area gave, or marks the one shown as having no copy.
-    fn apply_area(&mut self, window: WindowId, job: &AreaJob, result: JobResult) -> bool {
-        let outcome = match &result {
-            Ok(_) => "finished",
-            Err(JobError::Stopped) => "stopped",
-            Err(_) => "failed",
-        };
-        self.area_ended(window, job, outcome);
-        let opened = match result {
-            Ok(value) => value.downcast::<Opened>().ok(),
-            // Nobody but a new wish stops it: it begins again.
-            Err(JobError::Stopped) => return false,
-            Err(error) => {
-                tracing::warn!(reason = %error.to_error(), "the other area cannot be shown");
-                None
-            }
-        };
-        let Some(open) = self.documents.get_mut(&job.of) else {
-            return false;
-        };
-        let Some(opened) = opened.filter(|opened| !opened.no_whole) else {
-            open.no_whole = true;
-            return true;
-        };
-        let source = match &open.source {
-            Source::Path(path) => Source::Path(path.clone()),
-            Source::Handle(handle) => Source::Handle(handle.clone()),
-        };
-        self.install(window, *opened, source, Way::Area)
-    }
-
-    /// Ends the change of the area in flight of `window`; its result is dropped.
-    pub(super) fn end_area(&mut self, window: WindowId) {
-        if let Some(job) = self.area_jobs.remove(&window) {
-            job.handle.stop();
-            self.area_ended(window, &job, "stopped");
-        }
-    }
-
-    fn area_ended(&mut self, window: WindowId, job: &AreaJob, outcome: &'static str) {
-        let call = CallLog::ran(&job.handle, outcome);
-        let now = std::time::Instant::now();
-        let ended = (outcome, None);
-        self.job_ended(Some(window), "area", &job.log, ended, call.as_ref(), now);
-    }
-
-    /// Moves what is known of the file from the document `old` to `new`, the same one by its other
-    /// area: nothing of it is asked, gathered or walked again, but by another simulation profile
-    /// than it was read by ([`Session::ask_information`]). The walk in flight goes on for `new`, for
-    /// it is made once.
-    pub(super) fn carry_area(&mut self, old: DocumentId, new: DocumentId) {
-        let Some(from) = self.documents.get_mut(&old) else {
-            return;
-        };
-        let (profiles, walking) = (std::mem::take(&mut from.profiles), from.walking.take());
-        let (walk_made, walked) = (from.walk_made, from.walked.take());
-        let (version, beside) = (from.version.clone(), from.beside.clone());
-        let remarks = std::mem::take(&mut from.remarks);
-        let (answer, about) = (from.answer.take(), from.about.take());
-        let Some(to) = self.documents.get_mut(&new) else {
-            return;
-        };
-        to.profiles = profiles;
-        to.profiles.under(&to.document);
-        (to.walk_made, to.walked) = (walk_made, walked);
-        to.walking = walking.map(|mut walking| {
-            walking.document = to.document.clone();
-            walking
+    /// Shows the document of `window` by the area the window wishes, where that is another one
+    /// ([`Document::by_media`]). A document on its way into the window is shown so as it comes. While
+    /// its file is read the one shown stands still: no other picture of it could be drawn, so it
+    /// keeps the one it has and is turned once the reading is over, if it is still there.
+    pub(super) fn turn_area(&mut self, window: WindowId) {
+        let view = self.views.get(&window).filter(|view| !view.stands_still());
+        let turned = view.and_then(|view| {
+            let id = view.document?;
+            let shown = &self.documents.get(&id)?.document;
+            let document = shown.by_media(view.whole_media);
+            (document.shows_media() != shown.shows_media()).then_some((id, document))
         });
-        to.version = version;
-        to.beside = to.beside.take().or(beside);
-        to.remarks = remarks;
-        (to.answer, to.about) = (answer, about);
-        let known = self.info.get(&old).filter(|of| **of != InfoState::Reading);
-        if let Some(known) = known.cloned() {
+        if let Some((id, document)) = turned {
+            self.telling_links(|session| session.show_area(window, id, document));
+        }
+    }
+
+    /// Shows `document`, the one of number `old` by its other area. Nothing is opened, read or
+    /// gathered again: the open document goes on, its store with it, under another number, so that
+    /// whatever was found on its pages or is on its way for the number it had goes by itself, as it
+    /// does with a document that leaves the window.
+    fn show_area(&mut self, window: WindowId, old: DocumentId, document: Document) {
+        // The document may be at work: drawn, read, searched.
+        self.stop_search(window);
+        self.stop_searches();
+        self.clear_frame(window);
+        // What comes into the window goes on coming: another file, or another version of this one.
+        self.stop_kinds(window, |kind| {
+            !matches!(kind, Kind::Opening | Kind::Making | Kind::Reload)
+        });
+        let asked = self.asked_before(window);
+        self.release_map(window);
+        self.near.remove(&window);
+        let Some(view) = self.views.get_mut(&window) else {
+            return;
+        };
+        // The picture in flight is of the area gone: its page, ppi and region may be this one's.
+        raise_picture(view);
+        trial::drop_trial(view);
+        view.in_flight = None;
+        view.composing = None;
+        let (page, name) = (view.page, view.name.clone().unwrap_or_default());
+        let given = view.given.clone();
+        let Some(open) = self.documents.remove(&old) else {
+            return;
+        };
+        self.next_document += 1;
+        let id = DocumentId(self.next_document);
+        let next = Next {
+            id,
+            name,
+            pages: document.page_count(),
+            means: document.format().is_some(),
+            lines: document.made().is_some_and(|made| made.lines),
+            boxes: Some(
+                guarded(|| self.render.boxes(&document, page)).map_err(|error| draw_error(&error)),
+            ),
+            given,
+            output: ifpdf_view_drawing::output_key(&document),
+            media: document.shows_media(),
+            waits: None,
+        };
+        let size = guarded(|| self.render.size(&document, page));
+        let handle = open.handle.clone();
+        let (open, found) = open.by_area(old, document);
+        self.documents.insert(id, open);
+        self.renumber(old, id);
+        self.host_queue.push((window, id, handle));
+        let mut old_view = None;
+        if let Some(next) = self.next_view(window, next)
+            && let Some(view) = self.views.get_mut(&window)
+        {
+            let next = View {
+                coming: view.coming,
+                ..next.of_other_area(view)
+            };
+            let old = std::mem::replace(view, next);
+            let place = old.spot();
+            old_view = Some(old);
+            match size {
+                Ok(size) => {
+                    view.size = Some(size);
+                    self.stay(window, place);
+                    self.drop_outside(window);
+                }
+                Err(error) => refuse_page(view, &error),
+            }
+        }
+        self.drop_unused_with(old_view);
+        self.drop_and_reclaim(found, true);
+        self.ask_information(id);
+        self.refresh_inks(window);
+        // The information is there already: the first picture is drawn by it, and the engine's
+        // answers kept of this area are heard.
+        self.hear_profiles(true);
+        self.relayer(window);
+        // The file is the same and its log too: the line of a document that comes is left to it.
+        if !self.views.get(&window).is_some_and(View::comes) {
+            self.document_line(window, None);
+        }
+        self.asks_anew(window, Some(asked));
+        self.tell_guests(window, |window| ifpdf_view_extension::Request::Opened {
+            window,
+            again: true,
+        });
+        // What a guest holds in the page's space holds still; the stage is another one.
+        self.tell_guests(window, |window| ifpdf_view_extension::Request::Frame {
+            window,
+        });
+        self.reloaded_linked(window);
+    }
+
+    /// What is known of the file of the document `old`, and what is on its way of it, is that of
+    /// `new`, the same document by its other area.
+    fn renumber(&mut self, old: DocumentId, new: DocumentId) {
+        if let Some(known) = self.info.remove(&old) {
             self.info.insert(new, known);
+        }
+        if let Some(job) = self.info_job.as_mut().filter(|job| job.document == old) {
+            job.document = new;
         }
         if let Some(job) = self.walk_job.as_mut().filter(|job| job.document == old) {
             job.document = new;
         }
-        for id in self.walk_queue.iter_mut().filter(|id| **id == old) {
+        let queued = self.info_queue.iter_mut().chain(&mut self.walk_queue);
+        for id in queued.filter(|id| **id == old) {
             *id = new;
         }
     }
@@ -339,17 +279,41 @@ impl Session {
             view.meter.mark = mark;
         });
     }
+}
 
-    /// The status line's part on a page shown by its crop box though the window wishes the whole
-    /// media box: the engine does not edit that page, or made no copy of the document. None while the
-    /// change is on its way.
-    pub fn media_status(&self, window: WindowId) -> Option<Text> {
-        let view = self.views.get(&window).filter(|view| view.whole_media)?;
-        if self.area_jobs.contains_key(&window) || self.area_due(window).is_some() {
-            return None;
+impl Open {
+    /// This document, of number `old`, shown as `document`, itself by its other area: with what is
+    /// known of the file, and nothing found on its pages, which is given beside it, to be let go.
+    fn by_area(mut self, old: DocumentId, document: Document) -> (Open, impl Send + 'static) {
+        if let Some(walking) = &mut self.walking {
+            walking.document = document.clone();
         }
-        let boxes = view.page_boxes()?.as_ref().ok()?;
-        let cut = boxes.media.rect != boxes.crop.rect && boxes.shown == boxes.crop.rect;
-        cut.then(|| Text::Key(TextKey::message("status-media-crop")))
+        self.anew_of.push(old);
+        let found = (
+            std::mem::take(&mut self.marks),
+            std::mem::take(&mut self.codes),
+            std::mem::take(&mut self.dies),
+            std::mem::take(&mut self.layouts),
+            std::mem::take(&mut self.sides),
+            std::mem::take(&mut self.small),
+        );
+        // The rooms of the calls at rest are those of this area too, as of a document that comes.
+        let open = Open {
+            document,
+            around_grown: 0,
+            around_bytes: 0,
+            around_capped: false,
+            prepare_grown: 0,
+            prepare_bytes: 0,
+            prepare_capped: false,
+            map_grown: 0,
+            map_grown_most: 0,
+            map_bytes: 0,
+            map_capped: false,
+            held: std::collections::HashMap::new(),
+            came: std::time::Instant::now(),
+            ..self
+        };
+        (open, found)
     }
 }

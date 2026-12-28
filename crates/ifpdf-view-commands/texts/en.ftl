@@ -757,7 +757,6 @@ status-repaired = Drawn with repairs ({ $number ->
     }): see Messages
 status-omitted-repaired = Drawn with omissions (objects: { $omitted }) and repairs (defects: { $repaired }): see Messages
 status-omitted-some-repaired = Drawn with omissions and repairs (defects: { $repaired }): see Messages
-status-media-crop = Shown by the crop box: the media box of this page cannot be shown
 repaired-title = Repaired
 repaired-count = { $number ->
         [one] 1 defect

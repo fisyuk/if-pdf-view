@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ifpdf_view_document::testing::{
-    SHEET_CROPS, boxed_pages_pdf, cropped_twice_pdf, form, marked_sheet_pdf, objects_pages_pdf,
+    SHEET_CROPS, boxed_pages_pdf, form, marked_sheet_pdf, objects_pages_pdf,
 };
 use ifpdf_view_drawing::{EngineRender, TILE_DISK_BYTES, TileCache, TileStore};
 use serde_json::{Value, json};
@@ -47,9 +47,11 @@ fn shown(bench: &Bench) -> DocumentId {
     bench.view().document().expect("a document")
 }
 
-/// Whether the window shows the drawing copy.
+/// Whether the window shows the whole media box.
 fn whole(bench: &Bench) -> bool {
-    bench.session.documents[&shown(bench)].document.is_whole()
+    bench.session.documents[&shown(bench)]
+        .document
+        .shows_media()
 }
 
 /// The point in the middle of `window` from the top left of the area shown, in points.
@@ -101,12 +103,11 @@ fn the_switch_keeps_the_place_and_the_marks() {
     let at = |[x, y]: [f64; 2]| json!({ "page": 1, "x": x, "y": y });
     bench.run("meter.point", at(held));
     bench.session.settle(&bench.jobs);
-    let hash = |bench: &Bench| bench.session.documents[&shown(bench)].document.hash();
     let told = |bench: &Bench| {
         let (view, tape) = (bench.view(), state(bench).held.map(|of| (of.from, of.to)));
         (view.meter().mark.clone(), tape, view.scale())
     };
-    let (first, before) = (hash(&bench), told(&bench));
+    let before = told(&bench);
     let points = Some(MeterMark::Points(vec![point(held)]));
     assert_eq!(
         (&before.0, before.1),
@@ -116,11 +117,11 @@ fn the_switch_keeps_the_place_and_the_marks() {
 
     turn(&mut bench, true);
     assert_eq!(bench.view().page_size(), Some([320.0, 240.0]));
-    assert_ne!(hash(&bench), first);
+    assert!(whole(&bench));
     assert_near(user_middle(&bench, window, SHEET), [130.0, 110.0], "on");
     assert_eq!(told(&bench), before);
     turn(&mut bench, false);
-    assert_eq!((hash(&bench), told(&bench)), (first, before.clone()));
+    assert_eq!((whole(&bench), told(&bench)), (false, before.clone()));
     assert_eq!(bench.view().page_size(), Some([200.0, 140.0]));
     assert_near(user_middle(&bench, window, crop), [130.0, 110.0], "off");
 
@@ -154,18 +155,14 @@ fn the_switch_keeps_the_place_and_the_marks() {
     }
 }
 
-/// the stores are told of a document by both its areas, whichever is shown: a turn of the switch
-/// deletes no tile of the other.
+/// both areas' tiles are those of one document, in memory and on the disk, whichever is shown.
 #[test]
 fn the_tiles_of_both_areas_are_the_document_s() {
     let folder = Folder::new("area-tiles");
     let path = folder.file("sheet.pdf", &marked_sheet_pdf());
     let document = ifpdf_view_document::Document::open(marked_sheet_pdf()).expect("a PDF");
-    let copy = document.whole().expect("it is edited").expect("a copy");
-    let hashes = std::collections::HashSet::from([document.hash(), copy.hash()]);
-    let hex = |hash: [u8; 32]| hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let mut both = [hex(document.hash()), hex(copy.hash())];
-    both.sort();
+    let hash = document.hash();
+    let name = hash.iter().map(|b| format!("{b:02x}")).collect::<String>();
 
     let mut bench = Bench::new(Arc::new(EngineRender), 2);
     let tiles = folder.0.join("tiles");
@@ -175,13 +172,15 @@ fn the_tiles_of_both_areas_are_the_document_s() {
     bench.session.set_area(bench.window, 400.0, 300.0, 1.0);
     bench.open(&path);
     bench.session.settle(&bench.jobs);
-    let held = || super::cache::on_disk(&store, &tiles);
-    assert_eq!(held(), [hex(document.hash())]);
-    assert_eq!(bench.session.closed_contents(&[]), hashes, "off");
-    for on in [true, false] {
+    for on in [false, true, false] {
         turn(&mut bench, on);
-        assert_eq!(held(), both, "the switch {on}");
-        assert_eq!(bench.session.closed_contents(&[]), hashes, "{on}");
+        assert_eq!(
+            super::cache::on_disk(&store, &tiles),
+            std::slice::from_ref(&name),
+            "{on}"
+        );
+        let closed = bench.session.closed_contents(&[]);
+        assert_eq!(closed, std::collections::HashSet::from([hash]), "{on}");
         let shown = [shown(&bench)];
         assert!(bench.session.closed_contents(&shown).is_empty(), "{on}");
     }
@@ -203,7 +202,7 @@ fn the_last_wish_stands() {
                 std::fs::write(&path, other).expect("another version");
                 bench.run("file.reload", json!({}));
             }
-            // A poll starts the job and takes no result of it: the next wish finds it in flight.
+            // A poll starts what the area asks: the next wish finds it in flight.
             for on in [last, !last, last] {
                 wish(&mut bench, window, on);
                 bench.session.poll(&bench.jobs);
@@ -215,7 +214,6 @@ fn the_last_wish_stands() {
             wish(&mut bench, window, last);
             bench.session.settle(&bench.jobs);
             assert_eq!(whole(&bench), last, "{what}, there and back");
-            assert!(bench.session.area_jobs.is_empty(), "{what}");
         }
     }
     // The area comes while the reload waits for the workers, both held: with an ink alone its picture
@@ -241,13 +239,35 @@ fn the_last_wish_stands() {
         bench.session.poll(&bench.jobs);
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
+    // At once, while the reload is on its way.
     wish(&mut bench, window, true);
-    let size = Some([320.0, 240.0]);
-    bench.poll_until(|session| session.view(window).and_then(|view| view.page_size()) == size);
+    assert_eq!(bench.view().page_size(), Some([320.0, 240.0]));
     assert!(bench.session.reload_begun(window) && !now(&bench));
     drop(held);
     bench.session.settle(&bench.jobs);
     assert!(now(&bench) && whole(&bench), "the version just written");
+
+    // While another file is read nothing of this one is drawn: the picture stays till the reading
+    // ends, by a refusal or a stop, and then the area is the one wished.
+    let broken = folder.file("broken.pdf", b"no PDF");
+    for (stop, on) in [(false, false), (true, true)] {
+        let picture = |bench: &Bench| bench.view().shown().map(Arc::as_ptr);
+        let before = picture(&bench);
+        let held = [0, 1].map(|_| bench.hold(Kind::Search, u64::MAX));
+        bench.open(&broken);
+        wish(&mut bench, window, on);
+        bench.session.poll(&bench.jobs);
+        assert!(before.is_some() && picture(&bench) == before, "{stop}");
+        assert_eq!(whole(&bench), !on, "{stop}");
+        if stop {
+            bench.session.stop_drawing(window);
+        }
+        drop(held);
+        bench.session.settle(&bench.jobs);
+        assert_eq!(whole(&bench), on, "{stop}");
+        assert!(picture(&bench).is_some_and(|new| Some(new) != before));
+        assert_eq!(bench.message(), (!stop).then_some("open.pdf"));
+    }
 
     std::fs::remove_file(&path).expect("the file goes");
     turn(&mut bench, false);
@@ -487,28 +507,38 @@ fn what_goes_by_the_page_shown_goes_by_the_media_box() {
     assert_near(at, [50.0, 20.0], "the crop box's corner on the raster");
 }
 
-/// the status line tells of the page alone the engine leaves cut at its crop box, and not while
-/// the other area is on its way.
+/// the open comment is closed by a turn, the comments themselves stay.
 #[test]
-fn the_status_line_tells_of_a_page_still_cut() {
-    let folder = Folder::new("area-status");
-    let mut bench = bench_of(&folder.file("twice.pdf", &cropped_twice_pdf(true)));
-    let window = bench.window;
-    let told = |bench: &Bench| bench.session.media_status(window).is_some();
-    assert!(!told(&bench), "off");
-    wish(&mut bench, window, true);
-    assert!(!told(&bench), "wished");
-    bench.session.poll(&bench.jobs);
-    assert!(
-        !bench.session.area_jobs.is_empty() && !told(&bench),
-        "on its way"
-    );
-    bench.session.settle(&bench.jobs);
-    assert!(told(&bench), "the page in the tree twice");
-    bench.run("view.page.go", json!({ "page": 3 }));
-    bench.session.settle(&bench.jobs);
-    assert!(!told(&bench), "a page shown whole");
-    bench.run("view.page.go", json!({ "page": 1 }));
-    turn(&mut bench, false);
-    assert!(!told(&bench), "off again");
+fn a_turn_closes_the_open_comment() {
+    use crate::Content;
+    let folder = Folder::new("area-comment");
+    let pdf = ifpdf_view_document::testing::commented_pdf(0, true);
+    let mut bench = bench_of(&folder.file("commented.pdf", &pdf));
+    // The comments listed, and how many of them are chosen.
+    let rows = |bench: &Bench| {
+        let id = "view.comments";
+        let panel = bench.registrar.find_panel(id).expect("registered");
+        let of = crate::PanelView::new(&bench.session, bench.window).of(id);
+        let Content::List(rows) = panel.content(&of) else {
+            panic!("the drawer is a list");
+        };
+        let chosen = (rows.iter()).filter_map(|row| match row {
+            Content::Row { selected, .. } => Some(*selected),
+            _ => None,
+        });
+        let chosen: Vec<bool> = chosen.collect();
+        (
+            chosen.len(),
+            chosen.iter().filter(|chosen| **chosen).count(),
+        )
+    };
+    let (all, none) = rows(&bench);
+    assert!(all > 0 && none == 0);
+    for on in [true, false] {
+        bench.run("comments.show", json!({ "n": 1 }));
+        bench.session.settle(&bench.jobs);
+        assert_eq!(rows(&bench), (all, 1));
+        turn(&mut bench, on);
+        assert_eq!(rows(&bench), (all, 0), "{on}");
+    }
 }

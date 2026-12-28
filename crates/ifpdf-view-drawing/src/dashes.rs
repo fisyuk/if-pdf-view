@@ -387,7 +387,7 @@ pub(crate) fn samples(
         height: side(height),
     };
     let colors = colors(document)?;
-    let options = preview_options(72, region, None, cancel, &colors.profiles, 2)?;
+    let options = preview_options((false, 72), region, None, cancel, &colors.profiles, 2)?;
     let page = page_of(&swatches, 1)?;
     let preview = ifpdf_preview::preview_plates_max_k(engine_of(&swatches)?, &page, &options, 1)
         .map_err(engine_error)?;

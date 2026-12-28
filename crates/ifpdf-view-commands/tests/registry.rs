@@ -1253,7 +1253,6 @@ fn every_text_is_in_english_and_russian() {
         "omitted-more",
         "status-omitted-some",
         "status-omitted-some-repaired",
-        "status-media-crop",
         // What the engine drew with a repair.
         "status-repaired",
         "status-omitted-repaired",

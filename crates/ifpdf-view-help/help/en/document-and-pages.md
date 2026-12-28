@@ -46,7 +46,7 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 - With {cmd:view.media} on, the tools, the checks and {cmd:repeat.on} work outside the crop box too, and a percentage of the area counts all that is shown.
 - The switch changes neither the sizes in {panel:view.pages} nor what {panel:view.document} tells. Coordinates are still counted from the top left corner of the crop box, so a point left of it or above it is negative.
 - At the turn of the switch the open comment closes and the barcodes found are cleared. Turning it off also removes a line of {tool:view.tape} or a band of {tool:view.gauge} that ends outside the crop box, and the points of {tool:view.meter} out there.
-- A page whose crop box is as large as its media box looks the same either way. Where View cannot show a page's whole media box, the page stays by its crop box and the status line says **Shown by the crop box: the media box of this page cannot be shown**.
+- A page whose crop box is as large as its media box looks the same either way.
 - Each window has its own switch, linked windows too: they stay on the same place of the page whichever area each of them shows.
 - A box the file does not set is shown as the box it falls back to, such as "not set, as Media".
 - Sizes follow the units of the window: {cmd:view.units}.

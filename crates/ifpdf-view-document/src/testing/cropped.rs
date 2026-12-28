@@ -2,28 +2,23 @@
 
 use super::{assemble, boxed_pages_pdf, separation};
 
-/// One page object with a crop box smaller than its media box that stands in the page tree twice,
-/// and with `more` a second one after them, which stands there once.
-pub fn cropped_twice_pdf(more: bool) -> Vec<u8> {
-    let page = |rest: &str| {
-        format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 160] \
-             /CropBox [20 10 180 150] /Resources << >> {rest} >>"
-        )
-        .into_bytes()
-    };
-    let (kids, count) = match more {
-        true => ("3 0 R 3 0 R 4 0 R", 3),
-        false => ("3 0 R 3 0 R", 2),
-    };
-    let mut objects = vec![
+/// Three pages with a crop box smaller than their media box and a black mark outside it, at 4 to 12,
+/// 144 to 152: one page object that stands in the page tree twice, and a page written straight into
+/// `/Kids`.
+pub fn cropped_twice_pdf() -> Vec<u8> {
+    let page = "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 160] \
+                /CropBox [20 10 180 140] /Resources << >> /Contents 4 0 R >>";
+    let content = "0 0 0 1 k 4 144 8 8 re f";
+    let objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        format!("<< /Type /Pages /Kids [{kids}] /Count {count} >>").into_bytes(),
-        page(""),
+        format!("<< /Type /Pages /Kids [3 0 R 3 0 R {page}] /Count 3 >>").into_bytes(),
+        page.as_bytes().to_vec(),
+        format!(
+            "<< /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        )
+        .into_bytes(),
     ];
-    if more {
-        objects.push(page(""));
-    }
     assemble(&objects, "")
 }
 

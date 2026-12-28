@@ -576,7 +576,7 @@ pub struct PageBoxes {
     pub trim: ShownBox,
     pub art: ShownBox,
     /// The box the page is drawn by: the crop box, or the media box in a document that shows it whole
-    /// (`Document::whole`). A page the engine will not edit stays by its crop box there too.
+    /// (`Document::by_media`).
     pub shown: ShownRect,
     /// `/Rotate`: 0, 90, 180, 270.
     pub rotate: u16,
@@ -646,15 +646,15 @@ impl PageBoxes {
 /// matrix's translation `f` is the raster's height plus terms that are exact, so the rounding
 /// is taken out of `f` alone: the page's height less the raster's.
 ///
-/// Of a drawing copy (`Document::whole`) the matrix and the box shown are the copy's, and the five
-/// boxes the file's: in the copy the boxes the page does not give would fall to its media box.
+/// Of a document shown by its media boxes (`Document::by_media`) the matrix and the box shown go by
+/// those, and the five boxes are the file's.
 pub fn engine_boxes(document: &Document, page: usize) -> Result<PageBoxes, DrawError> {
     if let Some(file) = document.format() {
         return format::boxes(file.as_ref(), page);
     }
-    let drawn = page_of(document, page)?;
-    let page = page_of(document.file(), page)?;
-    let geometry = ifpdf_render::geometry(&drawn, &box_options(72))
+    let page = page_of(document, page)?;
+    let media = document.shows_media();
+    let geometry = ifpdf_render::geometry(&page, &box_options(media, 72))
         .map_err(engine_error)?
         .value;
     let height = geometry
@@ -665,7 +665,7 @@ pub fn engine_boxes(document: &Document, page: usize) -> Result<PageBoxes, DrawE
     device[5] += height - f64::from(geometry.height);
     let [a, b, c, d, e, f] = device;
     let model = |error: ifpdf_model::Error| refused(error.code(), error);
-    let through = |page: &ifpdf_model::Page<'_>, kind: BoxKind| -> Result<ShownRect, DrawError> {
+    let through = |kind: BoxKind| -> Result<ShownRect, DrawError> {
         let rect = page.effective(kind).map_err(model)?.value;
         let corners = [
             [rect.left, rect.bottom],
@@ -700,7 +700,7 @@ pub fn engine_boxes(document: &Document, page: usize) -> Result<PageBoxes, DrawE
     };
     let shown = |kind: BoxKind| -> Result<ShownBox, DrawError> {
         Ok(ShownBox {
-            rect: through(&page, kind)?,
+            rect: through(kind)?,
             declared: page.declared(kind).map_err(model)?.value.is_some(),
         })
     };
@@ -710,7 +710,7 @@ pub fn engine_boxes(document: &Document, page: usize) -> Result<PageBoxes, DrawE
         bleed: shown(BoxKind::Bleed)?,
         trim: shown(BoxKind::Trim)?,
         art: shown(BoxKind::Art)?,
-        shown: through(&drawn, BoxKind::Crop)?,
+        shown: through(box_shown(media))?,
         rotate: page.rotate(),
         user_unit: page.user_unit(),
         device,
@@ -865,7 +865,7 @@ impl Render for EngineRender {
             return format::size(file.as_ref(), page);
         }
         let page = page_of(document, page)?;
-        let geometry = ifpdf_render::geometry(&page, &box_options(72))
+        let geometry = ifpdf_render::geometry(&page, &box_options(document.shows_media(), 72))
             .map_err(engine_error)?
             .value;
         let size = geometry
@@ -887,7 +887,7 @@ impl Render for EngineRender {
             return format::raster(file.as_ref(), page, ppi);
         }
         let page = page_of(document, page)?;
-        let geometry = ifpdf_render::geometry(&page, &box_options(ppi))
+        let geometry = ifpdf_render::geometry(&page, &box_options(document.shows_media(), ppi))
             .map_err(engine_error)?
             .value;
         if geometry.width == 0 || geometry.height == 0 {
@@ -1055,6 +1055,14 @@ impl EngineRender {
             return Err(refused(
                 "draw.output",
                 "the request's output is not the document's".to_string(),
+            )
+            .into());
+        }
+        // Nor one of the crop box under the key of the media box's.
+        if request.drawn.media != document.shows_media() {
+            return Err(refused(
+                "draw.media",
+                "the request's page box is not the document's".to_string(),
             )
             .into());
         }
@@ -1274,7 +1282,7 @@ fn walk_of(document: &Document, request: &PlatesRequest) -> Option<Arc<Walk<Pain
 fn walk_key(document: &Document, page: usize, layers: &LayerChoice) -> walk::Key {
     let lines = document.made().is_some_and(|made| made.lines);
     let output = lines.then(|| output_key(document)).flatten();
-    (page, layers.clone(), output)
+    (page, layers.clone(), output, document.shows_media())
 }
 
 /// What walks the page of `key` in `document`.
@@ -1282,7 +1290,7 @@ fn walked(
     document: &Document,
     key: &walk::Key,
 ) -> impl FnOnce(&Cancel) -> Result<Painted, DrawError> + Send + 'static {
-    let (document, (page, layers, _)) = (document.clone(), key.clone());
+    let (document, (page, layers, ..)) = (document.clone(), key.clone());
     // One walk serves the drawer of lines and the tools: it tells the lines' colors and dashes too.
     let lines = document.made().is_some_and(|made| made.lines);
     move |cancel: &Cancel| {
@@ -1365,7 +1373,7 @@ fn request_options(
     threads: usize,
 ) -> Result<PreviewOptions, DrawError> {
     let mut options = preview_options(
-        request.ppi,
+        (request.drawn.media, request.ppi),
         region,
         request.kept.as_ref(),
         &request.cancel,
@@ -1405,14 +1413,14 @@ fn request_options(
 /// the converted colors where the file's graphics state leaves it open: without it the shadows of RGB,
 /// Lab and ICC-based objects close.
 fn preview_options(
-    ppi: u32,
+    (media, ppi): (bool, u32),
     region: Region,
     kept: Option<&Kept>,
     cancel: &Cancel,
     profiles: &Profiles,
     threads: usize,
 ) -> Result<PreviewOptions, DrawError> {
-    let mut render = box_options(ppi);
+    let mut render = box_options(media, ppi);
     render.window = Some(window(region)?);
     if let Some(kept) = kept {
         render.kept = kept.store.clone();
@@ -1440,14 +1448,24 @@ fn preview_error(error: ifpdf_render::Error) -> DrawError {
     refused("draw.link", message.strip_prefix(": ").unwrap_or(message))
 }
 
-/// The options that fix a page's raster: `ppi`, its limits and the crop box, and the page's
-/// comments left out, as every reading leaves them. A
-/// picture's options add to these only what changes no geometry.
-fn box_options(ppi: u32) -> Options {
+/// The box a page is drawn by: with `media` the media box, else the crop box.
+fn box_shown(media: bool) -> BoxKind {
+    match media {
+        true => BoxKind::Media,
+        false => BoxKind::Crop,
+    }
+}
+
+/// The options that fix a page's raster: `ppi`, its limits and the box shown ([`box_shown`]), of a
+/// media box the whole of it, and the page's comments left out, as every reading leaves them.
+/// A picture's options add to these only what changes no
+/// geometry.
+fn box_options(media: bool, ppi: u32) -> Options {
     let mut options = Options::new(ppi);
     options.annotations = AnnotationChoice::WithoutMarkup;
     options.resolution = None;
-    options.page_box = BoxKind::Crop;
+    options.page_box = box_shown(media);
+    options.crop_clip = !media;
     options
 }
 
@@ -1540,7 +1558,7 @@ mod tests {
             width: 10,
             height: 10,
         };
-        let options = preview_options(72, region, None, &cancel, &Profiles::default(), 2)
+        let options = preview_options((false, 72), region, None, &cancel, &Profiles::default(), 2)
             .expect("the region is a window");
         assert!(!options.render.cancel.is_cancelled());
         cancel.cancel();
@@ -1562,7 +1580,7 @@ mod tests {
         };
         let bound = |kept: &Kept| {
             preview_options(
-                72,
+                (false, 72),
                 region,
                 Some(kept),
                 &Cancel::new(),

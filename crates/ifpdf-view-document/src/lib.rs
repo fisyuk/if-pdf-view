@@ -42,7 +42,7 @@
 //!
 //!
 //!
-//! the drawing copy that shows the whole media box ([`Document::whole`]).
+//! a document whose pages show their whole media box ([`Document::by_media`]).
 //!
 //! a document seen through a CMYK profile an extension gives ([`Document::under`]).
 //!
@@ -76,12 +76,12 @@ mod inks;
 mod intent_profile;
 mod layers;
 mod made;
+mod media_box;
 mod print_colors;
 mod screens;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod values;
-mod whole;
 
 pub use color_walk::{
     Begun, ColorClass, ColorFacts, ColorWalk, NotRead, ObjectKind, PageColors, UnreadProfile,
@@ -128,12 +128,12 @@ pub struct Document {
     intent: Arc<intent_profile::Read>,
     /// [`Document::color_walk`], made at its first call.
     colors: Arc<color_walk::Made>,
-    /// What a PDF is opened again by ([`Document::whole`]).
-    again: Option<whole::Again>,
-    /// The document a drawing copy was made of ([`Document::file`]).
-    original: Option<Arc<Document>>,
     /// [`Document::given`].
     given: Option<Arc<GivenProfile>>,
+    /// [`Document::shows_media`].
+    media: bool,
+    /// [`Document::cropped`].
+    cropped: Arc<media_box::Cropped>,
 }
 
 /// What holds the document. The engine's is in an `Arc`: the engine's page store kept between
@@ -194,11 +194,8 @@ impl Document {
         let started = Instant::now();
         let hash = sha256(&bytes);
         let hash_time = started.elapsed();
-        let engine = ifpdf_model::Document::open_gs_reading(
-            bytes.clone(),
-            &limits,
-            ifpdf_model::Repair::off(),
-        )?;
+        let engine =
+            ifpdf_model::Document::open_gs_reading(bytes, &limits, ifpdf_model::Repair::off())?;
         Ok(Document {
             kind: Kind::Pdf(Arc::new(engine)),
             bytes: length,
@@ -209,9 +206,9 @@ impl Document {
             made: None,
             intent: Arc::default(),
             colors: Arc::default(),
-            again: Some(whole::Again { bytes, guard }),
-            original: None,
             given: None,
+            media: false,
+            cropped: Arc::default(),
         })
     }
 
@@ -235,9 +232,9 @@ impl Document {
             made: None,
             intent: Arc::default(),
             colors: Arc::default(),
-            again: None,
-            original: None,
             given: None,
+            media: false,
+            cropped: Arc::default(),
         }
     }
 
@@ -255,9 +252,9 @@ impl Document {
     }
 
     /// The SHA-256 of the bytes the document was opened from, for a file that is not a PDF with its
-    /// reader's in it ([`format_hash`]), for a made PDF that of the PDF, with a word of its own where
-    /// the pages are of lines alone ([`MadeOf::lines`]), and for a drawing copy that of the word
-    /// `media` after it ([`Document::whole`]): the cache of its plates is keyed by it, so another file's tiles are never shown for this one. What names the file itself is
+    /// reader's in it ([`format_hash`]), and for a made PDF that of the PDF, with a word of its own
+    /// where the pages are of lines alone ([`MadeOf::lines`]): the cache of its plates is keyed by it,
+    /// so another file's tiles are never shown for this one. What names the file itself is
     /// [`Document::file_hash`].
     pub fn hash(&self) -> [u8; 32] {
         self.hash

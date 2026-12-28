@@ -337,12 +337,13 @@ impl Painted {
                 (Vec::new(), Some(code))
             }
         };
-        let crop_of = |page: &ifpdf_model::Page<'_>| {
-            let crop = page.effective(BoxKind::Crop).ok()?.value;
-            Some([crop.left, crop.bottom, crop.right, crop.top])
+        let rect_of = |kind: BoxKind| {
+            let rect = found.effective(kind).ok()?.value;
+            Some([rect.left, rect.bottom, rect.right, rect.top])
         };
-        let crop = crop_of(&page_of(document.file(), page)?);
-        let layers = layer_places(geometry.objects(), crop_of(&found));
+        let crop = rect_of(BoxKind::Crop);
+        let shown = rect_of(crate::box_shown(document.shows_media()));
+        let layers = layer_places(geometry.objects(), shown);
         let painted = Painted {
             hatches: dashes::hatches(&geometry),
             geometry,
@@ -1281,8 +1282,8 @@ mod tests {
         assert!(matches!(told, Err((None, DrawError::Canceled))), "{told:?}");
     }
 
-    /// a ground as large as the crop box is the page's ground in the drawing copy too, so
-    /// the same objects are told as lines.
+    /// a ground as large as the crop box is the page's ground with the media box shown
+    /// too, so the same objects are told as lines.
     #[test]
     fn a_page_shown_whole_keeps_its_lines() {
         let content = "0 0 0 0 k 10 10 76 76 re f 0 0 0 1 K 1 w \
@@ -1295,7 +1296,7 @@ mod tests {
             content.as_bytes().to_vec(),
         )]);
         let file = Document::open(pdf).expect("the page opens");
-        let whole = file.whole().expect("opens again").expect("a copy");
+        let whole = file.by_media(true);
         let told = [&file, &whole].map(|document| {
             let layers = LayerChoice::Document;
             let walk = Painted::of_lines(document, 1, &layers, &Cancel::new()).expect("the walk");

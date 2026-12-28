@@ -939,6 +939,9 @@ pub struct View {
     /// while the file's own profile is in force: both set by [`crate::session`]'s `simulation` alone.
     pub(crate) given: Option<Gift>,
     pub(crate) output: Option<[u8; 32]>,
+    /// The page is drawn by its whole media box: the wish of [`View::whole_media`] where the document
+    /// has a page that is cropped.
+    pub(crate) media: bool,
     /// Preview or a mode of an extension's: Preview
     /// when the window opens; kept while the window lives, never stored.
     pub(crate) mode: Mode,
@@ -1117,6 +1120,7 @@ impl View {
             // Laid on the new version before it came into the window.
             given: _,
             output: _,
+            media: _,
             mode: _,
             check: _,
             repeat: _,
@@ -1268,6 +1272,7 @@ impl Default for View {
             whole_media: false,
             given: None,
             output: None,
+            media: false,
             mode: Mode::Preview,
             check: None,
             repeat: false,
@@ -1661,6 +1666,7 @@ impl View {
             layers: self.layers.choice.clone(),
             profiles: self.profiles,
             output: self.output,
+            media: self.media,
             ..Drawn::default()
         }
     }

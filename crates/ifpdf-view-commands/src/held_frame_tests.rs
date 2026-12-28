@@ -39,6 +39,8 @@ struct Told {
     worked: Vec<([u32; 4], usize)>,
     /// The sum of the plates at each piece's first pixel.
     sums: Vec<u64>,
+    /// The news of the document and of its place, in order.
+    heard: Vec<&'static str>,
 }
 
 /// Whether the region of a piece holds nothing, as given.
@@ -187,6 +189,15 @@ impl wire::Guest for Strips {
                 if told.page.take().is_none() {
                     told.read += 1;
                 }
+                Response::Done
+            }
+            Request::Opened { again, .. } => {
+                let word = if again { "again" } else { "opened" };
+                self.0.lock().unwrap().heard.push(word);
+                Response::Done
+            }
+            Request::Frame { .. } => {
+                self.0.lock().unwrap().heard.push("frame");
                 Response::Done
             }
             _ => Response::Done,
@@ -1118,4 +1129,43 @@ fn showing_is_done_of_a_page_and_open_to_an_outside_guest() {
     assert_eq!(early.words(), ["find 0"]);
     early.release(1);
     assert!(matches!(early.frame().state, FrameState::Read));
+}
+
+/// a turn of Show Whole Media Box lets go at once of what was found on the document's pages, a
+/// held frame with it, though the document stays, and the extensions hear of the document again, whose
+/// own findings go then; a piece that was worked on meanwhile comes to nothing.
+#[test]
+fn a_turn_of_the_area_lets_go_of_what_was_found() {
+    let mut bench = Bench::new();
+    let name = format!("ifpdf-held-frame-area-{}.pdf", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, ifpdf_view_document::testing::marked_sheet_pdf()).unwrap();
+    let first = bench.session.view(bench.window).unwrap().document();
+    bench.run("file.open", json!({ "path": path.to_str().unwrap() }));
+    bench.until("the sheet shown", |bench| {
+        let shown = bench.session.view(bench.window).unwrap().document();
+        !bench.session.busy() && shown != first
+    });
+    std::fs::remove_file(&path).unwrap();
+    for (on, pieces) in [(true, 1), (false, 40)] {
+        bench.frame(pieces);
+        bench.until("a piece read", |bench| bench.told.lock().unwrap().read > 0);
+        assert!(bench.session.held_frame(bench.window, STRIPS).is_some());
+        let stores = bench.stores();
+        bench.told.lock().unwrap().heard.clear();
+        bench.run("view.media", json!({ "shown": on }));
+        assert_eq!(bench.told.lock().unwrap().heard, ["again", "frame"], "{on}");
+        let none = |bench: &Bench| {
+            assert!(
+                bench.session.held_frame(bench.window, STRIPS).is_none(),
+                "{on}"
+            );
+            assert_eq!(bench.stores(), [], "{on}, before {stores:?}");
+        };
+        none(&bench);
+        let read = bench.told.lock().unwrap().read;
+        bench.until("at rest", |bench| !bench.session.busy());
+        none(&bench);
+        assert_eq!(bench.told.lock().unwrap().read, read, "{on}");
+    }
 }

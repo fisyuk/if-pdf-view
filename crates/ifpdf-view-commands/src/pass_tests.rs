@@ -1238,3 +1238,25 @@ fn from_the_top_a_closed_window_s_take_ends_first() {
     }
     keeps_order(&trial);
 }
+
+/// a turn of Show Whole Media Box lets go of a page searched, though the document stays;
+/// asked again, the page is searched from its first block.
+#[test]
+fn a_turn_of_the_area_lets_go_of_the_page_searched() {
+    let (registrar, _trial) = placed(&[AT], u64::MAX);
+    let boxes = "/MediaBox [0 0 504 264] /CropBox [14 14 490 250]".to_string();
+    let page = (boxes, "<< >>".to_string(), b"9 9 9 9 re f".to_vec());
+    let file = ifpdf_view_document::testing::boxed_pages_pdf(&[page]);
+    let mut bench = Bench::of_registrar(registrar, "pass-area", &file, Stub::default());
+    for on in [true, false] {
+        bench.find();
+        bench.settle();
+        assert!(begun(&bench, 1).is_some(), "{on}");
+        assert_eq!(bench.stub.asked(AT, 0).len(), BLOCKS, "{on}");
+        bench.run("view.media", json!({ "shown": on }));
+        assert!(begun(&bench, 1).is_none(), "{on}");
+        bench.settle();
+        assert!(begun(&bench, 1).is_none(), "{on}, at rest");
+        bench.stub.calls.lock().unwrap().clear();
+    }
+}

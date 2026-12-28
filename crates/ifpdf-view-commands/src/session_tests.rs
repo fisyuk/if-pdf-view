@@ -1301,7 +1301,6 @@ fn opened(path: &Path, name: &str) -> Box<Opened> {
         remarks: Vec::new(),
         answer: None,
         about: None,
-        no_whole: false,
     })
 }
 
@@ -11143,7 +11142,7 @@ mod walks {
             let window = bench.window;
             bench.poll_until(|session| {
                 let id = session.view(window).and_then(|view| view.document());
-                id.is_some_and(|id| session.documents[&id].document.is_whole() == on)
+                id.is_some_and(|id| session.documents[&id].document.shows_media() == on)
             });
         };
         let known = |bench: &mut Bench| {

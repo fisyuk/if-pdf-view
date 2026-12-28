@@ -15,11 +15,12 @@ use crate::{DrawError, LayerChoice, canceled};
 /// How often a call that waits looks at its own flag.
 const LOOK: Duration = Duration::from_millis(5);
 
-/// What a walk is of: the page, from 1, its layers, and the given profile's SHA-256
+/// What a walk is of: the page, from 1, its layers, the given profile's SHA-256
 /// ([`crate::output_key`]) where the walk depends on it: that of a page of lines alone, whose colors
-/// it turns into samples of the inks. Any other holds shapes
-/// alone, and one serves under every profile.
-pub(crate) type Key = (usize, LayerChoice, Option<[u8; 32]>);
+/// it turns into samples of the inks, and whether the page is
+/// shown by its media box (`Document::by_media`), by which the places of its layers go. Any other
+/// than a page of lines holds shapes alone, and one serves under every profile.
+pub(crate) type Key = (usize, LayerChoice, Option<[u8; 32]>, bool);
 
 /// The one place where the walks of a document's pages start.
 pub(crate) struct Walks<T>(Mutex<Held<T>>);
@@ -167,7 +168,7 @@ impl<T: Send + Sync + 'static> Walks<T> {
         let mut held = self.lock();
         let mut found = held.find(|of| *of == key);
         if found.is_none() && any_layers {
-            found = held.find(|(page, _, output)| (*page, *output) == (key.0, key.2));
+            found = held.find(|of| (of.0, of.2, of.3) == (key.0, key.2, key.3));
         }
         found.unwrap_or_else(|| held.start(key, Walk::start(walk)))
     }
@@ -254,7 +255,7 @@ mod tests {
         most: usize,
         layers: &LayerChoice,
     ) -> Arc<Walk<LayerChoice>> {
-        walks.take((1, layers.clone(), None), walk(told, most, layers))
+        walks.take((1, layers.clone(), None, false), walk(told, most, layers))
     }
 
     /// [`take`] for a taker that holds the walk itself.
@@ -266,7 +267,7 @@ mod tests {
         any_layers: bool,
     ) -> Arc<Walk<LayerChoice>> {
         walks.join(
-            (1, layers.clone(), None),
+            (1, layers.clone(), None, false),
             any_layers,
             walk(told, most, layers),
         )

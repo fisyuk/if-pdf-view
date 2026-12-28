@@ -809,7 +809,7 @@ impl Session {
             return;
         };
         let document = open.document.clone();
-        let output = output_key(&document);
+        let (output, media) = (output_key(&document), document.shows_media());
         let kept = (!pressed).then(|| {
             // The walk of a page of lines alone is the window's.
             let made = || {
@@ -833,6 +833,7 @@ impl Session {
                 &open.kept,
                 Drawn {
                     output,
+                    media,
                     ..Drawn::default()
                 },
                 Cancel::new(),

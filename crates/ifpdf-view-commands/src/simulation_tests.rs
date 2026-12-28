@@ -702,6 +702,41 @@ fn the_given_profile_is_there_before_the_first_picture() {
     }
 }
 
+/// a turn of Show Whole Media Box opens and reads nothing: the document's store goes on, both
+/// areas' pictures are there at the turn back, the information is not gathered nor a page walked again,
+/// and the given profile stays in force.
+#[test]
+fn the_area_turned_there_and_back_is_drawn_once() {
+    let folder = Folder::new("simulation-area");
+    let [press, own, _] = profiles();
+    let render = Engine::holding(Held::Nothing);
+    let mut bench = opened(&render, &folder, &sheet(&own));
+    give(&mut bench, &press);
+    bench.session.settle(&bench.jobs);
+    let kept = |bench: &Bench| {
+        let id = bench.view().document().expect("a document");
+        bench.session.documents[&id].kept.held()
+    };
+    let read = |render: &Engine| (render.gathered.load(Ordering::SeqCst), render.walks());
+    let before = read(&render);
+    let turn = |bench: &mut Bench, on: bool| {
+        let held = kept(bench);
+        assert!(held > 0);
+        bench.run("view.media", json!({ "shown": on }));
+        assert_eq!(kept(bench), held, "the store, {on}");
+        bench.session.settle(&bench.jobs);
+        assert_eq!(in_force(bench).0, "Press", "{on}");
+        assert_eq!(read(&render), before, "{on}");
+        (render.plates_asked(), picture(bench))
+    };
+    let off = (render.plates_asked(), picture(&bench));
+    let on = turn(&mut bench, true);
+    assert!(on.0 > off.0, "the other area is drawn");
+    assert!(on.1 != off.1);
+    assert!(turn(&mut bench, false) == (on.0, off.1), "back");
+    assert!(turn(&mut bench, true) == on, "there again");
+}
+
 /// Check 7, what is late: the information and the walk of the pages that a change of the profile, of
 /// the document or of both overtakes end as they would have been read under the profile then in force,
 /// and each page is walked once.

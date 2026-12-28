@@ -137,7 +137,7 @@ impl Default for LineWeight {
 }
 
 /// How a page is drawn: its layers, the filter of its images, the profiles of its CMYK objects,
-/// the weight of its lines and the given profile it is drawn by. Part of every tile's key.
+/// the weight of its lines, the given profile it is drawn by and the box it is shown by. Part of every tile's key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Drawn {
     pub layers: LayerChoice,
@@ -155,6 +155,9 @@ pub struct Drawn {
     /// The SHA-256 of the given profile the document is drawn by: [`crate::output_key`] of it, and
     /// a request with another is refused. None while the file's own profile is in force.
     pub output: Option<[u8; 32]>,
+    /// The page by its media box: `Document::shows_media` of the document, and a request with
+    /// another is refused.
+    pub media: bool,
 }
 
 impl Drawn {
@@ -163,17 +166,19 @@ impl Drawn {
     /// [`ImageFilter::Off`], [`ObjectProfiles::Ignored`], `opaque` and `comments`, in this order,
     /// makes of it the first 8 bytes, big-endian, of SHA-256 over that value as 8 bytes big-endian,
     /// then its letter: `I`, `P`, `O`, `C`. Then a weight of lines that is not the default adds `W` and its
-    /// number as a byte in the same way, and last an `output` adds `G` and its 32 bytes. Stable across processes.
+    /// number as a byte in the same way, an `output` adds `G` and its 32 bytes, and last `media` adds `M`.
+    /// Stable across processes.
     pub fn options(&self) -> u64 {
         let weight = [b'W', self.lines.0];
         let output = [b"G".as_slice(), &self.output.unwrap_or_default()].concat();
-        let letters: [(bool, &[u8]); 6] = [
+        let letters: [(bool, &[u8]); 7] = [
             (self.images == ImageFilter::Off, b"I"),
             (self.profiles == ObjectProfiles::Ignored, b"P"),
             (self.opaque, b"O"),
             (self.comments, b"C"),
             (self.lines != LineWeight::default(), &weight),
             (self.output.is_some(), &output),
+            (self.media, b"M"),
         ];
         (letters.into_iter().filter(|(set, _)| *set)).fold(
             self.layers.options(),
@@ -2515,6 +2520,7 @@ pub(crate) mod tests {
                         comments,
                         lines: LineWeight::new(pixels),
                         output: None,
+                        media: false,
                     };
                     seen.push(drawn(1).options());
                     thick.extend([2, 8].map(|pixels| drawn(pixels).options()));
@@ -2545,6 +2551,19 @@ pub(crate) mod tests {
             seen.sort_unstable();
             seen.dedup();
             assert_eq!(seen.len(), 26, "{layers:?}: a key for each profile");
+            // so is the media box, under a given profile too.
+            seen.extend([None, Some([1; 32])].map(|output| {
+                let drawn = Drawn {
+                    layers: layers.clone(),
+                    output,
+                    media: true,
+                    ..Drawn::default()
+                };
+                drawn.options()
+            }));
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), 28, "{layers:?}: a key for the media box");
         }
     }
 
@@ -2574,6 +2593,31 @@ pub(crate) mod tests {
             request.drawn.output = output;
             let drawn = crate::EngineRender.plates(document, &request);
             assert_eq!(drawn.is_ok(), taken, "{what}: {:?}", drawn.err());
+        }
+    }
+
+
+
+    #[test]
+    fn a_request_has_the_page_box_of_its_document() {
+        let page = "/MediaBox [0 0 200 100] /CropBox [0 0 200 90]".to_string();
+        let pdf = ifpdf_view_document::testing::boxed_pages_pdf(&[(
+            page,
+            "<< >>".to_string(),
+            Vec::new(),
+        )]);
+        let file = Document::open(pdf).expect("the file opens");
+        for (shown, asked) in [(false, false), (true, true), (true, false), (false, true)] {
+            let mut request = need(0, 0, 1, 1);
+            request.region = Region {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: if shown { 100 } else { 90 },
+            };
+            request.drawn.media = asked;
+            let drawn = crate::EngineRender.plates(&file.by_media(shown), &request);
+            assert_eq!(drawn.is_ok(), shown == asked, "{:?}", drawn.err());
         }
     }
 
