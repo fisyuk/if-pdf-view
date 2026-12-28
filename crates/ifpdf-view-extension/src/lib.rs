@@ -338,6 +338,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -346,7 +347,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 27);
+pub const INTERFACE: (u16, u16) = (0, 28);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1098,6 +1099,192 @@ impl Lines {
 impl PartialEq for Lines {
     fn eq(&self, other: &Lines) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// How the outlines of an object make its inside, by the winding number of a place (ISO 32000-2,
+/// 8.5.3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+/// Objects filled by one rule and in one look: a place is covered where any of them covers it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AreaGroup {
+    pub rule: FillRule,
+    /// Each object its closed outlines, in the page's default user space, points. The edges are
+    /// straight: flatten curves as fine as you need. An outline of fewer than three points fills
+    /// nothing.
+    pub objects: Vec<Vec<Vec<[f64; 2]>>>,
+}
+
+/// The shapes an extension's areas fill, laid out for View's filler and shared: a copy is one of a
+/// pointer. Two are equal when they are the same value, as [`Lines`].
+#[derive(Clone)]
+pub struct AreaShapes(Arc<Laid>);
+
+/// What [`AreaShapes`] shares.
+struct Laid {
+    groups: Vec<(FillRule, Range<u32>)>,
+    objects: Vec<([f64; 4], Range<u32>)>,
+    runs: Vec<([f64; 4], Range<u32>)>,
+    points: Vec<[f64; 2]>,
+}
+
+/// The segments of a run of [`AreaShapes::runs`], the last of an outline fewer.
+const RUN: usize = 64;
+
+/// A box that holds nothing yet: left, bottom, right, top.
+const NO_BOX: [f64; 4] = [
+    f64::INFINITY,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    f64::NEG_INFINITY,
+];
+
+impl AreaShapes {
+    /// The most points of all the groups together.
+    pub const POINTS_MAX: usize = 1 << 23;
+    /// The most groups.
+    pub const GROUPS_MAX: usize = 32;
+
+    /// The shapes of `groups`. Over [`AreaShapes::POINTS_MAX`] it refuses with the code
+    /// `areas.points`, which has a text; over [`AreaShapes::GROUPS_MAX`] groups and for a number
+    /// that is not finite in words of its own. Nothing is left out: a check with areas missing
+    /// would read as "nothing here".
+    ///
+    /// Call it in a command or a job of the extension's own, tell a refusal by that command's
+    /// error or the check's status, and keep the value until a point changes: a treatment is
+    /// answered with the kept one. One made anew is never equal to the last, so the picture
+    /// would start over at every poll. A refusal given back for [`Request::Treatment`] goes to the
+    /// log alone.
+    pub fn new(groups: Vec<AreaGroup>) -> Result<AreaShapes, Failure> {
+        AreaShapes::within(groups, AreaShapes::POINTS_MAX)
+    }
+
+    fn within(groups: Vec<AreaGroup>, most: usize) -> Result<AreaShapes, Failure> {
+        if groups.len() > AreaShapes::GROUPS_MAX {
+            let words = format!(
+                "{} groups of areas, the most is {}",
+                groups.len(),
+                AreaShapes::GROUPS_MAX
+            );
+            return Err(Failure::new(words));
+        }
+        let outlines = || {
+            groups
+                .iter()
+                .flat_map(|group| group.objects.iter().flatten())
+        };
+        let count: usize = outlines().map(Vec::len).sum();
+        if count > most {
+            return Err(Failure::new("areas.points")
+                .arg("points", count)
+                .arg("most", most));
+        }
+        let filled = |outline: &&Vec<[f64; 2]>| outline.len() >= 3;
+        let runs: usize = (outlines().filter(filled))
+            .map(|outline| outline.len().div_ceil(RUN))
+            .sum();
+        let mut laid = Laid {
+            groups: Vec::with_capacity(groups.len()),
+            objects: Vec::with_capacity(groups.iter().map(|group| group.objects.len()).sum()),
+            runs: Vec::with_capacity(runs),
+            points: Vec::with_capacity(count + outlines().filter(filled).count()),
+        };
+        for group in &groups {
+            let first = laid.objects.len() as u32;
+            for object in &group.objects {
+                laid.object(object)?;
+            }
+            (laid.groups).push((group.rule, first..laid.objects.len() as u32));
+        }
+        Ok(AreaShapes(Arc::new(laid)))
+    }
+
+    /// Each group its rule and its range of [`AreaShapes::objects`]; for View's filler.
+    pub fn groups(&self) -> &[(FillRule, Range<u32>)] {
+        &self.0.groups
+    }
+
+    /// Each object that fills anything its box (left, bottom, right, top) and its range of
+    /// [`AreaShapes::runs`]; for View's filler.
+    pub fn objects(&self) -> &[([f64; 4], Range<u32>)] {
+        &self.0.objects
+    }
+
+    /// Each run of an outline's segments its box and its range of [`AreaShapes::points`]; the last
+    /// of them is the next run's first. For View's filler.
+    pub fn runs(&self) -> &[([f64; 4], Range<u32>)] {
+        &self.0.runs
+    }
+
+    /// The points. Every outline ends at its first point, laid again (not counted in the limit).
+    /// For View's filler.
+    pub fn points(&self) -> &[[f64; 2]] {
+        &self.0.points
+    }
+}
+
+impl Laid {
+    /// Lays an object's outlines, each cut into runs. The limit of the points keeps every place in
+    /// 32 bits.
+    fn object(&mut self, outlines: &[Vec<[f64; 2]>]) -> Result<(), Failure> {
+        let first = self.runs.len();
+        let mut whole = NO_BOX;
+        for outline in outlines {
+            if outline.iter().flatten().any(|v| !v.is_finite()) {
+                return Err(Failure::new("a point of the areas is not a finite number"));
+            }
+            let Some(start) = outline.first().filter(|_| outline.len() >= 3) else {
+                continue;
+            };
+            let from = self.points.len();
+            self.points.extend_from_slice(outline);
+            self.points.push(*start);
+            let last = self.points.len() - 1;
+            for at in (from..last).step_by(RUN) {
+                let end = (at + RUN).min(last) + 1;
+                let points = self.points.get(at..end).unwrap_or_default();
+                let bounds = points.iter().fold(NO_BOX, |[l, b, r, t], &[x, y]| {
+                    [l.min(x), b.min(y), r.max(x), t.max(y)]
+                });
+                let ([l, b, r, t], [x0, y0, x1, y1]) = (whole, bounds);
+                whole = [l.min(x0), b.min(y0), r.max(x1), t.max(y1)];
+                self.runs.push((bounds, at as u32..end as u32));
+            }
+        }
+        if self.runs.len() > first {
+            (self.objects).push((whole, first as u32..self.runs.len() as u32));
+        }
+        Ok(())
+    }
+}
+
+impl PartialEq for AreaShapes {
+    fn eq(&self, other: &AreaShapes) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// The counts alone: there may be millions of points.
+impl std::fmt::Debug for AreaShapes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Laid {
+            groups,
+            objects,
+            points,
+            ..
+        } = &*self.0;
+        write!(
+            f,
+            "AreaShapes({} groups, {} objects, {} points)",
+            groups.len(),
+            objects.len(),
+            points.len()
+        )
     }
 }
 
@@ -2619,7 +2806,8 @@ pub struct SwitchPart {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
-    /// One of View's mark passes, asked of the owner of the window's check in use.
+    /// One of View's mark passes ([`Treatment::Marking`]) or the extension's own areas
+    /// ([`Treatment::Areas`]), asked of the owner of the window's check in use.
     Marking,
     /// The press's printed tones, asked of the owner of the window's check in use.
     Print,
@@ -2642,6 +2830,36 @@ pub enum Treatment {
     Shift(Shift),
     Repeat(Repeat),
     Outlines(Outlines),
+    /// Areas filled over the page: an answer to [`Field::Marking`]. A native extension's alone, as
+    /// it has no JSON: View asks for the treatment at every poll.
+    #[serde(skip)]
+    Areas(Areas),
+}
+
+/// Areas an extension fills over a page. They lie on it: they repeat, turn and scale with the
+/// artwork, in the window, the loupe and the navigator. The check's overlay stays over them: give
+/// the lines too thin for an area so ([`Shape::Lines`]). Where groups overlap, the page is hatched
+/// in their colors. View draws no plate again for them, and another look fills the same shapes
+/// anew.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Areas {
+    /// The page the shapes are of, from 1. On another page, and on one whose boxes cannot be read,
+    /// the artwork is faded and nothing is filled, and [`Query::Checked`] says no.
+    pub page: usize,
+    pub shapes: AreaShapes,
+    /// A look for each group, in the groups' order.
+    pub looks: Vec<AreaLook>,
+    /// How much the artwork is faded, percent.
+    pub fading: u32,
+}
+
+/// How a group of areas looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AreaLook {
+    /// sRGB.
+    pub color: [u8; 3],
+    /// Percent; 0: the group is not drawn, and hatches nothing.
+    pub opacity: u32,
 }
 
 /// A mark pass of View's with its parameters, and how its marks look.
@@ -3926,5 +4144,44 @@ mod tests {
         assert_eq!(native.of::<u64>(), None);
         assert_eq!(native, native.clone());
         assert_ne!(native, Native::new(7_u32));
+    }
+
+    /// shapes View cannot hold are refused, never cut short; and the same value alone is
+    /// equal, or a copy made at every poll would look kept.
+    #[test]
+    fn shapes_refused() {
+        let square = |at: f64| vec![[at, 0.0], [at + 1.0, 0.0], [at + 1.0, 1.0], [at, 1.0]];
+        let group = |outlines: Vec<Vec<[f64; 2]>>| AreaGroup {
+            rule: FillRule::NonZero,
+            objects: vec![outlines],
+        };
+        // Ten points in two groups, over a limit of nine and not of ten.
+        let ten = || {
+            let triangle = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+            let line = vec![[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]];
+            vec![group(vec![square(0.0), triangle]), group(vec![line])]
+        };
+        assert!(AreaShapes::within(ten(), 10).is_ok());
+        assert_eq!(
+            AreaShapes::within(ten(), 9),
+            Err(Failure::new("areas.points")
+                .arg("points", 10)
+                .arg("most", 9))
+        );
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut outline = square(0.0);
+            outline[2][1] = bad;
+            let refused = AreaShapes::new(vec![group(vec![square(0.0)]), group(vec![outline])]);
+            let refused = refused.expect_err("a number that is not finite");
+            assert_ne!(refused.key, "areas.points");
+        }
+        let many = |count| AreaShapes::new(vec![group(vec![square(0.0)]); count]);
+        assert!(many(AreaShapes::GROUPS_MAX).is_ok());
+        let refused = many(AreaShapes::GROUPS_MAX + 1).expect_err("too many groups");
+        assert_ne!(refused.key, "areas.points");
+
+        let shapes = AreaShapes::new(ten()).expect("the shapes");
+        assert_eq!(shapes, shapes.clone());
+        assert_ne!(shapes, AreaShapes::new(ten()).expect("the same shapes"));
     }
 }

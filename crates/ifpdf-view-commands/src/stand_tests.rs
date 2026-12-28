@@ -146,6 +146,7 @@ fn expected(bench: &Bench, stand: &ViewImage) -> Vec<u8> {
         fold: Vec::new(),
         treatment: view.treatment.clone(),
         printing: view.printing(),
+        areas: None,
         wire: None,
     };
     let render: Arc<dyn Render> = Stub::inks();

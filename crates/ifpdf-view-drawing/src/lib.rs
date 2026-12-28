@@ -11,6 +11,9 @@
 //! built-in one; the objects in RGB, Lab and ICC-based
 //! colors come into its inks with black point compensation, as its inks come to the screen.
 //!
+//! Where nothing else converts the picture for its display, the Window sends its colors through
+//! [`ScreenTable`], made from the display's profile.
+//!
 //! It never touches the window or the graphics card: the Window composes the tiles, and a host
 //! builds the same tiles on a server. Every picture is a preview in sRGB until View's own color
 //! conversion to the display, never called a proof.
@@ -63,6 +66,7 @@ use ifpdf_render::{
 use ifpdf_view_document::comments::{self, Comments, Stopped};
 use ifpdf_view_document::{Document, FileInfo};
 
+mod areas;
 mod colors;
 mod compose;
 mod cover;
@@ -80,6 +84,7 @@ mod lines;
 mod notes;
 mod overview;
 mod print;
+mod screen;
 mod shift;
 mod store;
 mod strips;
@@ -91,6 +96,7 @@ mod wide;
 mod wire;
 pub mod work;
 
+pub use areas::{AreaCell, AreaPlanes, Areas, area_layer, area_over, area_planes};
 pub use colors::{Conversion, OwnColor, PictureProfile, prepare, simulation_sha256};
 pub use compose::{
     Beneath, Composite, Look, OVER, ShownInk, ShownInks, ViewImage, apply_trial, black, blend,
@@ -115,6 +121,9 @@ pub use notes::{
 };
 pub use overview::{OVERVIEW, overview};
 pub use print::{Print, Table, print};
+#[cfg(any(test, feature = "testing"))]
+pub use screen::screen_testing;
+pub use screen::{DITHER, ScreenError, ScreenTable};
 pub use shift::{GAP, OVERLAP, Offsets, Part, faults, moved, part, printed, printed_cells};
 pub use store::{
     DiskPlace, ENGINE_REV, Found as FoundBeside, LevelCells, Queued, StoredLevel, TILE_DISK_BYTES,

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use ifpdf_view_commands::display::{Converts, DisplayColor, DisplayProfile};
+use ifpdf_view_drawing::ScreenTable;
 
 #[cfg(any(target_os = "linux", test))]
 mod linux;
@@ -63,8 +64,33 @@ impl fmt::Debug for ScreenProfile {
     }
 }
 
+/// What became of the profile of a display to which nobody but View converts.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Applied {
+    /// The display's colors go through this table.
+    Table(Arc<ScreenTable>),
+    /// The profile changes nothing anyone could see: today's colors are right there.
+    AsIs,
+    /// The engine takes no such profile.
+    Refused,
+}
+
+impl Applied {
+    /// What becomes of `profile`: some milliseconds, on the reader's thread.
+    fn new(profile: &ScreenProfile) -> Applied {
+        match ScreenTable::new(&profile.bytes) {
+            Ok(Some(table)) => Applied::Table(Arc::new(table)),
+            Ok(None) => Applied::AsIs,
+            Err(error) => {
+                tracing::warn!(%error, profile = profile.name, "a display's profile is not applied");
+                Applied::Refused
+            }
+        }
+    }
+}
+
 /// What the system said of a display's colors.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ScreenColor {
     /// The display as `display::key` names it, or [`EVERY`].
     pub(crate) display: String,
@@ -74,6 +100,9 @@ pub(crate) struct ScreenColor {
     unread: Option<DisplayProfile>,
     /// Why a profile that is there is not taken, for the log.
     refused: Option<&'static str>,
+    /// Told where [`Converts::Nobody`] comes with a profile that was read; the reader makes it last, so
+    /// that a look compares only what the system said.
+    pub(crate) applied: Option<Applied>,
 }
 
 impl ScreenColor {
@@ -94,6 +123,20 @@ impl ScreenColor {
             profile,
             unread: None,
             refused,
+            applied: None,
+        }
+    }
+
+    /// The display `key` the reader has not told: nobody knows who converts.
+    pub(crate) fn unknown(key: &str) -> ScreenColor {
+        ScreenColor::new(key.to_string(), Converts::Unknown, None)
+    }
+
+    /// The table of the display's colors; none where they stay today's.
+    pub(crate) fn table(&self) -> Option<&Arc<ScreenTable>> {
+        match &self.applied {
+            Some(Applied::Table(table)) => Some(table),
+            _ => None,
         }
     }
 
@@ -112,6 +155,9 @@ impl ScreenColor {
         DisplayColor {
             converts: self.converts,
             profile,
+            applied: matches!(self.applied, Some(Applied::Table(_) | Applied::AsIs)),
+            among: None,
+            beside: Vec::new(),
         }
     }
 
@@ -202,6 +248,7 @@ impl Reader {
         tell: impl Fn(Vec<ScreenColor>),
     ) -> ! {
         let mut last: Option<Vec<ScreenColor>> = None;
+        let mut made: Vec<([u8; 32], Applied)> = Vec::new();
         loop {
             let now = ask(&self.next());
             if last.as_ref() == Some(&now) {
@@ -211,10 +258,39 @@ impl Reader {
             for color in now.iter().filter(|color| !before.contains(color)) {
                 color.log();
             }
-            tell(now.clone());
+            tell(with_applied(now.clone(), &mut made));
             last = Some(now);
         }
     }
+}
+
+/// `colors` with what becomes of each profile View is to apply. `made`, by the profiles' hashes, holds
+/// that of the last time and then of this one: a profile's table is made once.
+fn with_applied(
+    mut colors: Vec<ScreenColor>,
+    made: &mut Vec<([u8; 32], Applied)>,
+) -> Vec<ScreenColor> {
+    let mut now: Vec<([u8; 32], Applied)> = Vec::new();
+    for color in &mut colors {
+        let Some(profile) = &color.profile else {
+            continue;
+        };
+        if color.converts != Converts::Nobody {
+            continue;
+        }
+        let of = |made: &[([u8; 32], Applied)]| {
+            let found = made.iter().find(|(hash, _)| *hash == profile.hash);
+            found.map(|(_, applied)| applied.clone())
+        };
+        let applied = of(&now).unwrap_or_else(|| {
+            let applied = of(made).unwrap_or_else(|| Applied::new(profile));
+            now.push((profile.hash, applied.clone()));
+            applied
+        });
+        color.applied = Some(applied);
+    }
+    *made = now;
+    colors
 }
 
 /// What answers a look, in a language, on the reader's thread.
@@ -298,14 +374,22 @@ fn number(bytes: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_be_bytes(*bytes)).ok()
 }
 
-/// The profile's own name, its `desc` tag (ICC.1:2022, 9.2.41): by `textDescriptionType` in version 2
+/// The profile's own name: its tag `dscm`, which macOS writes beside a `desc` that says "Display" of
+/// every display (`cmProfileDescriptionMLTag`, `ColorSyncDeprecated.h` of the macOS SDK), else `desc`.
+fn description(bytes: &[u8], language: &str) -> Option<String> {
+    [b"dscm", b"desc"]
+        .into_iter()
+        .find_map(|tag| name_in(bytes, tag, language))
+}
+
+/// The name in the tag `wanted`, of the form of `desc` (ICC.1:2022, 9.2.41): by `textDescriptionType` in version 2
 /// (ICC.1:2001-04, Table 68), by `multiLocalizedUnicodeType` in version 4 (ICC.1:2022, 10.15), and
 /// there in `language`, else in English, else the first.
-fn description(bytes: &[u8], language: &str) -> Option<String> {
+fn name_in(bytes: &[u8], wanted: &[u8; 4], language: &str) -> Option<String> {
     // 128 bytes of the header, the number of tags, then 12 bytes for each (ICC.1:2022, 7.3).
     let tag = (0..number(bytes, 128)?)
         .map_while(|n| bytes.get(132 + 12 * n..)?.first_chunk::<12>())
-        .find(|tag| tag.starts_with(b"desc"))?;
+        .find(|tag| tag.starts_with(wanted))?;
     let part = |of: &[u8], at: usize, size: usize| -> Option<Vec<u8>> {
         Some(of.get(at..at.checked_add(size)?)?.to_vec())
     };
@@ -341,11 +425,15 @@ fn description(bytes: &[u8], language: &str) -> Option<String> {
     clean(&text)
 }
 
-/// `name` as it is shown: no control characters, at most [`NAME`] characters; none if nothing is left.
+/// `name` as it is shown: no control characters, at most [`NAME`] characters, the last an ellipsis
+/// where it is cut; none if nothing is left.
 fn clean(name: &str) -> Option<String> {
     let name: String = name.chars().filter(|c| !c.is_control()).collect();
-    let name: String = name.trim().chars().take(NAME).collect();
-    let name = name.trim_end();
+    let name = name.trim();
+    if name.chars().count() > NAME {
+        let start: String = name.chars().take(NAME - 1).collect();
+        return Some(format!("{}…", start.trim_end()));
+    }
     (!name.is_empty()).then(|| name.to_string())
 }
 

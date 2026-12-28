@@ -21,17 +21,21 @@ A document window: the toolbar on top, the drawers on the left, the side panel o
 
 After the preview, the status line tells by which profile you see the colors on the display the window is on. It follows when the window moves to another display or the profile changes. Yellow text means that the colors on the screen are not those of the page, that View cannot tell whether they are, or that the display's mode does not suit a color check.
 
+On Windows and in a GNOME session on Wayland, where the system does not convert colors to the display itself, View does it: it shows the whole window, the page and the interface, through the display's profile, while **Display Profile** on the **Color** tab of {page:settings} is **Use**. The white of the paper is shown as the white of the display. Only what you see changes: ink values, exports, prints and reports stay the same.
+
 | Status line | What it means |
 |---|---|
-| Display profile: … | The system adjusts the colors to the display by the profile named. |
-| Display profile from the display's own data | The system adjusts the colors by a profile that nobody chose or measured: the system or the display made it. |
+| Display profile: … | The colors are converted to the display by the profile named, by the system or by View. |
+| Display profile: …, for … | Linux with several displays: View does not know on which of them the window stands, so it shows the whole window by one profile, that of the display named. |
+| Display profile: …, and … more | Windows, with the window across several displays: each part is shown by the profile of its own display, and a display without one stays sRGB. The line names the profile of the display with the larger part and says how many more there are. |
+| Display profile from the display's own data | The colors are converted by a profile that nobody chose or measured: the system or the display made it. |
 | Colors adjusted to the display by the system | The system adjusts the colors and does not name a profile. |
-| Display profile not applied: … | Yellow. The system does not adjust the colors, and View does not apply the profile: on a display that differs from sRGB the colors are wrong. For a profile that nobody chose or measured, the line says **the display's own data** in place of a name. |
+| Display profile not applied: … | Yellow. The system does not adjust the colors, and View does not apply the profile: **Display Profile** is **Ignore**, or View cannot use the profile. The window is shown as sRGB. For a profile that nobody chose or measured, the line says **the display's own data** in place of a name. |
 | No display profile: shown as sRGB | Yellow. The system does not adjust the colors, and there is no display profile View could use. |
 | Display profile unknown: shown as sRGB | Yellow. The system does not say whether it adjusts the colors, as in a Remote Desktop session, on some Linux desktops, or on Windows 11 when it gives no profile for the display. |
 | Display in HDR mode: not for checking color | Yellow. Do not judge color on this display in this mode. |
 
-A window that lies across two displays tells of one of them.
+On Windows the line is also yellow when another display under the window is in one of these yellow states. Elsewhere, a window across two displays tells of one of them.
 
 ## More Than One Window
 

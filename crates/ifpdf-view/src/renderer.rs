@@ -32,6 +32,10 @@ use masonry_winit::winit::event_loop::OwnedDisplayHandle;
 
 use crate::RunError;
 
+mod screened;
+
+pub(crate) use screened::{Area, WHOLE, for_window, forget, screened, share, take_conversion};
+
 /// The variable that names the renderer for a test, or for an adapter that calls itself
 /// something else than it is: `card`, `processor` or, on Windows, `window`.
 const ASKED: &str = "IFPDF_VIEW_RENDERER";
@@ -442,20 +446,22 @@ impl TextureRenderer for WindowRenderer {
         target: TextureViewTarget,
     ) -> Result<(), TextureRendererError> {
         match self {
-            WindowRenderer::Card(card) => {
-                kept(timed(|| card.render_source_into_texture(source, target)))
-            }
+            WindowRenderer::Card(card) => kept(screened(source, |source| {
+                timed(|| card.render_source_into_texture(source, target))
+            })),
             // Only the accessibility step gets here; an error keeps the toolkit from presenting.
             WindowRenderer::Processor(..) if past_the_toolkit() => Err(
                 TextureRendererError::Target(TextureTargetError::InvalidTarget(
                     "the window is drawn past the toolkit: no fault, nothing to show here",
                 )),
             ),
-            WindowRenderer::Processor(processor, queue) => kept(timed(|| {
-                processor
-                    .draw(source, target.width, target.height)
-                    .map_err(texture_error)?;
-                processor.put(queue, target.view.texture())
+            WindowRenderer::Processor(processor, queue) => kept(screened(source, |source| {
+                timed(|| {
+                    processor
+                        .draw(source, target.width, target.height)
+                        .map_err(texture_error)?;
+                    processor.put(queue, target.view.texture())
+                })
             })),
         }
     }
@@ -814,7 +820,7 @@ mod tests {
 
     /// Rectangles filled one after another on the base, each `(x0, y0, x1, y1)`, logical, and
     /// its RGBA.
-    struct Blocks(Vec<([f64; 4], [u8; 4])>);
+    pub(super) struct Blocks(Vec<([f64; 4], [u8; 4])>);
 
     /// two opaque squares and a half-transparent one over both.
     const BLOCKS: [([f64; 4], [u8; 4]); 3] = [
@@ -893,7 +899,11 @@ mod tests {
         masonry_testing::TestHarness::create_with(properties, root, params)
     }
 
-    fn harness_of_t14(width: u32, height: u32, scale: f64) -> masonry_testing::TestHarness<Blocks> {
+    pub(super) fn harness_of_t14(
+        width: u32,
+        height: u32,
+        scale: f64,
+    ) -> masonry_testing::TestHarness<Blocks> {
         harness(BLOCKS.to_vec(), width, height, scale)
     }
 

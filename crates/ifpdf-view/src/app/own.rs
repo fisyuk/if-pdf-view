@@ -110,10 +110,10 @@ mod windows {
     use masonry_winit::winit::dpi::PhysicalSize;
     use masonry_winit::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    use super::super::Driver;
+    use super::super::{Driver, in_colors};
     use super::{Echo, Frame, Told};
     use crate::platform::window_dc::{self, Shown};
-    use crate::renderer::{Processor, composed, set_past_the_toolkit, timed};
+    use crate::renderer::{Area, Processor, composed, screened, set_past_the_toolkit, timed};
 
     /// How long after the system refused a picture the frame is asked for again.
     const AGAIN: Duration = Duration::from_millis(500);
@@ -145,6 +145,8 @@ mod windows {
     #[derive(Default)]
     struct Kept {
         echo: Echo,
+        /// The areas it was drawn with: an equal frame in other colors repeats nothing.
+        areas: Option<Vec<Area>>,
         /// The last frame's beginning, while its animation goes on.
         animated: Option<Instant>,
         /// The refusals since the last picture shown, and when the first of them came.
@@ -324,9 +326,19 @@ mod windows {
                 height,
                 scale,
             };
+            let areas = self.areas.get(&id).cloned();
+            if areas != kept.areas {
+                kept.echo = Echo::default();
+                kept.areas.clone_from(&areas);
+            }
             if !kept.echo.repeats(&frame) {
                 kept.stirred = Some(began);
-                let drawn = timed(|| self.own.processor.draw(&mut frame.scene, width, height));
+                let processor = &mut self.own.processor;
+                let drawn = in_colors(areas.map(|areas| (id, areas)), || {
+                    screened(&mut frame.scene, |source| {
+                        timed(|| processor.draw(source, width, height))
+                    })
+                });
                 if first {
                     window.handle().set_visible(true);
                 }

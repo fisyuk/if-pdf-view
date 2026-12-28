@@ -588,8 +588,8 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        444,
-        "twelve built-in commands, among them four of the help, twenty-three of viewing, three of the linked windows, three of edge smoothing, twenty-five of \
+        446,
+        "twelve built-in commands, among them four of the help, twenty-three of viewing, three of the linked windows, three of edge smoothing, twenty-six of \
          the application's settings, six of the debug panel, twelve of the \
          frame, three of the information, thirteen of the inks, six of the layers, one of the embedded profiles, four of the \
          substrate, seven of the meter and twenty-two of quality control, eight of the barcodes, thirteen of the repeat, \
@@ -607,7 +607,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        444 + 12 + 13,
+        446 + 12 + 13,
         "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
          description, and thirteen panels, the navigator one, Ink Details, Fonts and Comments"
     );
@@ -629,6 +629,8 @@ fn every_text_is_in_english_and_russian() {
         "status-color-unknown",
         "status-color-none",
         "status-color-unused",
+        "status-color-shared",
+        "status-color-several",
         "status-color-system",
         "status-color-made",
         "status-color-profile",
@@ -1081,6 +1083,11 @@ fn every_text_is_in_english_and_russian() {
         "status-linked-before",
         "error-profiles-none",
         "error-profiles-reading",
+        "settings-display-profile",
+        "settings-display-profile-on",
+        "settings-display-profile-off",
+        "settings-display-profile-system",
+        "settings-note-display-profile",
         "settings-profiles",
         "settings-profiles-on",
         "settings-profiles-off",

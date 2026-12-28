@@ -272,6 +272,13 @@ pub struct Arrangement {
         skip_serializing_if = "is_object_profiles_default"
     )]
     pub object_profiles: bool,
+    /// Colors go through the profile of a display where the system does not convert them itself,
+    /// one for the application; absent, they do.
+    #[serde(
+        default = "display_profile_default",
+        skip_serializing_if = "is_display_profile_default"
+    )]
+    pub display_profile: bool,
     /// "Ink Opacity", one for the application: how an ink of an
     /// opacity between none and full is shown, by [`crate::OverlayMode::name`]; absent, or another
     /// value, `simulation`.
@@ -777,6 +784,10 @@ fn is_object_profiles_default(on: &bool) -> bool {
     *on == object_profiles_default()
 }
 
+fn is_display_profile_default(on: &bool) -> bool {
+    *on == display_profile_default()
+}
+
 fn is_overlay_default(mode: &String) -> bool {
     *mode == overlay_default()
 }
@@ -1141,6 +1152,10 @@ fn object_profiles_default() -> bool {
     true
 }
 
+fn display_profile_default() -> bool {
+    true
+}
+
 fn overlay_default() -> String {
     crate::OverlayMode::default().name().to_string()
 }
@@ -1245,6 +1260,7 @@ impl Arrangement {
             rest_order: rest_order_default(),
             prepare: prepare_default(),
             object_profiles: object_profiles_default(),
+            display_profile: display_profile_default(),
             overlay: overlay_default(),
             process: process_default(),
             minimum_dot: minimum_dot_default(),
@@ -1918,6 +1934,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     rest_order: std::mem::take(&mut a.rest_order),
                     prepare: a.prepare,
                     object_profiles: a.object_profiles,
+                    display_profile: a.display_profile,
                     overlay: std::mem::take(&mut a.overlay),
                     process: a.process,
                     minimum_dot: a.minimum_dot,
@@ -3209,6 +3226,8 @@ mod tests {
             ..Arrangement::defaults(&[])
         };
         assert_eq!(read(&older("off", "auto")), expected("half", "sharp"));
+        // a form of before it says nothing of the displays' profiles, and they are used.
+        assert!(read(&older("off", "auto")).display_profile);
         for (around, order) in [("ahead", "ring"), ("half", "sharp"), ("one", "ring")] {
             assert_eq!(read(&older(around, order)), expected(around, order));
         }

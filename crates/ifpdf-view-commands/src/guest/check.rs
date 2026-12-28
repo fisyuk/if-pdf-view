@@ -14,7 +14,7 @@ use crate::extension::{
     TreatField, TreatmentPart,
 };
 use crate::session::{Session, WindowId};
-use crate::view::{Outlines, Treatment};
+use crate::view::{Areas, Outlines, Treatment};
 
 /// The reach of a call with no window: nothing of View.
 struct Bare;
@@ -25,10 +25,10 @@ impl Reach for Bare {
     }
 }
 
-/// The field of the composite a part of a treatment fills.
+/// The field of the composite a part of a treatment fills: areas answer for a marking.
 fn field_of(part: &wire::Treatment) -> wire::Field {
     match part {
-        wire::Treatment::Marking(_) => wire::Field::Marking,
+        wire::Treatment::Marking(_) | wire::Treatment::Areas(_) => wire::Field::Marking,
         wire::Treatment::Print(_) => wire::Field::Print,
         wire::Treatment::Shift(_) => wire::Field::Shift,
         wire::Treatment::Repeat(_) => wire::Field::Repeat,
@@ -86,6 +86,7 @@ fn joined(into: Treatment, part: Treatment) -> Treatment {
         shift: part.shift.or(into.shift),
         print: part.print.or(into.print),
         marking: part.marking.or(into.marking),
+        areas: part.areas.or(into.areas),
         outlines: part.outlines.or(into.outlines),
         ..into
     }
@@ -117,6 +118,17 @@ fn treated(session: &Session, of: &str, window: WindowId, part: wire::Treatment)
                 ..Treatment::default()
             }
         }
+        wire::Treatment::Areas(areas) => Treatment {
+            areas: Some(Areas {
+                page: areas.page,
+                shapes: areas.shapes,
+                looks: (areas.looks.iter())
+                    .map(|look| (look.color, look.opacity))
+                    .collect(),
+                artwork: crate::session::quality::artwork(areas.fading),
+            }),
+            ..Treatment::default()
+        },
         wire::Treatment::Print(print) => Treatment {
             print: Some(flexo::printed(
                 view,

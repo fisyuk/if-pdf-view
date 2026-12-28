@@ -2281,6 +2281,9 @@ pub struct Paint {
 pub struct Parts {
     /// When the renderer began and ended; `None` where it drew nothing.
     pub drawn: Option<(Instant, Instant)>,
+    /// The time, a part of what went before `drawn`, in which the scene was brought to the colors of its
+    /// displays, and the bytes of the images converted anew; `None` where nothing is converted.
+    pub converted: Option<(Duration, usize)>,
     /// The nodes of the accessibility tree's update, in a window drawn past the toolkit since a
     /// program first asked for its tree.
     pub nodes: Option<usize>,
@@ -2370,6 +2373,9 @@ impl Session {
                 .with("scene_ms", from.saturating_duration_since(began))
                 .with("draw_ms", to.saturating_duration_since(from))
                 .with("screen_ms", ended.saturating_duration_since(to));
+        }
+        if let Some((took, bytes)) = parts.converted {
+            event = event.with("color_ms", took).with("color_bytes", bytes);
         }
         event = event
             .maybe("nodes", parts.nodes)

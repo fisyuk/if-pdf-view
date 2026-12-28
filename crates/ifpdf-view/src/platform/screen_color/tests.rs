@@ -1,7 +1,11 @@
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
-use super::{Converts, EVERY, Reader, ScreenColor, ScreenProfile, linux, macos, of, windows};
+use ifpdf_view_drawing::screen_testing;
+
+use super::{
+    Applied, Converts, EVERY, Reader, ScreenColor, ScreenProfile, linux, macos, of, windows,
+};
 
 const SYSTEM: Converts = Converts::System { hdr: false };
 const HDR: Converts = Converts::System { hdr: true };
@@ -88,14 +92,25 @@ fn the_state_by_the_answers_of_each_system() {
 
 /// A profile of `class` and `space` with the one tag `desc`.
 fn icc(class: &[u8; 4], space: &[u8; 4], desc: &[u8]) -> Vec<u8> {
+    tagged(class, space, &[(b"desc", desc)])
+}
+
+/// A profile of `class` and `space` with `tags`.
+fn tagged(class: &[u8; 4], space: &[u8; 4], tags: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
     let mut bytes = vec![0; 128];
     bytes[12..16].copy_from_slice(class);
     bytes[16..20].copy_from_slice(space);
-    bytes.extend(1_u32.to_be_bytes());
-    bytes.extend(b"desc");
-    bytes.extend(144_u32.to_be_bytes());
-    bytes.extend((desc.len() as u32).to_be_bytes());
-    bytes.extend(desc);
+    bytes.extend((tags.len() as u32).to_be_bytes());
+    let mut at = 132 + 12 * tags.len();
+    for (name, data) in tags {
+        bytes.extend(*name);
+        bytes.extend((at as u32).to_be_bytes());
+        bytes.extend((data.len() as u32).to_be_bytes());
+        at += data.len();
+    }
+    for (_, data) in tags {
+        bytes.extend(*data);
+    }
     let size = (bytes.len() as u32).to_be_bytes();
     bytes[..4].copy_from_slice(&size);
     bytes
@@ -141,6 +156,7 @@ fn a_display_s_profile_is_read_and_another_is_not() {
     let two = version_4(&[(b"enUS", "Color LCD"), (b"ruRU", RUSSIAN)]);
     let foreign = version_4(&[(b"deDE", "Farb-LCD"), (b"frFR", "LCD couleur")]);
     let long = "n".repeat(50);
+    let cut = format!("{}…", "n".repeat(39));
     for (tag, language, name) in [
         (version_2("DELL U2412M"), "ru", "DELL U2412M"),
         (two.clone(), "ru", RUSSIAN),
@@ -148,7 +164,7 @@ fn a_display_s_profile_is_read_and_another_is_not() {
         (two.clone(), "de", "Color LCD"),
         (foreign, "ru", "Farb-LCD"),
         (version_2("a\u{7}b\n"), "en", "ab"),
-        (version_2(&long), "en", &long[..40]),
+        (version_2(&long), "en", &cut),
         // Without a name of its own the file's: an empty one, a tag cut short, another type.
         (version_2(""), "en", "file"),
         (two[..60].to_vec(), "ru", "file"),
@@ -157,6 +173,11 @@ fn a_display_s_profile_is_read_and_another_is_not() {
         let read = read(icc(b"mntr", b"RGB ", &tag), language);
         assert_eq!(read.as_deref(), Ok(name), "{language}");
     }
+    // What macOS makes: the telling name is in `dscm`.
+    let made = [(b"desc", version_2("Display")), (b"dscm", two.clone())];
+    let tags = made.each_ref().map(|(name, data)| (*name, data.as_slice()));
+    let made = read(tagged(b"mntr", b"RGB ", &tags), "ru");
+    assert_eq!(made.as_deref(), Ok(RUSSIAN));
     let name = version_2("A profile");
     let mut short = icc(b"mntr", b"RGB ", &name);
     short.pop();
@@ -170,25 +191,30 @@ fn a_display_s_profile_is_read_and_another_is_not() {
     }
 }
 
-/// the reader tells only a change, and any number of asks during a look is one more look. Defect: a
-/// redraw of every window at each focus.
+/// the reader tells only a change, and any number of asks during a look is one more look; the one
+/// message with a profile says what became of it. Defects: a redraw of every window at each focus, a
+/// yellow line for good on a display at sRGB, and one at every start until the table is there.
 #[test]
 fn only_a_change_is_told_and_asks_during_a_look_are_one() {
     const LONG: Duration = Duration::from_secs(60);
-    let answer = |name: &str| {
+    let answer = |bytes: Vec<u8>, applied: Option<Applied>| {
         vec![ScreenColor {
             display: EVERY.to_string(),
             converts: Converts::Nobody,
             profile: Some(ScreenProfile {
-                bytes: [].into(),
-                hash: [0; 32],
-                name: name.to_string(),
+                hash: [bytes.len() as u8; 32],
+                bytes: bytes.into(),
+                name: "One".to_string(),
                 made: false,
             }),
             unread: None,
             refused: None,
+            applied,
         }]
     };
+    // A display at sRGB, and bytes the engine takes for no profile.
+    let one = |applied| answer(screen_testing::srgb(), applied);
+    let two = |applied| answer(vec![7; 40], applied);
     let reader = Reader::new("en");
     let (began, begins) = channel();
     let (answers, answered) = channel();
@@ -213,19 +239,23 @@ fn only_a_change_is_told_and_asks_during_a_look_are_one() {
     for _ in 0..3 {
         reader.look();
     }
-    answers.send(answer("one")).expect("the reader runs");
-    assert_eq!(tells.recv_timeout(LONG), Ok(answer("one")));
+    answers.send(one(None)).expect("the reader runs");
+    let first = tells.recv_timeout(LONG).expect("the first is told");
+    assert_eq!(first, one(Some(Applied::AsIs)));
+    assert!(first[0].told("").applied, "right as it is");
     // One look for the three, which finds nothing new.
     assert_eq!(begins.recv_timeout(LONG).as_deref(), Ok("en"));
-    answers.send(answer("one")).expect("the reader runs");
+    answers.send(one(None)).expect("the reader runs");
     let none = begins.recv_timeout(Duration::from_millis(200));
     assert_eq!(none, Err(RecvTimeoutError::Timeout), "a look nobody asked");
     // The language of the interface asks for a look where it is another one.
     reader.speak("en");
     reader.speak("ru");
     assert_eq!(begins.recv_timeout(LONG).as_deref(), Ok("ru"));
-    answers.send(answer("two")).expect("the reader runs");
+    answers.send(two(None)).expect("the reader runs");
     let second = tells.recv_timeout(LONG).expect("a change is told");
-    assert_eq!(second, answer("two"), "the equal look between was told");
+    let refused = two(Some(Applied::Refused));
+    assert_eq!(second, refused, "the equal look between was told");
+    assert!(!second[0].told("").applied);
     assert_eq!(of(&second, "any"), second.first());
 }

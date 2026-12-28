@@ -4754,6 +4754,9 @@ mod tests {
                 name: "DELL U2412M".to_string(),
                 made: false,
             }),
+            applied: false,
+            among: None,
+            beside: Vec::new(),
         };
         const UNUSED: &str = "Display profile not applied: DELL U2412M";
         const IGNORED: &str = "Embedded CMYK profiles ignored";

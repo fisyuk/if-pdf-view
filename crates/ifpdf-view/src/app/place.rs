@@ -5,17 +5,21 @@
 //! system may also move a window just put by itself, so its place is [`Held`] for a moment. A new
 //! document window's size and place beside the front one: [`beside`]. The windows of Window ›
 //! Arrange: which take part, [`taking`], the cells they share the display by, [`tiled`], and
-//! which stands in which, [`seated`].
+//! which stands in which, [`seated`]. The displays under a window, [`under`], and the parts of it that
+//! have each the colors of one: [`parts`].
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::reopen::WindowPlace;
+use ifpdf_view_drawing::ScreenTable;
 use masonry_winit::winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, Position};
 use masonry_winit::winit::window::Window;
 
 use super::{LEAST, SIZE};
 use crate::panel_window::OFFSET;
 use crate::platform::display;
+use crate::renderer;
 
 /// Whether the system's space of places is one of points (macOS), not of physical pixels
 /// (Windows, X11; Wayland tells no place).
@@ -72,6 +76,90 @@ fn screens(window: &Window) -> Vec<Screen> {
             }
         })
         .collect()
+}
+
+/// The left, top, right and bottom sides of a window's inside or of a display, in one space of whole
+/// pixels.
+pub(super) type Sides = [i64; 4];
+
+/// The inside of `window` and the displays by their keys. On Windows every display there is; elsewhere
+/// that of `key` alone, right under the whole window: on Wayland nobody tells where a window stands,
+/// and on macOS the system converts.
+pub(super) fn displays(window: &Window, key: &str) -> (Sides, Vec<(String, Sides)>) {
+    let sides = |corner: [i32; 2], size: [u32; 2]| {
+        let [left, top] = corner.map(i64::from);
+        [
+            left,
+            top,
+            left + i64::from(size[0]),
+            top + i64::from(size[1]),
+        ]
+    };
+    let inside = window.inner_size().into();
+    if cfg!(target_os = "windows")
+        && let Ok(at) = window.inner_position()
+    {
+        let displays = window.available_monitors().filter_map(|monitor| {
+            let (corner, size) = (monitor.position().into(), monitor.size().into());
+            Some((display::key(&monitor)?, sides(corner, size)))
+        });
+        return (sides(at.into(), inside), displays.collect());
+    }
+    let whole = sides([0; 2], inside);
+    (whole, vec![(key.to_string(), whole)])
+}
+
+/// The part of `window` that is on `display`.
+fn common(window: Sides, display: Sides) -> Option<Sides> {
+    let [left, top, right, bottom] = window;
+    let [x0, y0, x1, y1] = display;
+    let part = [left.max(x0), top.max(y0), right.min(x1), bottom.min(y1)];
+    (part[0] < part[2] && part[1] < part[3]).then_some(part)
+}
+
+/// Which of `displays` are under `window`, the one with the larger part of it first.
+pub(super) fn under(window: Sides, displays: impl IntoIterator<Item = Sides>) -> Vec<usize> {
+    let part = |(n, display)| {
+        let [left, top, right, bottom] = common(window, display)?;
+        Some((n, (right - left) * (bottom - top)))
+    };
+    let mut under: Vec<_> = displays.into_iter().enumerate().filter_map(part).collect();
+    under.sort_by_key(|(_, part)| std::cmp::Reverse(*part));
+    under.into_iter().map(|(n, _)| n).collect()
+}
+
+/// The parts of `window` that have each the colors of one of `displays`, none where all have today's.
+/// The first is the whole window, by the table of the display with the larger part of it; then each
+/// other display under it whose table is another one. Two of these with one table stay two, for one
+/// rectangle round both would cover the main display between them. `on`: the person's choice.
+pub(super) fn parts(
+    on: bool,
+    window: Sides,
+    displays: &[(Sides, Option<Arc<ScreenTable>>)],
+) -> Vec<renderer::Area> {
+    let under = under(window, displays.iter().map(|(at, _)| *at));
+    let mut under = under.into_iter().filter_map(|n| displays.get(n));
+    let Some((_, main)) = under.next() else {
+        return Vec::new();
+    };
+    let area = |rect, table: &Option<Arc<ScreenTable>>| renderer::Area {
+        rect,
+        table: table.clone(),
+    };
+    let [x, y, ..] = window;
+    let part = |[left, top, right, bottom]: Sides| {
+        [left - x, top - y, right - x, bottom - y].map(|v| v as u32)
+    };
+    let others = under.filter(|(_, table)| table != main);
+    let others = others.filter_map(|(at, table)| Some(area(part(common(window, *at)?), table)));
+    let parts: Vec<_> = [area(renderer::WHOLE, main)]
+        .into_iter()
+        .chain(others)
+        .collect();
+    match on && parts.iter().any(|area| area.table.is_some()) {
+        true => parts,
+        false => Vec::new(),
+    }
 }
 
 /// A point of the system's space, in the form that goes to the system.
@@ -586,13 +674,17 @@ fn kept_scale(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use ifpdf_view_commands::reopen::WindowPlace;
+    use ifpdf_view_drawing::{ScreenTable, screen_testing};
 
     use super::{
-        Area, Held, LEAST, Screen, State, Step, back_to, seated, stands_beside, taking, tiled,
+        Area, Held, LEAST, Screen, Sides, State, Step, back_to, parts, seated, stands_beside,
+        taking, tiled,
     };
+    use crate::renderer;
 
     /// A display given in the system's points, told as winit tells it on macOS.
     fn screen(corner: [i32; 2], size: [u32; 2], scale: u32, main: bool) -> Screen {
@@ -1020,5 +1112,72 @@ mod tests {
         let held = Held::new(ASKED, false, start);
         let late = start + Duration::from_secs(2);
         assert!(matches!(held.step(HOPS[0], late), Step::Over));
+    }
+
+    /// The parts of a window by the displays under it. Defects: a plain display drawn through its
+    /// neighbor's table, and the main one covered by the area of those on both sides of it.
+    #[test]
+    fn a_window_has_the_colors_of_each_display_under_it() {
+        let table = |icc: &[u8]| ScreenTable::new(icc).expect("a table").map(Arc::new);
+        let (a, b) = (
+            table(&screen_testing::swapped()),
+            table(&screen_testing::wide()),
+        );
+        let (a, b, none) = (&a, &b, &None);
+        let window = [100, 50, 700, 450];
+        let whole = renderer::WHOLE;
+        // The displays from left to right, each to its right side, all from the height 0 to 1000.
+        type Row<'a> = (
+            &'a [(i64, &'a Option<Arc<ScreenTable>>)],
+            &'a [([u32; 4], &'a Option<Arc<ScreenTable>>)],
+        );
+        let rows: &[Row<'_>] = &[
+            (&[(1000, a)], &[(whole, a)]),
+            (&[(1000, none)], &[]),
+            (
+                &[(500, a), (1000, b)],
+                &[(whole, a), ([400, 0, 600, 400], b)],
+            ),
+            (&[(300, a), (1000, b)], &[(whole, b), ([0, 0, 200, 400], a)]),
+            (&[(500, a), (1000, a)], &[(whole, a)]),
+            (
+                &[(200, b), (600, a), (1000, b)],
+                &[(whole, a), ([0, 0, 100, 400], b), ([500, 0, 600, 400], b)],
+            ),
+            (
+                &[(500, a), (1000, none)],
+                &[(whole, a), ([400, 0, 600, 400], none)],
+            ),
+            (
+                &[(500, none), (1000, a)],
+                &[(whole, none), ([400, 0, 600, 400], a)],
+            ),
+            // The right part of the window is off every display; the second display is not under it.
+            (&[(400, a)], &[(whole, a)]),
+            (&[(50, b), (1000, a)], &[(whole, a)]),
+        ];
+        for (n, (displays, want)) in rows.iter().enumerate() {
+            let want: Vec<_> = (want.iter())
+                .map(|&(rect, table)| renderer::Area {
+                    rect,
+                    table: table.clone(),
+                })
+                .collect();
+            // The same where the window and the displays stand left of the main one and above it.
+            for [x, y] in [[0, 0], [-1920, -300]] {
+                let moved =
+                    |[left, top, right, bottom]: Sides| [left + x, top + y, right + x, bottom + y];
+                let mut left = 0;
+                let displays: Vec<_> = (displays.iter())
+                    .map(|&(right, table)| {
+                        let at = [std::mem::replace(&mut left, right), 0, right, 1000];
+                        (moved(at), table.clone())
+                    })
+                    .collect();
+                let window = moved(window);
+                assert_eq!(parts(true, window, &displays), want, "row {n}");
+                assert_eq!(parts(false, window, &displays), [], "row {n}, switched off");
+            }
+        }
     }
 }

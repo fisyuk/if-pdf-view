@@ -26,4 +26,6 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 ifpdf-view-document = { path = "../ifpdf-view-document", features = ["testing"] }
+# The shapes the filler of areas is given, in its tests and its example alone.
+ifpdf-view-extension = { path = "../ifpdf-view-extension" }
 png = { workspace = true }

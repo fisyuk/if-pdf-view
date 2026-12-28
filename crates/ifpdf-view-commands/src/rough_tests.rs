@@ -3,8 +3,8 @@
 //! before the exact picture asks on return, what the disk gets, and what the tools read.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ifpdf_view_drawing::work::STRIPS;
@@ -1226,5 +1226,305 @@ fn a_tile_that_comes_draws_no_cell_twice() {
             came += 1;
         }
         assert!(came > 4, "{at}: {came} tiles one by one");
+    }
+}
+
+/// What the check of [`Filler`] answers now.
+struct Filled {
+    page: usize,
+    shapes: wire::AreaShapes,
+    color: [u8; 3],
+    lines: wire::Lines,
+}
+
+/// A native extension whose check fills areas and draws lines over them.
+struct Filler(Arc<Mutex<Filled>>);
+
+/// How much [`Filler`] fades the artwork, and its areas' opacity, percent.
+const FADED: u32 = 30;
+const OPACITY: u32 = 60;
+
+impl wire::Guest for Filler {
+    fn declare(&self) -> wire::Declaration {
+        let text = |of: &str| format!("filler-{of}");
+        wire::Declaration {
+            about: wire::About {
+                id: "filler".to_string(),
+                version: "1.0".to_string(),
+                author: "Test".to_string(),
+                name: text("name"),
+                about: text("about"),
+            },
+            checks: vec![wire::CheckDecl {
+                id: "filler.areas".to_string(),
+                group: wire::CheckGroup::Find,
+                icon: wire::Icon::default(),
+                tool: None,
+            }],
+            treats: vec![wire::Field::Marking],
+            ..Default::default()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        _: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        let filled = self.0.lock().unwrap();
+        Ok(match request {
+            wire::Request::Treatment { .. } => {
+                wire::Response::Treatment(Some(wire::Treatment::Areas(wire::Areas {
+                    page: filled.page,
+                    shapes: filled.shapes.clone(),
+                    looks: vec![wire::AreaLook {
+                        color: filled.color,
+                        opacity: OPACITY,
+                    }],
+                    fading: FADED,
+                })))
+            }
+            wire::Request::CheckOverlay { .. } => wire::Response::Marks(vec![wire::Mark {
+                space: wire::Space::Page(filled.page),
+                shape: wire::Shape::Lines(filled.lines.clone()),
+                style: wire::Style::Guide,
+            }]),
+            _ => wire::Response::Done,
+        })
+    }
+}
+
+/// A rectangle, left, top, right and bottom in points from page 1's top left, as the one area.
+fn rectangle([left, top, right, bottom]: [f64; 4]) -> wire::AreaShapes {
+    let [top, bottom] = [top, bottom].map(|y| A4[1] - y);
+    let outline = vec![[left, top], [right, top], [right, bottom], [left, bottom]];
+    let group = wire::AreaGroup {
+        rule: wire::FillRule::NonZero,
+        objects: vec![vec![outline]],
+    };
+    wire::AreaShapes::new(vec![group]).expect("the shapes hold")
+}
+
+/// The visible region of the window's picture and its pixels there.
+fn seen(bench: &Bench) -> (Region, Vec<u8>) {
+    let view = bench.view();
+    let need = &view.held.as_ref().expect("held").need;
+    let region = view.visible(&need.field, need.ppi).expect("seen");
+    (region, cut(view.shown().expect("shown"), region))
+}
+
+/// Checks `after`, the pixels of `region`, against `before`, those with the check off: everywhere
+/// the artwork faded to white by [`FADED`], and over it `color` at [`OPACITY`] where `inside` says
+/// so; `None` there: not looked at. Gives how many pixels the area has.
+fn filled_over(
+    at: &str,
+    region: Region,
+    [before, after]: [&[u8]; 2],
+    color: [u8; 3],
+    inside: impl Fn(u32, u32) -> Option<bool>,
+) -> usize {
+    assert_eq!(before.len(), after.len(), "{at}");
+    let (stays, opaque) = (1.0 - f64::from(FADED) / 100.0, f64::from(OPACITY) / 100.0);
+    let mut count = 0;
+    let pairs = before.chunks(4).zip(after.chunks(4)).enumerate();
+    for (index, (before, after)) in pairs {
+        let index = index as u32;
+        let (x, y) = (
+            region.x + index % region.width,
+            region.y + index / region.width,
+        );
+        let Some(inside) = inside(x, y) else {
+            continue;
+        };
+        count += usize::from(inside);
+        for channel in 0..3 {
+            let faded = 255.0 - (255.0 - f64::from(before[channel])) * stays;
+            let due = if inside {
+                f64::from(color[channel]) * opaque + faded * (1.0 - opaque)
+            } else {
+                faded
+            };
+            let is = f64::from(after[channel]);
+            // Two bytes rounded on the way.
+            assert!(
+                (is - due).abs() <= 1.5,
+                "{at}: {is}, not {due}, at {x}, {y}, inside {inside}"
+            );
+        }
+    }
+    count
+}
+
+/// Areas a native extension fills: over the artwork, faded, of
+/// the tiles on the screen; in each copy of a repeat; on their own page alone; under a tried ink,
+/// in the loupe, and beside the check's own overlay.
+#[test]
+fn an_extension_fills_areas() {
+    let folder = Folder::new("extension-areas");
+    let (mut bench, stub, _) = bench(&folder, "2x2", true);
+    let (red, blue) = ([230, 20, 40], [10, 60, 240]);
+    // Points; at a scale of 8 whole pixels, over the squares of the inks.
+    let near = [3.0, 4.0, 20.0, 30.0];
+    let segment = [[0.0, 0.0], [10.0, 10.0]];
+    let lines = wire::Lines::new(vec![segment]);
+    let state = Arc::new(Mutex::new(Filled {
+        page: 1,
+        shapes: rectangle(near),
+        color: red,
+        lines: lines.clone(),
+    }));
+    let guest = Box::new(Filler(Arc::clone(&state)));
+    (bench.registrar.guest(Origin::BuiltIn, guest)).expect("it registers");
+    points(&mut bench);
+    let window = bench.window;
+    let scale = 8.0;
+    let from = stub.calls();
+    zoom(&mut bench, scale);
+    exact_waits(&mut bench, &stub, from);
+    let in_near = move |scale: f64| {
+        let [left, top, right, bottom] = near.map(|side| side * scale);
+        move |x: u32, y: u32| {
+            let (x, y) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+            Some((left..right).contains(&x) && (top..bottom).contains(&y))
+        }
+    };
+    let area = ((near[2] - near[0]) * (near[3] - near[1]) * scale * scale) as usize;
+
+    // 1. Over the rough picture, of its tiles.
+    let (region, before) = seen(&bench);
+    let calls = stub.calls();
+    bench.run("check.pick", pick("filler.areas", true));
+    bench.poll_until(|session| session.checked(window));
+    assert_eq!(stub.calls(), calls, "no plate drawn anew");
+    assert_eq!(bench.view().shown_k(), ROUGH_K, "of the rough tiles");
+    let (now, after) = seen(&bench);
+    assert_eq!(now, region);
+    let count = filled_over("on", region, [&before, &after], red, in_near(scale));
+    assert_eq!(count, area, "the whole area in view");
+
+    // 7. The check's overlay beside its areas.
+    let mut out = crate::Overlay::default();
+    let check = bench.session.check(window).expect("the check on");
+    check.overlay(&crate::PanelView::new(&bench.session, window), &mut out);
+    let shapes: Vec<_> = out.marks.iter().map(|mark| &mark.shape).collect();
+    assert_eq!(shapes, [&crate::Shape::Lines(lines)], "its lines");
+
+    // 2. Another color: new composites alone, and not checked before they are shown.
+    let composites = stub.composites();
+    stub.composites_gated.store(true, Ordering::SeqCst);
+    state.lock().unwrap().color = blue;
+    for _ in 0..3 {
+        bench.session.poll(&bench.jobs);
+        assert!(!bench.session.checked(window), "the former color shown");
+    }
+    stub.composites_gated.store(false, Ordering::SeqCst);
+    bench.poll_until(|session| {
+        stub.open_composites();
+        session.checked(window)
+    });
+    assert!(stub.composites() > composites, "composed anew");
+    assert_eq!(stub.calls(), calls, "no plate for a color");
+    let (_, after) = seen(&bench);
+    filled_over("blue", region, [&before, &after], blue, in_near(scale));
+    bench.drain(&stub);
+
+    // 5. An ink's color tried, then taken: one picture.
+    let ink = "PANTONE 485 C";
+    let (_, own) = seen(&bench);
+    bench.session.trial_start(window, ink);
+    let color = crate::inks::DisplayColor::Rgb([0, 255, 0]);
+    bench.session.trial_color(window, color);
+    bench.drain(&stub);
+    let (_, tried) = seen(&bench);
+    bench.run(
+        "ink.color.rgb",
+        json!({ "ink": ink, "r": 0, "g": 255, "b": 0 }),
+    );
+    bench.session.trial_end(window);
+    bench.drain(&stub);
+    let (_, taken) = seen(&bench);
+    assert!(tried != own, "the color tried shows");
+    assert!(tried == taken, "tried and taken: the same pixels");
+
+    // 6. The loupe, with the check off and on.
+    bench.run("view.zoom.set", json!({ "scale": 1.0 }));
+    to_corner(&mut bench.session, window, [false, false]);
+    bench.drain(&stub);
+    let to = bench.view().user_point([19.0, 20.0]).expect("on the page");
+    bench.session.set_deeper(window, Some((to, None, 4)));
+    let mut loupe = |on: bool| {
+        bench.run("check.pick", pick("filler.areas", on));
+        bench.drain(&stub);
+        let shown = bench.session.deeper(window).expect("the loupe");
+        (shown.ppi, shown.pictures)
+    };
+    let (_, before) = loupe(false);
+    let (ppi, after) = loupe(true);
+    let mut count = 0;
+    assert_eq!(before.len(), after.len(), "the loupe's pictures");
+    for (before, after) in before.iter().zip(&after) {
+        assert_eq!(before.region, after.region, "the loupe's cells");
+        let inside = in_near(f64::from(ppi) / 72.0);
+        let pixels = [&before.rgba[..], &after.rgba[..]];
+        count += filled_over("the loupe", after.region, pixels, blue, inside);
+    }
+    assert!(count > 0, "the area is in the loupe");
+    bench.session.set_deeper(window, None);
+
+    // 3. Under a repeat, in each copy.
+    let wide = [100.0, 200.0, 300.0, 500.0];
+    state.lock().unwrap().shapes = rectangle(wide);
+    bench.run("repeat.on", json!({ "on": true }));
+    bench.run("view.zoom.set", json!({ "scale": 0.25 }));
+    bench.drain(&stub);
+    let (region, after) = seen(&bench);
+    let view = bench.view();
+    let field = view.held.as_ref().expect("held").need.field;
+    let repeat = (view.treatment.as_ref())
+        .and_then(|of| of.repeat.clone())
+        .expect("a repeat");
+    let per = f64::from(view.ppi()) / 72.0;
+    // Where a pixel of the field stands on the page, points from its top left; the page stands on
+    // the raster's bottom row.
+    let on_page = |x: u32, y: u32| {
+        let of = |axis: usize, at: u32| (field.corner[axis] + i64::from(at)) as f64 + 0.5;
+        let down = f64::from(field.sheet.1) - A4[1] * per;
+        let at = [of(0, x) / per, (of(1, y) - down) / per];
+        [0, 1].map(|axis| {
+            let low = repeat.frame[axis];
+            low + (at[axis] - low).rem_euclid(repeat.step[axis])
+        })
+    };
+    // Copies stand at whole pixels: none at the area's edges is looked at.
+    let edge = 2.0 / per;
+    let inside = |x: u32, y: u32| {
+        let at = on_page(x, y);
+        let within =
+            |by: f64| (0..2).all(|axis| (wide[axis] - by..wide[axis + 2] + by).contains(&at[axis]));
+        (within(-edge) == within(edge)).then(|| within(0.0))
+    };
+    bench.run("check.pick", pick("filler.areas", false));
+    bench.drain(&stub);
+    let (_, before) = seen(&bench);
+    let count = filled_over("repeat", region, [&before, &after], blue, inside);
+    let one = (wide[2] - wide[0]) * (wide[3] - wide[1]) * per * per;
+    assert!(count as f64 > 2.0 * one, "in several copies: {count}");
+    bench.run("repeat.on", json!({ "on": false }));
+
+    // 4. Shapes of page 2 on page 1, then on page 2, whose boxes are refused: faded alone.
+    state.lock().unwrap().page = 2;
+    for page in [1, 2] {
+        bench.run("view.page.go", json!({ "page": page }));
+        bench.drain(&stub);
+        assert_eq!(matches!(bench.view().boxes, Some(Ok(_))), page == 1);
+        let (region, before) = seen(&bench);
+        bench.run("check.pick", pick("filler.areas", true));
+        bench.drain(&stub);
+        assert!(!bench.session.checked(window), "page {page}: not checked");
+        let (_, after) = seen(&bench);
+        let at = format!("page {page}");
+        filled_over(&at, region, [&before, &after], blue, |_, _| Some(false));
+        bench.run("check.pick", pick("filler.areas", false));
+        bench.drain(&stub);
     }
 }

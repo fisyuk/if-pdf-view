@@ -178,6 +178,19 @@ pub(super) fn treatment(part: &wire::Treatment, page: Option<[f64; 2]>) -> Resul
                 _ => Ok(()),
             }
         }
+        wire::Treatment::Areas(areas) => {
+            let [_, fading] = crate::session::quality::FADING_RANGE;
+            if areas.page == 0 {
+                return Err("areas of no page: the first is 1".to_string());
+            }
+            if areas.looks.len() != areas.shapes.groups().len() {
+                return Err("areas without a look for each group".to_string());
+            }
+            if areas.fading > fading || areas.looks.iter().any(|look| look.opacity > 100) {
+                return Err("the areas' fading or opacity past its range".to_string());
+            }
+            Ok(())
+        }
         wire::Treatment::Print(print) => {
             let tones: Vec<u32> = match *print {
                 wire::Print::Numbers { dot, prints, range } => vec![dot, prints, range],

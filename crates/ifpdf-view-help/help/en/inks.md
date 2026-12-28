@@ -42,7 +42,7 @@ The **Process Inks in the List** setting, on the **View** tab of {page:settings}
 
 ## Opacity
 
-Some inks cover only in part: a white of low opacity lets what is under it show through. The **Ink Opacity** setting, on the **View** tab of {page:settings}, says how every window shows such an ink:
+Some inks cover only in part: a white of low opacity lets what is under it show through. The **Ink Opacity** setting, on the **Color** tab of {page:settings}, says how every window shows such an ink:
 
 - **Simulation**, the choice at first: an ink covers by its opacity, and the inks mix as light. An ink is **Semi-opaque** from 1 % to 99 %, **Opaque** at 100 % and **Normal** under 1 %.
 - **Simple**: an ink covers fully or not at all. It is **Opaque** from 50 % up and **Normal** below; no ink is **Semi-opaque**.

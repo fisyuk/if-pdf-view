@@ -10,10 +10,14 @@
 //! that reaches the strip, none under a staggered cut.
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::{Arc, Weak};
 
 use ifpdf_host::Cancel;
-use ifpdf_view_drawing::{DrawError, LayerChoice, PageNote, PageWalk, Painted, Strokes, wire_mask};
+use ifpdf_view_drawing::{
+    Areas, DrawError, LayerChoice, PageBoxes, PageNote, PageWalk, Painted, Strokes, wire_mask,
+};
+use ifpdf_view_extension::{AreaShapes, FillRule};
 use ifpdf_view_qc::snap::{FINE, Near, Of, Spot, middle_box, side_box, snapped};
 use ifpdf_view_qc::{Strip, TOLERANCE, caught, strip_box};
 
@@ -270,8 +274,7 @@ impl Session {
         let shown = view.shown_inks().inks;
         let wire = Wire {
             inks: shown.iter().map(|ink| ink.name.clone()).collect(),
-            device: boxes.device,
-            height: boxes.crop.rect.bottom,
+            place: Placement::of(boxes),
             width: view.area.scale.max(1.0),
             artwork: outlines.artwork,
             images: outlines.images,
@@ -581,14 +584,94 @@ fn pixel(view: &View) -> f64 {
     72.0 * view.area.scale / f64::from(view.ppi())
 }
 
+/// Where default user space lies on a page's raster: the page's device matrix (points at 72 ppi,
+/// exact) and shown height.
+#[derive(Clone, Copy)]
+pub(crate) struct Placement {
+    device: [f64; 6],
+    height: f64,
+}
+
+impl Placement {
+    fn of(boxes: &PageBoxes) -> Placement {
+        Placement {
+            device: boxes.device,
+            height: boxes.crop.rect.bottom,
+        }
+    }
+
+    /// The raster's matrix at `ppi`: the device matrix scaled by `ppi / 72`, its
+    /// `f` moved by the raster's own whole-pixel rounding (`rows`, its height in whole pixels, less
+    /// the page's height at `ppi`), less `origin`, the cell's top left in the raster.
+    pub(crate) fn matrix(&self, ppi: u32, rows: u32, origin: [f64; 2]) -> [f64; 6] {
+        let scale = f64::from(ppi) / 72.0;
+        let [a, b, c, d, e, f] = self.device.map(|value| value * scale);
+        let rounding = f64::from(rows) - self.height * scale;
+        [a, b, c, d, e - origin[0], f + rounding - origin[1]]
+    }
+}
+
+/// What an extension's areas lay over a window's composites, for its
+/// jobs: the fading, over any page, and the shapes where they can be laid.
+pub(crate) struct AreaWork {
+    pub artwork: u8,
+    pub laid: Option<AreasLaid>,
+}
+
+/// The shapes of areas over their own page, whose boxes are read.
+pub(crate) struct AreasLaid {
+    shapes: AreaShapes,
+    /// The shapes' groups as the filler takes them.
+    groups: Vec<(bool, Range<u32>)>,
+    pub place: Placement,
+    pub looks: Vec<([u8; 3], u32)>,
+    /// The width of a stripe where groups overlap, pixels of the picture.
+    pub stripe: u32,
+}
+
+/// The width of a stripe, logical pixels.
+const STRIPE: f64 = 4.0;
+
+impl AreaWork {
+    /// The one place that makes it, for the window's composites and the loupe's; `None` with no
+    /// areas.
+    pub(crate) fn of(view: &View) -> Option<AreaWork> {
+        let areas = view.treatment.as_deref()?.areas.as_ref()?;
+        let laid = view.laid_areas().map(|(areas, boxes)| AreasLaid {
+            shapes: areas.shapes.clone(),
+            groups: (areas.shapes.groups().iter())
+                .map(|(rule, objects)| (*rule == FillRule::EvenOdd, objects.clone()))
+                .collect(),
+            place: Placement::of(boxes),
+            looks: areas.looks.clone(),
+            stripe: (STRIPE * view.area.scale).round().max(1.0) as u32,
+        });
+        Some(AreaWork {
+            artwork: areas.artwork,
+            laid,
+        })
+    }
+}
+
+impl AreasLaid {
+    /// The shapes as the filler takes them.
+    pub(crate) fn areas(&self) -> Areas<'_> {
+        Areas {
+            groups: &self.groups,
+            objects: self.shapes.objects(),
+            runs: self.shapes.runs(),
+            points: self.shapes.points(),
+        }
+    }
+}
+
 /// The outlines of a window in a mode, for its composite jobs:
-/// the page's geometry, the inks shown, the page's device matrix (points at 72 ppi,
-/// exact) and shown height, the line's width in device pixels, and the look.
+/// the page's geometry, the inks shown, where the page lies on its raster, the line's
+/// width in device pixels, and the look.
 pub(crate) struct Wire {
     painted: Option<PageWalk>,
     inks: Vec<String>,
-    device: [f64; 6],
-    height: f64,
+    pub place: Placement,
     width: f64,
     pub artwork: u8,
     images: bool,
@@ -598,16 +681,6 @@ impl Wire {
     /// Whether the page's geometry is held: a refused walk's outlines are none, its fading stays.
     pub(crate) fn walked(&self) -> bool {
         self.painted.is_some()
-    }
-
-    /// The raster's matrix at `ppi`: the device matrix scaled by `ppi / 72`, its `f`
-    /// moved by the raster's own whole-pixel rounding (`rows`, its height in whole pixels, less
-    /// the page's height at `ppi`), less `origin`, the cell's top left in the raster.
-    pub(crate) fn matrix(&self, ppi: u32, rows: u32, origin: [f64; 2]) -> [f64; 6] {
-        let scale = f64::from(ppi) / 72.0;
-        let [a, b, c, d, e, f] = self.device.map(|value| value * scale);
-        let rounding = f64::from(rows) - self.height * scale;
-        [a, b, c, d, e - origin[0], f + rounding - origin[1]]
     }
 
     /// The mask of the outlines over a cell of `size` pixels through `matrix` at `ppi`: the

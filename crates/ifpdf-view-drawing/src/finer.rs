@@ -1,5 +1,5 @@
-//! A cell's picture made from finer tiles in memory, or at k 1 in the disk store:
-//! which
+//! A cell's picture made from finer tiles in memory and, where it has no exact one, at k 1 in the disk
+//! store: which
 //! tiles ([`finer`]) and their plates reduced to the cell's ppi
 //! ([`Finer::reduce`]), a stand-in until the cell's own tile is drawn. Where the ratio is the
 //! window's 2 or 4 and the finer tiles are of k 1, it is the own tile, byte for byte: the engine
@@ -26,19 +26,27 @@ pub const FINER_RATIO: u32 = 8;
 /// The bytes of finer planes one call of [`finer`] gives to read, one cell's always.
 pub const FINER_BYTES: u64 = 64 << 20;
 
-/// A level's cells in memory: each one's ks with the count of its plates.
-type Cells = HashMap<(u32, u32), Vec<(u8, usize)>>;
+/// A tile a finer cell is held by.
+#[derive(Clone, Copy)]
+struct Held {
+    k: u8,
+    /// The count of its plates; 1 on disk, where a file tells it once it is read.
+    plates: usize,
+    /// It is read from the disk store, at k 1.
+    disk: bool,
+}
 
-/// The k a finer cell is read at, whether it is sharp there, and its plates; none where it is not
+/// A level's cells in memory and on disk, each with its tiles.
+type Cells = HashMap<(u32, u32), Vec<Held>>;
+
+/// The tile a finer cell is read from, and whether it is sharp there; none where the cell is not
 /// held, or not taken.
-type Pick = Option<(u8, bool, usize)>;
+type Pick = Option<(Held, bool)>;
 
-/// A level's tiles in memory or on disk, and how its raster lies on the cell's.
+/// A level's tiles, and how its raster lies on the cell's.
 struct Level {
     scale: Scale,
     held: Cells,
-    /// Its tiles are read from the disk store, at k 1.
-    disk: bool,
 }
 
 /// From a finer raster to a coarser one of the same page, in units of 1/`to` of a finer pixel: a
@@ -137,15 +145,15 @@ struct Under {
 struct Covered {
     region: Region,
     scale: Scale,
-    /// The finer cells under it, each with its k.
-    cells: Vec<(u32, u32, u8)>,
+    /// The finer cells under it, each with its k and whether it is read from the disk store.
+    cells: Vec<(u32, u32, u8, bool)>,
     /// The least k among them.
     k: u8,
-    /// The bytes of the finer planes under it; on disk, of one plane of its files' whole cells: how
-    /// many they hold a file tells once it is read.
+    /// The bytes of the finer planes under it, by the share of its cells that memory holds.
     bytes: u64,
-    /// The tiles are read from the disk store.
-    disk: bool,
+    /// The bytes of one plane of the whole cells read from the disk: how many planes they hold a
+    /// file tells once it is read.
+    files: u64,
 }
 
 impl Covered {
@@ -168,16 +176,15 @@ impl Covered {
 }
 
 impl Level {
-    /// The k a held cell is read at: the least that reaches the ceiling, nearest the own tile's
-    /// samples, else the greatest; whether it reaches it, and its plates.
+    /// The tile a held cell is read from: of the least k that reaches the ceiling, nearest the own
+    /// tile's samples, else of the greatest; and whether it reaches it.
     fn pick(&self, cell: (u32, u32), ceiling: u8) -> Pick {
         let held = self.held.get(&cell)?;
-        let sharp = held.iter().filter(|(k, _)| self.scale.sharp(*k, ceiling));
-        if let Some(&(k, plates)) = sharp.min_by_key(|(k, _)| *k) {
-            return Some((k, true, plates));
+        let sharp = held.iter().filter(|of| self.scale.sharp(of.k, ceiling));
+        if let Some(of) = sharp.min_by_key(|of| of.k) {
+            return Some((*of, true));
         }
-        let (k, plates) = held.iter().copied().max_by_key(|(k, _)| *k)?;
-        Some((k, false, plates))
+        Some((*held.iter().max_by_key(|of| of.k)?, false))
     }
 
     /// The rectangles of the cell of `region` that this level's tiles cover whole, none of them
@@ -187,7 +194,7 @@ impl Level {
         let along = self.scale.along(region.y, region.height);
         let pick = |row: &Under, column: &Under| {
             self.pick((column.cell, row.cell), ceiling)
-                .filter(|(_, reaches, _)| *reaches || !sharp)
+                .filter(|(_, reaches)| *reaches || !sharp)
         };
         let grid: Vec<Vec<Pick>> = (along.cells.iter())
             .map(|row| {
@@ -240,22 +247,23 @@ impl Level {
         };
         let ((x, width), (y, height)) = (side(wide)?, side(high)?);
         let mut cells = Vec::with_capacity(wide.len() * high.len());
-        let (mut least, mut most) = (u8::MAX, 0);
+        let (mut least, mut most, mut files) = (u8::MAX, 0, 0u64);
         for (row, held) in high.iter().zip(grid.get(rows)?) {
             for (column, held) in wide.iter().zip(held.get(columns.clone())?) {
-                let (k, _, plates) = (*held)?;
-                cells.push((column.cell, row.cell, k));
+                let (Held { k, plates, disk }, _) = (*held)?;
+                cells.push((column.cell, row.cell, k, disk));
                 least = least.min(k);
-                most = most.max(plates);
+                if disk {
+                    files += 1;
+                } else {
+                    most = most.max(plates);
+                }
             }
         }
         let read = |axis: Axis| u64::from(axis.pixels);
-        // A file is read whole: a disk level counts its tiles' full cells.
-        let pixels = if self.disk {
-            u64::try_from(cells.len()).unwrap_or(u64::MAX) * u64::from(TILE_SIDE * TILE_SIDE)
-        } else {
-            read(self.scale.across(x, width)) * read(self.scale.along(y, height))
-        };
+        let pixels = read(self.scale.across(x, width)) * read(self.scale.along(y, height));
+        let count = |of: usize| u64::try_from(of).unwrap_or(u64::MAX);
+        let all = count(cells.len()).max(1);
         Some(Covered {
             region: Region {
                 x,
@@ -266,8 +274,9 @@ impl Level {
             scale: self.scale,
             cells,
             k: least,
-            bytes: pixels * u64::try_from(most).unwrap_or(u64::MAX),
-            disk: self.disk,
+            bytes: pixels * count(most) * (all - files) / all,
+            // A file is read whole.
+            files: files * u64::from(TILE_SIDE * TILE_SIDE),
         })
     }
 }
@@ -315,11 +324,12 @@ pub struct Finer {
 /// most [`FINER_RATIO`] times finer under a smoothing `ceiling`: at most `most` of them and
 /// [`FINER_BYTES`] of finer planes, one cell always; and how many of the cells were looked at, for
 /// a cell with no finer tile is passed over. With `rough`, rough tiles too, where no exact one
-/// covers as much: a stand-in is only shown, but a tool's marks would read it. A level the disk store's index holds at k 1 where
-/// memory has none at that ppi or fewer of its cells is read from the disk, its tiles
-/// counted whole, by the most planes of those read before in the call and then by what they held,
-/// and put in no cache: so the first cell from the disk is taken whatever it holds. No tile's recency in memory changes. Never on the
-/// interface thread: it lists the cache and reads files.
+/// covers as much: a stand-in is only shown, but a tool's marks would read it. A cell of a
+/// level that memory has no exact tile of is read from the disk where the store's index holds it at
+/// k 1, before a rough one: a rectangle may mix both sources. A tile from the disk is counted
+/// whole, by the most planes of those read before in the call and then by what it held, and put in
+/// no cache: so the first cell from the disk is taken whatever it holds. No tile's recency in
+/// memory changes. Never on the interface thread: it lists the cache and reads files.
 pub fn finer(
     cache: &TileCache,
     render: &dyn Render,
@@ -334,20 +344,25 @@ pub fn finer(
     let last = u64::from(ppi) * u64::from(FINER_RATIO) * 101 / 100;
     for (key, plates) in cache.finer_than(of, ppi, last, rough) {
         let cells = held.entry(key.ppi).or_default();
-        let ks = cells.entry((key.column, key.row)).or_default();
-        ks.push((key.k, plates));
+        let tiles = cells.entry((key.column, key.row)).or_default();
+        tiles.push(Held {
+            k: key.k,
+            plates,
+            disk: false,
+        });
     }
     let store = cache.store();
-    let mut disk = std::collections::HashSet::new();
-    let exact = |cells: &Cells| {
-        let of = |ks: &&Vec<(u8, usize)>| ks.iter().any(|(k, _)| *k != ROUGH_K);
-        cells.values().filter(of).count()
-    };
     for (level, cells) in store.map_or_else(Vec::new, |store| store.levels_k1(of, ppi, last)) {
-        if held.get(&level).map_or(0, exact) < cells.len() {
-            let cells = cells.into_iter().map(|cell| (cell, vec![(1, 1)]));
-            held.insert(level, cells.collect());
-            disk.insert(level);
+        let held = held.entry(level).or_default();
+        for cell in cells {
+            let tiles = held.entry(cell).or_default();
+            if tiles.iter().all(|of| of.k == ROUGH_K) {
+                tiles.push(Held {
+                    k: 1,
+                    plates: 1,
+                    disk: true,
+                });
+            }
         }
     }
     let coarse = render.raster(document, page, ppi)?;
@@ -355,8 +370,7 @@ pub fn finer(
     for (level, held) in held {
         let raster = render.raster(document, page, level)?;
         let scale = Scale::new((level, raster), (ppi, coarse));
-        let disk = disk.contains(&level);
-        levels.push(Level { scale, held, disk });
+        levels.push(Level { scale, held });
     }
     let (mut taken, mut looked, mut bytes) = (Vec::new(), 0, 0u64);
     // The most planes of a tile this call has read from the disk.
@@ -367,19 +381,19 @@ pub fn finer(
         }
         let region = tile_region(column, row, coarse);
         if let Some((wide, sharp)) = choose(&levels, region, ceiling) {
-            let likely =
-                |of: &Covered| of.bytes.saturating_mul(if of.disk { most_read } else { 1 });
+            let likely = |of: &Covered| {
+                let files = of.files.saturating_mul(most_read);
+                of.bytes.saturating_add(files)
+            };
             let read = likely(&wide).saturating_add(sharp.as_ref().map_or(0, likely));
             if bytes.saturating_add(read) > FINER_BYTES && !taken.is_empty() {
                 break;
             }
             let mut pin = |of: Covered| {
-                if !of.disk {
-                    bytes = bytes.saturating_add(of.bytes);
-                }
-                let tile = |&(column, row, k): &(u32, u32, u8)| {
+                bytes = bytes.saturating_add(of.bytes);
+                let tile = |&(column, row, k, disk): &(u32, u32, u8, bool)| {
                     let key = key(document, (page, of.scale.from), drawn, (column, row, k));
-                    let Some(store) = store.filter(|_| of.disk) else {
+                    let Some(store) = store.filter(|_| disk) else {
                         return cache.peek(&key);
                     };
                     let (tile, _) = store.read(&key, of.scale.raster, 1)?;
@@ -743,6 +757,8 @@ mod tests {
     /// stand-ins from k 1 tiles on disk equal those from the same tiles
     /// in memory, at a ratio of 2 (the own tile) and of 3 (a stand-in); no tile read for them
     /// enters the cache; one call reads at most [`FINER_BYTES`] of files, one cell's always.
+    /// the same of a level partly in memory: only the tiles memory has
+    /// no exact ones of are read, and they count against the bytes beside memory's.
     #[test]
     fn stand_ins_from_the_disk_are_those_from_memory() {
         let one = document(1);
@@ -775,26 +791,58 @@ mod tests {
             store.settle();
             let disk = TileCache::new(u64::MAX, Some(store.clone()));
             let cells = whole(coarse);
-            let stand = |cache: &TileCache| {
+            let stand = |cache: &TileCache, rough: bool| {
                 let (made, looked) = finer(
                     cache,
                     &sheet,
                     &one,
                     (1, 72),
                     &drawn,
-                    (1, false),
+                    (1, rough),
                     (&cells, usize::MAX),
                 )
                 .unwrap();
                 assert_eq!(looked, cells.len());
                 made.iter().map(Finer::reduce).collect::<Vec<Tile>>()
             };
-            assert_eq!(stand(&disk), stand(&memory), "the same stand-ins at {from}");
+            let expected = stand(&memory, false);
+            assert_eq!(
+                stand(&disk, false),
+                expected,
+                "the same stand-ins at {from}"
+            );
             assert!(store.reads() > 0, "read from the disk at {from}");
             assert!(
                 keys.iter().all(|key| !disk.contains(key)),
                 "no tile read enters the cache at {from}"
             );
+            if from != 144 {
+                continue;
+            }
+
+            // of 3 × 2 finer cells memory has the first column, and the second one rough; the
+            // disk has all but the first column's lower tile.
+            std::fs::remove_dir_all(&folder).ok();
+            let store = TileStore::open(&folder, u64::MAX).unwrap();
+            let both = TileCache::new(u64::MAX, Some(store.clone()));
+            let other = |x: u32, y: u32| !noise(x, y);
+            for key in &keys {
+                match key.column {
+                    0 => put(&both, *key, fine, &[("Noise", &noise)]),
+                    1 => {
+                        let rough = TileKey { k: ROUGH_K, ..*key };
+                        put(&both, rough, fine, &[("Noise", &other)]);
+                    }
+                    _ => {}
+                }
+                if (key.column, key.row) != (0, 1) {
+                    store.write(memory.peek(key).unwrap(), Arc::default(), 1);
+                }
+            }
+            store.settle();
+            let before = store.reads();
+            assert_eq!(stand(&both, true), expected, "a level in both");
+            assert_eq!(store.reads() - before, 4, "what memory has is not read");
         }
 
         // Four cells of 2 × 2 finer tiles of 65 plates: a cell's tiles are over 16 MiB, three fit
@@ -804,35 +852,45 @@ mod tests {
         std::fs::remove_dir_all(&folder).ok();
         let store = TileStore::open(&folder, u64::MAX).unwrap();
         let plate = vec![7u8; (TILE_SIDE * TILE_SIDE) as usize];
-        for (column, row) in whole(fine) {
-            let plates = (0..65)
+        let tile = |(column, row): (u32, u32)| Tile {
+            key: key(&one, (1, 144), &drawn, (column, row, 1)),
+            region: tile_region(column, row, fine),
+            plates: (0..65)
                 .map(|at| Plate::new(format!("P{at}"), None, plate.clone()))
-                .collect();
-            let tile = Tile {
-                key: key(&one, (1, 144), &drawn, (column, row, 1)),
-                region: tile_region(column, row, fine),
-                plates,
-                lines: None,
-                ring: None,
-            };
-            store.write(Arc::new(tile), Arc::default(), 1);
+                .collect(),
+            lines: None,
+            ring: None,
+        };
+        for cell in whole(fine) {
+            store.write(Arc::new(tile(cell)), Arc::default(), 1);
         }
         store.settle();
-        let cache = TileCache::new(u64::MAX, Some(store.clone()));
         let cells = whole(sheet.raster(&one, 1, 72).unwrap());
-        let (made, looked) = finer(
-            &cache,
-            &sheet,
-            &one,
-            (1, 72),
-            &drawn,
-            (1, false),
-            (&cells, usize::MAX),
-        )
-        .unwrap();
-        assert_eq!((made.len(), looked), (3, 3), "the bytes stop the fourth");
-        let read = store.reads() * 65 * u64::from(TILE_SIDE * TILE_SIDE);
-        assert!(read <= FINER_BYTES, "{read} bytes read");
+        // then with one of each cell's four tiles in memory.
+        for held in [false, true] {
+            let cache = TileCache::new(u64::MAX, Some(store.clone()));
+            for (column, row) in cells.iter().filter(|_| held) {
+                drop(cache.put(tile((column * 2, row * 2))));
+            }
+            let before = store.reads();
+            let (made, looked) = finer(
+                &cache,
+                &sheet,
+                &one,
+                (1, 72),
+                &drawn,
+                (1, false),
+                (&cells, usize::MAX),
+            )
+            .unwrap();
+            assert_eq!(
+                (made.len(), looked),
+                (3, 3),
+                "the bytes stop the fourth, in memory too: {held}"
+            );
+            let read = (store.reads() - before) * 65 * u64::from(TILE_SIDE * TILE_SIDE);
+            assert!(read <= FINER_BYTES, "{read} bytes read");
+        }
         std::fs::remove_dir_all(&folder).ok();
     }
 

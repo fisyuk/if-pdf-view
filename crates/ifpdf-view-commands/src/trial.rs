@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ifpdf_view_drawing::{
-    Composite, Covered, InkKind, Look, Tile, TileKey, TrialLevels, ViewImage,
+    Composite, Covered, InkKind, Look, Region, Tile, TileKey, TrialLevels, ViewImage, area_over,
+    fade_over,
 };
 
 use super::schedule::Parts;
@@ -56,7 +57,7 @@ pub(crate) struct GroundBase {
 /// What a base job keeps of one tile for the apply: the fold's planes and, with a marking, the
 /// tile's mask, of the tile's own planes, never the covered ones, and its look; with
 /// a mode's outlines the artwork's fading and their mask, none for a refused
-/// query.
+/// query; with an extension's areas their layer and fading.
 #[derive(Debug)]
 pub(crate) struct Fold {
     pub planes: FoldPlanes,
@@ -65,10 +66,31 @@ pub(crate) struct Fold {
     /// The bases of the ground of a tile with lines, in the order of `Tile::grounds`.
     pub grounds: Vec<GroundBase>,
     pub marked: Option<(Vec<u8>, Look)>,
+    pub areas: Option<FoldAreas>,
     /// The mask of the layout's faults and their look, where the tile has any.
     pub faults: Option<(Vec<u8>, Look)>,
     pub fade: Option<u8>,
     pub outlines: Option<Vec<u8>>,
+}
+
+/// An extension's areas over one tile: how much of the
+/// artwork stays, and the layer of `area_layer`, none where no area is. No color under them has a
+/// part in it, so the composite job and a trial's apply lay it alike.
+#[derive(Debug)]
+pub(crate) struct FoldAreas {
+    pub artwork: u8,
+    pub layer: Option<Vec<u8>>,
+}
+
+impl FoldAreas {
+    /// Fades the artwork of `region` in `rgba`, rows of `width` pixels whose top left is `origin`,
+    /// and lays the areas over it.
+    pub fn lay(&self, region: Region, rgba: &mut [u8], origin: (u32, u32), width: u32) {
+        fade_over(region, self.artwork, rgba, origin, width);
+        if let Some(layer) = &self.layer {
+            area_over(region, layer, rgba, origin, width);
+        }
+    }
 }
 
 /// A window's trial.

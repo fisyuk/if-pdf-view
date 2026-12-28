@@ -2259,6 +2259,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(RemoveMethod)?;
     r.command(SetLanguage)?;
     r.command(crate::display::DisplaySize)?;
+    r.command(crate::display::UseDisplayProfile)?;
     r.command(CacheMemory)?;
     r.command(CacheDisk)?;
     r.command(CacheDiskLocation)?;
@@ -2295,6 +2296,8 @@ pub struct SettingsPage {
 pub enum SettingsTab {
     #[default]
     View,
+    /// By what the colors of a page are shown.
+    Color,
     /// What a person controls the program with: the mouse wheel and the keyboard shortcuts.
     Controls,
     Log,
@@ -2311,8 +2314,9 @@ pub enum SettingsTab {
 impl SettingsTab {
     /// View's own tabs in the window's order, but [`SettingsTab::Updates`], which not every
     /// program has: it stands after the log.
-    pub const ALL: [SettingsTab; 6] = [
+    pub const ALL: [SettingsTab; 7] = [
         SettingsTab::View,
+        SettingsTab::Color,
         SettingsTab::Controls,
         SettingsTab::Log,
         SettingsTab::Memory,
@@ -2324,6 +2328,7 @@ impl SettingsTab {
     pub fn id(self) -> &'static str {
         match self {
             SettingsTab::View => "view",
+            SettingsTab::Color => "color",
             SettingsTab::Controls => "controls",
             SettingsTab::Log => "log",
             SettingsTab::Updates => "updates",
@@ -2363,6 +2368,16 @@ fn setting(label: &str, control: Content, note: Option<SettingNote>) -> Content 
         control: Box::new(control),
         note,
     }
+}
+
+/// The two buttons of `label`, whose texts are `label-on` and `label-off`: what `id` sets by `on`.
+fn on_or_off(label: &str, id: CommandId, on: bool) -> Content {
+    let options = [true, false].map(|on| {
+        let name = if on { "on" } else { "off" };
+        let text = key(&format!("{label}-{name}"));
+        (text, invocation(id, json!({ "on": on })))
+    });
+    choice(label, options.to_vec(), Some(usize::from(!on)))
 }
 
 /// The percent Semi-opaque begins with where a method brings none, as in the ink's window.
@@ -2693,6 +2708,44 @@ impl Session {
         ]
     }
 
+    /// The Color tab: on macOS the system applies the display's profile, so nothing is chosen there.
+    fn color_rows(&self) -> Vec<Content> {
+        let display = match self.platform {
+            crate::Platform::MacOs => setting(
+                "settings-display-profile",
+                Content::Label(key("settings-display-profile-system")),
+                None,
+            ),
+            crate::Platform::Windows | crate::Platform::Linux => setting(
+                "settings-display-profile",
+                on_or_off(
+                    "settings-display-profile",
+                    crate::display::APP_DISPLAY_PROFILE,
+                    self.start.display_profile,
+                ),
+                about("settings-note-display-profile"),
+            ),
+        };
+        let overlay = (OverlayMode::ALL.iter()).position(|mode| *mode == self.overlay_mode());
+        vec![
+            display,
+            setting(
+                "settings-profiles",
+                on_or_off(
+                    "settings-profiles",
+                    APP_PROFILES,
+                    self.start.object_profiles,
+                ),
+                about("settings-note-profiles"),
+            ),
+            setting(
+                "settings-overlay",
+                choice("settings-overlay", overlay_options(), overlay),
+                about("settings-note-overlay"),
+            ),
+        ]
+    }
+
     /// The content of a tab of the Settings window, from the stored settings: never a
     /// window's own mode.
     /// `display` is the Settings window's own, as the Window reports it,
@@ -2706,8 +2759,6 @@ impl Session {
                     super::smoothing::Smoothing::stored(start.smoothing, start.smoothing_grid);
                 let smoothing = smoothing_options(super::smoothing::APP_SMOOTHING);
                 let mode = smoothing_chosen(stored.mode());
-                let overlay =
-                    (OverlayMode::ALL.iter()).position(|mode| *mode == self.overlay_mode());
                 let width = self.line_width();
                 let width = LineWidth::ALL.iter().position(|one| *one == width);
                 let pieces = piece_options();
@@ -2761,11 +2812,6 @@ impl Session {
                         about("settings-note-line-weight"),
                     ),
                     setting(
-                        "settings-overlay",
-                        choice("settings-overlay", overlay_options(), overlay),
-                        about("settings-note-overlay"),
-                    ),
-                    setting(
                         "settings-process",
                         choice(
                             "settings-process",
@@ -2786,34 +2832,8 @@ impl Session {
                     ),
                     setting(
                         "settings-prepare",
-                        choice(
-                            "settings-prepare",
-                            [true, false]
-                                .map(|on| {
-                                    let name = if on { "on" } else { "off" };
-                                    let text = key(&format!("settings-prepare-{name}"));
-                                    (text, invocation(APP_PREPARE, json!({ "on": on })))
-                                })
-                                .to_vec(),
-                            Some(usize::from(!start.prepare)),
-                        ),
+                        on_or_off("settings-prepare", APP_PREPARE, start.prepare),
                         about("settings-note-prepare"),
-                    ),
-                    setting(
-                        "settings-profiles",
-                        choice(
-                            "settings-profiles",
-                            [true, false]
-                                .map(|on| {
-                                    let name = if on { "on" } else { "off" };
-                                    let text = key(&format!("settings-profiles-{name}"));
-                                    let run = invocation(APP_PROFILES, json!({ "on": on }));
-                                    (text, run)
-                                })
-                                .to_vec(),
-                            Some(usize::from(!start.object_profiles)),
-                        ),
-                        about("settings-note-profiles"),
                     ),
                     setting(
                         "settings-ppi",
@@ -2838,6 +2858,7 @@ impl Session {
                 ]);
                 rows
             }
+            SettingsTab::Color => self.color_rows(),
             // The rows of the mouse; the Window makes the page of the keys under them itself.
             SettingsTab::Controls => self.wheel_rows(),
             SettingsTab::Log => {

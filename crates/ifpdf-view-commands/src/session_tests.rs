@@ -2261,7 +2261,7 @@ fn block(lines: &[String], name: &str) -> Vec<String> {
 
 /// what the status line says of the display's colors in each
 /// state, and in yellow where they are not the page's. Defects: a profile called applied where nothing
-/// was, and a warning at every start.
+/// was, another display's state left untold, and a warning at every start.
 #[test]
 fn the_words_on_the_display_s_colors() {
     use crate::TextKey;
@@ -2276,6 +2276,16 @@ fn the_words_on_the_display_s_colors() {
     let made = Some(("Color LCD", true));
     let named = || Some(Text::Plain("DELL U2412M".into()));
     let own = || Some(Text::Key(TextKey::message("status-color-own")));
+    let color = |converts, profile: Option<(&str, bool)>, applied| DisplayColor {
+        converts,
+        profile: profile.map(|(name, made)| DisplayProfile {
+            name: name.to_string(),
+            made,
+        }),
+        applied,
+        among: None,
+        beside: vec![],
+    };
     for (converts, profile, key, name, yellow) in [
         (hdr, measured, "status-color-hdr", None, true),
         (hdr, None, "status-color-hdr", None, true),
@@ -2300,19 +2310,73 @@ fn the_words_on_the_display_s_colors() {
         (system, made, "status-color-made", None, false),
         (system, measured, "status-color-profile", named(), false),
     ] {
-        let color = DisplayColor {
-            converts,
-            profile: profile.map(|(name, made)| DisplayProfile {
-                name: name.to_string(),
-                made,
-            }),
-        };
+        let color = color(converts, profile, false);
         assert!(bench.session.set_color(one, Some(color.clone())), "{key}");
         assert!(!bench.session.set_color(one, Some(color)), "{key} again");
         let args = name.map(|name| ("name", name)).into_iter().collect();
         let status = ColorStatus { key, args, yellow };
         assert_eq!(bench.session.color_status(one), Some(status));
     }
+
+    let applied = |profile| color(Converts::Nobody, profile, true);
+    let shared = |profile| DisplayColor {
+        among: Some("LG 27".to_string()),
+        ..applied(profile)
+    };
+    let beside = |others: &[&DisplayColor]| DisplayColor {
+        beside: others.iter().map(|other| (*other).clone()).collect(),
+        ..applied(measured)
+    };
+    let right = applied(made);
+    let display = || Some(("display", "LG 27"));
+    let more = |more| Some(("more", more));
+    let status = |bench: &Bench, key, name: Option<Text>, second: Option<(_, &str)>, yellow| {
+        let second = second.map(|(name, text)| (name, Text::Plain(text.to_string())));
+        let args = name.map(|name| ("name", name)).into_iter().chain(second);
+        let args = args.collect();
+        let status = ColorStatus { key, args, yellow };
+        assert_eq!(bench.session.color_status(one), Some(status));
+    };
+    const SEVERAL: &str = "status-color-several";
+    for (color, key, name, second, yellow) in [
+        (
+            applied(measured),
+            "status-color-profile",
+            named(),
+            None,
+            false,
+        ),
+        (applied(made), "status-color-made", None, None, false),
+        (
+            shared(measured),
+            "status-color-shared",
+            named(),
+            display(),
+            false,
+        ),
+        (shared(made), "status-color-shared", own(), display(), false),
+        (beside(&[&right]), SEVERAL, named(), more("1"), false),
+        (
+            beside(&[&right, &color(Converts::Nobody, None, false)]),
+            SEVERAL,
+            named(),
+            more("2"),
+            true,
+        ),
+    ] {
+        bench.session.set_color(one, Some(color));
+        status(&bench, key, name, second, yellow);
+    }
+    // The choice, by its command, holds at once.
+    bench.session.set_color(one, Some(applied(measured)));
+    for (on, key, yellow) in [
+        (false, "status-color-unused", true),
+        (true, "status-color-profile", false),
+    ] {
+        bench.run("app.display.profile", json!({ "on": on }));
+        status(&bench, key, named(), None, yellow);
+    }
+
     bench.session.set_color(one, None);
     assert_eq!(bench.session.color_status(one), None, "a display not told");
 }
@@ -7152,11 +7216,19 @@ fn the_settings_tabs_in_their_order() {
     let ids: Vec<_> = (bench.session.settings_tabs().iter())
         .map(|(tab, _)| tab.id())
         .collect();
-    let own = ["view", "controls", "log", "memory", "methods", "extensions"];
+    let own = [
+        "view",
+        "color",
+        "controls",
+        "log",
+        "memory",
+        "methods",
+        "extensions",
+    ];
     assert_eq!(ids[..own.len()], own);
 }
 
-/// (a) every option of every choice of the four tabs, run through the
+/// (a) every option of every choice of every tab, run through the
 /// registry, makes the content built again choose it; (b) a window switched Off leaves Edge
 /// Smoothing at the stored 4 × 4; (c) a change made elsewhere is followed: `log.keep` the Log
 /// tab's toggle, `meter.ppi` its field, the tab's one field;

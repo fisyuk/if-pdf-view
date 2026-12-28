@@ -16,6 +16,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::geometry::AreaWork;
 use super::quality::{key, run};
 use super::schedule::{
     Composed, Parts, PictureCell, Purpose, Shown, census_spots, composite_job, meets,
@@ -637,6 +638,7 @@ impl Session {
                     fold: Vec::new(),
                     treatment: view.treatment.clone(),
                     printing: view.printing(),
+                    areas: AreaWork::of(view),
                     wire,
                 };
                 let detail = vec![

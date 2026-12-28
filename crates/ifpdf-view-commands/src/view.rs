@@ -16,6 +16,7 @@ use ifpdf_view_drawing::{
     Composite, Drawn, Field, ImageFilter, InkKind, Look, ObjectProfiles, Offsets, Overlay,
     PageBoxes, Print, ROUGH_K, Region, Repeat, ShownInks, TILE_SIDE, Tile, TileKey, ViewImage,
 };
+use ifpdf_view_extension::AreaShapes;
 use ifpdf_view_qc::{Apart, Flexo, Marks};
 
 use serde::{Deserialize, Serialize};
@@ -667,6 +668,10 @@ pub(crate) struct Treatment {
     pub waits: bool,
     pub print: Option<Printed>,
     pub marking: Option<Marking>,
+    /// Areas an extension fills over the page, in place of a marking:
+    /// neither [`Treatment::reads_samples`] nor
+    /// [`Treatment::exact_only`] asks of them, for they come from no plate.
+    pub areas: Option<Areas>,
     /// A mode's outlines, laid last.
     ///
     pub outlines: Option<Outlines>,
@@ -717,6 +722,7 @@ impl Treatment {
             && of.eq(asked.print.tables.iter().map(|(ink, _)| ink))
             && (&self.repeat, &self.shift, &self.marking, &self.outlines)
                 == (&next.repeat, &next.shift, &next.marking, &next.outlines)
+            && self.areas == next.areas
             && (self.images, self.waits) == (next.images, next.waits)
     }
 
@@ -765,6 +771,18 @@ pub(crate) struct Printed {
 pub(crate) struct Marking {
     pub marks: Marks,
     pub look: Look,
+}
+
+/// The areas a window's check fills over the page.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Areas {
+    /// The page the shapes are of, from 1.
+    pub page: usize,
+    pub shapes: AreaShapes,
+    /// Of each group its color and its opacity in percent.
+    pub looks: Vec<([u8; 3], u32)>,
+    /// How much of the artwork's own color stays, as [`ifpdf_view_drawing::Look::artwork`].
+    pub artwork: u8,
 }
 
 /// The navigator's picture: the page's last whole picture made
@@ -1460,6 +1478,14 @@ impl View {
     /// y down (`PageBoxes::device`); `None` while the boxes are not read or refused.
     pub fn shown_point(&self, x: f64, y: f64) -> Option<[f64; 2]> {
         Some(apply(self.device()?, [x, y]))
+    }
+
+    /// The areas of the window's check that can be laid over its page, and the page's boxes: the
+    /// shapes are of this page, and its boxes are read.
+    pub(crate) fn laid_areas(&self) -> Option<(&Areas, &PageBoxes)> {
+        let areas = self.treatment.as_deref()?.areas.as_ref()?;
+        let boxes = self.boxes.as_ref()?.as_ref().ok()?;
+        (areas.page == self.page).then_some((areas, boxes))
     }
 
     /// The page's device matrix, when its boxes are read.

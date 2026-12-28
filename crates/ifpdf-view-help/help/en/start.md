@@ -17,7 +17,7 @@ ifPDF View shows a production PDF for print and checks it: its inks and layers, 
 ## Good to know
 
 - View changes nothing in your file. Hiding an ink, changing its display color or the substrate changes only what the screen shows.
-- The screen shows an sRGB preview: View does not convert it to a display profile. The status line tells by which profile you see the colors ({page:the-window}). Use the preview to find problems, not to judge color.
+- The screen shows an sRGB preview. On Windows and in a GNOME session on Wayland, where the system does not convert colors to the display itself, View does it by the display's profile. The status line tells by which profile you see the colors ({page:the-window}). Use the preview to find problems, not to judge color.
 
 ## The help window
 

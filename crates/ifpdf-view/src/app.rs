@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ifpdf_view_commands::display::DisplayColor;
 use ifpdf_view_commands::jobs::Wake;
 use ifpdf_view_commands::reopen::{Again, Reopen, WindowPlace};
 use ifpdf_view_commands::timing::{Graphics, Parts};
@@ -58,7 +59,7 @@ use crate::menu::Platform;
 use crate::menu::layer::Called;
 use crate::platform::screen_color::{self, ScreenColor};
 use crate::question::{Held, Question};
-use crate::renderer::{DrawnBy, WindowRenderer, no_picture, past_the_toolkit};
+use crate::renderer::{Area, DrawnBy, WindowRenderer, no_picture, past_the_toolkit};
 use crate::shell::groups::{Came, Group};
 use crate::shell::{Input, OpenFrom, Shell, Turn};
 use crate::store::Store;
@@ -549,6 +550,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         vec![window],
         default_property_set(),
     );
+    let profiles = shell.session().start_arrangement().display_profile;
     let mut application = Application {
         state,
         driver: Driver {
@@ -568,6 +570,8 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             settings: HashMap::new(),
             seen: HashMap::new(),
             on: HashMap::new(),
+            areas: HashMap::new(),
+            profiles,
             colors: Vec::new(),
             reader: None,
             held: HashMap::new(),
@@ -794,6 +798,15 @@ fn start_drops(
     }
 }
 
+/// Runs `draw`, which draws the window of `areas` first, with them; without any, as a window whose
+/// display is not read yet has none, by what all displays share.
+fn in_colors<T>(areas: Option<(WindowId, Vec<Area>)>, draw: impl FnOnce() -> T) -> T {
+    match areas {
+        Some((id, areas)) => crate::renderer::for_window(id, areas, draw),
+        None => draw(),
+    }
+}
+
 struct Application {
     /// Before `state`: dropped first, so the drop worker ends while winit's display lives and,
     /// on quit, the native menus come off windows that still exist.
@@ -852,6 +865,17 @@ impl Application {
             self.state
                 .set_present_mode(id, wgpu::PresentMode::AutoVsync);
         }
+    }
+
+    /// The toolkit's own redraw of a window, in the colors of the displays under it.
+    fn redraw(&mut self, event_loop: &ActiveEventLoop, handle: HandleId) {
+        let id = self.driver.handles.get(&handle).copied();
+        let areas = id.and_then(|id| Some((id, self.driver.areas.get(&id)?.clone())));
+        in_colors(areas, || {
+            let redraw = WindowEvent::RedrawRequested;
+            self.state
+                .handle_window_event(event_loop, handle, redraw, &mut self.driver);
+        });
     }
 
     /// The window's pointer (`Driver::set_pointer`). Our pictures are made here, where the event
@@ -954,9 +978,7 @@ impl Application {
             }
             let handle = (self.driver.handles.iter()).find(|(_, other)| **other == id);
             if let Some((&handle, _)) = handle {
-                let redraw = WindowEvent::RedrawRequested;
-                self.state
-                    .handle_window_event(event_loop, handle, redraw, &mut self.driver);
+                self.redraw(event_loop, handle);
             }
             self.signal(event_loop, id, Signal::Show);
         }
@@ -1334,8 +1356,12 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         let button = matches!(&event, WindowEvent::MouseInput { state, .. } if state.is_pressed());
         let began = Instant::now();
         if !(redraw && self.drawn_past(event_loop, handle)) {
-            self.state
-                .handle_window_event(event_loop, handle, event, &mut self.driver);
+            if redraw {
+                self.redraw(event_loop, handle);
+            } else {
+                self.state
+                    .handle_window_event(event_loop, handle, event, &mut self.driver);
+            }
             if redraw && let Some(&id) = self.driver.handles.get(&handle) {
                 let times = (began, Instant::now());
                 if let Some(ask) = self.driver.frame_drawn(id, times, Parts::default()) {
@@ -1441,7 +1467,11 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                     Some(Signal::NotCopied | Signal::NotPasted | Signal::NotDropped) => {
                         kinds.front()
                     }
-                    Some(Signal::RedrawAll | Signal::Colors(_)) => kinds.front(),
+                    Some(Signal::RedrawAll) => kinds.front(),
+                    // Of every window of the program, and told once.
+                    Some(Signal::Colors(_)) => {
+                        (kinds.front()).or_else(|| self.driver.handles.values().next().copied())
+                    }
                     Some(Signal::Layout(_)) => self.driver.handles.values().next().copied(),
                     Some(signal) => kinds.live(id, signal),
                     None => Some(id),
@@ -1627,8 +1657,14 @@ struct Driver {
     settings: HashMap<WindowId, crate::settings_window::State>,
     /// What was last read of each window's display.
     seen: HashMap<WindowId, Seen<masonry_winit::winit::monitor::MonitorHandle>>,
-    /// The display each window was last seen on, as `platform::display::key` names it.
-    on: HashMap<WindowId, String>,
+    /// The displays under each window, as `platform::display::key` names them, the one with the larger
+    /// part of it first; elsewhere than on Windows the one display the system names.
+    on: HashMap<WindowId, Vec<String>>,
+    /// The parts of each window with the colors of one display ([`place::parts`]); empty where they are
+    /// today's, and no entry before the window's display is read.
+    areas: HashMap<WindowId, Vec<Area>>,
+    /// The person's choice as the areas have it: whether they go by the displays' profiles.
+    profiles: bool,
     /// The displays' colors as the reader last told them; empty before its first answer.
     colors: Vec<ScreenColor>,
     /// The reader, from the first frame on.
@@ -1763,6 +1799,10 @@ impl Driver {
             if let Some(id) = self.masonry_window(window) {
                 send(&self.proxy, id, Signal::CloseFailed(number));
             }
+        }
+        let profiles = self.shell.session().start_arrangement().display_profile;
+        if std::mem::replace(&mut self.profiles, profiles) != profiles {
+            self.give_all_areas(ctx);
         }
         self.refresh(ctx);
         self.shoot(ctx);
@@ -2568,7 +2608,7 @@ impl Driver {
         let scale = handle.scale_factor();
         let monitor = crate::platform::display::current(handle);
         if let Some(key) = monitor.as_ref().and_then(crate::platform::display::key) {
-            self.on.insert(id, key);
+            self.give_areas(id, handle, &key);
         }
         let again = !cfg!(target_os = "linux") && after == Look::Focused;
         let mut seen = self.seen.remove(&id);
@@ -2618,17 +2658,79 @@ impl Driver {
         }
     }
 
-    /// Gives the document window `id` the color of the display it was last seen on. Whether it is
-    /// another one than before.
+    /// Finds the displays under the window `id`, which the system names `key`, and makes its areas of
+    /// their tables; a window whose areas are others than before is asked for a redraw.
+    fn give_areas(&mut self, id: WindowId, handle: &Window, key: &str) {
+        let (window, displays) = place::displays(handle, key);
+        let mut on: Vec<_> = place::under(window, displays.iter().map(|(_, at)| *at))
+            .into_iter()
+            .filter_map(|n| Some(displays.get(n)?.0.clone()))
+            .collect();
+        if on.is_empty() {
+            on.push(key.to_string());
+        }
+        self.on.insert(id, on);
+        let of = |(key, at): (String, _)| {
+            let color = screen_color::of(&self.colors, &key);
+            (at, color.and_then(ScreenColor::table).cloned())
+        };
+        let tables: Vec<_> = displays.into_iter().map(of).collect();
+        let areas = place::parts(self.profiles, window, &tables);
+        let none = areas.is_empty();
+        let before = self.areas.insert(id, areas).unwrap_or_default();
+        if self.areas.get(&id) == Some(&before) {
+            return;
+        }
+        if none {
+            crate::renderer::forget(id);
+        }
+        handle.request_redraw();
+    }
+
+    /// Makes the areas of every window anew, after another answer of the displays' reader or another
+    /// choice of the person's.
+    fn give_all_areas(&mut self, ctx: &mut DriverCtx<'_>) {
+        let tables = || self.colors.iter().map(ScreenColor::table);
+        let shared = tables().next().flatten();
+        let shared = shared.filter(|_| self.profiles && tables().all(|table| table == shared));
+        crate::renderer::share(shared.cloned());
+        let windows: Vec<_> = (self.on.iter())
+            .filter_map(|(&id, on)| Some((id, on.first()?.clone())))
+            .collect();
+        for (id, key) in windows {
+            self.give_areas(id, ctx.window(id).handle(), &key);
+        }
+    }
+
+    /// Nothing is left of the colors of a window that is closed.
+    fn forget_color(&mut self, id: WindowId) {
+        self.on.remove(&id);
+        self.areas.remove(&id);
+        crate::renderer::forget(id);
+    }
+
+    /// Gives the document window `id` the color of the display with the larger part of it, and what
+    /// there is to say of the others. Whether it is another one than before.
     fn give_color(&mut self, id: WindowId) -> bool {
         let Some(&window) = self.windows.get(&id) else {
             return false;
         };
-        let key = self.on.get(&id);
-        let color = key.and_then(|key| {
+        let on = self.on.get(&id).map_or(&[][..], Vec::as_slice);
+        let color = on.split_first().and_then(|(key, others)| {
             let color = screen_color::of(&self.colors, key)?;
             let display = self.seen.get(&id).and_then(|seen| seen.display.as_ref());
-            Some(color.told(display.map_or(key, |display| &display.name)))
+            let name = display.map_or(key, |display| &display.name);
+            let other = |key: &String| match screen_color::of(&self.colors, key) {
+                Some(color) => color.told(key),
+                None => ScreenColor::unknown(key).told(key),
+            };
+            // Only on Wayland does the system not tell on which of them the window stands.
+            let several = cfg!(target_os = "linux") && self.colors.len() > 1;
+            Some(DisplayColor {
+                among: several.then(|| name.clone()),
+                beside: others.iter().map(other).collect(),
+                ..color.told(name)
+            })
         });
         self.shell.set_color(window, color)
     }
@@ -3227,6 +3329,7 @@ impl Driver {
         self.handles.retain(|_, other| *other != id);
         #[cfg(target_os = "windows")]
         self.own.closed(id);
+        self.forget_color(id);
         self.move_cell(id);
         #[cfg(target_os = "macos")]
         crate::platform::macos::show_pointer(ctx.window(id).handle(), None);
@@ -3360,6 +3463,7 @@ impl Driver {
         self.handles.retain(|_, other| *other != id);
         #[cfg(target_os = "windows")]
         self.own.closed(id);
+        self.forget_color(id);
         self.move_cell(id);
         #[cfg(target_os = "macos")]
         crate::platform::macos::show_pointer(ctx.window(id).handle(), None);
@@ -3452,7 +3556,6 @@ impl Driver {
         let closed = self.kinds.remove(id);
         self.frames.remove(&id);
         self.seen.remove(&id);
-        self.on.remove(&id);
         self.pending.remove(&id);
         self.cells.remove(&id);
         self.titles.remove(&id);
@@ -3474,6 +3577,7 @@ impl Driver {
         self.handles.retain(|_, other| *other != id);
         #[cfg(target_os = "windows")]
         self.own.closed(id);
+        self.forget_color(id);
         #[cfg(target_os = "linux")]
         if let Some(drops) = &self.drops {
             drops.unbind(id);
@@ -3576,7 +3680,6 @@ impl Driver {
             self.shell.settings_shown(None);
         }
         self.seen.remove(&id);
-        self.on.remove(&id);
         self.abouts.remove(&id);
         self.reports.remove(&id);
         self.updates.remove(&id);
@@ -3588,6 +3691,7 @@ impl Driver {
         self.handles.retain(|_, other| *other != id);
         #[cfg(target_os = "windows")]
         self.own.closed(id);
+        self.forget_color(id);
         self.move_cell(id);
         ctx.close_window(id);
     }
@@ -3966,6 +4070,8 @@ impl Driver {
         // the frame that drew it.
         parts.drawn = crate::renderer::take_drawn().filter(|(from, _)| *from >= times.0);
         parts.refused = crate::renderer::take_refused().filter(|_| parts.drawn.is_some());
+        let conversion = crate::renderer::take_conversion().filter(|of| of.began >= times.0);
+        parts.converted = conversion.map(|of| (of.took, of.bytes));
         let drawn = parts.drawn.is_some();
         let took = times.1.saturating_duration_since(times.0);
         let asked = self.surface_asked.contains(&id);
@@ -4444,6 +4550,7 @@ impl AppDriver for Driver {
                 }
                 Signal::Colors(colors) => {
                     self.colors = colors;
+                    self.give_all_areas(ctx);
                     let windows: Vec<_> = self.windows.keys().copied().collect();
                     let given = windows.into_iter().map(|id| self.give_color(id));
                     // Each is given, and no round is made for none.

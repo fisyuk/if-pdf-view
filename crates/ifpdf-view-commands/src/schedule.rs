@@ -13,26 +13,27 @@
 //! from finer tiles in memory.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::{Document, InkKind, PROCESS};
 use ifpdf_view_drawing::{
-    Beneath, Composite, Covered, Cut, DrawError, Field, Finer, GAP, Look, OVERLAP, Offsets,
-    OwnColor, Part, Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInks, Substrate, TILE_SIDE,
-    Tile, TileCache, TileKey, TrialLevels, ViewImage, apply_levels, apply_trial, cells_area,
-    center_out, cover, even_covered, fade_over, faults, fetch, finer, ground_ppi, in_memory,
-    lines_over, lookup, mark_over, moved, on_substrate, outline_over, part, print, printed,
-    printed_cells, quick_first, render_around, render_level, render_map, render_missing, simulate,
-    tile_cells, tile_region, trial_levels, trial_split,
+    AreaCell, AreaPlanes, Beneath, Composite, Covered, Cut, DrawError, Field, Finer, GAP, Look,
+    OVERLAP, Offsets, OwnColor, Part, Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInks,
+    Substrate, TILE_SIDE, Tile, TileCache, TileKey, TrialLevels, ViewImage, apply_levels,
+    apply_trial, area_layer, area_planes, cells_area, center_out, cover, even_covered, fade_over,
+    faults, fetch, finer, ground_ppi, in_memory, lines_over, lookup, mark_over, moved,
+    on_substrate, outline_over, part, print, printed, printed_cells, quick_first, render_around,
+    render_level, render_map, render_missing, simulate, tile_cells, tile_region, trial_levels,
+    trial_split,
     work::{Budget, Strips, with_call_want, with_strips},
 };
 
-use super::geometry::Wire;
+use super::geometry::{AreaWork, AreasLaid, Wire};
 use super::timing::{CallLog, FullK, RingLog, Value};
-use super::trial::{Fold, FoldPlanes, GroundBase};
+use super::trial::{Fold, FoldAreas, FoldPlanes, GroundBase};
 use super::{DocumentId, Kind, Running, Session, WindowId, draw_error, guarded, refuse};
 use crate::Error;
 use crate::around::{
@@ -2415,6 +2416,7 @@ impl Session {
                 fold,
                 treatment: view.treatment.clone(),
                 printing: view.printing(),
+                areas: AreaWork::of(view),
                 wire,
             },
             purpose,
@@ -3114,7 +3116,9 @@ impl Session {
     /// [`Session::on_screen`]: Stop Drawing raises it under a finished picture.
     pub fn checked(&self, window: WindowId) -> bool {
         self.views.get(&window).is_some_and(|view| {
-            let marks = (view.treatment.as_deref()).is_some_and(|of| of.marking.is_some());
+            // Areas mark where they can be laid: elsewhere the picture is without them.
+            let marks = (view.treatment.as_deref()).is_some_and(|of| of.marking.is_some())
+                || view.laid_areas().is_some();
             marks && view.shown_treatment == view.treatment && self.shows_visible(view)
         })
     }
@@ -3826,15 +3830,8 @@ impl Moves {
         )
     }
 
-    /// The outlines' masks of the held page raster cells the field reads for `parts`, each made
-    /// once, split by scoped threads (`threads`), as one-plane tiles.
-    fn masks(
-        &self,
-        parts: impl Iterator<Item = Region>,
-        of: (&Wire, &dyn Render, &Document),
-        (threads, cancel): (usize, &Cancel),
-        refused: &Mutex<Option<Error>>,
-    ) -> Result<HashMap<(u32, u32), Tile>, JobError> {
+    /// The held cells of the page's raster the field reads for `parts`, each once.
+    fn read(&self, parts: impl Iterator<Item = Region>) -> Vec<&Arc<Tile>> {
         let mut wanted: Vec<&Arc<Tile>> = Vec::new();
         let mut seen = HashSet::new();
         for region in parts {
@@ -3847,6 +3844,19 @@ impl Moves {
                 }
             }
         }
+        wanted
+    }
+
+    /// The outlines' masks of the held page raster cells the field reads for `parts`, each made
+    /// once, split by scoped threads (`threads`), as one-plane tiles.
+    fn masks(
+        &self,
+        parts: impl Iterator<Item = Region>,
+        of: (&Wire, &dyn Render, &Document),
+        (threads, cancel): (usize, &Cancel),
+        refused: &Mutex<Option<Error>>,
+    ) -> Result<HashMap<(u32, u32), Tile>, JobError> {
+        let wanted = self.read(parts);
         let per = wanted.len().div_ceil(threads.max(1)).max(1);
         type Made = Result<Vec<((u32, u32), Tile)>, JobError>;
         let made: Vec<Made> = std::thread::scope(|scope| {
@@ -3860,18 +3870,8 @@ impl Moves {
                             else {
                                 continue;
                             };
-                            let plates = vec![Plate::new(OUTLINES, None, mask)];
-                            let cell = (key.column, key.row);
-                            out.push((
-                                cell,
-                                Tile {
-                                    key,
-                                    region,
-                                    plates,
-                                    lines: None,
-                                    ring: None,
-                                },
-                            ));
+                            let mask = vec![(OUTLINES.to_owned(), mask)];
+                            out.push(((key.column, key.row), tile_of(tile, mask)));
                         }
                         Ok(out)
                     })
@@ -3892,16 +3892,106 @@ impl Moves {
         Ok(masks)
     }
 
-    /// The outlines' mask over `part`: the page raster cells' `masks` read
-    /// through the field and the cut as the planes are, never shifted.
-    fn outlines(&self, part: &Part, masks: &HashMap<(u32, u32), Tile>) -> Vec<u8> {
-        let tile = |cell: (u32, u32)| masks.get(&cell);
+    /// The planes `names` over `part`: those of the page raster cells, `made`
+    /// for them, read through the field and the cut as the inks are, never shifted.
+    fn planes(
+        &self,
+        part: &Part,
+        names: &[String],
+        made: &HashMap<(u32, u32), Tile>,
+    ) -> Vec<Vec<u8>> {
+        let tile = |cell: (u32, u32)| made.get(&cell);
         let region = part.region;
         let at = [i64::from(region.x), i64::from(region.y)];
-        let names = [OUTLINES.to_owned()];
         let field = (&self.field, self.cut.as_deref());
-        let mut read = printed(at, (region.width, region.height), &names, field, &tile);
-        read.pop().unwrap_or_default()
+        printed(at, (region.width, region.height), names, field, &tile)
+    }
+}
+
+/// `planes`, by their names, as a tile in the place of `tile`: the field reads them as it does inks.
+fn tile_of(tile: &Tile, planes: Vec<(String, Vec<u8>)>) -> Tile {
+    let plate = |(name, samples): (String, Vec<u8>)| Plate::new(name, None, samples);
+    Tile {
+        key: tile.key,
+        region: tile.region,
+        plates: planes.into_iter().map(plate).collect(),
+        lines: None,
+        ring: None,
+    }
+}
+
+/// The planes of an extension's areas for the cells of a composite job, filled before any of them
+/// is composed.
+enum Filled {
+    /// Each cell's own, in the cells' order.
+    Cells(Vec<AreaPlanes>),
+    /// Under a repeat those of the page raster cells the field reads, a plate a group, and the
+    /// groups there.
+    Field(Vec<(usize, String)>, HashMap<(u32, u32), Tile>),
+}
+
+impl Filled {
+    /// Fills the areas over `cells`, whose keys are all of one page and ppi, on up to `threads`
+    /// threads.
+    fn of(
+        laid: &AreasLaid,
+        (render, document): (&dyn Render, &Document),
+        cells: &[(PictureCell, Part)],
+        moves: Option<&Moves>,
+        (threads, cancel): (usize, &Cancel),
+    ) -> Result<Filled, JobError> {
+        let Some((first, _)) = cells.first() else {
+            return Ok(Filled::Cells(Vec::new()));
+        };
+        let TileKey { page, ppi, .. } = first.key;
+        let (_, rows) = render.raster(document, page, ppi).map_err(refused_tile)?;
+        let cell = |region: Region| -> AreaCell {
+            let origin = [f64::from(region.x), f64::from(region.y)];
+            let size = [region.width as usize, region.height as usize];
+            (laid.place.matrix(ppi, rows, origin), size)
+        };
+        let fill = |cells: Vec<AreaCell>| {
+            area_planes(&laid.areas(), &cells, threads, cancel).map_err(refused_tile)
+        };
+        let regions = cells.iter().map(|(_, part)| part.region);
+        let Some(moves) = moves.filter(|moves| moves.field.repeats()) else {
+            return fill(regions.map(cell).collect()).map(Filled::Cells);
+        };
+        let read = moves.read(regions);
+        let planes = fill(read.iter().map(|tile| cell(tile.region)).collect())?;
+        let groups: BTreeSet<usize> = planes.iter().flatten().map(|(group, _)| *group).collect();
+        let made = read.iter().zip(planes).map(|(tile, planes)| {
+            let planes = planes.into_iter();
+            let planes = planes.map(|(group, plane)| (group.to_string(), plane));
+            let tile = tile_of(tile, planes.collect());
+            ((tile.key.column, tile.key.row), tile)
+        });
+        let made = made.collect();
+        let named = groups.into_iter().map(|group| (group, group.to_string()));
+        Ok(Filled::Field(named.collect(), made))
+    }
+
+    /// The layer of the job's cell at the place `at`, over its `part`; `None` where no area is.
+    fn layer(
+        &self,
+        laid: &AreasLaid,
+        at: usize,
+        part: &Part,
+        moves: Option<&Moves>,
+    ) -> Option<Vec<u8>> {
+        let read: AreaPlanes;
+        let planes = match self {
+            Filled::Cells(cells) => cells.get(at)?,
+            Filled::Field(groups, made) => {
+                let names: Vec<String> = groups.iter().map(|(_, name)| name.clone()).collect();
+                let planes = moves?.planes(part, &names, made);
+                read = (groups.iter().zip(planes))
+                    .map(|((group, _), plane)| (*group, plane))
+                    .collect();
+                &read
+            }
+        };
+        area_layer(planes, &laid.looks, part.region, laid.stripe)
     }
 }
 
@@ -3931,7 +4021,7 @@ fn outline_mask(
         width,
         height,
     } = region;
-    let matrix = wire.matrix(key.ppi, rows, [f64::from(x), f64::from(y)]);
+    let matrix = (wire.place).matrix(key.ppi, rows, [f64::from(x), f64::from(y)]);
     match wire.mask(matrix, key.ppi, [width, height], cancel) {
         Ok(mask) => Ok(Some(mask)),
         Err(DrawError::Canceled) => Err(JobError::Stopped),
@@ -4128,6 +4218,8 @@ pub(super) struct Shown {
     /// the page's but the technical ones, shown or hidden. They change only with an ink's kind, which
     /// raises the composite generation.
     pub printing: Vec<String>,
+    /// An extension's areas, over the marking.
+    pub areas: Option<AreaWork>,
     /// The outlines of a window in a mode, laid last.
     pub wire: Option<Arc<Wire>>,
 }
@@ -4368,8 +4460,8 @@ impl Move<'_> {
 /// places, by the tile's own planes, marked last, the tiles split by
 /// scoped threads over the job's grant from the process's budget; a stop is seen between
 /// tiles. A base job keeps each tile's fold planes, with their share, beside its base, and the
-/// tile's mask, its base left unmarked for the apply to mark; so are the layout's faults.
-/// In a mode with outlines they
+/// tile's mask, its base left unmarked for the apply to mark; so are an extension's areas, filled
+/// before the cells are composed, and the layout's faults. In a mode with outlines they
 /// are laid last, a base keeping them for the apply; a refused query
 /// of a cell's leaves it without them, told. With the timing log on (`timed`),
 /// its threads read their priority classes until the log's `threads` line is written.
@@ -4411,6 +4503,15 @@ pub(super) fn composite_job(
             }
             _ => HashMap::new(),
         };
+        let laid = shown.areas.as_ref().and_then(|areas| areas.laid.as_ref());
+        let filled = (laid)
+            .map(|laid| {
+                let of = (render.as_ref(), &document);
+                let filled =
+                    Filled::of(laid, of, &cells, moves.as_ref(), (grant.threads(), cancel));
+                filled.map(|filled| (laid, filled))
+            })
+            .transpose()?;
         type Chunk = Result<Vec<(Composite, bool, Option<Fold>)>, JobError>;
         // The threads' priority classes, for the log's `threads` line.
         let read_classes = timed && crate::timing::classes_wanted();
@@ -4418,9 +4519,10 @@ pub(super) fn composite_job(
         let chunks: Vec<Chunk> = std::thread::scope(|scope| {
             let handles: Vec<_> = cells
                 .chunks(per)
-                .map(|chunk| {
+                .zip((0..).step_by(per))
+                .map(|(chunk, start)| {
                     let (render, document, shown) = (&render, &document, &shown);
-                    let (refused, field_masks) = (&refused, &field_masks);
+                    let (refused, field_masks, filled) = (&refused, &field_masks, &filled);
                     let moves = moves.as_ref();
                     let classes = &classes;
                     scope.spawn(move || {
@@ -4431,7 +4533,7 @@ pub(super) fn composite_job(
                                 .push(class);
                         }
                         let mut out = Vec::with_capacity(chunk.len());
-                        for (held, part) in chunk {
+                        for ((held, part), at) in chunk.iter().zip(start..) {
                             if stop.is_stopped() {
                                 return Err(JobError::Stopped);
                             }
@@ -4484,6 +4586,17 @@ pub(super) fn composite_job(
                                     width,
                                 );
                             }
+                            // an extension's areas over the marking, the
+                            // artwork faded on any page; a base keeps them for the apply.
+                            let areas = shown.areas.as_ref().map(|areas| FoldAreas {
+                                artwork: areas.artwork,
+                                layer: (filled.as_ref())
+                                    .and_then(|(laid, filled)| filled.layer(laid, at, part, moves)),
+                            });
+                            if !keep && let Some(areas) = &areas {
+                                let Region { x, y, width, .. } = tile.region;
+                                areas.lay(tile.region, &mut composite.rgba, (x, y), width);
+                            }
                             // The layout's faults over the check's marking, while they are shown.
                             //
                             let faulty = (treatment.and_then(|of| of.repeat.as_ref()))
@@ -4504,7 +4617,9 @@ pub(super) fn composite_job(
                             let outlines = match (&shown.wire, moves) {
                                 (None, _) => None,
                                 (Some(_), Some(moves)) if moves.field.repeats() => {
-                                    Some(moves.outlines(part, field_masks))
+                                    let names = [OUTLINES.to_owned()];
+                                    let mut read = moves.planes(part, &names, field_masks);
+                                    Some(read.pop().unwrap_or_default())
                                 }
                                 (Some(wire), _) => {
                                     let of = (&**wire, render, document);
@@ -4522,6 +4637,7 @@ pub(super) fn composite_job(
                                 levels,
                                 grounds,
                                 marked,
+                                areas,
                                 faults,
                                 fade,
                                 outlines,
@@ -4589,7 +4705,8 @@ pub(super) fn composite_job(
 /// the `apply_trial` of every tile meeting it, or of one with levels their `apply_levels` by the
 /// `opacities` of the inks, on `substrate` by each tile's share,
 /// its lines mixed with the ground's color under the same move,
-/// then, with a marking, the tile's places marked over it, the layout's faults,
+/// then, with a marking, the tile's places marked over it, an extension's areas,
+/// the layout's faults,
 /// and in a mode its outlines.
 fn apply_bands(
     image: &mut ViewImage,
@@ -4638,7 +4755,13 @@ fn apply_bands(
                         if let Some(artwork) = kept.fade {
                             fade_over(region, artwork, band, (origin.0, top), width);
                         }
-                        for (mask, look) in kept.marked.iter().chain(&kept.faults) {
+                        if let Some((mask, look)) = &kept.marked {
+                            mark_over(region, mask, look, band, (origin.0, top), width);
+                        }
+                        if let Some(areas) = &kept.areas {
+                            areas.lay(region, band, (origin.0, top), width);
+                        }
+                        if let Some((mask, look)) = &kept.faults {
                             mark_over(region, mask, look, band, (origin.0, top), width);
                         }
                         // the outlines last, as the composite job lays them.

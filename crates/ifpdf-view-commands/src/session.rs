@@ -2428,7 +2428,7 @@ impl Session {
     /// The status line's words on by which profile the colors of `window` are seen; none before the
     /// system's answer, and where nobody asks the system.
     pub fn color_status(&self, window: WindowId) -> Option<crate::display::ColorStatus> {
-        Some(self.colors.get(&window)?.status())
+        Some(self.colors.get(&window)?.status(self.start.display_profile))
     }
 
     /// Changes the view of a window by `change`.

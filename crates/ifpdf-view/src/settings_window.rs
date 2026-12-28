@@ -1646,7 +1646,8 @@ mod tests {
     use ifpdf_view_commands::log_rows::EVERY;
     use ifpdf_view_commands::{
         AbsentRow, Action, Availability, Display, GuestMaker, Invocation, MethodKind, Origin,
-        Refused, Registrar, SettingsTab, Text, Unavailable, ViewExtension, WindowId, WindowRequest,
+        Platform, Refused, Registrar, SettingsTab, Text, Unavailable, ViewExtension, WindowId,
+        WindowRequest,
     };
     use ifpdf_view_extension as wire;
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
@@ -2019,6 +2020,26 @@ mod tests {
         bench.shell.run(bench.window, russian);
         round(&mut bench);
         assert_render_snapshot!(bench.harness, "settings_4_memory_russian");
+    }
+
+    /// the Color tab, where the display's profile is chosen and where the system applies it:
+    /// no word stands out of the buttons' column.
+    #[test]
+    fn the_color_tab_fits_in_both_languages() {
+        let shown = |platform: Platform, language: &str| {
+            let mut bench = bench();
+            bench.shell.session_mut().set_platform(platform);
+            let speaks = run("app.language", json!({ "language": language }));
+            bench.shell.run(bench.window, speaks);
+            round(&mut bench);
+            let widget = tab(&bench, SettingsTab::Color);
+            click(&mut bench, widget);
+            bench
+        };
+        let mut bench = shown(Platform::Windows, "en");
+        assert_render_snapshot!(bench.harness, "settings_22_color");
+        let mut bench = shown(Platform::MacOs, "ru");
+        assert_render_snapshot!(bench.harness, "settings_22_color_russian");
     }
 
     /// the open list of Memory Cache; a click on a row runs it and closes the list.
@@ -2961,8 +2982,8 @@ mod tests {
         let reached = placed(&bench, cross).y1;
         assert!(reached <= bottom, "the last row at {reached}");
         bench.harness.mouse_wheel(Vec2::new(0.0, 10_000.0));
-        // In Russian, whose form is the taller, Tab into the Inkspector's field from the form's
-        // first control brings it into view.
+        // In Russian, whose form is the taller, and in a lower window, Tab into the Inkspector's
+        // field from the form's first control brings it into view.
         bench.shell.run(
             bench.window,
             run("app.language", json!({ "language": "ru" })),
@@ -2970,6 +2991,9 @@ mod tests {
         round(&mut bench);
         assert_eq!(calibrate(&bench).1, "Готово");
         assert_render_snapshot!(bench.harness, "settings_13_calibrating_russian");
+        let bottom = 500.0;
+        let lower = PhysicalSize::new(super::SIZE.0 as u32, bottom as u32);
+        (bench.harness.render_root()).handle_window_event(WindowEvent::Resize(lower));
         let field = resolution(&bench);
         let under = placed(&bench, field).y1;
         assert!(under > bottom, "the field at {under}, in the window");

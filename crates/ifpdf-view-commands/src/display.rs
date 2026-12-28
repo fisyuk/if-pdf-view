@@ -19,6 +19,10 @@ use crate::units::Units;
 ///
 pub const APP_DISPLAY_SIZE: CommandId = CommandId::new("app.display.size");
 
+/// `app.display.profile`: whether colors go through the profiles of the displays.
+///
+pub const APP_DISPLAY_PROFILE: CommandId = CommandId::new("app.display.profile");
+
 /// A display as the Window reads it from the system; View never asks the system itself.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +58,14 @@ pub struct DisplayColor {
     pub converts: Converts,
     /// The display's profile; none where there is none or the system does not name it.
     pub profile: Option<DisplayProfile>,
+    /// View converts by the profile, or it changes nothing anyone could see; the person's choice
+    /// ([`APP_DISPLAY_PROFILE`]) is not in it.
+    pub applied: bool,
+    /// The display's name where the system does not tell on which of several displays a window
+    /// stands: the whole window has the colors of this one.
+    pub among: Option<String>,
+    /// The other displays under the window, where each part of it has the colors of its own.
+    pub beside: Vec<DisplayColor>,
 }
 
 /// A display's profile, as the status line tells it.
@@ -76,27 +88,36 @@ pub struct ColorStatus {
 impl DisplayColor {
 
 
-    pub(crate) fn status(&self) -> ColorStatus {
+    pub(crate) fn status(&self, on: bool) -> ColorStatus {
         let name = |profile: &DisplayProfile| {
             let name = match profile.made {
                 true => Text::Key(TextKey::message("status-color-own")),
                 false => Text::Plain(profile.name.clone()),
             };
-            vec![("name", name)]
+            ("name", name)
         };
+        let plain = |name, text: &str| (name, Text::Plain(text.to_string()));
         let (key, args, yellow) = match (self.converts, &self.profile) {
             (Converts::System { hdr: true }, _) => ("status-color-hdr", vec![], true),
             (Converts::Unknown, _) => ("status-color-unknown", vec![], true),
             (Converts::Nobody, None) => ("status-color-none", vec![], true),
-            (Converts::Nobody, Some(profile)) => ("status-color-unused", name(profile), true),
+            (Converts::Nobody, Some(profile)) if !(on && self.applied) => {
+                ("status-color-unused", vec![name(profile)], true)
+            }
             (Converts::System { .. }, None) => ("status-color-system", vec![], false),
-            (Converts::System { .. }, Some(profile)) if profile.made => {
-                ("status-color-made", vec![], false)
+            (Converts::Nobody, Some(profile)) if self.among.is_some() => {
+                let among = self.among.as_deref().unwrap_or_default();
+                let args = vec![name(profile), plain("display", among)];
+                ("status-color-shared", args, false)
             }
-            (Converts::System { .. }, Some(profile)) => {
-                ("status-color-profile", name(profile), false)
+            (Converts::Nobody, Some(profile)) if !self.beside.is_empty() => {
+                let more = plain("more", &self.beside.len().to_string());
+                ("status-color-several", vec![name(profile), more], false)
             }
+            (_, Some(profile)) if profile.made => ("status-color-made", vec![], false),
+            (_, Some(profile)) => ("status-color-profile", vec![name(profile)], false),
         };
+        let yellow = yellow || self.beside.iter().any(|other| other.status(on).yellow);
         ColorStatus { key, args, yellow }
     }
 }
@@ -268,6 +289,30 @@ impl Command for DisplaySize {
             Units::Points => length * INCH / 72.0,
         });
         cx.session().set_display_size(&s.display, s.drawn, length)?;
+        Ok(NoOutput {})
+    }
+}
+
+/// The settings of [`APP_DISPLAY_PROFILE`].
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DisplayProfileSettings {
+    on: bool,
+}
+
+/// [`APP_DISPLAY_PROFILE`].
+pub(crate) struct UseDisplayProfile;
+
+impl Command for UseDisplayProfile {
+    type Settings = DisplayProfileSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(APP_DISPLAY_PROFILE)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, s: DisplayProfileSettings) -> Result<NoOutput, Error> {
+        (cx.session()).set_application(|arrangement| arrangement.display_profile = s.on);
         Ok(NoOutput {})
     }
 }

@@ -130,6 +130,11 @@ impl wire::Guest for Probe {
                 "probe.stranger" => {
                     return Err(wire::Failure::new("probe.bad").arg("stranger", "x"));
                 }
+                "probe.areas" => {
+                    return Err(wire::Failure::new("areas.points")
+                        .arg("points", 9_000_000)
+                        .arg("most", wire::AreaShapes::POINTS_MAX));
+                }
                 "probe.panic" => panic!("the probe breaks"),
                 _ => wire::Response::Done,
             },
@@ -796,6 +801,32 @@ fn an_outside_guests_code_works_as_it_spells_it() {
         ("probe.bad", "probe.bad"),
     ] {
         assert_eq!(told(key).code, code, "{key}");
+    }
+}
+
+/// the refusal of too many points, given back by a native guest's command, is View's own
+/// error with its numbers in both languages. A code View does not know, or has no text for, would be
+/// read as "failed".
+#[test]
+fn a_native_guest_tells_of_too_many_points() {
+    let mut r = view();
+    let (guest, _) = probe(declaration("probe", &["probe.areas"], &["probe.dot"]));
+    register(&mut r, Origin::BuiltIn, guest).expect("the probe registers");
+    let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+    r.give_points(&mut session).expect("the points hold");
+    let window = session.open_window();
+    let jobs = Jobs::new(1, None);
+    let mut cx = RunContext::new(&mut session, Some(window), &jobs);
+    let error = (r.registry().run_json(&mut cx, "probe.areas", json!({}))).expect_err("refused");
+    assert_eq!(error.code, "areas.points");
+    assert_eq!(error.get("points"), Some("9000000"));
+    assert_eq!(error.get("most"), Some("8388608"));
+    // With no text a language falls back to English, and English to the bare code.
+    let texts = [Language::ENGLISH, Language::new("ru")];
+    let texts = texts.map(|language| r.text_tables().error(&language, &error));
+    for (told, bare) in texts.iter().zip([&error.to_string(), &texts[0]]) {
+        let numbers = told.contains("9000000") && told.contains("8388608");
+        assert!(numbers && told != bare, "{told}");
     }
 }
 
