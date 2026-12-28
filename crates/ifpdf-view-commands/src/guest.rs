@@ -1039,6 +1039,7 @@ impl Hosted {
                 page,
                 rect,
                 right,
+                copy,
             } => {
                 let near = stands
                     .near
@@ -1064,6 +1065,7 @@ impl Hosted {
                     zoom: crate::viewing::zoom_place_run(page, rect),
                     near,
                     right: right.into_iter().map(pair).collect::<Result<_, _>>()?,
+                    copy: copy.map(run).transpose()?,
                 }
             }
             W::Eye {

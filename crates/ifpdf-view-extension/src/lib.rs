@@ -348,7 +348,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 32);
+pub const INTERFACE: (u16, u16) = (0, 33);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1441,7 +1441,8 @@ pub enum Content {
     },
     /// The buttons under an open row that leads to places (0.31), the same in every list, `depth`
     /// steps of 16 in: Previous, "2 of 5" and Next, a zoom button, then the worded ones of `right` at
-    /// the right edge, under the others where the line is short. The guest gives numbers, a place and
+    /// the right edge, under the others where the line is short, and at the right edge of the first
+    /// line an icon button that copies (`copy`, 0.33). The guest gives numbers, a place and
     /// commands; the order, the icons and their words are View's. So is the zoom button's work: it
     /// brings the place to the middle, half the window large, and at the next press gives the zoom
     /// back that there was; it runs no command of the guest. In a panel, its own window and a check's
@@ -1456,6 +1457,8 @@ pub enum Content {
         rect: [f64; 4],
         /// Any number of them, their order from the left.
         right: Vec<(Text, Invocation)>,
+        /// The command of the Copy button; `None` where the row has nothing to copy.
+        copy: Option<Invocation>,
     },
     Eye {
         label: Text,

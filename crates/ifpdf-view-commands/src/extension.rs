@@ -741,7 +741,8 @@ pub enum Content {
         second: Option<(Text, Invocation)>,
     },
     /// The buttons under an open row that leads to places, `depth`
-    /// steps of 16 in: icon buttons at the left, the worded ones of `right` at the right edge.
+    /// steps of 16 in: icon buttons at the left, the worded ones of `right` at the right edge, and
+    /// at the right edge of the first line the icon button of `copy`.
     Places {
         depth: u8,
         turn: Option<PlaceTurn>,
@@ -750,6 +751,8 @@ pub enum Content {
         /// The next press gives the zoom before back: the window's state, not the row's.
         near: bool,
         right: Vec<(Text, Invocation)>,
+        /// `None` where the row has nothing to copy.
+        copy: Option<Invocation>,
     },
     /// The eye: a framed cell with an eye in it while `on`, empty else; a 24 × 24 hit box whose
     /// left click runs `run`; `label` is its accessible name. Not `enabled`: at half opacity, no

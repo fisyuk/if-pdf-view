@@ -19,7 +19,7 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 6. Click a row, or the text under it, to go to its object: a frame round it (5) blinks three times and then stays. A click on the open row stays at the same object.
 7. Where a row stands for several objects, click **Previous** or **Next** under the open row to go from one to another; the count between them, such as 2 of 5, says which one you are at.
 8. Click the magnifier under the row, **Zoom In on This Place**, to bring the object nearer, and click it again, now **Back to the Zoom Before**, to get back the zoom you had. A double click on a row brings its object nearer too.
-9. Click **Copy** (3) under the open row to put the message on the clipboard: one line of text with the page, the object and the reason.
+9. Click **Copy** (3), the icon of two sheets at the right under the open row, to put the message on the clipboard: one line of text with the page, the object and the reason.
 10. Open **Engine notes**, the last row of the drawer, to read what the engine said of the page: its own words, unchanged, with their number. It is there only when the engine said something, and is closed at first.
 11. Click a note, or the row over it, to go to what it is about and frame it. The open row of a note has the same buttons.
 

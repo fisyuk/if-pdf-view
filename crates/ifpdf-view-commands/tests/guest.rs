@@ -4749,6 +4749,7 @@ fn a_place_that_is_none_stops_the_guest() {
         page: 1,
         rect: [10.0, 20.0, 30.0, top],
         right: Vec::new(),
+        copy: Some(run()),
     };
     let place = json!({ "page": 1, "left": 10.0, "bottom": 20.0, "right": 30.0, "top": 40.0 });
     for (content, stops) in [

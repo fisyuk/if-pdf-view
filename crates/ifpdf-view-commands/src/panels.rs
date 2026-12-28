@@ -2440,6 +2440,7 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 turn,
                 near,
                 right,
+                copy,
                 ..
             } => {
                 let word = |key| format!("[{}]", text(texts, &Text::Key(TextKey::message(key))));
@@ -2454,7 +2455,8 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 let right = right
                     .iter()
                     .map(|(label, _)| format!("[{}]", text(texts, label)));
-                let buttons: Vec<String> = turn.chain([zoom]).chain(right).collect();
+                let copy = copy.iter().map(|_| word("place-copy"));
+                let buttons: Vec<String> = turn.chain([zoom]).chain(right).chain(copy).collect();
                 let indent = "  ".repeat(usize::from(*depth));
                 out.push(format!("{pad}{indent}{}", buttons.join(" ")));
             }

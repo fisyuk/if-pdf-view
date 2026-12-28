@@ -33,10 +33,10 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use ifpdf_view_commands::{
-    BrailleCell, CellLook, CommandId, Content, EntryRow, EntryTabs, Error, Fact, Icon, Invocation,
-    Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NEXT_ICON, NOTE_FIELD, PAGE_GO,
-    PREVIOUS_ICON, PickOption, SettingNote, Takes, Text, TextKey, Texts, TreeItem, TreeNode, Units,
-    ZOOM_IN, ZOOM_IN_ICON, ZOOM_OUT, ZOOM_OUT_ICON, zoom_place_name,
+    BrailleCell, COPY_ICON, CellLook, CommandId, Content, EntryRow, EntryTabs, Error, Fact, Icon,
+    Invocation, Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NEXT_ICON, NOTE_FIELD,
+    PAGE_GO, PREVIOUS_ICON, PickOption, SettingNote, Takes, Text, TextKey, Texts, TreeItem,
+    TreeNode, Units, ZOOM_IN, ZOOM_IN_ICON, ZOOM_OUT, ZOOM_OUT_ICON, zoom_place_name,
 };
 use ifpdf_view_extension::Level;
 use masonry::TextAlign;
@@ -1958,7 +1958,10 @@ pub(crate) fn build(
             zoom,
             near,
             right,
+            copy,
         } => {
+            let right = right.iter().map(|button| low(texts, button, bound));
+            let right = right.collect();
             let mut press = |icon: Icon, name: &str, run: &Invocation| {
                 let name = text(texts, &Text::Key(TextKey::message(name)));
                 let button = IconButton::new(icon, &name, false, 24.0, 16.0).keys(Keys::Stop);
@@ -1974,12 +1977,9 @@ pub(crate) fn build(
             });
             let icon = if *near { ZOOM_OUT_ICON } else { ZOOM_IN_ICON };
             let zoom = press(icon, zoom_place_name(*near), zoom);
-            let right = right.iter().map(|button| low(texts, button, bound));
-            let places = Places::new(turn, zoom, right.collect());
-            let indent = Padding::left((16.0 * f64::from(*depth)).px());
-            NewWidget::new(SizedBox::new(NewWidget::new(places)))
-                .with_props(indent)
-                .erased()
+            let copy = (copy.as_ref()).map(|run| press(COPY_ICON, "place-copy", run));
+            let indent = 16.0 * f64::from(*depth);
+            NewWidget::new(Places::new(indent, turn, zoom, right, copy)).erased()
         }
         Content::Note(note) | Content::Warning(note) => {
             let color = match content {

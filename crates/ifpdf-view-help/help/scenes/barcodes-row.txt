@@ -5,5 +5,5 @@ run tool.pick {"id":"view.barcode"}
 run barcodes.frame {"page":1,"left":28,"bottom":368,"right":147,"top":439}
 run barcodes.show {"row":1,"page":1}
 crop section view.quality
-alt en The open row of an EAN-13 code in the Barcodes list, with its details and, under them, the magnifier button and Copy.
-alt ru Раскрытая строка кода EAN-13 в списке штрихкодов: подробности, а под ними кнопка с лупой и «Копировать».
+alt en The open row of an EAN-13 code in the Barcodes list, with its details and, under them, the magnifier at the left and the Copy icon at the right.
+alt ru Раскрытая строка кода EAN-13 в списке штрихкодов: подробности, а под ними значок лупы слева и значок «Копировать» справа.

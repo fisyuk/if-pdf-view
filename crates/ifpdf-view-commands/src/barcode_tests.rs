@@ -1840,7 +1840,9 @@ fn copies(items: &[Content]) -> Vec<&Invocation> {
                         .filter(|run| run.id == "barcodes.copy"),
                 );
             }
-            Content::Places { right, .. } => out.extend(right.iter().map(|(_, run)| run)),
+            Content::Places { right, copy, .. } => {
+                out.extend(right.iter().map(|(_, run)| run).chain(copy));
+            }
             _ => {}
         }
     }

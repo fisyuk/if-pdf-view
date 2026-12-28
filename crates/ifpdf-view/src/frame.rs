@@ -6895,17 +6895,22 @@ pub(crate) mod tests {
 
     /// The zoom button under the open row and the name a screen reader hears.
     fn zoom_button(bench: &mut Bench) -> (WidgetId, String) {
-        use masonry::accesskit::{NodeId, TreeId};
         let place = ifpdf_view_commands::ZOOM_PLACE.as_str();
         let button = (bench.state.bound.iter()).find_map(|(_, id, bound)| {
             matches!(bound, Bound::Run(run) if run.id == place).then_some(*id)
         });
         let button = button.expect("the zoom button");
+        (button, said_name(bench, button))
+    }
+
+    /// The accessible name of `button`.
+    fn said_name(bench: &mut Bench, button: WidgetId) -> String {
+        use masonry::accesskit::{NodeId, TreeId};
         bench.harness.redraw();
         let tree = bench.harness.access_tree();
         let node = (tree.state()).node_by_tree_local_id(NodeId::from(button), TreeId::ROOT);
         let name = node.and_then(|node| node.label()).expect("a name");
-        (button, name)
+        name.to_string()
     }
 
 
@@ -6983,10 +6988,13 @@ pub(crate) mod tests {
         let copy = ifpdf_view_commands::MESSAGES_COPY.as_str();
         let copy = bound(&bench, Part::Drawer, copy, json!({}));
         let (zoom, _) = zoom_button(&mut bench);
+        let line = rect(&bench, copy).y0;
         for button in [go(&bench, "previous"), go(&bench, "next"), zoom, copy] {
             let at = rect(&bench, button);
             assert!(at.x0 >= drawer.x0 && at.x1 <= drawer.x1, "{at:?}");
+            assert_eq!(at.y0, line, "{at:?}");
         }
+        assert!(rect(&bench, zoom).x1 <= rect(&bench, copy).x0);
         bench.harness.mouse_move(DOCUMENT);
         pump(&mut bench);
         assert_render_snapshot!(bench.harness, "messages_buttons_narrow");
@@ -9054,6 +9062,9 @@ pub(crate) mod tests {
 
 
 
+
+
+
     #[test]
     fn the_buttons_of_a_place_stand_still() {
         use ifpdf_view_extension as wire;
@@ -9124,7 +9135,7 @@ pub(crate) mod tests {
         let mut bench = testing::bench_at("ifPDF View", registrar, render, (1200, 750), 1.0, None);
         run(&mut bench, "app.language", json!({ "language": "ru" }));
         let words = ["Копировать", "Показать в списке"];
-        for (width, worded) in [(280.0, 1), (200.0, 2)] {
+        for (width, worded) in [(320.0, 1), (200.0, 2), (200.0, 0)] {
             let side = json!({ "place": "side", "width": width });
             run(&mut bench, WINDOW_WIDTH.as_str(), side);
             let mut stood: Option<Vec<Rect>> = None;
@@ -9142,9 +9153,10 @@ pub(crate) mod tests {
                     page: 1,
                     rect: [0.0, 0.0, 10.0, 10.0],
                     right: right.collect(),
+                    copy: Some(go("copy")),
                 });
                 pump(&mut bench);
-                let what = format!("{at} of {count} at {width}");
+                let what = format!("{at} of {count} at {width}, {worded} worded");
                 let panel = bench.state.side_rect.get();
                 let button = |to: &str| {
                     let id = bound(&bench, Part::Sections, "shop.go", json!({ "to": to }));
@@ -9152,8 +9164,28 @@ pub(crate) mod tests {
                 };
                 let turn = [button("previous"), button("next")];
                 let right = Vec::from_iter(words[..worded].iter().map(|word| button(word)));
-                for at in turn.iter().chain(&right) {
+                let copy = button("copy");
+                let (zoom, _) = zoom_button(&mut bench);
+                let zoom = rect(&bench, zoom);
+                for at in turn.iter().chain(&right).chain([&zoom, &copy]) {
                     assert!(at.x0 >= panel.x0 && at.x1 <= panel.x1, "{what}: {at:?}");
+                }
+                // One line with the icon buttons, after all of them and the worded ones there.
+                for at in turn.iter().chain([&zoom]) {
+                    assert_eq!((at.y0, at.size()), (copy.y0, copy.size()), "{what}");
+                    assert!(at.x1 <= copy.x0, "{what}: {at:?} under Copy {copy:?}");
+                }
+                for at in &right {
+                    let edge = if at.y0 == copy.y0 {
+                        copy.x0 - 4.0
+                    } else {
+                        copy.x1
+                    };
+                    assert!((at.x1 - edge).abs() < 0.5, "{what}: {at:?}, Copy {copy:?}");
+                    assert!(
+                        at.y0 > zoom.y0 || at.x0 >= zoom.x1,
+                        "{what}: {at:?} over the zoom {zoom:?}"
+                    );
                 }
                 let count_text = format!("{at} из {count}");
                 for text in words[..worded].iter().chain([&count_text.as_str()]) {
@@ -9172,17 +9204,30 @@ pub(crate) mod tests {
                     turn[0].x1 <= count_at.x0 && count_at.x1 <= turn[1].x0,
                     "{what}"
                 );
-                // The worded ones end at one edge, in whatever lines they are.
-                assert!(
-                    right.iter().all(|at| (at.x1 - right[0].x1).abs() < 0.5),
-                    "{what}"
-                );
-                let stands = Vec::from_iter([turn[1]].into_iter().chain(right));
+                let stands = Vec::from_iter([turn[1], copy].into_iter().chain(right));
                 if count == 28 {
                     let stood = stood.get_or_insert_with(|| stands.clone());
                     assert_eq!(*stood, stands, "{what}");
                 }
             }
+            let button = |to: &str| bound(&bench, Part::Sections, "shop.go", json!({ "to": to }));
+            let copy = button("copy");
+            // The keyboard goes through the row in the order seen.
+            if worded == 2 {
+                let (previous, next) = (button("previous"), button("next"));
+                let right = words.map(button);
+                let (zoom, _) = zoom_button(&mut bench);
+                tab_to(&mut bench, previous);
+                for id in [next, zoom].into_iter().chain(right).chain([copy]) {
+                    tab(&mut bench, false);
+                    assert_eq!(bench.harness.focused_widget_id(), Some(id), "at {width}");
+                }
+            }
+            assert_eq!(said_name(&mut bench, copy), "Копировать", "at {width}");
+            ran(&mut bench);
+            click(&mut bench, copy);
+            let ran = ran(&mut bench);
+            assert_eq!(ran, [invocation("shop.go", json!({ "to": "copy" }))]);
         }
     }
 

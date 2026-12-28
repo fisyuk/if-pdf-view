@@ -87,6 +87,8 @@ pub const ZOOM_IN_ICON: Icon = Icon(
 );
 pub const PREVIOUS_ICON: Icon = Icon("M15 5L8 12L15 19");
 pub const NEXT_ICON: Icon = Icon("M9 5L16 12L9 19");
+/// Copy: a sheet, and behind it what is seen of another.
+pub const COPY_ICON: Icon = Icon("M9 8H20V21H9ZM15 8V3H4V16H9");
 /// The orientation's icons: three quarters of a circle with an arrowhead at its
 /// clockwise end; a dashed vertical axis between two triangles pointing away from it; a sheet
 /// whose top right corner is turned over.

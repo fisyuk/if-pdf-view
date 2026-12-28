@@ -27,7 +27,7 @@ use crate::panels::MESSAGES;
 use crate::registry::CommandId;
 use crate::view::{View, Zoom, apply, invert};
 use crate::viewing::zoom_place_run;
-use crate::{Content, Error, Invocation, Overlay, PageRect, Text, TextKey};
+use crate::{Content, Error, Invocation, Overlay, PageRect};
 
 /// `remarks.show`: an object an error or a warning about the file is about, shown.
 pub const REMARKS_SHOW: CommandId = CommandId::new("remarks.show");
@@ -274,7 +274,8 @@ pub(crate) fn buttons(
         turn,
         zoom: zoom_place_run(place.page, sides),
         near,
-        right: vec![(Text::Key(TextKey::message("place-copy")), copy)],
+        right: Vec::new(),
+        copy: Some(copy),
     })
 }
 

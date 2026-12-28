@@ -1,8 +1,12 @@
 //! The buttons under an open row that leads to places:
-//! Previous, the count and Next, the zoom button at the left, the worded ones at the right edge. Where
-//! the line is short the worded ones go to a second one together, at the right edge still, and on to
-//! further lines where that one is full. The count has the width of its widest value, so that Next stays
+//! Previous, the count and Next, the zoom button at the left, the worded ones at the right edge, and at
+//! the right edge of the first line, always, the icon button Copy, the worded ones before it.
+//! Where the line is short the worded ones go to a second one together, at the right edge still, and on
+//! to further lines where that one is full. The count has the width of its widest value, so that Next stays
 //! under a resting pointer from "9 of 28" to "10 of 28".
+//!
+//! In a narrow panel the icon buttons keep one line: the row's indent goes first, then the gaps, and
+//! then the count's place gives way to the clear edges of its neighbors.
 
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
@@ -20,6 +24,8 @@ use super::pair::GAP;
 
 /// The side of an icon button and the height of a line.
 const LINE: f64 = 24.0;
+/// What the count may take of the clear edges of Previous and Next together, their icons being 16 of 24.
+const EDGES: f64 = 4.0;
 
 /// The turn: Previous, the count and Next, with the texts none of the count's is wider than.
 pub(crate) struct TurnButtons {
@@ -37,18 +43,24 @@ struct Turn {
 }
 
 pub(crate) struct Places {
+    /// From the left, where the line has room for it.
+    indent: f64,
     turn: Option<Turn>,
     zoom: WidgetPod<IconButton>,
     right: Vec<WidgetPod<dyn Widget>>,
+    copy: Option<WidgetPod<IconButton>>,
 }
 
 impl Places {
     pub(crate) fn new(
+        indent: f64,
         turn: Option<TurnButtons>,
         zoom: NewWidget<IconButton>,
         right: Vec<NewWidget<dyn Widget>>,
+        copy: Option<NewWidget<IconButton>>,
     ) -> Places {
         Places {
+            indent,
             turn: turn.map(|turn| Turn {
                 previous: turn.previous.to_pod(),
                 count: turn.count.to_pod(),
@@ -57,6 +69,7 @@ impl Places {
             }),
             zoom: zoom.to_pod(),
             right: right.into_iter().map(NewWidget::to_pod).collect(),
+            copy: copy.map(NewWidget::to_pod),
         }
     }
 
@@ -72,13 +85,33 @@ impl Places {
             None => LINE,
         }
     }
+
+    /// What Copy takes of the first line, its gap with it.
+    fn end(&self) -> f64 {
+        self.copy.as_ref().map_or(0.0, |_| GAP + LINE)
+    }
+
+    /// The indent, the gap and the count's place of the first line, `width` wide with the indent,
+    /// where the count would be `count` wide.
+    fn fitted(&self, count: f64, width: f64) -> (f64, f64, f64) {
+        let gaps = 3.0 * f64::from(u8::from(self.turn.is_some()))
+            + f64::from(u8::from(self.copy.is_some()));
+        let free = width - self.left(count) - self.end();
+        let indent = free.clamp(0.0, self.indent);
+        if free >= 0.0 || gaps == 0.0 {
+            return (indent, GAP, count);
+        }
+        let gap = (GAP + (free / gaps).floor()).max(0.0);
+        let over = (-free - (GAP - gap) * gaps).max(0.0);
+        (indent, gap, (count - over).max(0.0))
+    }
 }
 
-/// The lines of the worded buttons, each `widths` wide, in `width` beside what stands `left` wide:
-/// whether the first line is the left one's, and the buttons of each line.
-fn lines(widths: &[f64], left: f64, width: f64) -> (bool, Vec<Vec<usize>>) {
+/// The lines of the worded buttons, each `widths` wide, in `width`, the first line having `left` at its
+/// left and `end` at its right: whether the worded ones are on it, and the buttons of each line.
+fn lines(widths: &[f64], left: f64, end: f64, width: f64) -> (bool, Vec<Vec<usize>>) {
     let all: f64 = widths.iter().map(|own| GAP + own).sum();
-    if left + all <= width {
+    if left + all + end <= width {
         return (true, vec![(0..widths.len()).collect()]);
     }
     let mut lines: Vec<Vec<usize>> = Vec::new();
@@ -124,6 +157,9 @@ impl Widget for Places {
         for button in &mut self.right {
             ctx.register_child(button);
         }
+        if let Some(copy) = &mut self.copy {
+            ctx.register_child(copy);
+        }
     }
 
     /// All the width there is: the worded buttons stand by the right edge.
@@ -137,16 +173,24 @@ impl Widget for Places {
     ) -> Length {
         let count = self.count(ctx);
         let left = self.left(count);
+        let end = self.end();
         let widths = whole!(self, ctx);
         if axis == Axis::Horizontal {
             return match len_req {
-                LenReq::MinContent => left.px(),
-                LenReq::MaxContent => (left + widths.iter().map(|own| GAP + own).sum::<f64>()).px(),
+                // The buttons alone: a narrow list is not made wider for the count (`fitted`).
+                LenReq::MinContent => {
+                    let buttons = if self.turn.is_some() { 3.0 } else { 1.0 };
+                    (buttons * LINE + if self.copy.is_some() { LINE } else { 0.0 }).px()
+                }
+                LenReq::MaxContent => {
+                    let all = widths.iter().map(|own| GAP + own).sum::<f64>();
+                    (self.indent + left + all + end).px()
+                }
                 LenReq::FitContent(space) => space,
             };
         }
         let width = cross_length.map_or(f64::INFINITY, |width| width.get());
-        let (beside, lines) = lines(&widths, left, width);
+        let (beside, lines) = lines(&widths, left, end, width - self.indent);
         let under = lines.len() - usize::from(beside);
         (LINE + under as f64 * (GAP + LINE)).px()
     }
@@ -154,40 +198,48 @@ impl Widget for Places {
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
         let count = self.count(ctx);
         let left = self.left(count);
+        let end = self.end();
         let widths = whole!(self, ctx);
-        let (beside, lines) = lines(&widths, left, size.width);
+        let (beside, lines) = lines(&widths, left, end, size.width - self.indent);
+        let (indent, gap, place) = self.fitted(count, size.width);
 
         let square = Size::new(LINE, LINE);
-        let mut x = 0.0;
+        let mut x = indent;
         if let Some(turn) = &mut self.turn {
             ctx.run_layout(&mut turn.previous, square);
-            ctx.place_child(&mut turn.previous, Point::ZERO);
-            x += LINE + GAP;
+            ctx.place_child(&mut turn.previous, Point::new(x, 0.0));
+            x += LINE + gap;
             let own = |axis, ctx: &mut LayoutCtx<'_>, pod: &mut WidgetPod<Elided>| {
                 let (whole, none) = (LenDef::MaxContent, LayoutSize::NONE);
                 ctx.compute_length(pod, whole, none, axis, None).get()
             };
-            let wide = own(Axis::Horizontal, ctx, &mut turn.count).min(count);
+            let wide = own(Axis::Horizontal, ctx, &mut turn.count).min(place + EDGES);
             let high = own(Axis::Vertical, ctx, &mut turn.count);
             ctx.run_layout(&mut turn.count, Size::new(wide, high));
             let at = Point::new(
-                x + ((count - wide) / 2.0).round(),
+                x + ((place - wide) / 2.0).round(),
                 ((LINE - high) / 2.0).round(),
             );
             ctx.place_child(&mut turn.count, at);
-            x += count + GAP;
+            x += place + gap;
             ctx.run_layout(&mut turn.next, square);
             ctx.place_child(&mut turn.next, Point::new(x, 0.0));
-            x += LINE + GAP;
+            x += LINE + gap;
         }
         ctx.run_layout(&mut self.zoom, square);
         ctx.place_child(&mut self.zoom, Point::new(x, 0.0));
+        if let Some(copy) = &mut self.copy {
+            ctx.run_layout(copy, square);
+            ctx.place_child(copy, Point::new(size.width - LINE, 0.0));
+        }
 
         for (index, line) in lines.iter().enumerate() {
             let y = (index + usize::from(!beside)) as f64 * (LINE + GAP);
             let wide = |at: &usize| widths.get(*at).copied().unwrap_or(0.0).min(size.width);
             let gaps = GAP * line.len().saturating_sub(1) as f64;
-            let mut x = size.width - gaps - line.iter().map(wide).sum::<f64>();
+            // Copy takes its place of the first line alone.
+            let edge = size.width - if beside { end } else { 0.0 };
+            let mut x = edge - gaps - line.iter().map(wide).sum::<f64>();
             for at in line {
                 if let Some(button) = self.right.get_mut(*at) {
                     ctx.run_layout(button, Size::new(wide(at), LINE));
@@ -211,6 +263,7 @@ impl Widget for Places {
             .flat_map(|turn| [turn.previous.id(), turn.count.id(), turn.next.id()]);
         (turn.chain([self.zoom.id()]))
             .chain(self.right.iter().map(WidgetPod::id))
+            .chain(self.copy.iter().map(WidgetPod::id))
             .collect()
     }
 

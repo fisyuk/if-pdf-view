@@ -58,7 +58,8 @@ fn buttons(page: usize, row: usize, (at, count): (usize, usize), code: &FoundCod
         turn,
         page,
         rect: code.bounds(),
-        right: vec![(key("codes-copy"), copy)],
+        right: Vec::new(),
+        copy: Some(copy),
     }
 }
 

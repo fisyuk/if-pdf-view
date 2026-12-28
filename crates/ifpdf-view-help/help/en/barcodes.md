@@ -17,7 +17,7 @@ Reads the barcodes you frame on the page, each printing ink by itself, and tells
 4. Where the row stands for several equal codes, click **Previous** or **Next** under its details to go from one to another; the count between them, such as 2 of 5, says which one you are at.
 5. Click the magnifier under the details, **Zoom In on This Place**, to bring the code nearer. A double click on the row does the same.
 6. Click the magnifier again, now **Back to the Zoom Before**, to get back the zoom you had.
-7. Click **Copy** to put the content on the clipboard.
+7. Click **Copy**, the icon of two sheets at the right under the details, to put the content on the clipboard.
 8. Press {key:Escape} to clear the frame.
 9. Click the {check:view.barcodes} icon again to close the section and get back the tool you had before.
 
