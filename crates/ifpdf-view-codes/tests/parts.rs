@@ -2,6 +2,7 @@
 
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use ifpdf_view_barcodes::testing::{
     self, How, Modules, Plate, Sample, WIDE, code, codes, draw, ean, read_code, smeared,
@@ -14,7 +15,7 @@ use ifpdf_view_codes::CodeGo;
 use ifpdf_view_codes::barcodes::guest::CodeCopySettings;
 use ifpdf_view_codes::barcodes::list::frame_state;
 use ifpdf_view_codes::barcodes::section::{
-    Further, details, frame_layers_off, heading, list_marks,
+    Further, Rows, details, frame_layers_off, heading, just_read, list_marks, rows,
 };
 use ifpdf_view_codes::barcodes::{
     Again, AreaRead, Beside, CodeRow, Due, Found, FoundCode, FrameAt, Frames, Look, Next, Record,
@@ -683,6 +684,63 @@ fn an_open_row_with_fewer_codes_shows_its_first() {
         .show(WINDOW, (PAGE, 1), Some(CodeGo::Next), &two)
         .expect("shown");
     assert_eq!(frames.open(WINDOW, PAGE, &two), Some((0, 1)));
+}
+
+/// The buttons are the open row's, so no other looks selected: the row a frame has just read does while
+/// none is open on any page of the list, and stands in the list past its first rows either way.
+#[test]
+fn the_open_row_alone_is_selected() {
+    let own = |at: usize| {
+        let mut found = equal(1);
+        found.codes[0].code.text = format!("{at}");
+        found
+    };
+    let many = {
+        let of = (0..40).map(own);
+        let codes: Vec<FoundCode> = of.flat_map(|found| found.codes).collect();
+        let rows = (0..codes.len()).map(|at| CodeRow { codes: vec![at] });
+        Found {
+            rows: rows.collect(),
+            codes,
+            unread: Vec::new(),
+        }
+    };
+    let last = many.codes.len() - 1;
+    let just = just_read(&own(last));
+    let (other, here) = (PAGE, PAGE + 1);
+    let pages = [(other, Arc::new(equal(1))), (here, Arc::new(many))];
+    let selected = |open: Option<(usize, usize)>| -> Vec<(bool, bool)> {
+        let list = rows(&Rows {
+            page: here,
+            pages: &pages,
+            just: just.clone(),
+            all: false,
+            open: &|page, _| open.filter(|(of, _)| *of == page).map(|(_, row)| (row, 0)),
+            further: &|_, _| Further::default(),
+            notes: &|_| Vec::new(),
+        });
+        let row = |content: &Content| match content {
+            Content::Row {
+                items, selected, ..
+            } => {
+                let Some(Content::Fold { folded, .. }) = items.first() else {
+                    return None;
+                };
+                Some((*folded == Some(false), *selected))
+            }
+            _ => None,
+        };
+        list.iter().filter_map(row).collect()
+    };
+    let none = selected(None);
+    let of = |rows: &[(bool, bool)]| rows.iter().filter(|(_, selected)| *selected).count();
+    assert_eq!(of(&none), 1, "the row just read");
+    for open in [(here, 0), (here, last), (other, 0)] {
+        let rows = selected(Some(open));
+        assert_eq!(rows.len(), none.len(), "{open:?}: the same rows");
+        assert_eq!(of(&rows), 1, "{open:?}");
+        assert!(rows.contains(&(true, true)), "{open:?}: the open one");
+    }
 }
 
 /// A frame whose reading was stopped while it showed is not one that failed.

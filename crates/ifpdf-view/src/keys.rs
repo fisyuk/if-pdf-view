@@ -9,9 +9,11 @@ use masonry::core::{ErasedAction, KeyboardEvent, Modifiers, TextEvent, WidgetId}
 use masonry::kurbo::Point;
 use masonry_winit::winit::keyboard::KeyCode;
 
+use crate::help_window::Sheet;
 use crate::view::Tree;
 use crate::widgets::menu_bar::Picked;
 use crate::widgets::text_edit::{Borrower, MenuAsked, TextEdit};
+use crate::widgets::tool_menu::{Shown, ToolMenu};
 
 /// The chord and the tool's key event of a key press; `None` for a release or a key View does
 /// not name.
@@ -262,14 +264,59 @@ pub(crate) fn lent(tree: &impl Tree) -> Option<Borrower> {
             .downcast::<TextEdit>()
             .and_then(|text| text.inner().lent())
     };
-    tree.look(id, text).flatten()
+    let page = || page_menu(tree).map(|_| Borrower::Menu(id));
+    tree.look(id, text).flatten().or_else(page)
 }
 
-/// Closes the menu that has the keys of the text field with the focus, if one has: they are the
-/// text's again.
+/// The help page whose menu has the focus.
+fn page_menu(tree: &impl Tree) -> Option<WidgetId> {
+    let menu = |widget: masonry::core::WidgetRef<'_, dyn masonry::core::Widget>| {
+        widget
+            .downcast::<ToolMenu>()
+            .and_then(|menu| menu.inner().page())
+    };
+    tree.look(tree.focused()?, menu).flatten()
+}
+
+/// Closes the menu that has the keys of the text field with the focus or of the help page, if one has:
+/// they are the text's again.
 pub(crate) fn take_back(tree: &mut impl Tree) {
     if let Some(id) = focused_text(tree) {
         tree.edit_id(id, |mut text| TextEdit::take_back(&mut text.downcast()));
+    } else if let Some(page) = page_menu(tree) {
+        tree.edit_id(page, |mut page| {
+            Sheet::menu_over(&mut page.downcast(), None);
+        });
+    }
+}
+
+/// Whether a key press is the one that opens a menu of what has the focus: Shift+F10 or the
+/// context menu key; none on macOS.
+pub(crate) fn asks_menu(event: &KeyboardEvent, platform: Platform) -> bool {
+    let Logical::Named(key) = &event.key else {
+        return false;
+    };
+    let mods = match key {
+        NamedKey::F10 => Mods::SHIFT,
+        NamedKey::ContextMenu => Mods::NONE,
+        _ => return false,
+    };
+    let down = event.state == KeyState::Down && !event.repeat;
+    platform != Platform::MacOs && down && self::mods(event.modifiers) == mods
+}
+
+/// The menu key ([`asks_menu`]): asks for the menu of the text field with the focus, or of the help
+/// page ([`TextMenu::Asked`]). `false`: another key, no such text, or an open menu has the keys.
+pub(crate) fn menu_key(root: &mut RenderRoot, event: &KeyboardEvent, platform: Platform) -> bool {
+    if !asks_menu(event, platform) || lent(root).is_some() {
+        return false;
+    }
+    match focused_text(root) {
+        Some(id) => {
+            root.edit_widget(id, |mut text| TextEdit::ask_menu(&mut text.downcast()));
+            true
+        }
+        None => crate::help_window::ask_menu(root),
     }
 }
 
@@ -311,10 +358,12 @@ impl Edit {
     }
 }
 
-/// What a text field's menu tells the window, in any kind of window.
+/// What the menu of a text field or of the help page tells the window, in any kind of window.
 pub(crate) enum TextMenu {
     /// The menu is to open at this point of the window ([`MenuAsked`]).
     Asked(Point),
+    /// The help page's is in the window and is to have the focus ([`Shown`]).
+    Shown,
     /// A row was picked, of the field's menu or of a bar drawn by View.
     Picked(Edit),
 }
@@ -325,6 +374,9 @@ impl TextMenu {
     pub(crate) fn of(action: &ErasedAction) -> Option<TextMenu> {
         if let Some(MenuAsked(at)) = action.downcast_ref::<MenuAsked>() {
             return Some(TextMenu::Asked(*at));
+        }
+        if action.is::<Shown>() {
+            return Some(TextMenu::Shown);
         }
         let picked = action.downcast_ref::<Picked>()?;
         Edit::of(&picked.0).map(TextMenu::Picked)

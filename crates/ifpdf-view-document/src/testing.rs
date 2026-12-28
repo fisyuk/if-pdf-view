@@ -146,6 +146,8 @@ pub enum Embedded {
     Profile(Vec<u8>),
     /// A stream whose filter's data are not that filter's.
     Undecodable,
+    /// A stream of an image filter.
+    Image,
 }
 
 /// One empty page and the output intents of the catalog, each a subtype and its profile, in order.
@@ -206,6 +208,7 @@ pub fn intents_page_pdf(
             Embedded::None | Embedded::External => None,
             Embedded::Profile(bytes) => Some(icc_stream(bytes)),
             Embedded::Undecodable => Some(stream("/N 4 /Filter /FlateDecode", b"no deflate")),
+            Embedded::Image => Some(stream("/N 4 /Filter /DCTDecode", b"no profile")),
         };
         let profile = match body {
             Some(body) => {

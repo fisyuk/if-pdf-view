@@ -110,6 +110,8 @@ pub(crate) enum Signal {
     /// Whether the keys of the window go to a text field (`Application::in_text`), and who has them where
     /// it has lent them.
     InText,
+    /// The key that opens the menu of a text ([`crate::keys::menu_key`]).
+    MenuKey(Box<masonry::core::KeyboardEvent>),
     /// The press, the key or the tap before may have moved the focus: a round where the Edit menu stands
     /// for another text field than the last one did.
     #[cfg(not(target_os = "macos"))]
@@ -636,6 +638,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             surface_asked: HashSet::new(),
             moving: false,
             in_text: false,
+            asked_menu: false,
             lent: None,
             focused: None,
             layout: None,
@@ -1391,6 +1394,16 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 self.followed(event_loop, handle, before);
                 return;
             }
+            // The menu of the text field with the focus, or of the help page.
+            if crate::keys::asks_menu(&pressed, self.driver.platform)
+                && let Some(&id) = self.driver.handles.get(&handle)
+            {
+                self.driver.asked_menu = false;
+                self.signal(event_loop, id, Signal::MenuKey(Box::new(pressed.clone())));
+                if self.driver.asked_menu {
+                    return;
+                }
+            }
             // A chord nobody took runs from any text field or types nothing there:
             // the text area would type its letter.
             // Quit runs from behind an open menu or list too.
@@ -1860,6 +1873,8 @@ struct Driver {
     focused: Option<WidgetId>,
     /// The answer to the last [`Signal::InText`].
     in_text: bool,
+    /// The answer to the last [`Signal::MenuKey`].
+    asked_menu: bool,
     /// Who has the keys of the text field with the focus, told with `in_text`.
     lent: Option<Borrower>,
     /// The keyboard's layout, as last told; none before the first.
@@ -2311,6 +2326,13 @@ impl Driver {
     /// has the text's keys is closed first.
     fn edit(&mut self, id: WindowId, edit: Edit, ctx: &mut DriverCtx<'_>) -> bool {
         crate::keys::take_back(ctx.render_root(id));
+        // The help page's words go the way of its key: under Wayland the toolkit has no clipboard.
+        if edit == Edit::Copy
+            && let Some(text) = crate::help_window::copied(ctx.render_root(id))
+        {
+            self.copy(id, text, ctx);
+            return true;
+        }
         #[cfg(target_os = "linux")]
         if self.drops.is_some()
             && let Some(asked) = crate::clipboard::Asked::by(edit)
@@ -2339,6 +2361,9 @@ impl Driver {
                 let pastes = self.lights_paste(id);
                 let root = ctx.render_root(id);
                 crate::menu::open_on_text(root, (widget, at), pastes, &self.shell, self.platform);
+            }
+            Some(TextMenu::Shown) => {
+                ctx.render_root(id).focus(widget);
             }
             Some(TextMenu::Picked(edit)) => {
                 self.edit(id, edit, ctx);
@@ -5021,6 +5046,11 @@ impl AppDriver for Driver {
                     if let Some(noted) = noted {
                         frame::note(ctx.render_root(id), noted);
                     }
+                    return;
+                }
+                Signal::MenuKey(key) => {
+                    let root = ctx.render_root(id);
+                    self.asked_menu = crate::keys::menu_key(root, &key, self.platform);
                     return;
                 }
                 Signal::InText => {

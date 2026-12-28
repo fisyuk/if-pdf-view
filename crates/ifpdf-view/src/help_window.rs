@@ -25,12 +25,12 @@ use masonry::core::{
     AccessCtx, AccessEvent, AllowRawMut, BrushIndex, ChildrenIds, CursorIcon, ErasedAction,
     EventCtx, KeyboardEvent, LayoutCtx, MeasureCtx, Modifiers, NewWidget, PaintCtx, PointerButton,
     PointerButtonEvent, PointerEvent, PointerState, PointerUpdate, PropertiesMut, PropertiesRef,
-    QueryCtx, RegisterCtx, StyleProperty, StyleSet, TextEvent, Update, UpdateCtx, Widget, WidgetId,
-    WidgetMut, WidgetPod, WidgetTag, render_text,
+    QueryCtx, RegisterCtx, StyleProperty, StyleSet, SubwindowType, TextEvent, Update, UpdateCtx,
+    Widget, WidgetId, WidgetMut, WidgetPod, WidgetTag, render_text,
 };
 use masonry::dpi::LogicalPosition;
 use masonry::imaging::Painter;
-use masonry::kurbo::{Affine, Axis, Circle, Point, Rect, Size, Stroke};
+use masonry::kurbo::{Affine, Axis, Circle, Point, Rect, Size, Stroke, Vec2};
 use masonry::layout::{AsUnit, LenReq, Length, SizeDef};
 use masonry::parley::{
     Affinity, Cluster, Cursor, FontContext, FontWeight, Layout, LayoutContext, LineHeight,
@@ -52,12 +52,15 @@ use crate::help_select::{self, Measure, Selection, Spot, Taken, Words};
 use crate::scene::Picture;
 use crate::settings_window::WINDOW;
 use crate::view::Tree;
+use crate::widgets::chain::right_press;
 use crate::widgets::icon::{CURRENT, IconButton, Pressed};
+use crate::widgets::menu_bar::{Picked, Row};
 use crate::widgets::scroll::{PULL, PULL_MORE, PULL_STEP, ROOM, Scroll};
 use crate::widgets::sortable::THRESHOLD;
 use crate::widgets::strip;
-use crate::widgets::text_edit::{TextBox, TextEdit};
+use crate::widgets::text_edit::{MenuAsked, TextBox, TextEdit};
 use crate::widgets::tip::Side;
+use crate::widgets::tool_menu::ToolMenu;
 
 /// The window's first size and its least.
 pub(crate) const SIZE: (f64, f64) = (1000.0, 700.0);
@@ -1232,6 +1235,57 @@ impl Sheet {
         });
     }
 
+    /// The right button pressed at `at` of the page: on the selection shown it stays, elsewhere nothing
+    /// is selected any more, as in a text field.
+    fn right_pressed(&mut self, at: Point) {
+        if !self.selected().iter().any(|part| part.contains(at)) {
+            let under = self.under(at, Measure::Character);
+            self.selection = under.map(|under| Selection::new(Measure::Character, under));
+        }
+    }
+
+    /// Whether there is any text, and any selected: what the lines of the menu ask.
+    pub(crate) fn has(&self) -> [bool; 2] {
+        [!self.texts.is_empty(), self.copied().is_some()]
+    }
+
+    /// The menu asked for by the key: under the first line of the selection in view; without one, where
+    /// the page begins, for it shows no caret.
+    fn ask_menu(this: &mut WidgetMut<'_, Self>) {
+        let view = this.widget.seen.map_or(Rect::ZERO, |(view, _)| view);
+        let place = this.ctx.window_transform();
+        let boxes = this.widget.selected().into_iter();
+        let mut boxes = boxes.map(|part| place.transform_rect_bbox(part));
+        let shown = boxes.find(|part| (view.y0..=view.y1).contains(&part.y1));
+        let at = shown.map_or(view.origin() + Vec2::new(MARGIN, MARGIN), |part| {
+            Point::new(part.x0, part.y1)
+        });
+        this.ctx.submit_untyped_action(Box::new(MenuAsked(at)));
+    }
+
+    /// Opens the menu of `rows` at the point `at` of the window; it has the focus while it is open, and
+    /// `back` after it.
+    pub(crate) fn open_menu(
+        this: &mut WidgetMut<'_, Self>,
+        rows: Vec<Row>,
+        at: Point,
+        back: Option<WidgetId>,
+    ) {
+        let menu = ToolMenu::of_page(rows, at, this.ctx.widget_id(), back);
+        let menu = NewWidget::new(menu);
+        (this.ctx).create_attached_subwindow(SubwindowType::Other, menu, Point::ZERO);
+    }
+
+    /// The menu is over, with the row picked or none.
+    pub(crate) fn menu_over(this: &mut WidgetMut<'_, Self>, run: Option<Invocation>) {
+        if let Some(id) = this.ctx.get_attached_subwindow::<ToolMenu>() {
+            this.ctx.remove_subwindow(id);
+        }
+        if let Some(run) = run {
+            this.ctx.submit_untyped_action(Box::new(Picked(run)));
+        }
+    }
+
     /// The selection goes on to `at`; whether it is another.
     fn reach(&mut self, at: Point) -> bool {
         let Some(measure) = self.selection.as_ref().map(Selection::measure) else {
@@ -1435,10 +1489,18 @@ impl Widget for Sheet {
         _props: &mut PropertiesMut<'_>,
         event: &PointerEvent,
     ) {
-        // The left button, or none named, as a touch; any other does nothing here.
+        // The left button, or none named, as a touch; the right one is the page's menu alone.
         let left =
             |button: Option<PointerButton>| matches!(button, None | Some(PointerButton::Primary));
         match event {
+            PointerEvent::Down(down) if right_press(down) => {
+                if self.role == Role::Document && !ctx.is_active() {
+                    let pointer = pointer(ctx, &down.state);
+                    self.right_pressed(ctx.to_local(pointer));
+                    ctx.request_paint_only();
+                    ctx.submit_untyped_action(Box::new(MenuAsked(pointer)));
+                }
+            }
             PointerEvent::Down(down) if left(down.button) => {
                 let pointer = pointer(ctx, &down.state);
                 let at = ctx.to_local(pointer);
@@ -2591,13 +2653,29 @@ pub(crate) fn key(root: &mut RenderRoot, event: &KeyboardEvent) -> Option<Own> {
     Some(Own { copy })
 }
 
+/// The text Copy of a menu takes of the page ([`edits`]).
+pub(crate) fn copied(root: &RenderRoot) -> Option<String> {
+    let page = root.get_widget_with_tag(PAGE);
+    let page = page.filter(|_| crate::keys::focused_text(root).is_none());
+    page.and_then(|page| page.inner().copied())
+}
+
+/// Asks for the menu of the page, by the key; whether the window has a page.
+pub(crate) fn ask_menu(root: &mut RenderRoot) -> bool {
+    let page = root.get_widget_with_tag(PAGE).is_some();
+    if page {
+        root.edit_widget_with_tag(PAGE, |mut page| Sheet::ask_menu(&mut page));
+    }
+    page
+}
+
 /// Whether Copy and Select All of the Edit menu do something to the help page: the page selected any
 /// time, for each has its title, and the selection copied when it gives something ([`key`]). Neither
 /// where no page is, and while a text field has the keys.
 pub(crate) fn edits(root: &RenderRoot) -> [bool; 2] {
-    let page = root.get_widget_with_tag(PAGE);
-    let page = page.filter(|_| crate::keys::focused_text(root).is_none());
-    page.map_or([false; 2], |page| [page.inner().copied().is_some(), true])
+    let page = root.get_widget_with_tag(PAGE).is_some();
+    let page = page && crate::keys::focused_text(root).is_none();
+    [copied(root).is_some(), page]
 }
 
 /// A press or a typed key of the window's own: back, forward, `EN | RU`, a link, the search; the
@@ -2691,10 +2769,13 @@ mod tests {
     use crate::scene::Picture;
     use crate::settings_window::WINDOW;
     use crate::shell::Shell;
-    use crate::testing::{down_at, nodes_of, press_at, reader, texts_named, up_at};
+    use crate::testing::{
+        down_at, give, nodes_of, press_at, reader, rect_in, text_menu, texts_named, up_at,
+    };
     use crate::view::tests::Stub;
     use crate::widgets::icon::{IconButton, Pressed};
     use crate::widgets::scroll::Scroll;
+    use crate::widgets::tool_menu::ToolMenu;
 
     impl crate::view::Tree for TestHarness<HelpRoot> {
         fn edit<W: Widget + FromDynWidget + ?Sized, R>(
@@ -3829,9 +3910,9 @@ mod tests {
         let on = press(harness, 20, true, 1);
         assert_eq!(on.as_deref(), Some(&paragraph[5..20]), "after a click");
 
-        // Any other button leaves the selection, and ends a drag when let go.
+        // The middle button leaves the selection, and the right one ends a drag when let go.
         let at = point(harness, (rows[0], 0, 0));
-        press_at(harness, at, Button::Secondary, false, 1);
+        press_at(harness, at, Button::Middle, false, 1);
         assert_eq!(copied(harness), on);
         let [from, to, then] = [2, 11, 20].map(|byte| point(harness, (1, 0, byte)));
         down_at(harness, from, Button::Primary, false, 1);
@@ -3985,6 +4066,251 @@ mod tests {
         assert_eq!(edits(harness.render_root()), [false; 2], "the field's");
         assert!(done(&mut harness, Edit::SelectAll));
         assert_eq!(copied(&mut harness), None, "the field's own text");
+    }
+
+    /// The rounds of the window's texts, as the driver gives them; what else a widget asked for.
+    fn rounds(harness: &mut TestHarness<HelpRoot>, shell: &Shell) -> Vec<String> {
+        let mut others = Vec::new();
+        loop {
+            // The harness hears what the root asks for: a menu's window, a copy.
+            harness.edit_root_widget(|_| ());
+            let Some((action, widget)) = harness.pop_action_erased() else {
+                return others;
+            };
+            if let Some(other) = text_menu(harness, shell, (widget, action)) {
+                others.push(format!("{other:?}"));
+            }
+        }
+    }
+
+    /// The open menu of the help page or of the search field: its lines and its corner in the window.
+    fn menu_open(harness: &mut TestHarness<HelpRoot>) -> Option<(Vec<(String, bool)>, Point)> {
+        let lent = crate::keys::lent(&*harness.render_root())?;
+        let crate::widgets::text_edit::Borrower::Menu(id) = lent else {
+            panic!("{lent:?}");
+        };
+        let menu = harness.get_widget_with_id(id);
+        let menu = menu.downcast::<ToolMenu>().expect("the menu").inner();
+        let lines = menu.lines().into_iter();
+        let lines = lines.map(|(title, on)| (title.to_string(), on)).collect();
+        Some((lines, menu.seen()[0].0.origin()))
+    }
+
+    /// Picks the row `title` of the open menu with the pointer.
+    fn pick(harness: &mut TestHarness<HelpRoot>, shell: &Shell, title: &str) {
+        let id = harness.focused_widget_id().expect("the menu's focus");
+        let menu = harness.get_widget_with_id(id);
+        let menu = menu.downcast::<ToolMenu>().expect("the menu").inner();
+        let row = menu.row_middle(title).expect("the row");
+        harness.mouse_move(row);
+        press_at(harness, row, Button::Primary, false, 1);
+        assert!(rounds(harness, shell).is_empty(), "{title}");
+        assert_eq!(menu_open(harness), None, "{title}");
+    }
+
+    /// A page with a link in its second paragraph, in a window of its own.
+    fn linked(shell: &Shell) -> (TestHarness<HelpRoot>, State) {
+        let one = "# One\n\nThe first words of it.\n\nSee {page:two} for more.\n";
+        let files: [(&str, &[u8]); 3] = [
+            ("contents.txt", b"one\ntwo\n"),
+            ("en/one.md", one.as_bytes()),
+            ("en/two.md", b"# Two\n\nWords.\n"),
+        ];
+        let help = Box::leak(Box::new(Help::new(&files, &[])));
+        let (mut harness, mut state) = window(shell, help, (900, 500));
+        let (registrar, texts, session) = (shell.registrar(), shell.texts(), shell.session());
+        go(
+            &mut harness,
+            &mut state,
+            session,
+            registrar,
+            texts,
+            "one",
+            1.0,
+        );
+        (harness, state)
+    }
+
+    fn page_lines(copy: bool) -> Vec<(String, bool)> {
+        vec![("Copy".to_string(), copy), ("Select All".to_string(), true)]
+    }
+
+    /// The menu of the right button on the page, and of a click with Control on
+    /// macOS: on the selection it stays, elsewhere nothing is selected; a link is not followed; the
+    /// rows do what their keys do.
+    #[test]
+    fn the_menu_of_the_page() {
+        let shell = shell();
+        let (mut harness, _state) = linked(&shell);
+        let harness = &mut harness;
+        let right = |harness: &mut TestHarness<HelpRoot>, at: Point| {
+            harness.mouse_move(at);
+            press_at(harness, at, Button::Secondary, false, 1);
+            rounds(harness, &shell)
+        };
+        // Inside "first" of the paragraph and inside the link after "See ".
+        let (word, link) = (point(harness, (1, 0, 6)), point(harness, (2, 0, 6)));
+        let link_there = |sheet: &Sheet, at| sheet.link_at(at).is_some();
+        let found = harness.edit_widget(PAGE, |sheet| {
+            let place = sheet.ctx.window_transform().inverse();
+            [word, link].map(|at| link_there(sheet.widget, place * at))
+        });
+        assert_eq!(found, [false, true], "a word and a link");
+
+        for at in [word, link] {
+            assert_eq!(right(harness, at), [""; 0], "nothing is followed");
+            let (lines, corner) = menu_open(harness).expect("the menu");
+            assert_eq!(lines, page_lines(false));
+            assert!((corner - at).hypot() <= 1.0, "{corner:?} at {at:?}");
+            let _ = harness.process_text_event(TextEvent::Keyboard(press_of(NamedKey::Escape)));
+            assert_eq!(rounds(harness, &shell), [""; 0]);
+            assert_eq!(menu_open(harness), None, "closed at Escape");
+        }
+
+        // A word by a double click: kept by a press on it, and copied.
+        harness.mouse_move(word);
+        press_at(harness, word, Button::Primary, false, 2);
+        rounds(harness, &shell);
+        assert_eq!(copied(harness).as_deref(), Some("first"));
+        right(harness, word);
+        assert_eq!(menu_open(harness).expect("the menu").0, page_lines(true));
+        pick(harness, &shell, "Copy");
+        assert_eq!(harness.clipboard_contents(), "first");
+        assert_eq!(copied(harness).as_deref(), Some("first"), "still selected");
+
+        // Beside it.
+        right(harness, link);
+        assert_eq!(menu_open(harness).expect("the menu").0, page_lines(false));
+        assert_eq!(copied(harness), None);
+        pick(harness, &shell, "Select All");
+        let all = copied(harness).expect("the page");
+        assert!(
+            all.starts_with("One") && all.ends_with("for more."),
+            "{all}"
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            use masonry::core::{PointerEvent, PointerState};
+            let state = PointerState {
+                position: masonry::dpi::PhysicalPosition::new(link.x, link.y),
+                modifiers: Modifiers::CONTROL,
+                ..PointerState::default()
+            };
+            let event = masonry::core::PointerButtonEvent {
+                pointer: masonry_testing::PRIMARY_MOUSE,
+                button: Some(PointerButton::Primary),
+                state,
+            };
+            harness.process_pointer_event(PointerEvent::Down(event.clone()));
+            harness.process_pointer_event(PointerEvent::Up(event));
+            assert_eq!(rounds(harness, &shell), [""; 0], "Control+click");
+            assert!(menu_open(harness).is_some(), "Control+click");
+        }
+    }
+
+    fn press_of(key: NamedKey) -> KeyboardEvent {
+        let code = match key {
+            NamedKey::Escape => Code::Escape,
+            NamedKey::F10 => Code::F10,
+            NamedKey::ContextMenu => Code::ContextMenu,
+            _ => Code::Unidentified,
+        };
+        KeyboardEvent {
+            key: Logical::Named(key),
+            code,
+            ..KeyboardEvent::default()
+        }
+    }
+
+    /// Shift+F10 and the context menu key, by the road of the window's keys: the
+    /// menu of the field with the focus at its caret, else the page's, by its selection or at its start;
+    /// the focus goes back to who had it. No such key on macOS.
+    #[test]
+    fn the_menu_by_its_key() {
+        let shell = shell();
+        let (mut harness, _state) = linked(&shell);
+        let harness = &mut harness;
+        let shifted = KeyboardEvent {
+            modifiers: Modifiers::SHIFT,
+            ..press_of(NamedKey::F10)
+        };
+        let keys = [shifted, press_of(NamedKey::ContextMenu)];
+        for key in &keys {
+            let asks = |platform| crate::keys::asks_menu(key, platform);
+            assert!(asks(Platform::Windows) && asks(Platform::Linux) && !asks(Platform::MacOs));
+        }
+        assert!(!crate::keys::asks_menu(
+            &press_of(NamedKey::F10),
+            Platform::Linux
+        ));
+        let view = harness.get_widget(PAGE_SCROLL).id();
+        let view = rect_in(harness, view);
+        let field = harness.get_widget(SEARCH_FIELD).id();
+        let field = rect_in(harness, field);
+        let word = point(harness, (1, 0, 6));
+        for (n, key) in keys.iter().enumerate() {
+            let give = |harness: &mut TestHarness<HelpRoot>, key: &KeyboardEvent| {
+                assert_eq!(give(harness, key.clone(), &shell), None);
+                assert_eq!(rounds(harness, &shell), [""; 0]);
+            };
+            let escape = press_of(NamedKey::Escape);
+            // A link has the focus, nothing is selected.
+            harness.mouse_move(word);
+            press_at(harness, word, Button::Primary, false, 1);
+            harness.focus_on(PAGE_SCROLL);
+            typed(harness, &Logical::Named(NamedKey::Tab), Modifiers::empty());
+            let link = harness.focused_widget_id();
+            assert_eq!(reader(harness), (Role::Link, "Two".to_string()));
+            give(harness, key);
+            let (lines, corner) = menu_open(harness).expect("the menu");
+            assert_eq!(lines, page_lines(false), "{n}");
+            assert!(view.contains(corner) && corner.y < word.y, "{corner:?}");
+            // The key again does nothing: the menu has the keys.
+            give(harness, key);
+            assert_eq!(menu_open(harness).expect("the menu").1, corner, "{n}");
+            give(harness, &escape);
+            assert_eq!(menu_open(harness), None, "{n}");
+            assert_eq!(
+                harness.focused_widget_id(),
+                link,
+                "{n}: the focus goes back"
+            );
+
+            harness.mouse_move(word);
+            for count in [1, 2] {
+                press_at(harness, word, Button::Primary, false, count);
+            }
+            rounds(harness, &shell);
+            give(harness, key);
+            let (lines, corner) = menu_open(harness).expect("the menu");
+            assert_eq!(lines, page_lines(true), "{n}");
+            assert!(corner.y > word.y && corner.x < word.x, "{corner:?}");
+            assert!((corner - word).hypot() < 30.0, "{corner:?} by {word:?}");
+            give(harness, &escape);
+
+            // The search field, its caret after what is typed.
+            harness.mouse_move(field.center());
+            press_at(harness, field.center(), Button::Primary, false, 1);
+            let mut corners = Vec::new();
+            for more in ["", "mmmm"] {
+                harness.keyboard_type_chars(more);
+                harness.edit_root_widget(|_| ());
+                while harness.pop_action_erased().is_some() {}
+                give(harness, key);
+                let (lines, corner) = menu_open(harness).expect("the field's menu");
+                let titles: Vec<&str> = lines.iter().map(|line| line.0.as_str()).collect();
+                assert_eq!(titles, ["Cut", "Copy", "Paste", "Select All"], "{n}");
+                assert!(field.center().y < corner.y && corner.y <= field.y1 + 1.0);
+                corners.push(corner.x);
+                give(harness, &escape);
+                assert!(crate::keys::in_text(&*harness.render_root()), "{n}");
+            }
+            assert!(
+                corners[0] + 10.0 < corners[1],
+                "{corners:?}: with the caret"
+            );
+        }
     }
 
     /// The page's offset after `key`, given as the driver gives it: to the widgets, then to the

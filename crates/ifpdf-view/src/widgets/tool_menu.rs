@@ -11,20 +11,22 @@
 //!
 //! The menu of a text field is one too, attached to the text: it takes no focus and sets the
 //! text's back at a press, gets its keys from the text ([`ToolMenu::lent_key`]) and tells it how it
-//! closed.
+//! closed. That of the help page is attached to the page, which has no keys to lend: it takes
+//! the focus by [`Shown`] and gives it back to who had it.
 
 use ifpdf_view_commands::Invocation;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ChildrenIds, EventCtx, KeyboardEvent, LayoutCtx, MeasureCtx, NewWidget, PaintCtx,
     PointerButton, PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx,
-    Subwindow, TextEvent, Widget, WidgetId, WidgetMut,
+    Subwindow, TextEvent, Update, UpdateCtx, Widget, WidgetId, WidgetMut,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Size};
 use masonry::layout::{LenReq, Length};
 use tracing::{Span, trace_span};
 
+use crate::help_window::Sheet;
 use crate::widgets::menu_bar::{BarMenu, Column, Nav, NavKey, Row, Step};
 use crate::widgets::text_edit::TextEdit;
 
@@ -37,6 +39,20 @@ const OVERLAP: f64 = 4.0;
 /// when the window lost the focus.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Closed(pub Option<Invocation>);
+
+/// The menu of the help page is in the window: it is to have the focus now, which no widget can take
+/// for itself while it is added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shown;
+
+/// The text a menu is of.
+#[derive(Clone, Copy, Debug)]
+enum Of {
+    /// A field, which keeps the focus.
+    Field(WidgetId),
+    /// The help page, and the widget with the focus before.
+    Page(WidgetId, Option<WidgetId>),
+}
 
 /// Where the menu's column and its submenu's stand in a window of `window`'s size:
 /// the menu's top left at `at`; where it has no room below, above the point; moved to end
@@ -85,8 +101,8 @@ pub(crate) struct ToolMenu {
     done: bool,
     /// A primary press began in a column: its release picks.
     pressed: bool,
-    /// The text field it is the menu of, which keeps the focus.
-    of: Option<WidgetId>,
+    /// None: a tool's.
+    of: Option<Of>,
 }
 
 impl ToolMenu {
@@ -115,8 +131,29 @@ impl ToolMenu {
     /// The menu of the text field `text`.
     pub(crate) fn of_text(rows: Vec<Row>, at: Point, text: WidgetId) -> ToolMenu {
         ToolMenu {
-            of: Some(text),
+            of: Some(Of::Field(text)),
             ..ToolMenu::new(rows, at)
+        }
+    }
+
+    /// The menu of the help page `page`; `back` had the focus.
+    pub(crate) fn of_page(
+        rows: Vec<Row>,
+        at: Point,
+        page: WidgetId,
+        back: Option<WidgetId>,
+    ) -> ToolMenu {
+        ToolMenu {
+            of: Some(Of::Page(page, back)),
+            ..ToolMenu::new(rows, at)
+        }
+    }
+
+    /// The help page it is the menu of.
+    pub(crate) fn page(&self) -> Option<WidgetId> {
+        match self.of {
+            Some(Of::Page(page, _)) => Some(page),
+            _ => None,
         }
     }
 
@@ -129,7 +166,7 @@ impl ToolMenu {
             Some(Step::Stay) => return Self::sync(this),
             None => return,
         };
-        if let Some(text) = this.widget.of.filter(|_| !this.widget.done) {
+        if let Some(Of::Field(text)) = this.widget.of.filter(|_| !this.widget.done) {
             this.widget.done = true;
             (this.ctx).mutate_later(text, |mut text| {
                 TextEdit::menu_over(&mut text.downcast(), run);
@@ -233,9 +270,17 @@ impl ToolMenu {
         if !self.done {
             self.done = true;
             match self.of {
-                Some(text) => ctx.mutate_later(text, |mut text| {
+                Some(Of::Field(text)) => ctx.mutate_later(text, |mut text| {
                     TextEdit::menu_over(&mut text.downcast(), run);
                 }),
+                Some(Of::Page(page, back)) => {
+                    if let Some(back) = back {
+                        ctx.set_focus(back);
+                    }
+                    ctx.mutate_later(page, |mut page| {
+                        Sheet::menu_over(&mut page.downcast(), run);
+                    });
+                }
                 None => ctx.submit_action::<Closed>(Closed(run)),
             }
         }
@@ -291,7 +336,7 @@ impl Widget for ToolMenu {
                 let point = ctx.local_position(state.position);
                 self.pressed = false;
                 // A press elsewhere than on the focused widget takes the focus from it.
-                if let Some(text) = self.of {
+                if let Some(Of::Field(text)) = self.of {
                     ctx.set_focus(text);
                 }
                 if !self.inside(point) {
@@ -348,8 +393,14 @@ impl Widget for ToolMenu {
         }
     }
 
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _: &mut PropertiesMut<'_>, event: &Update) {
+        if matches!(event, Update::WidgetAdded) && self.page().is_some() {
+            ctx.submit_untyped_action(Box::new(Shown));
+        }
+    }
+
     fn accepts_focus(&self) -> bool {
-        self.of.is_none()
+        !matches!(self.of, Some(Of::Field(_)))
     }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {

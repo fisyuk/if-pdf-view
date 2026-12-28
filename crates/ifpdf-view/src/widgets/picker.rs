@@ -79,7 +79,7 @@ use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, BezPath, Circle, Point, Rect, RoundedRect, Size, Stroke, Vec2};
 use masonry::layout::{AsUnit, LenReq, Length, SizeDef};
 use masonry::peniko::{Color, Gradient};
-use masonry::properties::ContentColor;
+use masonry::properties::{ContentColor, Padding};
 use masonry::widgets::{Button, ButtonPress, Label, TextAction};
 use tracing::{Span, trace_span};
 
@@ -90,7 +90,7 @@ use super::tip::{self, Tip};
 use crate::content::SECONDARY;
 use crate::frame::HAIRLINE;
 use crate::picker::{FIELD, Form, Model, OPACITY, PickerInput, PickerShown, rgb_of};
-use crate::widgets::text_edit::{TextBox, TextEdit};
+use crate::widgets::text_edit::{AROUND, TextBox, TextEdit};
 
 /// How much wider every form is than its table has it: the room of the longest word beside the two
 /// colors, «Текущий», and a margin after it.
@@ -235,8 +235,14 @@ pub(crate) struct PickerField {
 
 impl PickerField {
     fn new(area: NewWidget<TextEdit>) -> PickerField {
+        // Above and below as in the panels' number fields: the toolkit's padding is for a taller box.
+        let padding = Padding {
+            top: 3.0.px(),
+            bottom: 3.0.px(),
+            ..Padding::horizontal(AROUND.1.px())
+        };
         PickerField {
-            input: TextBox::new(area).boxed().to_pod(),
+            input: TextBox::new(area).padded(padding).to_pod(),
         }
     }
 
@@ -1662,13 +1668,17 @@ impl Widget for Picker {
         let label_rects = [
             Rect::new(NEW.x0, 36.0, right, NEW.y0),
             Rect::new(OLD.x0, OLD.y1, right, OLD.y1 + 16.0),
-            Rect::new(SWITCH.x0, SWITCH.y0, SWITCH.center().x, SWITCH.y1),
-            Rect::new(SWITCH.center().x, SWITCH.y0, SWITCH.x1, SWITCH.y1),
         ];
         for (label, rect) in self.labels.iter_mut().zip(label_rects) {
-            let natural = Size::new(rect.width(), rect.height());
-            ctx.run_layout(label, natural);
-            ctx.place_child(label, rect.origin() + o);
+            put!(*label, rect);
+        }
+        // The switch's words in the middle of their halves, both ways.
+        let middle = SWITCH.center().x;
+        let half = Size::new(middle - SWITCH.x0, SWITCH.height());
+        for (label, x) in self.labels.iter_mut().skip(2).zip([SWITCH.x0, middle]) {
+            let word = ctx.compute_size(label, SizeDef::fit(half), half.into());
+            let at = Rect::from_origin_size((x, SWITCH.y0), half).center();
+            put!(*label, Rect::from_center_size(at, word));
         }
         for (letter, x) in self.labels.iter_mut().skip(4).zip(LETTERS) {
             put!(

@@ -63,6 +63,7 @@ pub(crate) fn why(code: &str) -> &'static str {
         "render.not_ready" | "pdf.unsupported" | "pdf.encrypted" => "feature",
         "pdf.malformed" => "damaged",
         "render.limit" | "pdf.limit" => "complex",
+        ifpdf_view_document::MANY_PROFILES => "profiles",
         _ => "other",
     }
 }

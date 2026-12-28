@@ -228,7 +228,9 @@ impl Session {
         objects.reading.remove(&window);
         let kept = match result.map(|value| value.downcast::<Layout>()) {
             Ok(Ok(layout)) => Ok(*layout),
-            Ok(Err(_)) => Err(Error::new("structure.read").arg("reason", "not a tree")),
+            Ok(Err(_)) => Err(Error::new("structure.read")
+                .arg("reason", "not a tree")
+                .arg("why", "objects")),
             Err(JobError::Stopped) => {
                 objects.stopped.insert(window, (document, page));
                 return true;

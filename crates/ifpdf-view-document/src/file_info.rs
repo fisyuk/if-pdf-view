@@ -8,7 +8,9 @@ use ifpdf_host::Cancel;
 use ifpdf_info as info;
 use ifpdf_model::AnnotationChoice;
 
-use crate::{Document, DocumentInk, FormatInfo, Kind, Layers, Screens, values::FileValues};
+use crate::{
+    Document, DocumentInk, FormatInfo, Kind, Layers, ProfilesUnread, Screens, values::FileValues,
+};
 
 /// An engine refusal of one part: its code and text, kept as the engine gave them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,7 +20,7 @@ pub struct Refused {
 }
 
 impl Refused {
-    fn model(error: &ifpdf_model::Error) -> Refused {
+    pub(crate) fn model(error: &ifpdf_model::Error) -> Refused {
         Refused {
             code: error.code().to_string(),
             message: error.message.clone(),
@@ -63,6 +65,11 @@ pub struct FileInfo {
     /// The model's refusal of the catalog's `/OutputIntents`, which the report reads as absent.
     ///
     pub intents_refused: Option<Refused>,
+    /// Of each output intent of the report, why the profile embedded in it could not be read; empty
+    /// where nothing is to be told.
+    pub profiles_unread: ProfilesUnread,
+    /// The same of each set of the report's `page_output_intents`.
+    pub page_profiles_unread: Vec<ProfilesUnread>,
     /// The layers of the report ([`Layers::read`]), else its refusal or the refusal of
     /// `/OCProperties`.
     pub layers: Result<Layers, Refused>,
@@ -403,6 +410,12 @@ impl Document {
             let intents_refused = engine.output_intents().err().map(|e| Refused::model(&e));
             (claims(engine), intents_refused)
         };
+        let (profiles_unread, page_profiles_unread) = match &report {
+            Ok(report) if !cancel.is_cancelled() => {
+                crate::intent_profile::unread(engine, &report.data, cancel)
+            }
+            _ => Default::default(),
+        };
         let document_inks = match &report {
             Ok(report) => crate::inks::of_pdf(&report.data),
             Err(_) => crate::inks::not_read(),
@@ -433,6 +446,8 @@ impl Document {
             claims,
             report,
             intents_refused,
+            profiles_unread,
+            page_profiles_unread,
             format: None,
             made: self.made().map(|made| made.format.clone()),
         }

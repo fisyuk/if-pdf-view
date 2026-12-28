@@ -950,6 +950,7 @@ fn every_text_is_in_english_and_russian() {
         "info-profile-nodesc",
         "info-profile-external",
         "info-profile-none",
+        "info-profile-unread",
         "info-registry",
         "info-simulation",
         "info-profiles-unread-large",

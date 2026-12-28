@@ -38,7 +38,9 @@ use serde_json::Value;
 
 use crate::App;
 use crate::content::{Bound, Read};
-use crate::frame::{self, FrameRoot, FrameState, SIDE_SCROLL, Spot, frame, input_of, refresh};
+use crate::frame::{
+    self, Focus as _, FrameRoot, FrameState, SIDE_SCROLL, Spot, frame, input_of, refresh,
+};
 use crate::keys::{Presses, TextMenu};
 use crate::menu::Platform;
 use crate::panel_window::{self, PanelRoot};
@@ -1158,13 +1160,17 @@ fn passes<R: Widget>(
 
 /// A key no field in use gave away, by the application's road (`app.rs`, `window_event`): the chord
 /// of it to run ([`frame::fate`]), or it goes to the widgets.
-fn give<R: Widget>(
+pub(crate) fn give<R: Widget>(
     harness: &mut TestHarness<R>,
     event: KeyboardEvent,
     shell: &Shell,
 ) -> Option<(Chord, KeyEvent)> {
     let command = frame::command_of(shell, &event);
     let platform = shell.session().shortcuts().platform();
+    // The windows of the tests are Linux's, whatever system runs them.
+    if crate::keys::menu_key(harness.render_root(), &event, Platform::Linux) {
+        return None;
+    }
     let in_text = || crate::keys::in_text(&*harness.render_root());
     match frame::fate(&event, command.as_deref(), platform, in_text) {
         frame::Fate::Runs(chord, key) => return Some((chord, key)),
@@ -1178,7 +1184,7 @@ fn give<R: Widget>(
 
 /// An action of a text field's menu done as `Driver::of_text` does it, but for the clipboard: no test reads
 /// the system's, so Paste is always lit and pastes nothing. Any other action comes back.
-fn text_menu<R: Widget>(
+pub(crate) fn text_menu<R: Widget>(
     harness: &mut TestHarness<R>,
     shell: &Shell,
     (widget, action): (WidgetId, ErasedAction),
@@ -1189,6 +1195,9 @@ fn text_menu<R: Widget>(
         Some(TextMenu::Asked(at)) => {
             let platform = shell.session().shortcuts().platform();
             crate::menu::open_on_text(root, (widget, at), true, shell, platform);
+        }
+        Some(TextMenu::Shown) => {
+            root.focus(widget);
         }
         Some(TextMenu::Picked(edit)) => {
             crate::keys::take_back(root);

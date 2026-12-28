@@ -16,8 +16,10 @@ use ifpdf_view_extension::{
 use serde_json::{Value, json};
 
 use crate::ask::{
-    CommentsAsk, CommentsRefusedAsk, CommentsTold, Date, FileComment, FileComments, FileStatus,
+    CommentsAsk, CommentsRefused, CommentsRefusedAsk, CommentsTold, Date, FileComment,
+    FileComments, FileStatus,
 };
+use crate::document::refused_args;
 use crate::{TREE_CAP, about, out_of_place, shows};
 
 /// The drawer's id, its extension's too.
@@ -104,9 +106,9 @@ fn told(reach: &mut dyn Reach, window: u64) -> Result<Option<CommentsTold>, Fail
 }
 
 /// Why the comments of the page shown cannot be drawn, if they cannot.
-fn refused(reach: &mut dyn Reach, window: u64) -> Result<Option<String>, Failure> {
+fn refused(reach: &mut dyn Reach, window: u64) -> Result<Option<CommentsRefused>, Failure> {
     match reach.ask(Query::Native(Native::new(CommentsRefusedAsk(window))))? {
-        Answer::Native(answer) => (answer.of::<Option<String>>().cloned())
+        Answer::Native(answer) => (answer.of::<Option<CommentsRefused>>().cloned())
             .ok_or_else(|| out_of_place(COMMENTS, "refused comments")),
         _ => Err(out_of_place(COMMENTS, "refused comments")),
     }
@@ -577,7 +579,8 @@ impl CommentsDrawer {
         let comments = match told(reach, window)? {
             Some(CommentsTold::Ready(comments)) => comments,
             Some(CommentsTold::Failed(reason)) => {
-                let reason = vec![("reason", cut_reason(&reason))];
+                // Only a panic's words come here: no reading is refused by a code.
+                let reason = refused_args(&cut_reason(&reason), None);
                 let said = Text::message("error-comments-read", reason);
                 return Ok(Content::List(vec![Content::Label(said)]));
             }
@@ -599,8 +602,8 @@ impl CommentsDrawer {
                 enabled: true,
             });
         }
-        if let Some(reason) = refused(reach, window)? {
-            let reason = vec![("reason", cut_reason(&reason))];
+        if let Some(CommentsRefused { reason, why }) = refused(reach, window)? {
+            let reason = refused_args(&cut_reason(&reason), why.as_deref());
             rows.push(Content::Note(Text::message(
                 "comments-page-refused",
                 reason,
@@ -864,7 +867,7 @@ mod tests {
                     Answer::Native(Native::new(comments))
                 }
                 Query::Native(question) if question.of::<CommentsRefusedAsk>().is_some() => {
-                    Answer::Native(Native::new(None::<String>))
+                    Answer::Native(Native::new(None::<CommentsRefused>))
                 }
                 Query::Settings => Answer::Settings(self.kept.clone()),
                 Query::Save { settings } => {

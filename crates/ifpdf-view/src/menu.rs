@@ -34,6 +34,7 @@ use masonry::core::WidgetId;
 use masonry::kurbo::Point;
 use serde_json::json;
 
+use crate::help_window::Sheet;
 use crate::keys::Edit;
 use crate::shell::Shell;
 use crate::view::Tree;
@@ -144,8 +145,9 @@ fn of_text(text: &impl Fn(&TextKey) -> String, on: [bool; 4]) -> [Vec<Item>; 2] 
     ]
 }
 
-/// Opens the menu of the text field `field` at the point `at` of its window, its lines by what the text is
-/// now; `pastes`: the clipboard holds a text.
+/// Opens the menu of the text field or the help page `field` at the point `at` of its window, its lines by
+/// what the text is now; `pastes`: the clipboard holds a text. The page is only read: it has no Cut and no
+/// Paste.
 pub(crate) fn open_on_text(
     tree: &mut impl Tree,
     (field, at): (WidgetId, Point),
@@ -154,9 +156,12 @@ pub(crate) fn open_on_text(
     platform: Platform,
 ) {
     let has = tree.look(field, |widget| {
-        (widget.downcast::<TextEdit>()).map(|text| text.inner().has())
+        let text = widget.downcast::<TextEdit>();
+        let text = text.map(|text| (text.inner().has(), false));
+        let page = || Some((widget.downcast::<Sheet>()?.inner().has(), true));
+        text.or_else(page)
     });
-    let Some([any, selected]) = has.flatten() else {
+    let Some(([any, selected], page)) = has.flatten() else {
         return;
     };
     let (texts, session) = (shell.registrar().text_tables(), shell.session());
@@ -166,10 +171,21 @@ pub(crate) fn open_on_text(
             .get(&language, key, &[])
             .unwrap_or_else(|| key.id.clone())
     };
-    let groups = of_text(&text, [selected, selected, pastes, any]);
+    let mut groups = of_text(&text, [selected, selected, pastes, any]);
+    if page {
+        let read = [Edit::Copy, Edit::SelectAll];
+        for group in &mut groups {
+            group.retain(|item| {
+                matches!(item, Item::Run { run, .. }
+                    if Edit::of(run).is_some_and(|edit| read.contains(&edit)))
+            });
+        }
+    }
     let rows = bar_rows(&joined(groups.into()), session.shortcuts(), platform);
-    tree.edit_id(field, |mut text| {
-        TextEdit::open_menu(&mut text.downcast(), rows, at);
+    let back = tree.focused();
+    tree.edit_id(field, |mut text| match page {
+        true => Sheet::open_menu(&mut text.downcast(), rows, at, back),
+        false => TextEdit::open_menu(&mut text.downcast(), rows, at),
     });
 }
 

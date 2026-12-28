@@ -445,6 +445,12 @@ info-profile = Profile
 info-profile-nodesc = no description
 info-profile-external = external reference
 info-profile-none = none embedded
+info-profile-unread =
+    { $why ->
+        [complex] embedded, but could not be read: too large
+        [profiles] embedded, but not read: the file has too many profiles
+       *[other] embedded, but could not be read: { read-why }
+    }
 info-registry = Registry
 info-simulation = Simulation profile
 info-simulation-own = output intent
@@ -483,7 +489,7 @@ fonts-none = No fonts
 fonts-count-one = { $n } font, { $m } not embedded
 fonts-count = { $n } fonts, { $m } not embedded
 comments-on-page = Comments on the Page
-comments-page-refused = The comments of this page cannot be drawn: { $reason }
+comments-page-refused = The comments of this page cannot be drawn: { read-why }
 comments-numbers-cut = Only the first { $n } numbers are on the page.
 comments-reading = Reading comments…
 comments-none = This file has no comments.
@@ -1417,10 +1423,11 @@ read-why =
         [feature] it uses a part of PDF that is not supported yet
         [damaged] the data is damaged
         [complex] it is too large or too complex
+        [objects] the list of its objects could not be made
        *[other] { $reason }
     }
 pdf-why-bomb-advice = If you trust the file, turn the protection off (Settings › { settings-tab-log } › { command-app-debug }, then the { panel-view-debug } drawer), open the file again, then turn the protection back on.
-error-structure-read = The page could not be read: { $reason }.
+error-structure-read = The page could not be read: { read-why }.
 error-file-reveal = The file manager did not show the file. The file: { $path }
 error-window-closed = The document was closed, so nothing was done with “{ $name }”.
 error-page-picture = The page's picture cannot be drawn: { $reason }.
@@ -1437,7 +1444,7 @@ error-draw-page =
     }
 error-draw-empty = The page has nothing to draw: { $message }.
 error-info-read = The file information could not be read: { read-why }.
-error-comments-read = The comments could not be read: { $reason }.
+error-comments-read = The comments could not be read: { read-why }.
 error-comments-reading = The comments are still being read.
 error-comments-none = { comments-none }
 error-comments-number = This file has no comment { $n }.

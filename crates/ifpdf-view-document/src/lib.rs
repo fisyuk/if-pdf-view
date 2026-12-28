@@ -89,7 +89,7 @@ pub use format::{FormatError, FormatFile, FormatInfo, FormatInk, FormatPage, for
 pub use ifpdf_conform::{Carrier, Claim};
 pub use ifpdf_info as info;
 pub use inks::{DocumentInk, Ink, InkKind, PROCESS, definitions_told, inks};
-pub use intent_profile::{IntentProfile, NotUsed};
+pub use intent_profile::{IntentProfile, MANY_PROFILES, NotUsed, ProfilesUnread};
 pub use layers::{InkSteps, Layer, Layers, Node, Step};
 pub use made::MadeOf;
 pub use print_colors::{Differing, PrintColors};

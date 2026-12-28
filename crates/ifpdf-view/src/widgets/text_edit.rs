@@ -7,6 +7,7 @@
 //! The right button opens the menu of the text: Cut, Copy, Paste, Select All. The menu leaves
 //! the focus in the text, which lends it its keys while it is open ([`Borrower`]): a menu that took the
 //! focus would have the field run or drop what is typed. The bar of Linux borrows them the same way.
+//! Shift+F10 and the context menu key open it too, but on macOS.
 
 use std::mem::take;
 use std::ops::Range;
@@ -50,7 +51,7 @@ const CARET: f32 = 1.5;
 
 /// The looks of a field, the toolkit's own for its input.
 const CORNERS: f64 = 4.0;
-const AROUND: (f64, f64) = (6.0, 12.0);
+pub(crate) const AROUND: (f64, f64) = (6.0, 12.0);
 
 /// The text itself: what takes the focus, the keys and the pointer in a field.
 pub(crate) struct TextEdit {
@@ -94,8 +95,8 @@ pub(crate) enum Borrower {
     Bar(WidgetId),
 }
 
-/// The right button went down on a text, which has the focus by now: its menu is to open at this point
-/// of the window. The window makes the lines, for it alone reaches the clipboard and the words
+/// The right button went down on a text, which has the focus by now, or on the help page, or the menu
+/// key on either ([`crate::keys::menu_key`]): its menu is to open at this point of the window. The window makes the lines, for it alone reaches the clipboard and the words
 /// ([`crate::menu::of_text`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MenuAsked(pub(crate) Point);
@@ -461,6 +462,17 @@ impl TextEdit {
             text.place();
             this.ctx.request_render();
         }
+        this.ctx.submit_untyped_action(Box::new(MenuAsked(at)));
+    }
+
+    /// The menu asked for by the key: under the caret, at the text's start without one.
+    pub(crate) fn ask_menu(this: &mut WidgetMut<'_, Self>) {
+        if this.widget.editor.is_composing() || this.ctx.is_disabled() {
+            return;
+        }
+        let caret = this.widget.caret().map(|caret| caret - this.widget.by());
+        let under = caret.map_or(Point::ORIGIN, |caret| Point::new(caret.x0, caret.y1));
+        let at = this.ctx.to_window(under);
         this.ctx.submit_untyped_action(Box::new(MenuAsked(at)));
     }
 

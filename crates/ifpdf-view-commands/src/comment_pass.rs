@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ifpdf_host::Cancel;
-use ifpdf_view_browse::{COMMENTS, comments_on_page};
+use ifpdf_view_browse::{COMMENTS, CommentsRefused, comments_on_page};
 use ifpdf_view_document::Document;
 use ifpdf_view_document::comments::{Comments, OnPage};
 use ifpdf_view_drawing::work::Budget;
@@ -24,6 +24,7 @@ use super::schedule::{
 };
 use super::timing::CallLog;
 use super::{Kind, Running, Session, View, WindowId, draw_error, guarded};
+use crate::error::Error;
 use crate::jobs::{Job, JobError, JobResult, Jobs, panic_message};
 use crate::view::{COMPOSITES_KEPT_BYTES, DocumentId, DrawState};
 
@@ -56,7 +57,7 @@ pub(crate) struct CommentLayers {
     /// The layers of all the page's cells at one ppi: stretched, they stand in for a cell's own.
     set: Option<Vec<Arc<CommentLayer>>>,
     /// The page with its comments was refused, drawn so ([`Drawn::options`]), and why.
-    refused: Option<(u64, String)>,
+    refused: Option<(u64, CommentsRefused)>,
     pub generation: u64,
     pub in_flight: bool,
 }
@@ -257,7 +258,7 @@ pub(super) struct CommentsDone {
     area: Option<CommentArea>,
     layers: Vec<(TileKey, Arc<CommentLayer>)>,
     /// Why the page with its comments was refused.
-    refused: Option<String>,
+    refused: Option<CommentsRefused>,
     pub log: CallLog,
 }
 
@@ -276,7 +277,7 @@ impl Session {
     }
 
     /// Why the comments of the page `window` shows are not drawn.
-    pub(crate) fn comments_refused(&self, window: WindowId) -> Option<String> {
+    pub(crate) fn comments_refused(&self, window: WindowId) -> Option<CommentsRefused> {
         let view = self.view(window)?;
         let layers = &view.comment_layers;
         let (options, reason) = layers.refused.as_ref()?;
@@ -583,7 +584,7 @@ impl Session {
                 match work.layers(&tiles, &at) {
                     Ok(layers) => done.layers = layers,
                     Err(DrawError::Canceled) => return Err(JobError::Stopped),
-                    Err(error) => done.refused = Some(reason(&error)),
+                    Err(error) => done.refused = Some(reason(&draw_error(&error))),
                 }
                 break;
             }
@@ -644,12 +645,8 @@ impl Session {
                 }
             },
             Err(JobError::Stopped) => return false,
-            Err(error) => {
-                let error = error.to_error();
-                let message = error.args.iter().find(|(name, _)| *name == "message");
-                message.map_or_else(|| error.code.to_string(), |(_, message)| message.clone())
-            }
-            Ok(Err(_)) => String::new(),
+            Err(error) => reason(&error.to_error()),
+            Ok(Err(_)) => CommentsRefused::default(),
         };
         let was = (self.views.get(&window)).and_then(|view| view.comment_layers.of);
         self.settle_comments(window);
@@ -784,11 +781,12 @@ fn keep_settled(view: &mut View, settled: impl Fn(&TileKey) -> bool) {
     }
 }
 
-/// A refusal's own words.
-fn reason(error: &DrawError) -> String {
-    let error = draw_error(error);
-    let message = error.args.iter().find(|(name, _)| *name == "message");
-    message.map_or_else(|| error.code.to_string(), |(_, message)| message.clone())
+/// A refusal's own words, and the one the texts choose the sentence by.
+fn reason(error: &Error) -> CommentsRefused {
+    CommentsRefused {
+        reason: error.get("message").unwrap_or(error.code).to_string(),
+        why: error.get("why").map(str::to_string),
+    }
 }
 
 /// What a job of the pass draws with.

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ifpdf_view_browse::{Beyond, PageIntents};
+use ifpdf_view_browse::{Beyond, PageIntents, ProfileUnread};
 use ifpdf_view_document::{FileInfo, NotUsed};
 use ifpdf_view_drawing::{Overlay, PictureProfile, WideColor};
 use ifpdf_view_extension as wire;
@@ -688,19 +688,29 @@ pub(super) fn beyond(session: &Session, window: WindowId) -> Arc<Beyond> {
     };
     once(&session.shared.beyond, document, file, || {
         let why = |refused: &ifpdf_view_document::Refused| crate::error::why(&refused.code);
+        let unread = |of: &ifpdf_view_document::ProfilesUnread| {
+            let told = |refused: &ifpdf_view_document::Refused| ProfileUnread {
+                reason: refused.message.clone(),
+                why: why(refused),
+            };
+            of.iter().map(|one| one.as_ref().map(told)).collect()
+        };
         let own = file
             .report
             .iter()
             .flat_map(|report| &report.data.page_output_intents);
+        let mut own_unread = file.page_profiles_unread.iter();
         Beyond {
             lacks: file.lacks(),
             claim: file.claims.as_ref().err().map(why),
             intents: file.output_intents().err().map(why),
             report: file.report.as_ref().err().map(why),
+            unread: unread(&file.profiles_unread),
             pages: own
                 .map(|own| PageIntents {
                     pages: own.pages.clone(),
                     intents: own.output_intents.iter().map(intent).collect(),
+                    unread: own_unread.next().map(unread).unwrap_or_default(),
                 })
                 .collect(),
         }

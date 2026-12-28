@@ -1,5 +1,5 @@
 //! The About window: what the program is, which build, and what it runs on, under the
-//! logo, then who made it, the name a link to the author's site, and the link to its
+//! icon, then who made it, the name a link to the author's site, and the link to its
 //! site; an application window. The same lines, in English,
 //! are what Copy puts on the clipboard and, as far as they are of the file alone, what
 //! `--version` writes. Copy, Close and the links are the window's own acts, no commands.
@@ -44,7 +44,7 @@ const SIZE: (f64, f64) = (540.0, 380.0);
 
 /// The room kept on each side.
 const MARGIN: f64 = 24.0;
-/// Where things stand from the top: the logo, the baselines of the three centered lines and of
+/// Where things stand from the top: the icon, the baselines of the three centered lines and of
 /// the first row, the buttons with every row on one line.
 const LOGO: f64 = 24.0;
 const HEAD: [f64; 3] = [148.0, 177.0, 198.0];

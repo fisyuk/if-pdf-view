@@ -2821,6 +2821,54 @@ fn the_output_intents_of_pages() {
     );
 }
 
+/// a profile that is embedded and could not be read is never told as none, of the
+/// document's output intents and of a page's own; one without a profile, or with one outside the file,
+/// is told as before.
+#[test]
+fn an_unread_profile_is_not_told_as_none() {
+    use ifpdf_view_document::testing::{objects_pages_pdf, stream};
+    let intent = |name: &str, profile: &str| {
+        format!(
+            "<< /Type /OutputIntent /S /GTS_PDFX /OutputConditionIdentifier ({name}) {profile} >>"
+        )
+    };
+    let broken = "/DestOutputProfile 3 0 R";
+    let list = [
+        intent("Broken", broken),
+        intent("None", ""),
+        intent(
+            "Outside",
+            "/DestOutputProfileRef << /ProfileName (Elsewhere) >>",
+        ),
+    ];
+    let catalog = format!("/OutputIntents [{}]", list.join(" "));
+    let own = format!("/OutputIntents [{}]", intent("Page", broken));
+    let objects = vec![stream("/N 4 /Filter /FlateDecode", b"no deflate")];
+    let pages = [String::new(), own].map(|own| [own, "<< >>".to_string(), String::new()]);
+    let folder = Folder::new("unread-profiles");
+    let mut bench = Bench::new(Stub::new(A4, false), 2);
+    bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+    let file = folder.file("a.pdf", &objects_pages_pdf(&catalog, objects, &pages));
+    bench.open(&file);
+    bench.session.settle(&bench.jobs);
+    let lines = bench.document(bench.window).0;
+    let profile = |name: &str| {
+        let after = lines
+            .iter()
+            .skip_while(|line| line.trim() != format!("{name} · PDF/X"));
+        let line = after
+            .map(|line| line.trim())
+            .find(|line| line.starts_with("Profile:"));
+        line.unwrap_or_else(|| panic!("{name}: {lines:#?}"))
+            .to_string()
+    };
+    let unread = "Profile: embedded, but could not be read: the data is damaged";
+    assert_eq!(profile("Broken"), unread);
+    assert_eq!(profile("None"), "Profile: none embedded");
+    assert_eq!(profile("Outside"), "Profile: external reference");
+    assert_eq!(profile("Page"), unread);
+}
+
 /// A stub `Render` whose information is the engine's with a constructed refusal of the output
 /// intents, as the model gives one: no malformed
 /// `/OutputIntents` that opens is refused under the gs reading; page 2 skipped.
@@ -5660,6 +5708,9 @@ fn a_refusal_is_told_in_words() {
         "layers-refused",
         "pages-boxes-refused",
         "fonts-refused",
+        "error-structure-read",
+        "error-comments-read",
+        "comments-page-refused",
     ];
     let say = |language: &str, text: &str, args: Vec<(&'static str, String)>| {
         let language = crate::Language::new(language);
@@ -5677,6 +5728,12 @@ fn a_refusal_is_told_in_words() {
                 assert!(!said.contains(code), "{language}, {text}: {said}");
             }
         }
+    }
+    let not_a_tree = [("reason", engines), ("why", "objects")];
+    for language in ["en", "ru"] {
+        let args = not_a_tree.map(|(name, value)| (name, value.to_string()));
+        let said = say(language, "error-structure-read", args.to_vec());
+        assert!(!said.contains(engines), "{language}: {said}");
     }
     let said = say("en", "fonts-refused", vec![("reason", engines.to_string())]);
     assert_eq!(said, format!("The fonts could not be read: {engines}"));

@@ -91,7 +91,7 @@ impl Render for Watched {
         }
         if self.refuses.load(Ordering::SeqCst) {
             return Err(DrawError::Refused {
-                code: "draw.page",
+                code: "pdf.malformed",
                 message: "a broken comment".to_string(),
             });
         }
@@ -450,7 +450,7 @@ fn the_comments_wait_for_the_page() {
     assert!(cells.iter().all(|cell| *cell == (true, true)), "{cells:?}");
     let layers = bench.view().comment_layers.layers().count();
     assert_eq!(layers, 0, "the page can show none");
-    let said = "The comments of this page cannot be drawn: a broken comment";
+    let said = "The comments of this page cannot be drawn: the data is damaged";
     assert!(drawer(&bench).contains(said), "{}", drawer(&bench));
     bench.run("view.zoom.fit", json!({}));
     bench.session.settle(&bench.jobs);

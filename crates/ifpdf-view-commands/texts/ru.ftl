@@ -447,6 +447,12 @@ info-profile = Профиль
 info-profile-nodesc = без описания
 info-profile-external = внешняя ссылка
 info-profile-none = не встроен
+info-profile-unread =
+    { $why ->
+        [complex] встроен, но не удалось прочитать: слишком большой
+        [profiles] встроен, но не прочитан: в файле слишком много профилей
+       *[other] встроен, но не удалось прочитать: { read-why }
+    }
 info-registry = Реестр
 info-simulation = Профиль печати
 info-simulation-own = из Output Intent
@@ -485,7 +491,7 @@ fonts-none = Шрифтов нет
 fonts-count-one = Шрифтов: { $n }, не встроено: { $m }
 fonts-count = Шрифтов: { $n }, не встроено: { $m }
 comments-on-page = Замечания на странице
-comments-page-refused = Замечания этой страницы нельзя нарисовать: { $reason }
+comments-page-refused = Замечания этой страницы нельзя нарисовать: { read-why }
 comments-numbers-cut = На странице только первые { $n } номеров.
 comments-reading = Замечания читаются…
 comments-none = В этом файле нет замечаний.
@@ -1414,10 +1420,11 @@ read-why =
         [feature] в файле есть то, что пока не поддерживается
         [damaged] данные повреждены
         [complex] файл слишком большой или слишком сложный
+        [objects] список объектов не составлен
        *[other] { $reason }
     }
 pdf-why-bomb-advice = Если вы доверяете файлу, отключите защиту на панели «{ panel-view-debug }» (её включает флажок «{ command-app-debug }» в настройках, на вкладке «{ settings-tab-log }»), откройте файл ещё раз и снова включите защиту.
-error-structure-read = Не удалось прочитать страницу: { $reason }.
+error-structure-read = Не удалось прочитать страницу: { read-why }.
 error-file-reveal = Не удалось показать файл в файловом менеджере. Файл: { $path }
 error-window-closed = Документ закрыт, поэтому с файлом «{ $name }» ничего не сделано.
 error-page-picture = Не удалось создать изображение страницы: { $reason }.
@@ -1434,7 +1441,7 @@ error-draw-page =
     }
 error-draw-empty = На странице нечего показать: { $message }.
 error-info-read = Не удалось прочитать сведения о файле: { read-why }.
-error-comments-read = Не удалось прочитать замечания: { $reason }.
+error-comments-read = Не удалось прочитать замечания: { read-why }.
 error-comments-reading = Замечания ещё читаются.
 error-comments-none = { comments-none }
 error-comments-number = В этом файле нет замечания { $n }.

@@ -214,6 +214,8 @@ impl Document {
                 notes: Vec::new(),
             }),
             intents_refused: None,
+            profiles_unread: Vec::new(),
+            page_profiles_unread: Vec::new(),
             layers: Ok(Layers::default()),
             configurations: Vec::new(),
             configurations_left: 0,

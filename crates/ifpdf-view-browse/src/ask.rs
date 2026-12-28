@@ -20,8 +20,20 @@ pub struct Beyond {
     pub claim: Option<&'static str>,
     pub intents: Option<&'static str>,
     pub report: Option<&'static str>,
+    /// Of each output intent of the document, in their order, why the profile embedded in it could not
+    /// be read; none, or no item, where that is not so.
+    pub unread: Vec<Option<ProfileUnread>>,
     /// The output intents of pages, which stand there in place of the document's.
     pub pages: Vec<PageIntents>,
+}
+
+/// Why an embedded profile could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileUnread {
+    /// The engine's own words.
+    pub reason: String,
+    /// The word by which the texts choose the sentence (`read-why`).
+    pub why: &'static str,
 }
 
 /// The pages that have one set of output intents of their own.
@@ -29,6 +41,8 @@ pub struct Beyond {
 pub struct PageIntents {
     pub pages: Vec<[u32; 2]>,
     pub intents: Vec<Intent>,
+    /// As [`Beyond::unread`], of `intents`.
+    pub unread: Vec<Option<ProfileUnread>>,
 }
 
 /// The answer is an `Option<ObjectProfiles>`, of the window: none while no CMYK object of the
@@ -69,9 +83,18 @@ pub struct ObjectProfile {
 /// or before its reading began.
 pub struct CommentsAsk(pub u64);
 
-/// The answer is an `Option<String>`: why the comments of the page the window shows cannot be drawn;
-/// none where they can, or are not drawn at all.
+/// The answer is an `Option<CommentsRefused>`, of the page the window shows; none where its comments can
+/// be drawn, or are not drawn at all.
 pub struct CommentsRefusedAsk(pub u64);
+
+/// Why the comments of a page cannot be drawn.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CommentsRefused {
+    /// The engine's own words.
+    pub reason: String,
+    /// The word by which the texts choose the sentence (`read-why`); none of a panic.
+    pub why: Option<String>,
+}
 
 /// The comments of a document, as far as they are read.
 #[derive(Clone, Debug)]

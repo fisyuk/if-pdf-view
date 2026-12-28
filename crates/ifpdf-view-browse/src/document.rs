@@ -17,7 +17,7 @@ use ifpdf_view_extension::{
 use ifpdf_view_guests::units;
 use serde_json::json;
 
-use crate::ask::{Beyond, GapsAsk, ObjectProfiles, ProfilesAsk};
+use crate::ask::{Beyond, GapsAsk, ObjectProfiles, ProfileUnread, ProfilesAsk};
 use crate::{about, out_of_place, shows};
 
 /// The Document drawer's id, its extension's too.
@@ -153,7 +153,7 @@ fn line(name: Text, value: Text, warn: bool) -> Fact {
 
 /// The arguments of a text on a refused part: why in words, and the engine's own text for where no
 /// word fits.
-fn refused_args(reason: &str, why: Option<&str>) -> Vec<(&'static str, String)> {
+pub(crate) fn refused_args(reason: &str, why: Option<&str>) -> Vec<(&'static str, String)> {
     let why = why.unwrap_or("other").to_string();
     vec![("reason", reason.to_string()), ("why", why)]
 }
@@ -351,8 +351,9 @@ fn description(description: Option<&String>) -> Text {
     description.map_or_else(|| key("info-profile-nodesc"), |name| plain(name.clone()))
 }
 
-/// An output intent; one of pages alone with those (`on`).
-fn intent_entry(intent: &Intent, on: Option<Text>) -> Content {
+/// An output intent; one of pages alone with those (`on`). `unread`: why the profile embedded in it
+/// could not be read.
+fn intent_entry(intent: &Intent, unread: Option<&ProfileUnread>, on: Option<Text>) -> Content {
     let name = intent_name(intent);
     let title = match intent.subtype.as_deref() {
         Some(subtype) => {
@@ -369,8 +370,13 @@ fn intent_entry(intent: &Intent, on: Option<Text>) -> Content {
     }
     let profile = match (&intent.profile, intent.profile_ref) {
         (Some(profile), _) => description(profile.description.as_ref()),
-        (None, true) => key("info-profile-external"),
-        (None, false) => key("info-profile-none"),
+        (None, external) => match unread {
+            Some(ProfileUnread { reason, why }) => {
+                Text::message("info-profile-unread", refused_args(reason, Some(why)))
+            }
+            None if external => key("info-profile-external"),
+            None => key("info-profile-none"),
+        },
     };
     rows.push(note(named("info-profile", profile)));
     rows.extend(gray(
@@ -407,12 +413,15 @@ fn intent_rows(
         }
     };
     let of_pages: usize = beyond.pages.iter().map(|own| own.intents.len()).sum();
-    let entries = (list.iter().map(|intent| intent_entry(intent, None))).chain(
-        beyond.pages.iter().flat_map(|own| {
-            let entry = |intent| intent_entry(intent, Some(units::pages(&own.pages, pages)));
-            own.intents.iter().map(entry)
-        }),
-    );
+    let unread = |of: &'_ [Option<ProfileUnread>], at: usize| of.get(at).cloned().flatten();
+    let entries = (list.iter().enumerate())
+        .map(|(at, intent)| intent_entry(intent, unread(&beyond.unread, at).as_ref(), None))
+        .chain(beyond.pages.iter().flat_map(|own| {
+            own.intents.iter().enumerate().map(|(at, intent)| {
+                let on = units::pages(&own.pages, pages);
+                intent_entry(intent, unread(&own.unread, at).as_ref(), Some(on))
+            })
+        }));
     let (mut entries, more) = capped(whole, List::Intents, list.len() + of_pages, entries);
     let own = entries.split_off(list.len().min(entries.len()));
     rows.extend(entries);
