@@ -3160,6 +3160,62 @@ fn a_built_in_guest_links_windows_by_a_pair() {
     assert!(!asked.session.linked(own));
 }
 
+/// the pair of two linked windows is told by the corners of the pages shown, so the
+/// news of the link reaches both windows when one of them shows its other area, and when the page
+/// turned to has its crop box elsewhere. Defect: the news of a changed link alone.
+#[test]
+fn the_guests_hear_of_a_pair_told_by_another_corner() {
+    use ifpdf_view_document::testing::{SHEET_CROPS, marked_sheet_pdf};
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let hears = Box::new(HearsLinks(told.clone()));
+    let page = Page::of("linked-area", marked_sheet_pdf());
+    let mut asked = Asked::made(Origin::BuiltIn, Some(hears), page);
+    let own = asked.window;
+    let path = asked._page.pdf.to_str().unwrap().to_string();
+    let other = asked.session.open_window();
+    asked.session.set_area(other, 800.0, 600.0, 2.0);
+    asked.window = other;
+    asked
+        .run("file.open", json!({ "path": path }))
+        .expect("the other opens");
+    let drawn = |s: &Session| !s.busy();
+    settle(&mut asked.session, &asked.jobs, &drawn, "it is drawn");
+    asked.window = own;
+    asked
+        .run("view.link", json!({ "window": other.0 }))
+        .expect("linked");
+    let both = [own.0, other.0];
+    assert_eq!(std::mem::take(&mut *told.lock().unwrap()), both);
+    let shifts = |asked: &mut Asked| {
+        [own, other].map(|window| {
+            let query = wire::Query::Linked { window: window.0 };
+            let wire::Answer::Linked(Some(linked)) = asked.ask(query).unwrap() else {
+                panic!("the link");
+            };
+            linked.windows[0].pair.shift
+        })
+    };
+    assert_eq!(shifts(&mut asked), [[0.0, 0.0], [0.0, 0.0]]);
+
+    asked
+        .run("view.media", json!({ "shown": true }))
+        .expect("the media box");
+    let whole = |s: &Session| s.view(own).and_then(|v| v.page_size()) == Some([320.0, 240.0]);
+    settle(&mut asked.session, &asked.jobs, &whole, "it is whole");
+    for (page, [left, _, _, top]) in (1..).zip(SHEET_CROPS) {
+        if page > 1 {
+            asked
+                .run("view.page.go", json!({ "page": page }))
+                .expect("the page");
+        }
+        // The crop box's top left corner from the media box's, 240 points high.
+        let [x, y] = [left, 240.0 - top];
+        assert_eq!(shifts(&mut asked), [[x, y], [-x, -y]], "page {page}");
+        let heard = std::mem::take(&mut *told.lock().unwrap());
+        assert_eq!(heard, both, "page {page}");
+    }
+}
+
 
 
 

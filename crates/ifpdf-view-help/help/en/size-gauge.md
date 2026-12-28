@@ -42,7 +42,7 @@ words: caliper, gauge, type size, x-height, cap height, snap to edges, page box,
 - The ± beside the size tells how exactly the lines could be placed at that zoom. Zoom in and place them again for a smaller one.
 - The list of the **Size** field also opens from the keyboard: with the cursor in the field, hold Alt (Option on the Mac) and press {key:Down}.
 - Write where a saved size of your own is from in its note: **Where it is from**.
-- Page boxes catch only while they are drawn: {cmd:view.boxes}. With {cmd:repeat.on}, the page's own edge does not catch.
+- Page boxes catch only while they are drawn: {cmd:view.boxes}, or {cmd:view.media} for the frame of the crop box. With {cmd:repeat.on}, the page's own edge does not catch.
 - **Snap to edges** finds the edges of the artwork from the vectors of the file; under **Staggered cut** of {cmd:repeat.on} a line does not snap to the artwork. In a very dense place of the artwork a line may snap a moment after the pointer stops: wait for it before you click or let go of the button.
 - If you choose {cmd:view.draw.stop} while the edges and the text of a heavy page are still being read, the lines do not snap to the artwork and the box with the font does not appear until you change the view or pick another tool. Turning {cmd:gauge.snap} off and on brings back the snapping alone.
 - Hold Alt for {cmd:tool.deeper}: see {page:deeper-zoom}.

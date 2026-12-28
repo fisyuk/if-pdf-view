@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::snap::{self, Asked, Places, SnapKey, SnapSettings, Snapped};
-use crate::{Measure, angle_text, clamp, end_point, inside, measure, on_grid};
+use crate::{Measure, angle_text, clamp, coordinate, end_point, inside, measure, on_grid, told};
 
 /// The tool's id, and the extension's.
 pub const TAPE: &str = "view.tape";
@@ -155,6 +155,18 @@ fn shows(reach: &mut dyn Reach, window: u64) -> Result<Option<Shows>, Failure> {
     }
 }
 
+/// The crop box's top left on the page `window` shows, in shown points; 0, 0 while the boxes are not
+/// read.
+fn crop(reach: &mut dyn Reach, window: u64) -> Result<[f64; 2], Failure> {
+    match reach.ask(Query::Boxes { window })? {
+        Answer::Boxes(boxes) => Ok(boxes.map_or([0.0, 0.0], |boxes| {
+            let [left, top, ..] = boxes.crop.rect;
+            [left, top]
+        })),
+        _ => Err(out_of_place("boxes")),
+    }
+}
+
 fn unit(reach: &mut dyn Reach) -> Result<Unit, Failure> {
     match reach.ask(Query::Unit)? {
         Answer::Unit(unit) => Ok(unit),
@@ -214,7 +226,11 @@ pub fn label_lines(m: &Measure, unit: Unit, [sizes, ends, clockwise]: [bool; 3])
     }
     if ends {
         for (id, [x, y]) in [("tape-from", m.from), ("tape-to", m.to)] {
-            lines.push(in_unit(id, unit, vec![("x", length(x)), ("y", length(y))]));
+            lines.push(in_unit(
+                id,
+                unit,
+                vec![("x", coordinate(x, unit)), ("y", coordinate(y, unit))],
+            ));
         }
     }
     lines
@@ -342,7 +358,8 @@ impl Tape {
             to: point(to),
         };
         self.windows.entry(window).or_default().tape.held = Some(line);
-        Ok(Some(measure(device, stage, line.from, line.to)))
+        let measure = measure(device, stage, line.from, line.to);
+        Ok(Some(told(measure, crop(reach, window)?)))
     }
 
     fn command(
@@ -523,9 +540,15 @@ impl Guest for Tape {
                     _ => return Err(out_of_place("tool")),
                 };
                 let unit = unit(reach)?;
+                let ends = self.windows.get(&window).is_some_and(|of| of.tape.ends);
+                // The ends' lines alone are told from the crop box.
+                let crop = match ends {
+                    true => crop(reach, window)?,
+                    false => [0.0, 0.0],
+                };
                 let Window { tape, tool } = self.windows.entry(window).or_default();
                 let view = Sight { shows, tape };
-                Ok(Response::Marks(tool.overlay(&view, in_hand, unit)))
+                Ok(Response::Marks(tool.overlay(&view, in_hand, (unit, crop))))
             }
             Request::Options { window, .. } => {
                 let hint = match reach.ask(Query::Hint {
@@ -1358,7 +1381,7 @@ impl TapeMeasure {
 
     /// Picked: the line in progress, else the held line of the shown page. Set aside under
     /// another tool: only a line in progress's fixed end, as its handle.
-    fn overlay(&self, view: &Sight, in_hand: bool, unit: Unit) -> Vec<Mark> {
+    fn overlay(&self, view: &Sight, in_hand: bool, (unit, crop): (Unit, [f64; 2])) -> Vec<Mark> {
         let mut out = Vec::new();
         let current = self.doing.is_some() && view.tape.epoch == self.epoch;
         if !in_hand {
@@ -1391,7 +1414,7 @@ impl TapeMeasure {
             .filter_map(|end| end_place(view, end))
             .map(|at| signs::square(at, Style::Measure))
             .chain(sign.filter(|_| current).into_iter().flatten());
-        line_marks(view, line, unit, handles.collect(), &mut out);
+        line_marks(view, line, (unit, crop), handles.collect(), &mut out);
         out
     }
 
@@ -1470,7 +1493,13 @@ fn handle(view: &Sight, end: PagePoint, out: &mut Vec<Mark>) {
 
 /// The marks of a line: the line in the page's space, its `ends`' handles and
 /// sign on the surface, the label at `to`.
-fn line_marks(view: &Sight, line: TapeLine, unit: Unit, ends: Vec<Mark>, out: &mut Vec<Mark>) {
+fn line_marks(
+    view: &Sight,
+    line: TapeLine,
+    (unit, crop): (Unit, [f64; 2]),
+    ends: Vec<Mark>,
+    out: &mut Vec<Mark>,
+) {
     let Some((device, stage)) = view.frame() else {
         return;
     };
@@ -1481,7 +1510,7 @@ fn line_marks(view: &Sight, line: TapeLine, unit: Unit, ends: Vec<Mark>, out: &m
         style: Style::Measure,
     });
     out.extend(ends);
-    let m = measure(device, stage, line.from, line.to);
+    let m = told(measure(device, stage, line.from, line.to), crop);
     out.push(Mark {
         space: Space::Page(page),
         shape: Shape::Label {

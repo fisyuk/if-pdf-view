@@ -537,8 +537,8 @@ pub trait Render: Send + Sync {
     }
 }
 
-/// A rectangle as the page is shown: points from the top left of the shown box (the crop box),
-/// y down, after `/Rotate` and `/UserUnit`; left ≤ right, top ≤ bottom.
+/// A rectangle as the page is shown: points from the top left of the box shown
+/// ([`PageBoxes::shown`]), y down, after `/Rotate` and `/UserUnit`; left ≤ right, top ≤ bottom.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShownRect {
     pub left: f64,
@@ -574,6 +574,9 @@ pub struct PageBoxes {
     pub bleed: ShownBox,
     pub trim: ShownBox,
     pub art: ShownBox,
+    /// The box the page is drawn by: the crop box, or the media box in a document that shows it whole
+    /// (`Document::whole`). A page the engine will not edit stays by its crop box there too.
+    pub shown: ShownRect,
     /// `/Rotate`: 0, 90, 180, 270.
     pub rotate: u16,
     /// `/UserUnit`, 1 when absent.
@@ -588,6 +591,38 @@ pub struct PageBoxes {
 }
 
 impl PageBoxes {
+    /// The crop box's top left in shown points, from the top left of the box shown: what a point kept
+    /// or told is written from. Exactly 0, 0 where the crop box
+    /// is the box shown.
+    pub fn corner(&self) -> [f64; 2] {
+        match self.shown == self.crop.rect {
+            true => [0.0, 0.0],
+            false => [self.crop.rect.left, self.crop.rect.top],
+        }
+    }
+
+    /// The crop box where it is not the box shown: its frame is drawn then, the other boxes shown or
+    /// not, for the page goes on past it.
+    pub fn cropped(&self) -> Option<ShownRect> {
+        (self.shown != self.crop.rect).then_some(self.crop.rect)
+    }
+
+    /// These boxes with the crop box alone given, for its frame to be drawn alone; none where the crop
+    /// box is the box shown.
+    pub fn crop_alone(&self) -> Option<PageBoxes> {
+        let not = |of: ShownBox| ShownBox {
+            declared: false,
+            ..of
+        };
+        self.cropped().map(|_| PageBoxes {
+            media: not(self.media),
+            bleed: not(self.bleed),
+            trim: not(self.trim),
+            art: not(self.art),
+            ..*self
+        })
+    }
+
     /// The declared boxes in the order they are drawn, Media, Crop, Bleed, Trim, Art, each with its
     /// place in that order: the one list of what the page shows of them and of what an end of a
     /// measure snaps to.
@@ -609,12 +644,16 @@ impl PageBoxes {
 /// the page's own: a picture at a finer ppi has the same rounding as a part of its pixel. The
 /// matrix's translation `f` is the raster's height plus terms that are exact, so the rounding
 /// is taken out of `f` alone: the page's height less the raster's.
+///
+/// Of a drawing copy (`Document::whole`) the matrix and the box shown are the copy's, and the five
+/// boxes the file's: in the copy the boxes the page does not give would fall to its media box.
 pub fn engine_boxes(document: &Document, page: usize) -> Result<PageBoxes, DrawError> {
     if let Some(file) = document.format() {
         return format::boxes(file.as_ref(), page);
     }
-    let page = page_of(document, page)?;
-    let geometry = ifpdf_render::geometry(&page, &box_options(72))
+    let drawn = page_of(document, page)?;
+    let page = page_of(document.file(), page)?;
+    let geometry = ifpdf_render::geometry(&drawn, &box_options(72))
         .map_err(engine_error)?
         .value;
     let height = geometry
@@ -624,10 +663,9 @@ pub fn engine_boxes(document: &Document, page: usize) -> Result<PageBoxes, DrawE
     let mut device = geometry.device;
     device[5] += height - f64::from(geometry.height);
     let [a, b, c, d, e, f] = device;
-    let shown = |kind: BoxKind| -> Result<ShownBox, DrawError> {
-        let model = |error: ifpdf_model::Error| refused(error.code(), error);
+    let model = |error: ifpdf_model::Error| refused(error.code(), error);
+    let through = |page: &ifpdf_model::Page<'_>, kind: BoxKind| -> Result<ShownRect, DrawError> {
         let rect = page.effective(kind).map_err(model)?.value;
-        let declared = page.declared(kind).map_err(model)?.value.is_some();
         let corners = [
             [rect.left, rect.bottom],
             [rect.right, rect.bottom],
@@ -657,9 +695,12 @@ pub fn engine_boxes(document: &Document, page: usize) -> Result<PageBoxes, DrawE
                 format!("the {kind:?} box's extent is not finite: {rect:?}"),
             ));
         }
+        Ok(shown)
+    };
+    let shown = |kind: BoxKind| -> Result<ShownBox, DrawError> {
         Ok(ShownBox {
-            rect: shown,
-            declared,
+            rect: through(&page, kind)?,
+            declared: page.declared(kind).map_err(model)?.value.is_some(),
         })
     };
     Ok(PageBoxes {
@@ -668,6 +709,7 @@ pub fn engine_boxes(document: &Document, page: usize) -> Result<PageBoxes, DrawE
         bleed: shown(BoxKind::Bleed)?,
         trim: shown(BoxKind::Trim)?,
         art: shown(BoxKind::Art)?,
+        shown: through(&drawn, BoxKind::Crop)?,
         rotate: page.rotate(),
         user_unit: page.user_unit(),
         device,

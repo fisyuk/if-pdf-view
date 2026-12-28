@@ -1555,9 +1555,11 @@ fn object_properties(
             .map(|corner| crate::view::apply(device, corner));
         let left = shown.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
         let top = shown.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+        // From the crop box's corner, whichever area of the page is shown.
+        let [left, top] = view.told([left, top]);
         let at = vec![
-            ("x", units::length(left + 0.0, unit)),
-            ("y", units::length(top + 0.0, unit)),
+            ("x", units::coordinate(left, unit)),
+            ("y", units::coordinate(top, unit)),
         ];
         rows.push(value_of(
             "objects-position",

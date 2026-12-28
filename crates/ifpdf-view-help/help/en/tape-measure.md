@@ -26,9 +26,9 @@ words: ruler, measure distance, length, angle, dimension, tape, trap width, snap
 
 | Setting | What it does | Range |
 |---|---|---|
-| Snap to edges | An end stops on a corner, a line end, a crossing or a line of the artwork, on the page's edge or on a page box drawn on the page. | on at first |
+| Snap to edges | An end stops on a corner, a line end, a crossing or a line of the artwork, on the page's edge or on a page box drawn on the page, the crop box's frame of {cmd:view.media} too. | on at first |
 | Width and height | Adds the line's width and height to the label. | off at first |
-| Ends | Adds the coordinates of both ends to the label, counted from the top left corner of the page shown, to the right and down. | off at first |
+| Ends | Adds the coordinates of both ends to the label, counted from the top left corner of the crop box, to the right and down; left of it or above it, where {cmd:view.media} shows the page, they are negative. | off at first |
 | Clockwise angle | Counts the angle clockwise instead of counterclockwise. | off at first |
 
 ## Good to know
@@ -37,7 +37,7 @@ words: ruler, measure distance, length, angle, dimension, tape, trap width, snap
 - An end snaps to what is within 6 pixels of the pointer on the screen. A corner, a line end or a crossing wins over a line, unless the line is clearly nearer.
 - A line up to 12 pixels wide on the screen catches by its middle, so the distance from one crease to another is exact; a thin dashed line catches in its gaps too. Zoom in until a line is wider, and its sides and corners catch as well, the outer tip of a sharp corner among them. Where View cannot tell a line's width, as with a line scaled more in one direction than the other, that tip may not catch.
 - To place or move an end freely for a moment, hold Cmd on macOS or Ctrl on Windows and Linux.
-- Page boxes catch only while they are drawn: {cmd:view.boxes}. Hidden layers and inks do not catch.
+- Page boxes catch only while they are drawn: {cmd:view.boxes}, or {cmd:view.media} for the frame of the crop box. Hidden layers and inks do not catch.
 - Snapping finds lines from the vectors of the file: an image catches by its edges, not by what it shows. In a very dense place of the artwork an end may not snap. Where the search takes longer, the end snaps a moment after the pointer stops: wait for it before you click or let go of the button.
 - Under **Staggered cut** of {cmd:repeat.on}, an end does not snap to the artwork.
 - If you choose {cmd:view.draw.stop} while the edges of a heavy page are still being found, an end does not snap to the artwork until you change the view, pick another tool, or turn **Snap to edges** off and on.

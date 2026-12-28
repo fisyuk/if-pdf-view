@@ -67,7 +67,7 @@ impl Document {
     /// profile the reason is that of the first intent in the same order. Read once, at the first
     /// call; none for a file that is not a PDF.
     pub fn intent_profile(&self) -> Option<Result<&Arc<IntentProfile>, &NotUsed>> {
-        let engine = self.engine()?;
+        let engine = self.file().engine()?;
         Some(self.intent.get_or_init(|| read(engine)).as_ref())
     }
 
@@ -77,7 +77,7 @@ impl Document {
     pub fn embedded_profile(&self, object: &str) -> Option<Vec<u8>> {
         let (number, generation) = object.split_once(' ')?;
         let id = ObjId::new(number.parse().ok()?, generation.parse().ok()?);
-        decoded(self.engine()?, id, PROFILE_BYTES).ok()
+        decoded(self.file().engine()?, id, PROFILE_BYTES).ok()
     }
 }
 

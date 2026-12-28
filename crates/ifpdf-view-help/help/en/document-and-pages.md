@@ -1,7 +1,7 @@
 ---
-covers: panel:view.document, panel:view.pages, cmd:view.thumbnails.size, cmd:view.boxes, cmd:profiles.used
+covers: panel:view.document, panel:view.pages, cmd:view.thumbnails.size, cmd:view.boxes, cmd:view.media, cmd:profiles.used
 related: ink-details, fonts
-words: pages not read, not everything was read, PDF version, PDF/X, output intent, simulation profile, ICC profile, color space, page size, trim box, bleed box, media box, crop box, art box, bleed, boxes, box sizes, thumbnails, page pictures, thumbnail size, black point compensation, BPC, embedded profile, CMYK profile of an object, embedded CMYK profiles ignored
+words: pages not read, not everything was read, PDF version, PDF/X, output intent, simulation profile, ICC profile, color space, page size, trim box, bleed box, media box, crop box, art box, bleed, boxes, whole media box, outside the crop box, printer marks, box sizes, thumbnails, page pictures, thumbnail size, black point compensation, BPC, embedded profile, CMYK profile of an object, embedded CMYK profiles ignored
 ---
 # Document and Pages
 
@@ -16,9 +16,10 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 3. Open {panel:view.pages} (1): the page's size, rotation and user unit, its **Media**, **Crop**, **Bleed**, **Trim** and **Art** boxes with their sizes, and the bleed margins.
 4. Turn on **Show boxes on the page** (2) to draw the boxes over the page, each in its color: {cmd:view.boxes}.
 5. Point at a line of any box (3) to read the sizes of the boxes on the page itself.
-6. Under **All pages**, click a page's picture to go to it.
-7. Drag the slider beside **All pages**, {cmd:view.thumbnails.size}, to make the pictures smaller or larger; a row holds as many as fit.
-8. To take the ink values of CMYK objects as the file has them, turn off the checkbox **Use embedded profiles of CMYK objects** under **Profiles of objects** in {panel:view.document}, or use {menu:profiles.used}. In the picture below the checkbox is on, and the profile under it is marked **Converted**.
+6. To see the bleed and the marks outside the crop box, choose {menu:view.media}: the window draws the whole media box, and a thin frame shows the crop box where it is smaller.
+7. Under **All pages**, click a page's picture to go to it.
+8. Drag the slider beside **All pages**, {cmd:view.thumbnails.size}, to make the pictures smaller or larger; a row holds as many as fit.
+9. To take the ink values of CMYK objects as the file has them, turn off the checkbox **Use embedded profiles of CMYK objects** under **Profiles of objects** in {panel:view.document}, or use {menu:profiles.used}. In the picture below the checkbox is on, and the profile under it is marked **Converted**.
 
 {scene:document}
 
@@ -27,6 +28,7 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 | Setting | What it does | Range |
 |---|---|---|
 | {cmd:view.thumbnails.size} | The width of a page's picture in {panel:view.pages}, one for all documents and kept between starts. | 48 to 202 pixels, 96 at first |
+| {cmd:view.media} | On: the window shows the whole media box of the page; off: its crop box. It belongs to one window and is off again in a new one. | on, off; off at first |
 | {cmd:profiles.used} | On: a CMYK object whose embedded profile differs from the **Simulation profile** is converted to it. Off: its ink values are those in the file. It belongs to one window; how files open is set in {page:settings}. | on, off; on at first |
 
 ## Good to know
@@ -40,14 +42,19 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 - While the profiles are ignored, the status line says "Embedded CMYK profiles ignored" in yellow. An ignored profile leaves the object as DeviceCMYK, overprint mode 1 included, so more than the ink values may change.
 - With the file's profile the status line says "sRGB preview by the output intent": the screen is still no proof of color.
 - There is no switch to another profile. The output intents that PDF 2.0 gives single pages are listed with their pages, but neither the picture nor the ink values go through them.
+- With {cmd:view.media} on, the tools, the checks and {cmd:repeat.on} work outside the crop box too, and a percentage of the area counts all that is shown.
+- The switch changes neither the sizes in {panel:view.pages} nor what {panel:view.document} tells. Coordinates are still counted from the top left corner of the crop box, so a point left of it or above it is negative.
+- At the turn of the switch the open comment closes and the barcodes found are cleared. Turning it off also removes a line of {tool:view.tape} or a band of {tool:view.gauge} that ends outside the crop box, and the points of {tool:view.meter} out there.
+- A page whose crop box is as large as its media box looks the same either way. Where View cannot show a page's whole media box, the page stays by its crop box and the status line says **Shown by the crop box: the media box of this page cannot be shown**.
+- Each window has its own switch, linked windows too: they stay on the same place of the page whichever area each of them shows.
 - A box the file does not set is shown as the box it falls back to, such as "not set, as Media".
 - Sizes follow the units of the window: {cmd:view.units}.
-- The sizes at the boxes come only while the boxes are drawn and the pointer is at one of their lines. They show each drawn box's name and size, as {panel:view.pages} gives them, at the bottom left inside the outer box, and stay in view when that corner is scrolled out of it. Clicks and the wheel go through them to the page.
+- The sizes at the boxes come only while a box is drawn, the crop box's frame of {cmd:view.media} too, and the pointer is at one of its lines. They show each drawn box's name and size, as {panel:view.pages} gives them, at the bottom left inside the outer box, and stay in view when that corner is scrolled out of it. Clicks and the wheel go through them to the page.
 - A part of the file that cannot be read says so in its line, with the reason; the rest is shown.
 - Where something in the file could not be read, a line in {panel:view.document} says "The file was not read in full", or names the pages not read. Rest the pointer on that line to see why, in the engine's own words: first what it said of the parts it refused, then its other messages, ten at most, and how many more there are.
 - Under **All pages** the page in the window is highlighted; the list scrolls to it when the window goes to another page.
 - Only the pictures in view are drawn, after the page in the window. Until then, or where a page cannot be drawn or is too large for a small picture, its place stays white.
 - In a document of more than 4,096 pages the drawer opens before the sizes of all pages are read. Until they are, each page after the 4,096th is taken to have the size of the 4,096th and has no picture; then the list stays where it was.
 - Where reading the file information, shown in {panel:view.document}, takes more than a second, the pictures do not wait and show every ink as **Normal**. If the file then gives an ink another kind, they are drawn again.
-- A picture shows its page as the file has it: hiding an ink or a layer, changing an ink's color or turning the view does not change it. It follows {cmd:app.overlay}, as the page in the window does.
+- A picture shows its page as the file has it: hiding an ink or a layer, changing an ink's color or turning the view does not change it. With {cmd:view.media} on, it shows the whole media box. It follows {cmd:app.overlay}, as the page in the window does.
 - {key:Tab} comes to the slider, where the arrow keys change the size, and then to the pictures, where {key:Enter} or {key:Space} goes to the page.

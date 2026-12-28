@@ -477,6 +477,7 @@ const STUB_BOXES: PageBoxes = PageBoxes {
     bleed: shown(true, [0.0, 0.0, 595.0, 842.0]),
     trim: shown(true, [8.5, 8.5, 586.5, 833.5]),
     art: shown(false, [0.0, 0.0, 595.0, 842.0]),
+    shown: shown(false, [0.0, 0.0, 595.0, 842.0]).rect,
     rotate: 0,
     user_unit: 1.0,
     device: [1.0, 0.0, 0.0, -1.0, 0.0, 842.0],
@@ -1300,6 +1301,7 @@ fn opened(path: &Path, name: &str) -> Box<Opened> {
         remarks: Vec::new(),
         answer: None,
         about: None,
+        no_whole: false,
     })
 }
 
@@ -3239,6 +3241,8 @@ mod brought;
 #[path = "place_tests.rs"]
 mod places;
 
+#[path = "area_tests.rs"]
+mod area;
 #[path = "repeat_tests.rs"]
 mod repeat;
 
@@ -10623,7 +10627,10 @@ fn a_file_too_long_is_refused_unread() {
         ),
         (None, &std::sync::OnceLock::new()),
         source,
-        0,
+        super::area::Shows {
+            limit: 0,
+            whole: false,
+        },
         &stop,
     );
     std::fs::remove_file(&path).expect("the file goes");
@@ -10783,6 +10790,7 @@ mod walks {
     }
 
     const RGB: &str = "0.8 0.2 0.1 rg 70 0 60 100 re f";
+    const RGB_AND_FORM: &str = "0.8 0.2 0.1 rg 70 0 60 100 re f /F Do";
     const LAB: &str = "/L cs 60 40 30 sc 70 0 60 100 re f";
 
     /// A bench whose renderer is a [`Walker`] over `stub`, at a short rest, the map as `map`.
@@ -11053,6 +11061,77 @@ mod walks {
         let open = bench.session.documents.get_mut(&id).expect("open");
         open.document = Document::open_made(pdf, made).expect("it opens");
         assert!(walked(&bench), "a made PDF");
+    }
+
+    /// the area shown changes nothing the walk found, begins no
+    /// walk again and ends none: one in flight goes on for the document shown.
+    #[test]
+    fn the_area_shown_leaves_the_walk_alone() {
+        use ifpdf_view_document::testing::{cmyk_profile, form, icc_stream};
+        let folder = Folder::new("walk-area");
+        let group = "/Group << /S /Transparency /I true /CS [/ICCBased 3 0 R] >>";
+        let objects = vec![
+            icc_stream(&cmyk_profile("Shop")),
+            form(group, "<< >>", "0 0 0 1 k 0 0 200 100 re f"),
+        ];
+        let resources = "<< /ColorSpace << /P0 [/ICCBased 3 0 R] >> /XObject << /F 4 0 R >> >>";
+        let page = ["/CropBox [10 10 190 90]", resources, RGB_AND_FORM].map(String::from);
+        let pdf = objects_pages_pdf("", objects, &[page.clone(), page.clone(), page]);
+        let path = folder.file("group.pdf", &pdf);
+        let turn = |bench: &mut Bench, on: bool| {
+            bench.run("view.media", json!({ "shown": on }));
+            let window = bench.window;
+            bench.poll_until(|session| {
+                let id = session.view(window).and_then(|view| view.document());
+                id.is_some_and(|id| session.documents[&id].document.is_whole() == on)
+            });
+        };
+        let known = |bench: &mut Bench| {
+            let profiles = format!("{:?}", bench.session.converting(bench.window));
+            (told(bench), profiles)
+        };
+        let open = || {
+            let (mut bench, walker) = bench(&Stub::new(A4, false), |_| (), false);
+            bench.open(&path);
+            bench.poll_until(|_| walker.walks().begun.len() == 3);
+            (bench, walker)
+        };
+
+        let (mut bench, walker) = open();
+        let window = bench.window;
+        let before = known(&mut bench);
+        walker.free(1..=3);
+        bench.poll_until(|session| session.walked(window));
+        let after = known(&mut bench);
+        assert_ne!(before, after, "the walk found something");
+        assert!(after.1.contains("Shop"), "{after:?}");
+        for on in [true, false] {
+            turn(&mut bench, on);
+            assert_eq!(known(&mut bench), after, "the switch {on}");
+            bench.session.settle(&bench.jobs);
+            assert_eq!(known(&mut bench), after, "the switch {on}, at rest");
+            assert!(!bench.session.walk_due(), "the switch {on}");
+        }
+        assert_eq!(walker.count(), 1);
+
+        let (mut bench, walker) = open();
+        walker.free([1]);
+        bench.poll_until(|_| walker.whole(1));
+        for on in [true, false, true] {
+            turn(&mut bench, on);
+            assert!(!walked(&bench), "pages are left");
+        }
+        walker.free(2..=3);
+        let window = bench.window;
+        bench.poll_until(|session| session.walked(window));
+        bench.session.settle(&bench.jobs);
+        assert_eq!(known(&mut bench), after);
+        assert!(!bench.session.walk_due());
+        let mut whole: Vec<u32> = (walker.walks().ended.iter())
+            .filter_map(|(page, whole)| whole.then_some(*page))
+            .collect();
+        whole.sort_unstable();
+        assert_eq!(whole, [1, 2, 3], "each page once");
     }
 }
 

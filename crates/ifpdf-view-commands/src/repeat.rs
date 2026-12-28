@@ -67,8 +67,8 @@ pub const INK_STEPS: usize = 20;
 
 /// Points in a millimeter.
 const MM: f64 = 72.0 / 25.4;
-/// How far a box may reach past the crop box and still be the frame, cut to it, and the least side
-/// of one: the window draws the crop box alone.
+/// How far a box may reach past the area shown and still be the frame, cut to it, and the least side
+/// of one: the window draws nothing outside it.
 const PAST: f64 = 0.1 * MM;
 const LEAST: f64 = MM;
 /// The least side of an own frame.
@@ -122,7 +122,7 @@ impl RepeatBox {
 pub(crate) enum Unfit {
     /// The file gives none, or one under 1 mm.
     Absent,
-    /// It reaches past the crop box: the rest of it would be blank.
+    /// It reaches past the area shown: the rest of it would be blank.
     Outside,
 }
 
@@ -304,7 +304,7 @@ pub(crate) enum InkState {
     Reading,
     /// It paints no frame of 1 mm or more on the page, `repeat-ink-empty`.
     Empty,
-    /// Its box reaches outside the crop box, `repeat-ink-outside`.
+    /// Its box reaches outside the area shown, `repeat-ink-outside`.
     Outside,
     /// Its shape is not closed: the repeat goes by its box, `repeat-ink-open`.
     Open,
@@ -471,6 +471,28 @@ impl View {
         [at[0] - x, at[1] - y]
     }
 
+    /// The box the page is shown by, as the refusal of an own frame names it: `media` or `crop`.
+    fn area_name(&self) -> &'static str {
+        let boxes = self.page_boxes().and_then(|boxes| boxes.as_ref().ok());
+        match boxes.and_then(|boxes| boxes.cropped()) {
+            Some(_) => "media",
+            None => "crop",
+        }
+    }
+
+    /// Whether `rect` has some of its inside on the stage.
+    pub(crate) fn meets_stage(&self, rect: PageRect) -> bool {
+        self.stage().zip(shown_rect(self, rect)).is_some_and(
+            |([left, top, right, bottom], [l, t, r, b])| {
+                [l, t, r, b].into_iter().all(f64::is_finite)
+                    && l < right
+                    && r > left
+                    && t < bottom
+                    && b > top
+            },
+        )
+    }
+
     /// The home of a shown rectangle, by its middle.
     pub(crate) fn home_rect(&self, [left, top, right, bottom]: [f64; 4]) -> [f64; 4] {
         let middle = [f64::midpoint(left, right), f64::midpoint(top, bottom)];
@@ -601,11 +623,11 @@ impl View {
         [left, top, right, bottom]: [f64; 4],
     ) -> Option<Result<[f64; 4], Unfit>> {
         let [width, height] = self.size?;
-        let crop = self.boxes.as_ref()?.as_ref().ok()?.crop.rect;
-        let inside = left >= crop.left - PAST
-            && top >= crop.top - PAST
-            && right <= crop.right + PAST
-            && bottom <= crop.bottom + PAST;
+        let shown = self.boxes.as_ref()?.as_ref().ok()?.shown;
+        let inside = left >= shown.left - PAST
+            && top >= shown.top - PAST
+            && right <= shown.right + PAST
+            && bottom <= shown.bottom + PAST;
         if !inside {
             return Some(Err(Unfit::Outside));
         }
@@ -1217,7 +1239,7 @@ impl Session {
         view.zoom = back.map_or(Zoom::Fit, |spot| spot.zoom);
         self.treat(window);
         if let Some(view) = self.views.get_mut(&window)
-            && let Some(at) = back.and_then(|spot| view.area_point(spot.center?))
+            && let Some(at) = back.and_then(|spot| view.spot_at(&spot))
         {
             let middle = view.center();
             view.pan(middle[0] - at[0], middle[1] - at[1]);
@@ -1249,13 +1271,15 @@ impl Session {
     }
 
     /// `repeat.own`: the own frame of the window's artwork and page, Custom chosen; the newest
-    /// last, the oldest dropped past [`OWN_FRAMES`]. One under 5 mm a side or past the crop box
+    /// last, the oldest dropped past [`OWN_FRAMES`]. One under 5 mm a side or past the area shown
     /// by more than 0.1 mm is refused, and the former stays.
     fn set_repeat_own(&mut self, window: Option<WindowId>, rect: PageRect) -> Result<(), Error> {
         let view = window.and_then(|window| self.views.get(&window));
         let unit = view.map(View::units).unwrap_or_default();
+        let area = view.map_or("crop", View::area_name);
         let refused = || {
             Error::new("repeat.own")
+                .arg("area", area)
                 .arg("least", units::length(OWN_LEAST, unit))
                 .arg("unit", unit.short())
         };
@@ -1316,8 +1340,10 @@ impl Session {
     ) -> Result<(), Error> {
         let view = window.and_then(|window| self.views.get(&window));
         let unit = view.map(View::units).unwrap_or_default();
+        let area = view.map_or("crop", View::area_name);
         let refused = || {
             Error::new("repeat.own")
+                .arg("area", area)
                 .arg("least", units::length(OWN_LEAST, unit))
                 .arg("unit", unit.short())
         };
@@ -1659,7 +1685,7 @@ impl Session {
     }
 
     /// The pointer moved to `at` with the sides in the hand: they move by as much, held within
-    /// the crop box and 5 mm from the sides across; the treatment takes the frame as the other
+    /// the area shown and 5 mm from the sides across; the treatment takes the frame as the other
     /// numbers of a print, when no picture is on its way.
     pub fn side_move(&mut self, window: WindowId, [x, y]: [f64; 2]) {
         let Some(view) = self.views.get(&window) else {
@@ -1670,14 +1696,14 @@ impl Session {
         };
         let bounds = (view.boxes.as_ref())
             .and_then(|boxes| boxes.as_ref().ok())
-            .map(|boxes| boxes.crop.rect)
+            .map(|boxes| boxes.shown)
             .zip(view.size)
-            .map(|(crop, [width, height])| {
+            .map(|(shown, [width, height])| {
                 [
-                    crop.left.max(0.0),
-                    crop.top.max(0.0),
-                    crop.right.min(width),
-                    crop.bottom.min(height),
+                    shown.left.max(0.0),
+                    shown.top.max(0.0),
+                    shown.right.min(width),
+                    shown.bottom.min(height),
                 ]
             });
         let Some(bounds) = bounds.and_then(|bounds| view.area_rect(bounds)) else {

@@ -2081,8 +2081,11 @@ pub enum Request {
     /// The tool's exact point now; answered by [`Response::Aim`].
     Aim { window: u64, tool: String },
     /// The window shows a new document; answered by [`Response::Done`]. `again`: it is the same file
-    /// made anew ([`Effect::Remake`], [`Effect::RemakeFile`]), with as many pages and the page shown of the same size, so what
-    /// the extension holds in the page's space still holds.
+    /// made anew ([`Effect::Remake`], [`Effect::RemakeFile`]), with as many pages and the page shown
+    /// of the same size, or the same file with the other area of its pages shown, the whole media box
+    /// or the crop box, where the page shown has another size as shown and [`Request::Frame`] comes
+    /// next. Either way what the extension holds in the page's default user space still holds; what
+    /// it holds in points of the page as shown is read again.
     Opened { window: u64, again: bool },
     /// The window shows another page; answered by [`Response::Done`].
     Page { window: u64 },
@@ -2091,7 +2094,8 @@ pub enum Request {
     /// Answered by [`Response::Done`].
     Linked { window: u64 },
     /// The window shows another stage of the page: a new frame, step or axes of the repeat
-    /// (Simulate Seamless Print); answered by [`Response::Done`].
+    /// (Simulate Seamless Print), or the other area of the page, the whole media box or the crop box;
+    /// answered by [`Response::Done`].
     Frame { window: u64 },
     /// The window is closed; answered by [`Response::Done`].
     Closed { window: u64 },
@@ -3720,7 +3724,8 @@ pub enum CutState {
 
 /// Where By ink… stands on a page: the ink's box is the frame; its shape's cut is in effect, the
 /// frame its box; it is being read; it paints no frame of 1 mm or more; its box reaches outside
-/// the crop box; its shape is not closed (the repeat goes by its box); or its reading failed (why).
+/// the area of the page shown; its shape is not closed (the repeat goes by its box); or its reading
+/// failed (why).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum InkFrame {
@@ -3753,7 +3758,8 @@ pub enum Die {
     Failed(String),
     /// Its box as a frame (left, top, right, bottom, points from the page's top left as shown, y
     /// down) cut to the page, none where it paints nothing or one side is under 1 mm; `outside`
-    /// where it reaches past the crop box (no frame then); and the area its outlines close, square
+    /// where it reaches past the area of the page shown, the crop box or with Show Whole Media Box
+    /// the media box (no frame then); and the area its outlines close, square
     /// points, none where they close none or it was read for its box alone.
     Read {
         frame: Option<[f64; 4]>,
@@ -3998,7 +4004,7 @@ pub struct PageBoxes {
 /// effective box (left, top, right, bottom, points from the page's top left as shown, y down;
 /// ISO 32000-2:2020, 14.11.2); and as Simulate Seamless Print takes a box for its frame, as
 /// [`Die::Read`]: cut to the page, none where it is not given, one side is under 1 mm or it
-/// reaches past the crop box, `outside` then.
+/// reaches past the area of the page shown, `outside` then.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageBox {

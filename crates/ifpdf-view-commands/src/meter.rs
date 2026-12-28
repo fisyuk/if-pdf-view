@@ -638,15 +638,7 @@ impl Session {
         let Some(view) = self.views.get(&window) else {
             return Ok(());
         };
-        let inside = view.stage().zip(shown_rect(view, rect)).is_some_and(
-            |([left, top, right, bottom], [l, t, r, b])| {
-                [l, t, r, b].into_iter().all(f64::is_finite)
-                    && l < right
-                    && r > left
-                    && t < bottom
-                    && b > top
-            },
-        );
+        let inside = view.meets_stage(rect);
         let Some(rect) = view.cut_to_copy(rect).filter(|_| inside) else {
             return Err(Error::new("meter.outside"));
         };

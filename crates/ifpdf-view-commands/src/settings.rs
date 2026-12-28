@@ -1104,12 +1104,13 @@ impl Session {
         }
     }
 
-    /// The contents of the documents left out of `shown`, but for one another document has.
+    /// The contents of the documents left out of `shown`, each by both its areas, but for one another
+    /// document has.
     pub(crate) fn closed_contents(&self, shown: &[crate::DocumentId]) -> HashSet<[u8; 32]> {
         let hashes = |kept: bool| -> HashSet<[u8; 32]> {
             (self.documents.iter())
                 .filter(|(id, _)| shown.contains(id) == kept)
-                .map(|(_, open)| open.document.hash())
+                .flat_map(|(_, open)| open.document.hashes())
                 .collect()
         };
         &hashes(false) - &hashes(true)
@@ -1140,10 +1141,10 @@ impl Session {
         }
     }
 
-    /// The contents of the open documents.
+    /// The contents of the open documents, each by both its areas.
     fn open_contents(&self) -> HashSet<[u8; 32]> {
         (self.documents.values())
-            .map(|open| open.document.hash())
+            .flat_map(|open| open.document.hashes())
             .collect()
     }
 
@@ -1167,11 +1168,15 @@ impl Session {
     }
 
     /// Tells the disk store which documents are open, where their tiles are written and whether the others' tiles go: at each
-    /// change of any of it, the store itself included.
+    /// change of any of it, the store itself included. A document is told by both its areas,
+    /// or a turn of the switch would delete the tiles of the other next to the file.
     pub(crate) fn keep_open_tiles(&self) {
         if let Some(store) = self.cache.store() {
             let open = self.documents.values();
-            let open = open.map(|open| (open.document.hash(), open.beside.clone()));
+            let open = open.flat_map(|open| {
+                let hashes = open.document.hashes().into_iter();
+                hashes.map(|hash| (hash, open.beside.clone()))
+            });
             let place = match CacheIn::of(&self.start.tile_disk_place) {
                 CacheIn::System => DiskPlace::System,
                 CacheIn::Beside => DiskPlace::Beside,

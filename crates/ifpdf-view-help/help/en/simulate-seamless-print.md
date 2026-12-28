@@ -38,7 +38,7 @@ Shows the page among copies of itself, edge to edge, as it prints round a cylind
 | Setting | What it does | Range |
 |---|---|---|
 | Repeat by | The box whose edges meet. | **Trim box**, **Bleed box**, **Crop box**, **Media box**, **Custom**, **By ink…** |
-| Width, Height | The size of **Custom**'s frame, set about its middle. | 5 mm or more each way, inside the crop box |
+| Width, Height | The size of **Custom**'s frame, set about its middle. | 5 mm or more each way, inside the crop box, or inside the media box with {cmd:view.media} on |
 | Ink, Frame | With **By ink…**, the ink the frame is taken from, and whether its box or its shape is used. | **Bounding box**, **Shape** |
 | Step width, Step height | With **Shape**, the step from the start of one copy to the start of the next; at the shape's own width or height the copies touch. | from half the shape's side to twice it |
 | Copies | The sides the copies meet on. | **All around**, **Left and right**, **Above and below** |
@@ -51,6 +51,7 @@ Shows the page among copies of itself, edge to edge, as it prints round a cylind
 ## Good to know
 
 - A gap narrower than one or two screen pixels shows only when you zoom in on the seam.
+- A box that reaches past the crop box, such as a bleed box out among the marks, can be chosen only while {cmd:view.media} is on; see {page:document-and-pages}.
 - The die line's ink must be marked **Technical** in the {panel:view.inks} section. With **Staggered cut**, **Plate trim** gives way to it; **Overhang** acts under the cut too.
 - An outline round the whole sheet, drawn in the die line's ink, is left out of the cut only where a carton on the sheet has a window or a line from edge to edge, such as a crease, and the cartons take more than half of the sheet. Otherwise it is read as the die line itself, and the cartons as its windows.
 - A label whose window takes more than half of it, with a closed shape inside the window, such as a ring or the window drawn twice, is read as a sheet: the copies are cut along the window, not the label's edge.

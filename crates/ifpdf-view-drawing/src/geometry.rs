@@ -313,7 +313,8 @@ impl Painted {
         Ok(rectangle)
     }
 
-    /// The walk, with the levels of marked content where `marked`, and the page's crop box.
+    /// The walk, with the levels of marked content where `marked`, and the page's crop box as the
+    /// file gives it: what the ground of a page of lines covers, whatever box is shown.
     fn walked(
         document: &Document,
         page: usize,
@@ -336,11 +337,12 @@ impl Painted {
                 (Vec::new(), Some(code))
             }
         };
-        let crop = (found.effective(BoxKind::Crop).ok()).map(|crop| {
-            let crop = crop.value;
-            [crop.left, crop.bottom, crop.right, crop.top]
-        });
-        let layers = layer_places(geometry.objects(), crop);
+        let crop_of = |page: &ifpdf_model::Page<'_>| {
+            let crop = page.effective(BoxKind::Crop).ok()?.value;
+            Some([crop.left, crop.bottom, crop.right, crop.top])
+        };
+        let crop = crop_of(&page_of(document.file(), page)?);
+        let layers = layer_places(geometry.objects(), crop_of(&found));
         let painted = Painted {
             hatches: dashes::hatches(&geometry),
             geometry,
@@ -1277,5 +1279,34 @@ mod tests {
         stop.cancel();
         let told = painted.lines_told(&document, None, &stop);
         assert!(matches!(told, Err((None, DrawError::Canceled))), "{told:?}");
+    }
+
+    /// a ground as large as the crop box is the page's ground in the drawing copy too, so
+    /// the same objects are told as lines.
+    #[test]
+    fn a_page_shown_whole_keeps_its_lines() {
+        let content = "0 0 0 0 k 10 10 76 76 re f 0 0 0 1 K 1 w \
+                       /IFPDFLine /D0 BDC 20 70 m 70 70 l S 20 30 m 70 40 l S EMC";
+        let resources = "/Properties << /D0 << /Color [1 0 0] >> >>";
+        let media = "/MediaBox [0 0 96 96]";
+        let pdf = ifpdf_view_document::testing::boxed_pages_pdf(&[(
+            format!("{media} /CropBox [10 10 86 86]"),
+            format!("<< {resources} >>"),
+            content.as_bytes().to_vec(),
+        )]);
+        let file = Document::open(pdf).expect("the page opens");
+        let whole = file.whole().expect("opens again").expect("a copy");
+        let told = [&file, &whole].map(|document| {
+            let layers = LayerChoice::Document;
+            let walk = Painted::of_lines(document, 1, &layers, &Cancel::new()).expect("the walk");
+            assert!(!walk.left_to_engine());
+            let told = walk.told.expect("its lines");
+            let mut lines: Vec<_> = told.colors.into_iter().collect();
+            lines.sort_unstable();
+            (lines, told.samples)
+        });
+        let [of_file, of_whole] = told;
+        assert_eq!(of_file.0.len(), 2);
+        assert_eq!(of_whole, of_file);
     }
 }

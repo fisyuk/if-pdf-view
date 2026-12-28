@@ -18,6 +18,7 @@ use crate::units::Units;
 
 pub const BOXES: CommandId = CommandId::new("view.boxes");
 pub const UNITS: CommandId = CommandId::new("view.units");
+pub const MEDIA: CommandId = CommandId::new("view.media");
 pub const INFO_WHOLE: CommandId = CommandId::new("view.info.whole");
 
 /// The file information of a document: read on a worker, then its data or why it failed.
@@ -64,6 +65,15 @@ impl InfoList {
             InfoList::Fonts => "fonts",
         }
     }
+}
+
+/// The settings of `view.media`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MediaSettings {
+    /// Whether the page's whole media box is shown, or its crop box; left out: switch.
+    #[serde(default)]
+    shown: Option<bool>,
 }
 
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
@@ -130,7 +140,7 @@ impl Command for SwitchUnits {
 
     fn spec(&self) -> Spec {
         Spec::new(UNITS)
-            .menu(MenuPlace::new(MenuId::View, 6, 1))
+            .menu(MenuPlace::new(MenuId::View, 6, 2))
             .chord(Chord::new(Mods::PRIMARY, Key::U))
     }
 
@@ -142,7 +152,7 @@ impl Command for SwitchUnits {
     }
 }
 
-/// Registers `view.units`, `view.boxes` and `view.info.whole`: the core's, beside the built-in
+/// Registers `view.units`, `view.boxes`, `view.media` and `view.info.whole`: the core's, beside the built-in
 /// extension `view.document`, whose sections read them.
 ///
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
@@ -154,6 +164,11 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
             .chord(primary(Key::B)),
         act: |s, w, settings| show_boxes(s, w, settings.shown),
         check: Some(|s, w| s.view(w).map(|view| view.boxes_shown())),
+    })?;
+    r.command(OnView::<MediaSettings> {
+        spec: Spec::new(MEDIA).menu(MenuPlace::new(MenuId::View, 6, 1)),
+        act: |s, w, settings| crate::session::area::show_media(s, w, settings.shown),
+        check: Some(|s, w| s.view(w).map(|view| view.whole_media())),
     })?;
     // A list shown whole in the window, while its document stays (no menu item, no key).
     r.command(OnView::<WholeSettings> {

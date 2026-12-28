@@ -335,7 +335,8 @@ impl Document {
     }
 
     fn information(&self, output_profile: Option<&[u8]>, cancel: &Cancel) -> FileInfo {
-        match &self.kind {
+        // What the file says of itself, a drawing copy too ([`Document::file`]).
+        match &self.file().kind {
             Kind::Pdf(engine) => self.pdf_info(engine, output_profile, cancel),
             Kind::Format(file) => self.format_info(file.as_ref()),
         }

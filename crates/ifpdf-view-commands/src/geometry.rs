@@ -430,9 +430,11 @@ impl Session {
         let stage = view.stage();
         let boxes = view.boxes.as_ref().and_then(|boxes| boxes.as_ref().ok());
         let boxes = boxes.map_or_else(Vec::new, |boxes| {
-            let alone = repeat.is_none().then_some(boxes.crop.rect);
+            let alone = repeat.is_none().then_some(boxes.shown);
             let declared = boxes.declared().filter(|_| view.boxes_shown());
-            (alone.into_iter())
+            // The crop box's frame is drawn alone where it is not the area shown.
+            let framed = boxes.cropped().filter(|_| !view.boxes_shown());
+            (alone.into_iter().chain(framed))
                 .chain(declared.map(|(_, rect)| rect))
                 .map(|rect| [rect.left, rect.top, rect.right, rect.bottom])
                 .map(|rect| stage.map_or(rect, |stage| on_the_stage(rect, stage)))
@@ -732,7 +734,7 @@ impl Placement {
     fn of(boxes: &PageBoxes) -> Placement {
         Placement {
             device: boxes.device,
-            height: boxes.crop.rect.bottom,
+            height: boxes.shown.bottom,
         }
     }
 

@@ -124,6 +124,7 @@ pub(crate) fn boxes(file: &dyn FormatFile, page: usize) -> Result<PageBoxes, Dra
         bleed: shown(page.bleed, false),
         trim: shown(page.trim, false),
         art: shown(None, false),
+        shown: shown(None, false).rect,
         rotate: 0,
         user_unit: 1.0,
         device: [1.0, 0.0, 0.0, -1.0, 0.0, height],

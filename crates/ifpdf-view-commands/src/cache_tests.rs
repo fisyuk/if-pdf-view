@@ -812,7 +812,7 @@ fn free_on_close_setting_persists_and_controls_tile_forgetting() {
 
 /// The names of the documents' folders that hold a tile in the store's folder `tiles`, the
 /// store's work done.
-fn on_disk(store: &TileStore, tiles: &Path) -> Vec<String> {
+pub(super) fn on_disk(store: &TileStore, tiles: &Path) -> Vec<String> {
     let inside = |folder: &Path| -> Vec<std::path::PathBuf> {
         let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
         entries.map(|entry| entry.path()).collect()

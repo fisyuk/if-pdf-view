@@ -79,6 +79,8 @@ pub(crate) const REFUSED_WAITING: &[&str] = &[
     "view.link",
 ];
 
+#[path = "area.rs"]
+pub(crate) mod area;
 #[path = "attend.rs"]
 pub(crate) mod attend;
 #[path = "barcodes.rs"]
@@ -264,6 +266,10 @@ struct Open {
     marks: Marks,
     /// What it was opened by, and is opened again by.
     source: Source,
+    /// Its handle, by which the host is asked of it.
+    handle: Handle,
+    /// It has no drawing copy that shows the whole media box: none is made again ([`area`]).
+    no_whole: bool,
     /// The documents this one was made anew from, one after another, the last one last
     /// ([`attend::News::Opened`]).
     anew_of: Vec<DocumentId>,
@@ -452,6 +458,8 @@ pub(crate) struct Opened {
     /// The answer it was made by, and what its maker asks about its file.
     pub answer: Option<serde_json::Value>,
     pub about: Option<serde_json::Value>,
+    /// The whole media box was asked for, and there is no copy that shows it ([`area`]).
+    pub no_whole: bool,
 }
 
 /// What an opening job gives in place of [`Opened`] where a PDF is to be made of the file: what the
@@ -481,6 +489,8 @@ enum Way {
     /// window keeps what holds there ([`View::reloaded`]); with its information where that is
     /// gathered.
     Version(Option<Arrived>),
+    /// It is the one shown by its other area ([`area`]): what is known of the file goes on.
+    Area,
 }
 
 /// What the extensions that make PDFs are given beside the file, by the extension.
@@ -767,6 +777,8 @@ pub struct Session {
     /// The reductions in flight for the navigator, at most one a window; outside `running`, for
     /// no picture waits for them.
     overview_jobs: HashMap<WindowId, OverviewJob>,
+    /// The changes of the area shown, in flight ([`area`]).
+    area_jobs: HashMap<WindowId, area::AreaJob>,
     /// How a pass's cells go to engine calls.
     call_rule: CallRule,
     /// Whether a first picture is asked rough ([`ROUGH_FIRST`]); off only in tests of the exact
@@ -966,6 +978,7 @@ impl Session {
             comments: comments::Reading::default(),
             die_jobs: Vec::new(),
             overview_jobs: HashMap::new(),
+            area_jobs: HashMap::new(),
             call_rule: CallRule::default(),
             rough: ROUGH_FIRST,
             strips: ifpdf_view_drawing::work::STRIPS,
@@ -2405,6 +2418,7 @@ impl Session {
         self.stop_jobs(id, None);
         self.running.retain(|job| job.window != id);
         self.overview_jobs.remove(&id);
+        self.end_area(id);
         self.release_map(id);
         self.measuring.remove(&id);
         let removed_view = self.views.remove(&id);
@@ -2485,6 +2499,7 @@ impl Session {
             || self.comments.runs()
             || !self.die_jobs.is_empty()
             || !self.overview_jobs.is_empty()
+            || !self.area_jobs.is_empty()
             || self.thumbnailing.runs()
             || self.curve.busy()
             || self.key_files.busy()
@@ -2743,7 +2758,7 @@ impl Session {
         self.end_reload(window);
         self.stop_but_host(window);
         let beside = self.looks_beside();
-        let limit = self.kept_limit;
+        let shows = self.shows(window);
         let readers = Arc::clone(&self.readers);
         let formats: Vec<_> = self.formats_known().cloned().collect();
         let settings = self.maker_settings(&formats, answer);
@@ -2754,7 +2769,7 @@ impl Session {
         let handle = jobs.spawn(Job::new(move |stop| {
             let formats = (&formats[..], &readers, &settings, guard);
             let sandbox = (sandbox.as_deref(), &*lacks);
-            open_job(&beside, formats, sandbox, source, limit, stop)
+            open_job(&beside, formats, sandbox, source, shows, stop)
         }));
         let log = self.job_spawned(Some(window), "opening", Vec::new());
         self.running.push(Running {
@@ -2848,6 +2863,11 @@ impl Session {
     /// document changes nothing. The zoom mode stays: fit fits the new page, a fixed scale shows
     /// its top left corner.
     pub fn go_to_page(&mut self, window: WindowId, to: impl FnOnce(usize, usize) -> usize) {
+        self.telling_links(|session| session.turn_to_page(window, to));
+    }
+
+    /// The whole of [`Session::go_to_page`] but the news of the links.
+    fn turn_to_page(&mut self, window: WindowId, to: impl FnOnce(usize, usize) -> usize) {
         if self.refused_waiting(window) {
             return;
         }
@@ -3147,7 +3167,7 @@ impl Session {
             session.set_zoom(window, to.zoom, None);
             // The last of all: the pan limits are those of the page, the turn and the scale.
             if let Some(view) = session.views.get_mut(&window)
-                && let Some(at) = to.center.and_then(|center| view.area_point(center))
+                && let Some(at) = view.spot_at(to)
             {
                 let middle = view.center();
                 view.pan(middle[0] - at[0], middle[1] - at[1]);
@@ -3240,6 +3260,7 @@ impl Session {
         changed |= self.check_by_itself(jobs);
         self.hand_over(jobs);
         changed |= self.poll_files(jobs);
+        changed |= self.poll_areas(jobs);
         changed |= self.poll_reopening();
         changed |= self.poll_curve();
         changed |= self.poll_key_files();
@@ -3813,10 +3834,10 @@ impl Session {
             return false;
         };
         view.coming = Coming::Makes;
-        let limit = self.kept_limit;
+        let shows = self.shows(window);
         let (render, beside) = (Arc::clone(&self.render), self.looks_beside());
         let handle = jobs.spawn_apart(Job::new(move |stop| {
-            make_job(making, limit, render.as_ref(), &beside, stop)
+            make_job(making, shows, render.as_ref(), &beside, stop)
         }));
         let log = self.job_spawned(Some(window), "opening", Vec::new());
         self.running.push(Running {
@@ -3928,17 +3949,25 @@ impl Session {
 
     /// Shows an opened document in the window in place of the old one, by its `way`.
     fn install(&mut self, window: WindowId, opened: Opened, source: Source, way: Way) -> bool {
+        self.telling_links(|session| session.put_in(window, opened, source, way))
+    }
+
+    /// The whole of [`Session::install`] but the news of the links.
+    fn put_in(&mut self, window: WindowId, opened: Opened, source: Source, way: Way) -> bool {
         // The old document may be at work: drawn, read, searched.
         self.stop_search(window);
         self.stop_searches();
         self.clear_frame(window);
-        self.stop_jobs(window, None);
+        // Another area of the document is no other file: a reload of it goes on.
+        let turned = matches!(way, Way::Area);
+        self.stop_kinds(window, |kind| !(turned && kind == Kind::Reload));
         let asked = match way {
             Way::Opening => None,
-            Way::Anew | Way::Version(_) => Some(self.asked_before(window)),
+            Way::Anew | Way::Version(_) | Way::Area => Some(self.asked_before(window)),
         };
         let made_anew = match way {
             Way::Opening => false,
+            Way::Area => true,
             _ => self.made_anew_alike(window, &opened.document),
         };
         // Another version, once it is not the same one made anew: what it is shown as is found while
@@ -3959,7 +3988,9 @@ impl Session {
             .flatten();
         self.release_map(window);
         self.near.remove(&window);
-        self.files.shows_another(window);
+        if !turned {
+            self.files.shows_another(window);
+        }
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
@@ -4027,6 +4058,8 @@ impl Session {
                 profiles: object_profiles::Known::default(),
                 walking: None,
                 source,
+                handle: opened.handle.clone(),
+                no_whole: opened.no_whole,
                 anew_of,
                 file,
                 beside,
@@ -4036,8 +4069,13 @@ impl Session {
                 about: opened.about,
             },
         );
+        if let Some(old) = old.filter(|_| turned) {
+            self.carry_area(old, id);
+        }
         self.keep_open_tiles();
         match information {
+            // What was known of the file is there already.
+            None if self.info.contains_key(&id) => {}
             Some(Arrived { state, profiles }) => {
                 // Arrived with the version, not by the job of the information: the same warnings.
                 if let (InfoState::Ready(info), Some(open)) = (&state, self.documents.get_mut(&id))
@@ -4086,6 +4124,7 @@ impl Session {
                 units: view.units,
                 smoothing: view.smoothing,
                 boxes_shown: view.boxes_shown,
+                whole_media: view.whole_media,
                 mode: view.mode,
                 check: view.check,
                 repeat: view.repeat,
@@ -4137,6 +4176,7 @@ impl Session {
             let crosses = crossing.is_some();
             let next = match crossing {
                 Some(crossing) => next.reloaded(view, crossing),
+                None if turned => next.of_other_area(view),
                 None if again => next.made_anew(view),
                 None => next,
             };
@@ -4148,7 +4188,10 @@ impl Session {
                 None => view.message = Some(Error::new("open.empty").arg("name", &opened.name)),
                 Some(Ok(size)) => {
                     view.size = Some(size);
-                    if again {
+                    if turned {
+                        self.stay(window, place);
+                        self.drop_outside(window);
+                    } else if again {
                         if view.repeats() {
                             self.treat(window);
                         }
@@ -4164,9 +4207,9 @@ impl Session {
         }
         self.drop_unused_with(old_view);
         self.refresh_inks(window);
-        if reloads {
+        if reloads || turned {
             // The information may be there already: the first picture is drawn by it, and the
-            // engine's answers kept of this version are heard.
+            // engine's answers kept of this version or area are heard.
             self.hear_profiles(true);
             self.relayer(window);
         }
@@ -4185,6 +4228,12 @@ impl Session {
         };
         self.asks_anew(window, asked);
         self.tell_guests(window, news);
+        if turned {
+            // What a guest holds in the page's space holds still; the stage is another one.
+            self.tell_guests(window, |window| ifpdf_view_extension::Request::Frame {
+                window,
+            });
+        }
         if opens {
             self.unlink(window);
         } else {
@@ -5344,7 +5393,7 @@ fn open_job(
     ),
     (sandbox, lacks): (Option<&Sandbox>, &OnceLock<FilePermission>),
     source: Source,
-    limit: u64,
+    shows: area::Shows,
     stop: &JobStop,
 ) -> JobResult {
     let disk = beside.disk.as_ref();
@@ -5362,7 +5411,7 @@ fn open_job(
     parse_file(
         file,
         (formats, readers, settings, guard),
-        limit,
+        shows,
         beside,
         stop,
     )
@@ -5381,7 +5430,7 @@ fn parse_file(
         &MakerSettings,
         Guard,
     ),
-    limit: u64,
+    shows: area::Shows,
     beside: &Beside,
     stop: &JobStop,
 ) -> JobResult {
@@ -5426,7 +5475,7 @@ fn parse_file(
             Document::open_shared(bytes, guard).map_err(|error| no_pdf(refused(&error, guard)))?;
         let name = (info.display_name, handle, version);
         let made = MadeBeside::default();
-        return opened(name, document, made, limit, beside, stop);
+        return opened(name, document, made, shows, beside, stop);
     }
     // The format is one that can be asked; only where none of those claims the file is it one that
     // is off or stopped, whose refusal says so.
@@ -5461,7 +5510,7 @@ fn parse_file(
         (info.display_name, handle, version),
         document,
         MadeBeside::default(),
-        limit,
+        shows,
         beside,
         stop,
     )
@@ -5537,16 +5586,20 @@ fn opened(
     (name, handle, version): (String, Handle, Look),
     document: Document,
     made: MadeBeside,
-    limit: u64,
+    shows: area::Shows,
     beside: &Beside,
     stop: &JobStop,
 ) -> JobResult {
     if stop.is_stopped() {
         return Err(JobError::Stopped);
     }
+    let (document, no_whole) = area::drawn(document, shows.whole);
+    if stop.is_stopped() {
+        return Err(JobError::Stopped);
+    }
     // Here, off the interface's thread, which asks for swatches by the same link.
     let picture = ifpdf_view_drawing::prepare(&document);
-    let kept = Kept::with_cut_pages(&document, limit, CUT_PAGE_BYTES);
+    let kept = Kept::with_cut_pages(&document, shows.limit, CUT_PAGE_BYTES);
     let beside = beside.look(&handle, &document, stop);
     Ok(Box::new(Opened {
         name,
@@ -5559,13 +5612,14 @@ fn opened(
         remarks: made.remarks,
         answer: made.answer,
         about: made.about,
+        no_whole,
     }))
 }
 
 /// The second job of an opening whose format gives a PDF.
 fn make_job(
     making: Making,
-    limit: u64,
+    shows: area::Shows,
     render: &dyn Render,
     beside: &Beside,
     stop: &JobStop,
@@ -5582,7 +5636,7 @@ fn make_job(
     } = making;
     let given = (&settings, answer, guard);
     let (document, made) = format.make(&name, bytes, given, render, stop)?;
-    opened((name, handle, version), document, made, limit, beside, stop)
+    opened((name, handle, version), document, made, shows, beside, stop)
 }
 
 /// The making an opening job ended with, or its result.

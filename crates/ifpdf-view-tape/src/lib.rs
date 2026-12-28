@@ -14,7 +14,7 @@ pub use guest::{
 };
 pub use snap::SnapSettings;
 
-use ifpdf_view_extension::{PagePoint, apply, invert};
+use ifpdf_view_extension::{PagePoint, Unit, apply, invert, length};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -32,8 +32,8 @@ pub const GRID: f64 = 4_294_967_296.0;
 /// (−180, 180], never −0.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct Measure {
-    /// The line's start, in shown points: from the shown box's top left, y down, clamped to what the
-    /// window shows, the page or its copies.
+    /// The line's start, in shown points: from the crop box's top left, y down, negative above it and
+    /// left of it, clamped to what the window shows, the page or its copies.
     pub from: [f64; 2],
     /// The line's end, in shown points, as `from`.
     pub to: [f64; 2],
@@ -54,6 +54,36 @@ fn clamp([x, y]: [f64; 2], [left, top, right, bottom]: [f64; 4]) -> [f64; 2] {
 /// `v` at the nearest step of [`GRID`].
 pub fn on_grid(v: f64) -> f64 {
     (v * GRID).round() / GRID
+}
+
+/// The readings of `m` as they are told: its ends from the top left of the crop box, which stands at
+/// `crop` in shown points; past it they are negative. A side of `crop` within [`EPSILON`] is the
+/// shown box's own, moved by the `f32` rounding of the engine's sides: the readings stay as they are.
+pub fn told(m: Measure, crop: [f64; 2]) -> Measure {
+    let end = |at: [f64; 2]| {
+        let [x, y] = [0, 1].map(|axis: usize| {
+            let (v, corner) = (at[axis], crop[axis]);
+            match corner.abs() <= EPSILON {
+                true => v,
+                false => on_grid(v - corner) + 0.0,
+            }
+        });
+        [x, y]
+    };
+    Measure {
+        from: end(m.from),
+        to: end(m.to),
+        ..m
+    }
+}
+
+/// A coordinate of a told point as [`ifpdf_view_extension::length`] writes it, never "−0.00".
+pub fn coordinate(points: f64, unit: Unit) -> String {
+    let text = length(points, unit);
+    match text.strip_prefix('-') {
+        Some(rest) if rest.chars().all(|c| matches!(c, '0' | '.')) => rest.to_string(),
+        _ => text,
+    }
 }
 
 /// The readings of the line `from`–`to` of a page whose default user space shows by `device` on

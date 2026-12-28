@@ -107,6 +107,8 @@ command-window-width = Panel Width
     .description = Set the width of the drawer or of the side panel.
 command-view-boxes = Page Boxes
     .description = Draw the page's boxes over it, each in its color.
+command-view-media = Show Whole Media Box
+    .description = Show the page's whole media box, with the bleed and the marks outside the crop box.
 command-view-preview = Print View
     .description = Show the page as it prints.
 command-view-wireframe = Wireframe
@@ -741,6 +743,7 @@ status-repaired = Drawn with repairs ({ $number ->
     }): see Messages
 status-omitted-repaired = Drawn with omissions (objects: { $omitted }) and repairs (defects: { $repaired }): see Messages
 status-omitted-some-repaired = Drawn with omissions and repairs (defects: { $repaired }): see Messages
+status-media-crop = Shown by the crop box: the media box of this page cannot be shown
 repaired-title = Repaired
 repaired-count = { $number ->
         [one] 1 defect
@@ -1497,7 +1500,10 @@ error-repeat-amount = { $what ->
 }.
 error-repeat-die = { $ink } is not a technical ink of this document.
 error-repeat-die-none = This document has no technical ink to cut by.
-error-repeat-own = The own frame must lie in the crop box and be at least { $least }{ $unit ->
+error-repeat-own = The own frame must lie in the { $area ->
+    [media] media box
+   *[crop] crop box
+} and be at least { $least }{ $unit ->
     [in] {" "}in
     [pt] {" "}pt
    *[mm] {" "}mm

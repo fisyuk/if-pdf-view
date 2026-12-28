@@ -412,7 +412,7 @@ impl Document {
     }
 
     fn new_color_walk(&self, info: &FileInfo) -> Option<ColorWalk> {
-        let Kind::Pdf(engine) = &self.kind else {
+        let Kind::Pdf(engine) = &self.file().kind else {
             return None;
         };
         let data = &info.report.as_ref().ok()?.data;

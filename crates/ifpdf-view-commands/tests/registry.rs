@@ -588,8 +588,8 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        448,
-        "twelve built-in commands, among them four of the help, twenty-four of viewing, three of the linked windows, three of edge smoothing, twenty-six of \
+        450,
+        "twelve built-in commands, among them four of the help, twenty-five of viewing, three of the linked windows, three of edge smoothing, twenty-six of \
          the application's settings, six of the debug panel, twelve of the \
          frame, three of the information, thirteen of the inks, six of the layers, one of the embedded profiles, four of the \
          substrate, seven of the meter and twenty-two of quality control, eight of the barcodes, thirteen of the repeat, \
@@ -607,7 +607,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        448 + 12 + 13,
+        450 + 12 + 13,
         "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
          description, and thirteen panels, the navigator one, Ink Details, Fonts and Comments"
     );
@@ -1247,6 +1247,7 @@ fn every_text_is_in_english_and_russian() {
         "omitted-more",
         "status-omitted-some",
         "status-omitted-some-repaired",
+        "status-media-crop",
         // What the engine drew with a repair.
         "status-repaired",
         "status-omitted-repaired",

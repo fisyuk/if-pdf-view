@@ -850,7 +850,12 @@ impl Session {
             let numbers = &mut page.numbers.iter();
             numbers.any(|[first, last]| (*first..=*last).contains(&number))
         });
-        let crop = shown.and_then(|page| Some(page.boxes.as_ref()?.crop));
+        let wide = (view.page_boxes().and_then(|boxes| boxes.as_ref().ok()))
+            .is_some_and(|boxes| view.page == page && boxes.cropped().is_some());
+        let area = shown.and_then(|page| {
+            let boxes = page.boxes.as_ref()?;
+            Some(if wide { boxes.media } else { boxes.crop })
+        });
         let layers = view.drawn().layers;
         let mut hidden = false;
         let mut list = Vec::new();
@@ -858,7 +863,7 @@ impl Session {
             let [left, bottom, right, top] = form.bbox;
             let corners = [[left, bottom], [right, bottom], [right, top], [left, top]];
             let bounds = meter::bounds(&corners.map(|corner| apply(placement.matrix, corner)));
-            if crop.is_some_and(|crop| meter::cut(bounds, crop).is_none()) {
+            if area.is_some_and(|area| meter::cut(bounds, area).is_none()) {
                 continue;
             }
             if crate::layers::hidden(&placement.oc, &data.layers, &layers) {

@@ -707,16 +707,16 @@ impl Session {
         let settings = self.maker_settings(&formats, answer);
         let guard = self.opening_guard();
         let (readers, render) = (Arc::clone(&self.readers), Arc::clone(&self.render));
-        let (limit, beside) = (self.kept_limit, self.looks_beside());
+        let (shows, beside) = (self.shows(window), self.looks_beside());
         let handle = jobs.spawn_apart(Job::new(move |stop| {
             let same = file.info.length == length && Digest::of(&file.bytes) == shown;
             if same && !anew {
                 return Ok(Box::new(Remade { same, opened: None }));
             }
             let own = (&formats[..], &readers, &settings, guard);
-            let parsed = parse_file(file, own, limit, &beside, stop);
+            let parsed = parse_file(file, own, shows, &beside, stop);
             let opened = match making_of(parsed) {
-                Ok(making) => make_job(making, limit, render.as_ref(), &beside, stop)?,
+                Ok(making) => make_job(making, shows, render.as_ref(), &beside, stop)?,
                 Err(result) => result?,
             };
             let opened = opened.downcast::<Opened>().map_err(|_| {
@@ -936,8 +936,7 @@ impl Session {
         }
         self.with_view(window, |view| {
             view.relayout(Keep::Place);
-            let center = spot.and_then(|spot| spot.center);
-            if let Some(at) = center.and_then(|center| view.area_point(center)) {
+            if let Some(at) = spot.and_then(|spot| view.spot_at(&spot)) {
                 let middle = view.center();
                 view.pan(middle[0] - at[0], middle[1] - at[1]);
             }

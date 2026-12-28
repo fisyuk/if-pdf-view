@@ -23,7 +23,8 @@ pub(crate) struct Spot {
     /// The scale the zoom gave: only to tell two spots apart.
     pub scale: f64,
     pub orientation: Orientation,
-    /// The page point at the middle of the area (`View::page_point`); none without a page size.
+    /// The page point at the middle of the area, from the crop box's top left (`View::told`); none
+    /// without a page size.
     pub center: Option<[f64; 2]>,
 }
 

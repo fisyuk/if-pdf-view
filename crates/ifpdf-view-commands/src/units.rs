@@ -110,6 +110,12 @@ pub fn length(points: f64, unit: Units) -> String {
     shared::length(points, shared_unit(unit))
 }
 
+/// A coordinate of a told point as [`length`] writes it, never "−0.00"
+/// ([`ifpdf_view_tape::coordinate`]).
+pub fn coordinate(points: f64, unit: Units) -> String {
+    ifpdf_view_tape::coordinate(points, shared_unit(unit))
+}
+
 /// A length as [`length`] writes it with `finer` decimals more ([`shared::length_finer`]).
 pub fn length_finer(points: f64, unit: Units, finer: usize) -> String {
     shared::length_finer(points, shared_unit(unit), finer)

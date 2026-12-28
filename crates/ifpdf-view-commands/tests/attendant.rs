@@ -1118,6 +1118,46 @@ fn the_news_are_told_once_and_the_state_goes_by_document() {
     assert_eq!(open(&book).told(), closed);
 }
 
+/// the other area of the page is the document made again: an
+/// attendant is told what came in its place, and that the old one is closed.
+#[test]
+fn the_area_shown_is_told_as_the_document_again() {
+    let book = Shared::default();
+    let mut bench = bench(attended(&book));
+    let window = bench.window;
+    let boxes = "/MediaBox [0 0 200 200] /CropBox [20 20 180 180]".to_string();
+    let page = (
+        boxes,
+        "<< >>".to_string(),
+        b"0 0 0 1 k 0 0 9 9 re f".to_vec(),
+    );
+    let cropped = file("cropped", 1);
+    let bytes = ifpdf_view_document::testing::boxed_pages_pdf(&[page]);
+    std::fs::write(&cropped.0, bytes).expect("the file is written");
+    let mut before = bench.open(window, &cropped);
+    open(&book).told();
+    for on in [true, false] {
+        let shown = json!({ "shown": on });
+        bench.run("view.media", shown).expect("it runs");
+        bench.session.settle(&bench.jobs);
+        let document = bench.session.view(window).and_then(|view| view.document());
+        let document = document.expect("a document");
+        assert_ne!(document, before);
+        let opened = News::Opened {
+            window,
+            document,
+            before: Some(before),
+            again: true,
+        };
+        let closed = News::Closed {
+            window,
+            document: before,
+        };
+        assert_eq!(open(&book).told_opening(), [opened, closed], "{on}");
+        before = document;
+    }
+}
+
 /// an attendant with nothing to do leaves the loop asleep; one with a time is waked then, and a
 /// time that has passed makes no busy loop. Its waker is the pool's.
 #[test]

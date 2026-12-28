@@ -61,8 +61,9 @@ impl LinkPair {
         }
     }
 
-    /// The same as a link has it: the two look alike.
-    fn stand(&self) -> Stand {
+    /// The same as a link has it: the two look alike. The pair moves the corner of one shown page to the other's; a link is by the crop boxes, whose
+    /// top left corners lie at `own` and `other` on the two pages shown.
+    fn stand(&self, own: [f64; 2], other: [f64; 2]) -> Stand {
         let mirrored = if self.mirror {
             Orientation::UPRIGHT.mirror()
         } else {
@@ -72,7 +73,7 @@ impl LinkPair {
         Stand {
             page: self.page,
             turn,
-            shift: self.shift,
+            shift: shift_between(self.shift, turn, own, other, -1.0),
             zoom: self.zoom,
             look: turn.undone(),
         }
@@ -199,13 +200,31 @@ pub(crate) struct Linked {
     links: Links<WindowId>,
     /// The steps going on: above 0 no move leads.
     steps: usize,
+    /// A change goes on that ends by telling of the links ([`Session::telling_links`]).
+    telling: bool,
 }
 
-/// `stand` as the interface of extensions has it.
-fn wire_pair(stand: &Stand) -> wire::LinkPair {
+/// `shift` of a pair turned by `turn`, from the crop boxes' corners to the shown pages' (`way` 1) or
+/// back (`way` −1): the crop boxes stand at `own` and `other` on their pages, and the pair turns and
+/// mirrors the other page about its corner before it moves it.
+fn shift_between(
+    shift: [f64; 2],
+    turn: Orientation,
+    own: [f64; 2],
+    other: [f64; 2],
+    way: f64,
+) -> [f64; 2] {
+    let turned = turn.way(other);
+    let [x, y] = [own[0] - turned[0], own[1] - turned[1]];
+    [shift[0] + way * x, shift[1] + way * y]
+}
+
+/// `stand` as the interface of extensions has it: by the corners of the shown pages, on which the
+/// crop boxes stand at `own` and `other`.
+fn wire_pair(stand: &Stand, own: [f64; 2], other: [f64; 2]) -> wire::LinkPair {
     wire::LinkPair {
         page: stand.page,
-        shift: stand.shift,
+        shift: shift_between(stand.shift, stand.turn, own, other, 1.0),
         zoom: stand.zoom,
         turn: stand.turn.turns(),
         mirror: stand.turn.mirrored(),
@@ -225,7 +244,8 @@ fn one_scale(a: f64, b: f64, part: f64) -> bool {
 
 impl View {
     /// Where the view stands, for a link; none without a document. A page that cannot be read has
-    /// no size: it stands at its corner and nothing moves it.
+    /// no size: it stands at its corner and nothing moves it. Its points are from the crop box's
+    /// corner, so that two windows show one place whichever area each of them shows.
     pub(super) fn place(&self) -> Option<Place> {
         self.document?;
         let middle = self.stage().map(|[left, top, right, bottom]| {
@@ -236,8 +256,8 @@ impl View {
             page: self.page,
             scale: self.scale,
             orientation: self.orientation,
-            center: self.page_point(self.center()).unwrap_or_default(),
-            middle: middle.unwrap_or_default(),
+            center: (self.page_point(self.center())).map_or([0.0, 0.0], |at| self.told(at)),
+            middle: middle.map_or([0.0, 0.0], |at| self.told(at)),
             moves: if self.orientation.turns() % 2 == 1 {
                 [down, across]
             } else {
@@ -386,7 +406,8 @@ impl Session {
             }
             // The last of all: the pan limits are those of the page, the turn and the scale.
             let off = (session.views.get(&window)).and_then(|view| {
-                let ([x, y], [middle, level]) = (view.area_point(center)?, view.center());
+                let ([x, y], [middle, level]) =
+                    (view.area_point(view.untold(center))?, view.center());
                 Some([middle - x, level - y])
             });
             if let Some([dx, dy]) = off.filter(|off| off.iter().any(|by| by.abs() > STILL)) {
@@ -528,7 +549,9 @@ impl Session {
     pub(crate) fn link_by(&mut self, window: WindowId, settings: LinkSettings) -> bool {
         let other = WindowId(settings.window);
         if settings.on.unwrap_or(true) {
-            let pair = settings.pair.as_ref().map(LinkPair::stand);
+            let corners = (self.crop_corner(window), self.crop_corner(other));
+            let pair = settings.pair.as_ref();
+            let pair = pair.map(|pair| pair.stand(corners.0, corners.1));
             return self.link_windows(window, other, pair);
         }
         let both = window != other && self.can_link(window) && self.can_link(other);
@@ -577,7 +600,7 @@ impl Session {
         if window == other || !self.can_link(window) || !self.can_link(other) {
             return false;
         }
-        self.changing_links(|session| {
+        self.telling_links(|session| {
             session.link_again(window);
             session.link_again(other);
             let together = session.linked.links.between(window, other).is_some();
@@ -616,7 +639,7 @@ impl Session {
 
     /// Takes `window` out of the linked ones; nothing where it is not linked.
     pub(crate) fn unlink(&mut self, window: WindowId) {
-        self.changing_links(|session| session.linked.links.leave(window));
+        self.telling_links(|session| session.linked.links.leave(window));
     }
 
     /// `window` moves alone from now on, or with the others again; the other of the two where
@@ -624,7 +647,7 @@ impl Session {
     pub(crate) fn link_alone(&mut self, window: WindowId, on: Option<bool>) {
         let alone = self.linked.links.alone(window);
         let on = on.unwrap_or(!alone);
-        self.changing_links(|session| match (alone, on) {
+        self.telling_links(|session| match (alone, on) {
             (false, true) => session.linked.links.set_alone(window),
             (true, false) => session.link_again(window),
             _ => {}
@@ -646,17 +669,23 @@ impl Session {
         self.linked.links.others(window)
     }
 
+    /// Where the crop box's corner lies on the page `window` shows ([`View::corner`]).
+    fn crop_corner(&self, window: WindowId) -> [f64; 2] {
+        (self.views.get(&window)).map_or([0.0, 0.0], View::corner)
+    }
+
     /// `window`'s link as an extension reads it, and as far as it is told of a change; none where it
     /// is not linked.
     pub(crate) fn wire_link(&self, window: WindowId) -> Option<wire::Linked> {
         let links = &self.linked.links;
         let others = links.others(window).into_iter();
+        let own = self.crop_corner(window);
         let windows: Vec<wire::LinkedWindow> = others
             .filter_map(|other| {
                 Some(wire::LinkedWindow {
                     window: other.0,
                     alone: links.alone(other),
-                    pair: wire_pair(&links.between(window, other)?),
+                    pair: wire_pair(&links.between(window, other)?, own, self.crop_corner(other)),
                 })
             })
             .collect();
@@ -666,21 +695,25 @@ impl Session {
         })
     }
 
-    /// Runs `f`, a change of the links, then tells the guests of each open window whose link is
-    /// another now, those that left included.
-    fn changing_links(&mut self, f: impl FnOnce(&mut Session)) {
-        let links = |session: &Session| -> Vec<(WindowId, Option<wire::Linked>)> {
-            let windows = session.windows.iter();
-            windows
-                .map(|window| (*window, session.wire_link(*window)))
-                .collect()
-        };
-        let before = links(self);
-        f(self);
-        for ((window, before), (_, now)) in before.into_iter().zip(links(self)) {
-            if before != now {
+    /// Runs `f`, which may change the links or the corner of a crop box a pair is told by, then tells
+    /// the guests of each open window whose link is another now, those that left included. Within
+    /// another such run the outer one tells.
+    pub(super) fn telling_links<T>(&mut self, f: impl FnOnce(&mut Session) -> T) -> T {
+        if self.linked.telling {
+            return f(self);
+        }
+        let windows = self.windows.iter();
+        let before: Vec<(WindowId, Option<wire::Linked>)> = windows
+            .map(|window| (*window, self.wire_link(*window)))
+            .collect();
+        self.linked.telling = true;
+        let done = f(self);
+        self.linked.telling = false;
+        for (window, before) in before {
+            if before != self.wire_link(window) {
                 self.tell_guests(window, |window| wire::Request::Linked { window });
             }
         }
+        done
     }
 }

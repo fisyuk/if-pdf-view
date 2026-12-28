@@ -2,12 +2,16 @@
 //! `tests/engine.rs` builds its PDF, for the tests of this crate and of the crates over it
 //! (feature `testing`).
 
+mod cropped;
+
 use std::collections::BTreeMap;
 
 use crate::info::HintFrom;
 use crate::{
     Applied, Dot, FileInk, FileKind, FileOrder, FileValues, Origin, Reading, ScreenLabel, Screens,
 };
+
+pub use cropped::*;
 
 /// An ICC v2 output profile of the space `space` built by ICC.1:2001-04: the 128-byte header (6.1:
 /// the size, `version` as bytes 8–11, class `prtr`, PCS `Lab `, `acsp`), the tag table (6.2), then

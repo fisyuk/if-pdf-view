@@ -89,7 +89,8 @@ pub enum News {
     /// A document is shown and readable, in place of `before` where the window had one. `again`:
     /// it is `before` made anew by its extension's other settings
     /// ([`Effect::Remake`](ifpdf_view_extension::Effect::Remake)), from the same file, with as many
-    /// pages and the page shown of the same size. What is held for `before` moves to `document`
+    /// pages and the page shown of the same size; or it is the same file with the other area of its
+    /// pages shown, the whole media box or the crop box. What is held for `before` moves to `document`
     /// then: the [`News::Closed`] of `before` comes right after. A document made anew twice since the
     /// last news is told once, from the first to the last.
     Opened {

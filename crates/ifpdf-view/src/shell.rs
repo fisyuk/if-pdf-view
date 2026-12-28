@@ -265,7 +265,8 @@ pub(crate) struct Shown {
     pub lit: Option<([f64; 4], [bool; 4])>,
     /// The area the session knows: width and height in logical pixels, the display scale.
     pub area: (f64, f64, f64),
-    /// The current page's boxes, only while they are shown over it.
+    /// The current page's boxes, while they are shown over it; the crop box alone while the page is
+    /// shown past it and the boxes are not.
     pub boxes: Option<ifpdf_view_drawing::PageBoxes>,
     /// The window's unit of length, the boxes' sizes in it.
     pub units: ifpdf_view_commands::Units,
@@ -3325,6 +3326,9 @@ impl Shell {
             if let Some(part) = self.session.omitted_status(window) {
                 status.push(crate::content::text_in(texts, &language, &part));
             }
+            if let Some(part) = self.session.media_status(window) {
+                status.push(crate::content::text_in(texts, &language, &part));
+            }
             if view.page_size().is_some() {
                 status.push(zoom_text(texts, &language, view.percent()));
             }
@@ -3488,13 +3492,13 @@ impl Shell {
             side: self.session.side_held(window),
             lit: self.session.side_lit(window),
             area: (view.area().width, view.area().height, view.area().scale),
-            boxes: view
-                .boxes_shown()
-                .then(|| {
-                    view.page_boxes()
-                        .and_then(|boxes| boxes.as_ref().ok().copied())
-                })
-                .flatten(),
+            // Where the page goes on past its crop box, that box's frame stands without the others.
+            boxes: (view.page_boxes())
+                .and_then(|boxes| boxes.as_ref().ok())
+                .and_then(|boxes| match view.boxes_shown() {
+                    true => Some(*boxes),
+                    false => boxes.crop_alone(),
+                }),
             units: view.units(),
         }
     }

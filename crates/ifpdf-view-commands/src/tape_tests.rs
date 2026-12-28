@@ -45,7 +45,7 @@ fn open_bench(stub: &Arc<Stub>, folder: &Folder) -> Bench {
 }
 
 /// `bench` with its points given, its guests told of the window, and the Tape Measure in hand.
-fn in_hand(mut bench: Bench) -> Bench {
+pub(super) fn in_hand(mut bench: Bench) -> Bench {
     let tools = bench.registrar.tools().map(|(_, spec)| spec.id).collect();
     let panels = bench
         .registrar
@@ -71,15 +71,15 @@ fn tool_of(bench: &Bench) -> TapeMeasure {
 
 /// A held line, its ends in the default user space of one page.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct TapeLine {
-    from: PagePoint,
-    to: PagePoint,
+pub(super) struct TapeLine {
+    pub from: PagePoint,
+    pub to: PagePoint,
 }
 
 /// A window's tape as the guest shows it: the held line and the label's three flags.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct TapeState {
-    held: Option<TapeLine>,
+pub(super) struct TapeState {
+    pub held: Option<TapeLine>,
     sizes: bool,
     ends: bool,
     clockwise: bool,
@@ -87,7 +87,7 @@ struct TapeState {
 
 /// The window's tape by the guest's own requests, the Tape Measure taken as in hand: the held line
 /// is the line its overlay draws with no line in progress, the flags its options' toggles.
-fn state(bench: &Bench) -> TapeState {
+pub(super) fn state(bench: &Bench) -> TapeState {
     let hosted = (bench.registrar.guests().iter())
         .find(|hosted| hosted.id() == TAPE)
         .expect("the tape's guest");
@@ -159,7 +159,7 @@ fn label(marks: &[Mark]) -> Option<([f64; 2], [f64; 2], Vec<String>)> {
     })
 }
 
-fn lines(bench: &Bench) -> Vec<String> {
+pub(super) fn lines(bench: &Bench) -> Vec<String> {
     label(&overlay(bench, &tool_of(bench)))
         .map(|(_, _, lines)| lines)
         .unwrap_or_default()
@@ -920,6 +920,7 @@ fn a_carried_line_keeps_its_readings() {
                 view.boxes = Some(Ok(PageBoxes {
                     device,
                     crop: super::shown(false, [0.0, 0.0, width, height]),
+                    shown: super::shown(false, [0.0, 0.0, width, height]).rect,
                     trim: super::shown(true, quarter),
                     ..STUB_BOXES
                 }));

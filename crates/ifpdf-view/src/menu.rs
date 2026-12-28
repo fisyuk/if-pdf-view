@@ -1140,10 +1140,11 @@ pub(crate) mod tests {
         assert!(!window.contains(&"Full Section ›".to_string()));
         let view = lines(&menu(&mac, View).items);
         assert_eq!(
-            view[view.len() - 8..],
+            view[view.len() - 9..],
             [
                 "-",
                 "Page Boxes ·",
+                "Show Whole Media Box ·",
                 "Switch Units",
                 "Comments on the Page ✓",
                 "Next Comment",
@@ -1364,6 +1365,7 @@ pub(crate) mod tests {
                 "Use Embedded Profiles of CMYK Objects ✓",
                 "-",
                 "Page Boxes ·",
+                "Show Whole Media Box ·",
                 "Switch Units",
                 "Comments on the Page ✓",
                 "Next Comment",

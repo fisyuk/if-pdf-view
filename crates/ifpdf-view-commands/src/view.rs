@@ -312,6 +312,19 @@ pub(crate) struct Kept {
     deepest: f64,
 }
 
+impl Kept {
+    /// The same place of the page by its other area, whose top left lies `by` from this one's. Its
+    /// edges are others: none is past the area's.
+    pub(crate) fn of_other_area(self, by: [f64; 2]) -> Kept {
+        let [x, y] = self.middle;
+        Kept {
+            middle: [x + by[0], y + by[1]],
+            past: [0.0; 4],
+            ..self
+        }
+    }
+}
+
 /// How far from the first point of a turn of zooms, along each axis, a zoom is still about it,
 /// logical pixels: a hand on a wheel moves the mouse.
 const PLAY: f64 = 3.0;
@@ -918,6 +931,9 @@ pub struct View {
     pub(crate) line_width: LineWidth,
     /// The boxes are drawn over the page; kept while the window lives, never stored.
     pub(crate) boxes_shown: bool,
+    /// The page's whole media box is wished in place of its crop box ([`crate::session`]'s `area`);
+    /// kept while the window lives, never stored.
+    pub(crate) whole_media: bool,
     /// Preview or a mode of an extension's: Preview
     /// when the window opens; kept while the window lives, never stored.
     pub(crate) mode: Mode,
@@ -1092,6 +1108,7 @@ impl View {
             units: _,
             smoothing: _,
             boxes_shown: _,
+            whole_media: _,
             mode: _,
             check: _,
             repeat: _,
@@ -1240,6 +1257,7 @@ impl Default for View {
             lines: false,
             line_width: LineWidth::default(),
             boxes_shown: false,
+            whole_media: false,
             mode: Mode::Preview,
             check: None,
             repeat: false,
@@ -1470,7 +1488,7 @@ impl View {
             zoom: self.zoom,
             scale: self.scale,
             orientation: self.orientation,
-            center: self.page_point(self.center()),
+            center: self.page_point(self.center()).map(|at| self.told(at)),
         })
     }
 

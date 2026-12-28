@@ -420,6 +420,7 @@ fn boxed(
             crop: stub_box(false, whole),
             bleed: stub_box(false, whole),
             trim: stub_box(true, trim.map(point)),
+            shown: stub_box(false, whole).rect,
             device: [1.0, 0.0, 0.0, -1.0, 0.0, height],
             ..STUB_BOXES
         },

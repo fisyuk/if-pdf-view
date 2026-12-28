@@ -11877,6 +11877,41 @@ pub(crate) mod tests {
             ))
         });
         assert!(!meets, "{rect:?} is off the line");
+
+        // the crop box's frame alone where the page goes on past
+        // it, and with Page Boxes on once, among the others.
+        let far = masonry::kurbo::Rect::new(-1e4, -1e4, 1e4, 1e4);
+        let drawn = |bench: &Bench| {
+            let boxes = bench.shell.shown(bench.window).boxes;
+            boxes.map_or_else(Vec::new, |boxes| {
+                let strokes = box_strokes(&boxes, map, far).into_iter();
+                strokes.map(|(line, _, color)| (line, color)).collect()
+            })
+        };
+        let [r, g, b] = ifpdf_view_commands::BOX_COLORS[1];
+        let of_crop = masonry::peniko::Color::from_rgb8(r, g, b);
+        let crops = |bench: &Bench| {
+            let lines = drawn(bench);
+            let crop = lines.iter().filter(|(_, color)| *color == of_crop).count();
+            (crop, lines.len())
+        };
+        let turn = |bench: &mut Bench, on: bool| {
+            run(bench, "view.media", json!({ "shown": on }));
+            bench.settle();
+        };
+        assert_eq!(crops(&bench), (0, 0), "the crop box is the page's edge");
+        turn(&mut bench, true);
+        assert_eq!(crops(&bench), (4, 4), "the switch alone");
+        run(&mut bench, "view.boxes", json!({}));
+        assert_eq!(crops(&bench), (4, 8), "the media box and the crop box");
+        turn(&mut bench, false);
+        assert_eq!(crops(&bench), (4, 8), "the same list with the switch off");
+        run(&mut bench, "view.boxes", json!({}));
+        turn(&mut bench, true);
+        let plain = File::new("no-crop", &three_pages());
+        open(&mut bench, &plain);
+        bench.settle();
+        assert_eq!(crops(&bench), (0, 0), "no smaller crop box");
     }
 
 
@@ -13953,6 +13988,7 @@ pub(crate) mod tests {
             bleed: huge,
             trim,
             art: broken,
+            shown: overflowing.rect,
             rotate: 0,
             user_unit: 1.0,
             device: [1.0, 0.0, 0.0, -1.0, 0.0, 0.0],
