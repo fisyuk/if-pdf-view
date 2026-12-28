@@ -9,7 +9,9 @@
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::Region;
+use ifpdf_host::Cancel;
+
+use crate::{DrawError, Region};
 
 /// How far from a multiple of half a pixel a coordinate of the cut is taken as on it, in pixels of
 /// the sheet: a die drawn on a 0.1 mm grid puts its
@@ -79,8 +81,8 @@ impl PartialEq for Cut {
 }
 
 impl Cut {
-    /// The cut of `faces`; `None` with no edge left.
-    pub fn new(faces: &[CutFace]) -> Option<Cut> {
+    /// The cut of `faces`; `None` with no edge left, a stop by `cancel` is [`DrawError::Canceled`].
+    pub fn new(faces: &[CutFace], cancel: &Cancel) -> Result<Option<Cut>, DrawError> {
         let mut hasher = DefaultHasher::new();
         // By its two points: an edge, how often it occurs, and by how many outlines more it is run
         // from the first of the points to the second than back, each outline taken one way round.
@@ -130,7 +132,7 @@ impl Cut {
             .map(|(edge, ..)| *edge)
             .collect();
         if edges.is_empty() {
-            return None;
+            return Ok(None);
         }
         let runs = (order.iter()).filter_map(|key| Some((*key, counted.get(key)?.2)));
         let area = covered(
@@ -139,7 +141,8 @@ impl Cut {
                 (ends, times)
             })
             .collect(),
-        );
+            cancel,
+        )?;
         edges.sort_by(|p, q| p.a[1].min(p.b[1]).total_cmp(&q.a[1].min(q.b[1])));
         let tallest = (edges.iter())
             .map(|edge| (edge.a[1] - edge.b[1]).abs())
@@ -160,13 +163,13 @@ impl Cut {
                 ]
             },
         );
-        Some(Cut {
+        Ok(Some(Cut {
             edges,
             tallest,
             bounds,
             area,
             id: hasher.finish(),
-        })
+        }))
     }
 
     /// The edges left: the cut's outline and its holes, none inside it.
@@ -352,8 +355,9 @@ fn signed_area(points: &[[f64; 2]]) -> f64 {
 /// The area within the rings whose edges these are, a place in several of them counted once: each
 /// edge with how many rings more run it from its first point to its second than back, all the rings
 /// one way round. Between two neighboring heights at which an edge ends or two cross, what a level
-/// line has within the rings grows evenly: its length in the middle by the height is the area.
-fn covered(edges: Vec<([[f64; 2]; 2], i32)>) -> f64 {
+/// line has within the rings grows evenly: its length in the middle by the height is the area. `cancel`
+/// is looked at once a height.
+fn covered(edges: Vec<([[f64; 2]; 2], i32)>, cancel: &Cancel) -> Result<f64, DrawError> {
     // From the top down; a level edge bounds no height, and one run as often back is inside.
     let mut edges: Vec<([[f64; 2]; 2], i32)> = (edges.into_iter())
         .filter(|([a, b], times)| a[1] != b[1] && *times != 0)
@@ -375,6 +379,9 @@ fn covered(edges: Vec<([[f64; 2]; 2], i32)>) -> f64 {
     let mut coming = edges.into_iter().peekable();
     let mut here: Vec<([[f64; 2]; 2], i32)> = Vec::new();
     for &[from, to] in heights.array_windows::<2>() {
+        if crate::canceled(cancel) {
+            return Err(DrawError::Canceled);
+        }
         here.retain(|([_, end], _)| end[1] > from);
         while let Some(edge) = coming.next_if(|([start, _], _)| start[1] <= from) {
             here.push(edge);
@@ -416,7 +423,7 @@ fn covered(edges: Vec<([[f64; 2]; 2], i32)>) -> f64 {
             area += length * (to - from);
         }
     }
-    area
+    Ok(area)
 }
 
 #[cfg(test)]
@@ -526,7 +533,7 @@ mod tests {
     fn check(faces: &[CutFace], rings: &[Vec<[f64; 2]>], ppi: f64, [dx, dy]: [f64; 2]) {
         let per = ppi / 72.0;
         let place = CutPlace { per, down: dy };
-        let cut = Cut::new(faces).expect("edges");
+        let cut = Cut::new(faces, &Cancel::new()).unwrap().expect("edges");
         let carved = [
             [12.0, 30.0],
             [15.0, 30.0],
@@ -626,7 +633,7 @@ mod tests {
                     },
                 ];
                 // Two outlines that are one leave the hole's edges alone.
-                let cut = Cut::new(&faces).expect("edges");
+                let cut = Cut::new(&faces, &Cancel::new()).unwrap().expect("edges");
                 let found = cut.area();
                 assert!(
                     (found - area).abs() < 1e-9,
@@ -634,5 +641,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A stop ends the making of a cut of 1,000 rings, one in another and of 400 points each: told once
+    /// it began, it does not go through every height.
+    #[test]
+    fn a_stop_ends_the_making() {
+        let ring = |index: u32| -> Vec<[f64; 2]> {
+            let radius = 10.0 + f64::from(index);
+            let turned = |step: u32| f64::from(step) * std::f64::consts::TAU / 400.0;
+            (0..400)
+                .map(|step| [radius * turned(step).cos(), radius * turned(step).sin()])
+                .collect()
+        };
+        let faces: Vec<CutFace> = (0..1000)
+            .map(|index| CutFace {
+                outline: ring(index),
+                holes: Vec::new(),
+            })
+            .collect();
+        let cancel = Cancel::new();
+        let (began, begins) = std::sync::mpsc::channel();
+        let made = std::thread::scope(|scope| {
+            let making = scope.spawn(|| {
+                began.send(()).expect("the test waits");
+                Cut::new(&faces, &cancel)
+            });
+            begins.recv().expect("the making begins");
+            cancel.cancel();
+            making.join().expect("no panic")
+        });
+        assert!(
+            matches!(made, Err(DrawError::Canceled)),
+            "{:?}",
+            made.map(|cut| cut.is_some())
+        );
     }
 }

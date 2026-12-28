@@ -988,6 +988,8 @@ pub fn moved<'a>(
 
 #[cfg(test)]
 mod tests {
+    use ifpdf_host::Cancel;
+
     use super::*;
     use crate::compose::ShownInk;
     use crate::cover::InkKind;
@@ -1556,10 +1558,14 @@ mod tests {
 
     /// Page 1's die, without its window, as [`scaled`] places it.
     fn scaled_die(frame: [f64; 4], scale: f64) -> Cut {
-        Cut::new(&[CutFace {
-            outline: scaled(&DIE, frame, scale),
-            holes: Vec::new(),
-        }])
+        Cut::new(
+            &[CutFace {
+                outline: scaled(&DIE, frame, scale),
+                holes: Vec::new(),
+            }],
+            &Cancel::new(),
+        )
+        .unwrap()
         .unwrap()
     }
 
@@ -1694,10 +1700,14 @@ mod tests {
         let window = |frame, scale| scaled(&WINDOW, frame, scale);
         for (scale, step, repeats, case) in cases {
             let outline = scaled(&DIE, frame, scale);
-            let cut = Cut::new(&[CutFace {
-                outline: outline.clone(),
-                holes: vec![window(frame, scale)],
-            }])
+            let cut = Cut::new(
+                &[CutFace {
+                    outline: outline.clone(),
+                    holes: vec![window(frame, scale)],
+                }],
+                &Cancel::new(),
+            )
+            .unwrap()
             .unwrap();
             let repeat = crate::field::Repeat {
                 step,
@@ -1809,10 +1819,14 @@ mod tests {
         };
         let frame = [100.0, 50.0, 300.0, 250.0];
         let (top, bottom) = (60.5 + 1e-9, 260.5 - 1e-9);
-        let cut = Cut::new(&[CutFace {
-            outline: vec![[100.0, top], [300.0, top], [300.0, bottom], [100.0, bottom]],
-            holes: Vec::new(),
-        }])
+        let cut = Cut::new(
+            &[CutFace {
+                outline: vec![[100.0, top], [300.0, top], [300.0, bottom], [100.0, bottom]],
+                holes: Vec::new(),
+            }],
+            &Cancel::new(),
+        )
+        .unwrap()
         .unwrap();
         let held = tiles_by_cell(die_tiles(&cut, place, sheet, &|_| 200, false));
         let tiles = |cell: (u32, u32)| held.get(&cell);
@@ -1840,19 +1854,23 @@ mod tests {
         let cyan = ["Cyan".to_string()];
         for step in [0.3, 0.7, 1.0, 1.2] {
             let down = step * 256.0;
-            let cut = Cut::new(&[CutFace {
-                outline: vec![
-                    [256.0, 384.0],
-                    [384.0, 384.0],
-                    [384.0, 384.0 + down],
-                    [512.0, 384.0 + down],
-                    [512.0, 640.0 + down],
-                    [384.0, 640.0 + down],
-                    [384.0, 640.0],
-                    [256.0, 640.0],
-                ],
-                holes: Vec::new(),
-            }])
+            let cut = Cut::new(
+                &[CutFace {
+                    outline: vec![
+                        [256.0, 384.0],
+                        [384.0, 384.0],
+                        [384.0, 384.0 + down],
+                        [512.0, 384.0 + down],
+                        [512.0, 640.0 + down],
+                        [384.0, 640.0 + down],
+                        [384.0, 640.0],
+                        [256.0, 640.0],
+                    ],
+                    holes: Vec::new(),
+                }],
+                &Cancel::new(),
+            )
+            .unwrap()
             .unwrap();
             let all = tiles_by_cell(die_tiles(&cut, place, sheet, &|_| 200, false));
             let field = Field::repeat(sheet, page, &cut_repeat(frame, &cut), 72).unwrap();

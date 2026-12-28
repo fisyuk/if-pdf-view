@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::flatten::{self, Budget};
-use crate::geom::{self, Bbox, UnionFind, Work, clean_ring};
+use crate::geom::{self, Bbox, OverWork, UnionFind, Work, clean_ring};
 use crate::model::{
     MAX_EDGES, MAX_SEGMENTS, Path, Point, Polygon, SNAP_MM, ShapeError, check_path, pt,
 };
@@ -108,7 +108,13 @@ impl Graph {
     /// segments after flattening, more than four million edges after splitting, and lines piled
     /// over one another so that the search for the crossings and for the faces around the
     /// components goes over the [`Work`] allowed for that many segments.
-    pub fn new<'a>(lines: impl IntoIterator<Item = (&'a Path, u32)>) -> Result<Graph, ShapeError> {
+    ///
+    /// **The stop.** `stopped` is asked again and again, at least once for each ring a search walks;
+    /// the graph is `None` once it says so.
+    pub fn new<'a>(
+        lines: impl IntoIterator<Item = (&'a Path, u32)>,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<Option<Graph>, ShapeError> {
         let lines: Vec<(&Path, u32)> = lines.into_iter().collect();
         for (path, _) in &lines {
             check_path(path)?;
@@ -119,8 +125,10 @@ impl Graph {
         let too_large = || ShapeError::TooLarge {
             segments: segs.len(),
         };
-        let net = plane_graph(&segs, pt(SNAP_MM), &mut work)?;
-        divide(net, &mut work).ok_or_else(too_large)
+        let Some(net) = plane_graph(&segs, pt(SNAP_MM), &mut work, stopped)? else {
+            return Ok(None);
+        };
+        divide(net, &mut work, stopped).map_err(|_| too_large())
     }
 }
 
@@ -199,8 +207,14 @@ fn cuts(s: &Seg, t: &Seg, ends: [usize; 4], snap: f64, out: &mut Vec<(bool, f64,
 }
 
 /// The plane graph of the pieces: crossings and near ends split the pieces, points within
-/// `snap` are one, a piece over another is one edge with the bits of both.
-fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Net, ShapeError> {
+/// `snap` are one, a piece over another is one edge with the bits of both. `None` when `stopped`, asked
+/// once for each piece that meets others.
+fn plane_graph(
+    segs: &[Seg],
+    snap: f64,
+    work: &mut Work,
+    stopped: &dyn Fn() -> bool,
+) -> Result<Option<Net>, ShapeError> {
     let too_large = || ShapeError::TooLarge {
         segments: segs.len(),
     };
@@ -220,7 +234,15 @@ fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Net, ShapeErr
         .collect();
     let mut found: Vec<(bool, f64, At)> = Vec::new();
     let mut over = false;
+    let (mut asked, mut ended) = (None, false);
     geom::sweep_one(&boxes, work, |i, j, _| {
+        if asked != Some(j) {
+            asked = Some(j);
+            ended = stopped();
+            if ended {
+                return false;
+            }
+        }
         let (Some(s), Some(t)) = (segs.get(i), segs.get(j)) else {
             return true;
         };
@@ -245,6 +267,9 @@ fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Net, ShapeErr
         !over
     })
     .map_err(|_| too_large())?;
+    if ended {
+        return Ok(None);
+    }
     if over {
         return Err(ShapeError::TooLarge { segments: made });
     }
@@ -323,10 +348,10 @@ fn plane_graph(segs: &[Seg], snap: f64, work: &mut Work) -> Result<Net, ShapeErr
             prev = Some(v);
         }
     }
-    Ok(Net {
+    Ok(Some(Net {
         points: vertices,
         edges,
-    })
+    }))
 }
 
 /// The cycles of the faces of a plane graph: each half-edge's cycle, each cycle's vertices.
@@ -401,9 +426,10 @@ fn trace(g: &Net, alive: &[bool]) -> Cycles {
     Cycles { of_half, rings }
 }
 
-/// The faces and the components of the plane graph, and the sides of its edges; `None` when the
-/// search for the face around each component goes over its work.
-fn divide(g: Net, work: &mut Work) -> Option<Graph> {
+/// The faces and the components of the plane graph, and the sides of its edges; an error when the
+/// search for the face around each component goes over its work, `None` when `stopped`, asked before
+/// each ring that search walks.
+fn divide(g: Net, work: &mut Work, stopped: &dyn Fn() -> bool) -> Result<Option<Graph>, OverWork> {
     // Edges with one ring on both sides divide nothing: free ends and bridges.
     let mut alive = vec![true; g.edges.len()];
     let first = trace(&g, &alive);
@@ -473,7 +499,8 @@ fn divide(g: Net, work: &mut Work) -> Option<Graph> {
         .map(|&c| Bbox::of_points(&ring_points(cycles.rings.get(c).map_or(&[][..], |r| r))))
         .collect();
     let mut around: Vec<Option<usize>> = vec![None; outsides.len()];
-    let found = geom::sweep_two(&out_boxes, &face_boxes, work, |o, f, work| {
+    let mut ended = false;
+    geom::sweep_two(&out_boxes, &face_boxes, work, |o, f, work| {
         let (Some(&oc), Some(&fc)) = (outsides.get(o), faces.get(f)) else {
             return true;
         };
@@ -492,7 +519,8 @@ fn divide(g: Net, work: &mut Work) -> Option<Graph> {
         let (Some(p), Some(ring)) = (g.points.get(v), cycles.rings.get(fc)) else {
             return true;
         };
-        if work.take(ring.len()).is_err() {
+        ended = stopped();
+        if ended || work.take(ring.len()).is_err() {
             return false;
         }
         if !geom::point_in_ring(*p, &ring_points(ring)) {
@@ -513,9 +541,9 @@ fn divide(g: Net, work: &mut Work) -> Option<Graph> {
             }
         }
         true
-    });
-    if found.is_err() {
-        return None;
+    })?;
+    if ended {
+        return Ok(None);
     }
     let ring_of = |c: usize| {
         let ring = cycles.rings.get(c).map_or(&[][..], |r| r);
@@ -557,10 +585,10 @@ fn divide(g: Net, work: &mut Work) -> Option<Graph> {
             components,
         })
         .collect();
-    Some(Graph {
+    Ok(Some(Graph {
         points: g.points,
         edges,
         faces,
         components,
-    })
+    }))
 }

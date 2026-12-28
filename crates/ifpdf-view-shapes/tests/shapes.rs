@@ -2,6 +2,8 @@
 //! to the graph of lines, on shapes drawn here in mm and
 //! converted to points. The staggered cut of Simulate Seamless Print stands on it.
 
+use std::cell::Cell;
+
 use ifpdf_view_shapes::{
     Component, Edge, Face, Graph, POINTS_PER_MM, Path, Point, Polygon, Segment, ShapeError, Side,
 };
@@ -28,7 +30,7 @@ fn poly(pts: &[(f64, f64)]) -> Vec<Segment> {
 
 /// The graph of one path.
 fn graph(path: Vec<Segment>) -> Result<Graph, ShapeError> {
-    Graph::new([(&Path(path), 0)])
+    Ok(Graph::new([(&Path(path), 0)], &|| false)?.expect("no stop"))
 }
 
 /// The graph keeps the order it promises: points, edges, faces and components, the first point of
@@ -74,7 +76,8 @@ fn the_graph_keeps_its_order() {
             64,
         ),
     ];
-    let graph = Graph::new(lines.iter().map(|(path, bits)| (path, *bits))).unwrap();
+    let lines = lines.iter().map(|(path, bits)| (path, *bits));
+    let graph = Graph::new(lines, &|| false).unwrap().expect("no stop");
 
     let points = [
         // The outer ring, with the points other lines put on it.
@@ -196,7 +199,7 @@ fn t7_broken_input() {
     }
     assert!(matches!(graph(curves), Err(ShapeError::TooLarge { .. })));
 
-    let empty = Graph::new([]).unwrap();
+    let empty = graph(Vec::new()).unwrap();
     assert!(empty.points.is_empty() && empty.faces.is_empty());
 
     // A ring of two points and a self-crossing one are no error.
@@ -229,4 +232,38 @@ fn t8_piled_up_input() {
         nested.push(Segment::Close);
     }
     assert!(matches!(graph(nested), Err(ShapeError::TooLarge { .. })));
+}
+
+/// A stop ends either search at the look that tells it: pieces of a line that meet, and rings nested
+/// in one another, each asked for before the ring around it is walked.
+#[test]
+fn a_stop_ends_the_searches() {
+    let zigzag: Vec<(f64, f64)> = (0..40)
+        .map(|i| (f64::from(i), f64::from(i % 2) * 5.0))
+        .collect();
+    let mut nested = Vec::new();
+    for i in 0..30 {
+        let r = 1.0 + f64::from(i);
+        nested.extend(poly(&[(-r, -r), (r, -r), (r, r), (-r, r)]));
+        nested.push(Segment::Close);
+    }
+    // A ring in each of those around it; the first search asks at most once for each of 120 pieces.
+    for (path, least) in [(Path(poly(&zigzag)), 1), (Path(nested), 30 * 29 / 2)] {
+        let looks = Cell::new(0);
+        let stopped_at = |last: usize| {
+            looks.set(0);
+            let stopped = || {
+                looks.set(looks.get() + 1);
+                looks.get() >= last
+            };
+            Graph::new([(&path, 0)], &stopped).unwrap()
+        };
+        assert!(stopped_at(usize::MAX).is_some());
+        let all = looks.get();
+        assert!(all >= least, "{all} looks");
+        for last in 1..=all {
+            assert_eq!(stopped_at(last), None, "at the look {last} of {all}");
+            assert_eq!(looks.get(), last, "no look after the stop");
+        }
+    }
 }

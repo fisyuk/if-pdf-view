@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ifpdf_host::Cancel;
-use ifpdf_view_drawing::{Cut, CutFace, Field, InkKind, Region, Repeat};
+use ifpdf_view_drawing::{Cut, CutFace, DrawError, Field, InkKind, Region, Repeat};
 use ifpdf_view_qc::{DieCut, DieError, die_cut, pixel_region};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -334,8 +334,8 @@ pub(crate) fn frame_inks(view: &View) -> Vec<String> {
 }
 
 /// The cut of a die's faces in the view's points, through the page's device map: `None` with no
-/// edge left.
-fn cut_of(die: &DieCut, device: [f64; 6]) -> Option<Cut> {
+/// edge left; an error at the stop of `cancel` alone.
+fn cut_of(die: &DieCut, device: [f64; 6], cancel: &Cancel) -> Result<Option<Cut>, DrawError> {
     let faces: Vec<CutFace> = (die.faces.iter())
         .map(|face| CutFace {
             outline: (face.outline.0.iter())
@@ -350,7 +350,7 @@ fn cut_of(die: &DieCut, device: [f64; 6]) -> Option<Cut> {
                 .collect(),
         })
         .collect();
-    Cut::new(&faces)
+    Cut::new(&faces, cancel)
 }
 
 /// The window's technical inks, in the inks panel's order.
@@ -1069,7 +1069,9 @@ impl Session {
             let read = match die {
                 Ok(die) => DieRead::Read {
                     bounds: die.bounds.map(|bounds| box_of(bounds, device)),
-                    cut: cut_of(&die, device).map(Arc::new),
+                    cut: cut_of(&die, device, &cancel)
+                        .map_err(|_| JobError::Stopped)?
+                        .map(Arc::new),
                 },
                 Err(DieError::Canceled) => return Err(JobError::Stopped),
                 Err(error) => DieRead::Failed(error.to_string()),

@@ -21,7 +21,7 @@ use ifpdf_view_drawing::{
 };
 use ifpdf_view_extension::{AreaShapes, FillRule};
 use ifpdf_view_qc::snap::{FINE, Near, Of, Place, Spot, middle_box, side_box, snapped};
-use ifpdf_view_qc::{SHOWN_EPSILON, Strip, TOLERANCE, caught, strip_box};
+use ifpdf_view_qc::{Strip, TOLERANCE, caught, strip_box};
 
 use super::catch::{Ask, Found};
 use super::meter::{meter_inks, shift_unknown, shown_shift};
@@ -327,8 +327,8 @@ impl Session {
     /// What a window's composites lay over them in a mode:
     /// `None` while its geometry of the view's key is neither held nor refused,
     /// so its composites wait; `Some(None)` in Preview; else the outlines' work, a refused walk's
-    /// without geometry (the fading alone). The walk's and the crosses' refusals are told in the
-    /// window's message.
+    /// without geometry (the fading alone), as a page's whose boxes are refused. The walk's, the
+    /// boxes' and the crosses' refusals are told in the window's message.
     pub(crate) fn wire_of(&mut self, window: WindowId) -> Option<Option<Arc<Wire>>> {
         let outlines = self.outlines_asked(window);
         let view = self.views.get(&window)?;
@@ -339,30 +339,31 @@ impl Session {
         if view.geometry.key.is_none() || view.geometry.key != key {
             return None;
         }
-        // A refused walk keeps the fading without geometry, told on every return
-        // to a mode, the refusal held from Preview too.
-        let (painted, refused) = match view.geometry.held.as_ref()? {
-            Ok(painted) => (Some(painted.clone()), None),
-            Err(code) => (None, Some(*code)),
-        };
-        let boxes = match view.boxes.as_ref()? {
-            Ok(boxes) => boxes,
-            Err(_) => return Some(None),
+        // A refused walk, or boxes refused, by which the walk would lie, keeps the fading without
+        // geometry, told on every return to a mode, the refusal held from Preview too.
+        let (place, painted, refused) = match (view.boxes.as_ref()?, view.geometry.held.as_ref()?) {
+            (Ok(boxes), Ok(painted)) => (Placement::of(boxes), Some(painted.clone()), None),
+            (Ok(boxes), Err(code)) => (Placement::of(boxes), None, Some(crate::Error::new(code))),
+            (Err(error), _) => (Placement::NOWHERE, None, Some(error.clone())),
         };
         let shown = view.shown_inks().inks;
         let wire = Wire {
             inks: shown.iter().map(|ink| ink.name.clone()).collect(),
-            place: Placement::of(boxes),
+            place,
             width: view.area.scale.max(1.0),
             artwork: outlines.artwork,
             images: outlines.images,
             painted,
         };
-        let refused = refused.or_else(|| wire.painted.as_ref()?.crosses_refused());
-        if let (Some(code), Some(view)) = (refused, self.views.get_mut(&window))
-            && view.message.as_ref().is_none_or(|error| error.code != code)
+        let crosses = || wire.painted.as_ref()?.crosses_refused();
+        let refused = refused.or_else(|| crosses().map(crate::Error::new));
+        if let (Some(refused), Some(view)) = (refused, self.views.get_mut(&window))
+            && view
+                .message
+                .as_ref()
+                .is_none_or(|error| error.code != refused.code)
         {
-            view.message = Some(crate::Error::new(code));
+            view.message = Some(refused);
         }
         Some(Some(Arc::new(wire)))
     }
@@ -657,11 +658,14 @@ impl Basis {
     }
 }
 
-/// `rect` with each side that lies past the `stage` by no more than the engine's rounding of a page's
-/// side ([`SHOWN_EPSILON`]) taken as the stage's own: past it no tool catches a side or a corner.
+/// Points: on a sheet over 2.9 m two roundings to `f32`, of up to 4.88e-4 each, put a side past it.
+const STAGE_SLACK: f64 = 2e-3;
+
+/// `rect` with each side that lies past the `stage` by no more than [`STAGE_SLACK`] taken as the
+/// stage's own: past it no tool catches a side or a corner.
 fn on_the_stage([x0, y0, x1, y1]: [f64; 4], [left, top, right, bottom]: [f64; 4]) -> [f64; 4] {
     let on = |at: f64, from: f64, to: f64| {
-        let within = (from - SHOWN_EPSILON..=to + SHOWN_EPSILON).contains(&at);
+        let within = (from - STAGE_SLACK..=to + STAGE_SLACK).contains(&at);
         if within { at.max(from).min(to) } else { at }
     };
     [
@@ -719,6 +723,12 @@ pub(crate) struct Placement {
 }
 
 impl Placement {
+    /// Of a page whose boxes are refused: no matrix of it is turned back, so nothing is laid.
+    const NOWHERE: Placement = Placement {
+        device: [0.0; 6],
+        height: 0.0,
+    };
+
     fn of(boxes: &PageBoxes) -> Placement {
         Placement {
             device: boxes.device,

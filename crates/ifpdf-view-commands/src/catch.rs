@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_drawing::Painted;
-use ifpdf_view_qc::snap::Place;
+use ifpdf_view_qc::snap::{LEAD, Place, PlaceKind};
 use ifpdf_view_qc::{BUDGET, LATE_BUDGET, MOVE_BUDGET, REACH};
 
 use super::geometry::{Basis, Work};
@@ -335,14 +335,20 @@ impl Session {
             return found;
         }
         given.questions.push(Question { ask, found, open });
-        // A side of the page or of a box is found with no work, so a line's edge is weighed with it: of
-        // two in reach the line takes the nearer. An end takes a point before a nearer line, so what
-        // is found for it stands.
-        if open && (found.is_none() || matches!(ask, Ask::Edge { .. })) {
+        // A side of the page or of a box is found with no work, so the place held is weighed with it, by
+        // the full answer's order: the nearer, but a free end takes a point before a line that is up to
+        // LEAD pixels nearer (`snap::snapped`).
+        if open {
             let of = catches.windows.get(&window);
             let held = holds(of.and_then(|of| of.answered.as_ref()), &basis, ask);
+            let free = matches!(ask, Ask::Snap { along: None, .. });
+            let far = |found: Found| {
+                let line = matches!(found, Found::Place(place) if place.kind == PlaceKind::Line);
+                let lead = if free && line { LEAD } else { 0.0 };
+                ask.from(found) + lead * basis.pixel
+            };
             let both = held.into_iter().chain(found);
-            return both.min_by(|one, other| ask.from(*one).total_cmp(&ask.from(*other)));
+            return both.min_by(|one, other| far(*one).total_cmp(&far(*other)));
         }
         found
     }

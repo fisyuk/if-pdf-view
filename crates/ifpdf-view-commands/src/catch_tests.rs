@@ -251,6 +251,40 @@ fn a_late_catch() {
         assert_eq!(held, (meant, true), "{off} pixels off the panel");
     }
     bench.session.catch_dropped(window);
+
+    // An end there, the two sides 10 pixels apart: it keeps the panel's corner though the page's side
+    // is nearer, for a point goes before a line; of the two sides, and of all that lies on a ray, the
+    // nearer.
+    zoom(&mut bench, 1.0);
+    assert_eq!(pixel(&bench), 1.0);
+    let corner = shown(&bench, [left, top]);
+    let below = corner[1] + 5.0;
+    for (y, along, far) in [
+        (below, None, 0.0),
+        (below, Some(0.0), 0.0),
+        (corner[1], None, left),
+        (corner[1], Some(0.0), 0.0),
+    ] {
+        let place = |bench: &Bench, off: f64| {
+            (bench.session.snap_place(window, [left - off, y], along)).map(|place| place.at)
+        };
+        let end = |bench: &Bench, work, off: f64| {
+            let at = [left - off, y];
+            gives(bench, work, at, Instant::now(), || place(bench, off))
+        };
+        end(&bench, Frame, 4.0);
+        comes(&mut bench);
+        assert!(!end(&bench, Kept, 4.0).1);
+        for (off, meant) in [(4.5, left), (5.5, far)] {
+            let what = format!("{off} pixels off the panel at {y}, along {along:?}");
+            let full = place(&bench, off).expect("a place in reach");
+            super::stands(Some(full), [meant, y], &what);
+            let (held, open) = end(&bench, Later, off);
+            assert!(open, "{what}");
+            super::stands(held, full, &what);
+        }
+        bench.session.catch_dropped(window);
+    }
     zoom(&mut bench, 300.0 / 72.0);
 
     // The user's stop while it flies closes the question; the job itself may have ended before it.

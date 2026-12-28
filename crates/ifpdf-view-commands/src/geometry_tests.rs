@@ -10,12 +10,12 @@ use std::time::Duration;
 use ifpdf_view_document::testing::{
     EDGES_LAYER, EDGES_MY, EDGES_PANEL, EDGES_TURNED, EDGES_X, OVERHANG_PAGE, OVERHANG_TRIM,
     SEAMLESS_PAGE, SEAMLESS_STEP, SEAMLESS_TRIM, SNAPS_CREASE, SNAPS_DISC, SNAPS_INSET, SNAPS_PAGE,
-    SNAPS_UPRIGHT, SNAPS_WIDE, STAGGERED_DIE, crop_rotated_pdf, edges_pdf, edges_turn,
-    overhang_pdf, pages_pdf, seamless_pdf, snaps_pdf, staggered_pdf,
+    SNAPS_UPRIGHT, SNAPS_WIDE, STAGGERED_DIE, boxed_pages_pdf, crop_rotated_pdf, edges_pdf,
+    edges_turn, overhang_pdf, pages_pdf, seamless_pdf, snaps_pdf, staggered_pdf,
 };
 use ifpdf_view_document::{Document, MadeOf};
-use ifpdf_view_drawing::{CUT_PAGE_BYTES, EngineRender, KEPT_BYTES, Kept};
-use ifpdf_view_qc::{Apart, BUDGET};
+use ifpdf_view_drawing::{CUT_PAGE_BYTES, EngineRender, KEPT_BYTES, Kept, PageBoxes};
+use ifpdf_view_qc::{Apart, BUDGET, SHOWN_EPSILON};
 use serde_json::json;
 
 use super::super::breaks::settle;
@@ -610,15 +610,51 @@ fn boxes_before_the_walk() {
     let at = [media[0] + 3.0 * px, media[1]];
     assert_eq!(edge(&bench, at, 90.0), None, "a side past the stage");
 
-    // An A4 whose height the engine rounds to `f32`: the page's top stands past the stage by that.
-    let a4 = pages_pdf(595.32, 841.92, &[(String::from("<< >>"), Vec::new())]);
-    let bench = opened(&folder, &a4);
-    let at = [100.0, 3.0 * pixel(&bench)];
-    near(edge(&bench, at, 0.0), 0.0, 1e-9, "a rounded page's top");
-    let top = [100.0, 0.0];
-    stands(snap(&bench, top, [0.0, 3.0]), top, "its top, for an end");
-    let corner = [0.0, 0.0];
-    stands(snap(&bench, corner, [3.0, 3.0]), corner, "its corner");
+    // The engine gives a page's size in `f32`, so a side of the page stands past the stage: an A4's
+    // top, an A4's top and right, and by two roundings the right of a sheet of 4.6 m whose shown box
+    // does not begin at 0.
+    let a4 = |w, h| format!("/MediaBox [0 0 {w} {h}]");
+    let sheet = "/MediaBox [0 0 13176.4331 700] /CropBox [136.063 136.063 13175.4331 641.8898]";
+    for (boxes, sides, past) in [
+        (a4(595.32, 841.92), [true, false], 1e-5),
+        (a4(595.2756, 841.8898), [true, true], 1e-5),
+        (sheet.to_string(), [false, true], SHOWN_EPSILON),
+    ] {
+        let page = (boxes.clone(), "<< >>".to_string(), Vec::new());
+        let bench = opened(&folder, &boxed_pages_pdf(&[page]));
+        let view = bench.view();
+        let [w, h] = view.size.expect("a page");
+        let Some(Ok(PageBoxes { crop, .. })) = &view.boxes else {
+            panic!("{boxes}: its boxes");
+        };
+        let over = [-crop.rect.top, crop.rect.right - w];
+        assert_eq!(over.map(|over| over > past), sides, "{boxes}: {over:?}");
+        let off = 3.0 * pixel(&bench);
+        for (at, angle, meant, what) in [
+            ([100.0, off], 0.0, 0.0, "the top"),
+            ([100.0, h - off], 0.0, h, "the bottom"),
+            ([off, 100.0], 90.0, 0.0, "the left"),
+            ([w - off, 100.0], 90.0, w, "the right"),
+        ] {
+            near(
+                edge(&bench, at, angle),
+                meant,
+                1e-3,
+                &format!("{boxes}: {what}"),
+            );
+        }
+        for (place, by, what) in [
+            ([100.0, 0.0], [0.0, 3.0], "the top"),
+            ([w, 100.0], [-3.0, 0.0], "the right"),
+            ([w, 0.0], [-3.0, 3.0], "the corner"),
+        ] {
+            stands(
+                snap(&bench, place, by),
+                place,
+                &format!("{boxes}: {what}, for an end"),
+            );
+        }
+    }
 }
 
 /// a line the frame cuts at the seam has no end there.

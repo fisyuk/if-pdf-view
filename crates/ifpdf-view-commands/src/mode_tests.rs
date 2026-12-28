@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use ifpdf_view_document::testing::wire_pdf;
+use ifpdf_view_document::testing::{boxed_pages_pdf, wire_pdf};
 use ifpdf_view_drawing::{Composite, EngineRender, Region};
 use ifpdf_view_extension as wire;
 use serde_json::json;
@@ -376,6 +376,36 @@ fn composites_wait_for_the_walk() {
         Some("draw.page"),
         "told on the mode's return"
     );
+}
+
+/// A page drawn whose boxes are refused, its MediaBox past what a number holds: a mode keeps its
+/// fading without the outlines, and the window's message says why.
+#[test]
+fn a_page_without_boxes_keeps_the_fading() {
+    let folder = Folder::new("modes-no-boxes");
+    let mut bench = Bench::new(Arc::new(EngineRender), 2);
+    points(&mut bench);
+    bench.session.set_area(bench.window, 900.0, 600.0, 1.0);
+    let far = format!("9{}.0", "0".repeat(300));
+    let boxes = format!(
+        "/MediaBox [0 0 {far} {far}] /CropBox [0 0 0.0000001 0.0000001] /UserUnit 10000000000"
+    );
+    let page = (
+        boxes,
+        "<< >>".to_string(),
+        b"0 0 0 1 k 0 0 1 1 re f".to_vec(),
+    );
+    bench.open(&folder.file("no-boxes.pdf", &boxed_pages_pdf(&[page])));
+    let every = |made: &HashMap<(u32, u32), Arc<Composite>>, meant: fn(u8) -> bool| {
+        let mut pixels = made.values().flat_map(|made| made.rgba.chunks(4));
+        !made.is_empty() && pixels.all(|pixel| pixel[..3].iter().all(|v| meant(*v)))
+    };
+    assert!(every(&composed(&mut bench), |v| v < 128), "painted");
+    assert_eq!(bench.message(), None);
+    bench.run("view.wireframe", json!({}));
+    assert!(every(&composed(&mut bench), |v| v == 255), "faded to white");
+    let refused = bench.view().boxes.clone().expect("a page").unwrap_err();
+    assert_eq!(bench.view().message, Some(refused));
 }
 
 /// the window's composites at the shown inks by cell, once its jobs end.

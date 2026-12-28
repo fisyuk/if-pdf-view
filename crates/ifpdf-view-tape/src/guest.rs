@@ -624,6 +624,16 @@ enum Doing {
     Following,
 }
 
+/// The arrows' place: where they put the pointer, surface points, and the step; `alone`
+/// where they began with nothing in progress and moved the aim alone, which the shell cannot tell
+/// from an end moved: they take no end that stands until a button.
+#[derive(Clone, Copy, Debug)]
+struct Nudged {
+    at: [f64; 2],
+    step: f64,
+    alone: bool,
+}
+
 /// The Tape Measure: drag, or click both ends; a held end is moved by dragging it, the held
 /// line whole by dragging it with the right button; Shift keeps steps of 45°; Escape cancels the
 /// line in progress, else clears the held one.
@@ -638,8 +648,8 @@ struct TapeMeasure {
     moving: Option<([f64; 2], bool)>,
     /// The moving end is the line's start (a grabbed `from`).
     swapped: bool,
-    /// The last arrow's place, surface points, and its step.
-    nudged: Option<([f64; 2], f64)>,
+    /// The last arrow's place; an event of the pointer elsewhere forgets it.
+    nudged: Option<Nudged>,
     /// What the moving end, or the line carried whole, snapped to at the last event that asked.
     ///
     snapped: Option<Snapped>,
@@ -882,7 +892,7 @@ impl TapeMeasure {
             self.snapped = None;
             return;
         };
-        let nudged = self.nudged.is_some_and(|(place, _)| place == at);
+        let nudged = self.nudged.is_some_and(|kept| kept.at == at);
         if e.mods.primary || !places.on || nudged {
             self.snapped = Some(Snapped { key, answer: None });
             return;
@@ -1040,7 +1050,7 @@ impl TapeMeasure {
         let way = (at[0] - press[0]).hypot(at[1] - press[1]);
         // At the place an arrow brought a release is meant: no click's shake.
         match self.nudged {
-            Some((place, step)) if place == at => way < step / 2.0,
+            Some(kept) if kept.at == at => way < kept.step / 2.0,
             _ => way <= CLICK,
         }
     }
@@ -1078,8 +1088,9 @@ impl TapeMeasure {
     }
 
     /// An arrow's step while the deeper zoom shows the point: idle and `takes`, the
-    /// end a press at the pointer takes goes by (dx, dy) from its own place; an end that is caught
-    /// goes from there, as the Size Gauge's line; else the pointer goes alone.
+    /// end a press at the pointer takes goes by (dx, dy) from its own place, unless the arrows began
+    /// with the aim alone; an end that is caught goes from there, as the Size Gauge's line; else the
+    /// pointer goes alone.
     fn nudge(
         &mut self,
         view: Option<&Sight>,
@@ -1087,8 +1098,9 @@ impl TapeMeasure {
         (dx, dy, takes): (f64, f64, bool),
     ) -> Reply {
         let step = dx.abs().max(dy.abs());
+        let alone = (self.nudged).is_some_and(|kept| kept.alone && kept.at == e.surface);
         let taken = view
-            .filter(|_| takes && self.doing.is_none())
+            .filter(|_| takes && !alone && self.doing.is_none())
             .and_then(|view| {
                 let held = TapeMeasure::held(view)?;
                 let (other, swapped) = grabbed(view, held, e.surface)?;
@@ -1105,7 +1117,11 @@ impl TapeMeasure {
                 return Reply::Handled;
             }
             self.snapped = None;
-            self.nudged = Some((to, step));
+            self.nudged = Some(Nudged {
+                at: to,
+                step,
+                alone: self.doing.is_none(),
+            });
             return match from {
                 Some(_) => Reply::Nudged { at: to, run: None },
                 None => Reply::Ignored,
@@ -1121,7 +1137,11 @@ impl TapeMeasure {
         let Some((end, at)) = moved else {
             return Reply::Handled;
         };
-        self.nudged = Some((at, step));
+        self.nudged = Some(Nudged {
+            at,
+            step,
+            alone: false,
+        });
         let (from, to) = if swapped { (end, other) } else { (other, end) };
         Reply::Nudged {
             at,
@@ -1221,8 +1241,14 @@ impl TapeMeasure {
         self.check_epoch(view);
         let at = e.surface;
         // An event of the pointer elsewhere forgets the arrows' place.
-        if self.nudged.is_some_and(|(place, _)| place != at) {
+        if self.nudged.is_some_and(|kept| kept.at != at) {
             self.nudged = None;
+        }
+        // A button ends the arrows' hold on the aim alone.
+        if let Some(kept) = &mut self.nudged
+            && matches!(e.kind, PointerKind::Down | PointerKind::Up)
+        {
+            kept.alone = false;
         }
         let primary = e.button == Some(PointerButton::Primary);
         let secondary = e.button == Some(PointerButton::Secondary);

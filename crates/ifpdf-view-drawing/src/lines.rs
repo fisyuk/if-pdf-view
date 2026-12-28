@@ -756,10 +756,14 @@ mod tests {
         }
 
         // With a staggered cut, 8 pixels between the copies.
-        let cut = Cut::new(&[CutFace {
-            outline: vec![[4.0, 4.0], [60.0, 4.0], [60.0, 44.0], [4.0, 44.0]],
-            holes: Vec::new(),
-        }]);
+        let cut = Cut::new(
+            &[CutFace {
+                outline: vec![[4.0, 4.0], [60.0, 4.0], [60.0, 44.0], [4.0, 44.0]],
+                holes: Vec::new(),
+            }],
+            &Cancel::new(),
+        )
+        .unwrap();
         let cut = Arc::new(cut.expect("a cut"));
         let repeat = repeat(Some(Arc::clone(&cut)));
         let field = Field::repeat(sheet, page, &repeat, 72).expect("a field");

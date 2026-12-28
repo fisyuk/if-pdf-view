@@ -1425,6 +1425,48 @@ fn an_end_is_let_go() {
     assert_eq!(state(&s.bench).held, held, "a click on the line");
 }
 
+/// Arrows that began beside a standing line with the aim alone go by its end and leave it, though the
+/// shell says that they take; after a click there, or the mouse moved away and back,
+/// an arrow takes it.
+#[test]
+fn arrows_with_the_aim_alone_leave_an_end() {
+    let mut s = Snaps::new("tape-arrows-alone");
+    let [one, _] = crossings();
+    let px = 72.0 / 300.0;
+    // Over 6 pixels from the pointer and within them of the crossing it has caught.
+    let end = [one[0] - 3.0 * px, one[1] + 2.0 * px];
+    let [a, b] = [end, [end[0], end[1] + 20.0]].map(|at| s.user(at));
+    s.bench.run("tape.set", set([a.x, a.y], [b.x, b.y]));
+    let held = state(&s.bench).held;
+    let step = PointerKind::Nudge {
+        dx: 0.25,
+        dy: 0.0,
+        takes: true,
+    };
+    let mut at = s.beside(one, [4.0, -4.0]);
+    s.to(PLAIN, at);
+    s.caught(one, SnapKind::Crossing, "beside the line");
+    let Reply::Nudged { at: to, run: None } = s.go(step, None, PLAIN, at) else {
+        panic!("a step from the catch");
+    };
+    at = to;
+    for what in ["the second arrow", "the third"] {
+        assert_eq!(s.go(step, None, PLAIN, at), Reply::Ignored, "{what}");
+        assert_eq!(state(&s.bench).held, held, "{what}");
+        at[0] += 0.25;
+        s.to(PLAIN, at);
+    }
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.go(kind, Some(Button::Primary), PLAIN, at);
+    }
+    let taken = s.go(step, None, PLAIN, at);
+    assert!(matches!(taken, Reply::Nudged { run: Some(_), .. }));
+    s.to(PLAIN, [at[0] + 40.0, at[1]]);
+    s.to(PLAIN, at);
+    let taken = s.go(step, None, PLAIN, at);
+    assert!(matches!(taken, Reply::Nudged { run: Some(_), .. }));
+}
+
 /// The shown point of a point of the page.
 fn shown_of(bench: &Bench, at: PagePoint) -> [f64; 2] {
     bench

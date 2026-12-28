@@ -139,7 +139,7 @@ pub fn die_cut(
             bounds,
         });
     }
-    let graph = graph_of(&lines)?;
+    let graph = graph_of(&lines, cancel)?;
     if crate::stopped(cancel) {
         return Err(DieError::Canceled);
     }
@@ -167,8 +167,10 @@ fn path_of(points: &[[f64; 2]], closed: bool) -> Path {
 }
 
 /// The plane graph of an ink's lines, all of them plain.
-fn graph_of(lines: &[Path]) -> Result<Graph, DieError> {
-    Graph::new(lines.iter().map(|line| (line, 0))).map_err(DieError::Shapes)
+fn graph_of(lines: &[Path], cancel: &Cancel) -> Result<Graph, DieError> {
+    let lines = lines.iter().map(|line| (line, 0));
+    let graph = Graph::new(lines, &|| crate::stopped(cancel)).map_err(DieError::Shapes)?;
+    graph.ok_or(DieError::Canceled)
 }
 
 /// The faces of the graph an edge leads out of, straight or through their neighbors, each with the
@@ -448,7 +450,7 @@ mod tests {
             [280.0, 120.0, 320.0, 160.0],
         );
         let lines = [sheet, a, b, window].map(|[l, b, r, t]| rectangle(l, b, r, t));
-        let graph = graph_of(&lines).expect("the lines bound faces");
+        let graph = graph_of(&lines, &Cancel::new()).expect("the lines bound faces");
         let cut = DieCut {
             faces: drop_windows(faces_of(graph)),
             bounds: None,
@@ -480,7 +482,7 @@ mod tests {
                 .chain(windows)
                 .map(|&[l, b, r, t]| rectangle(l, b, r, t))
                 .collect();
-            let graph = graph_of(&lines).expect("the lines bound faces");
+            let graph = graph_of(&lines, &Cancel::new()).expect("the lines bound faces");
             let cut = DieCut {
                 faces: drop_windows(faces_of(graph)),
                 bounds: None,
@@ -516,7 +518,7 @@ mod tests {
                 Segment::Close,
             ]),
         ];
-        let graph = graph_of(&lines).expect("the lines make a graph");
+        let graph = graph_of(&lines, &Cancel::new()).expect("the lines make a graph");
         assert_eq!(graph.faces.len(), 1, "{graph:?}");
         assert_eq!(faces_of(graph), []);
     }
@@ -536,5 +538,33 @@ mod tests {
             Err(DieError::Canceled)
         );
         assert_eq!(read(4, "Die cut"), Err(DieError::Page(4)));
+    }
+
+    /// A stop ends the reading of 1,000 rings, one in another and of 400 points each: told once the
+    /// graph is begun, the search does not go through every ring.
+    #[test]
+    fn a_stop_ends_the_reading_of_a_thousand_rings() {
+        let ring = |index: u32| {
+            let radius = 10.0 + f64::from(index);
+            let turn = std::f64::consts::TAU / 400.0;
+            let points: Vec<[f64; 2]> = (0..400)
+                .map(|step| f64::from(step) * turn)
+                .map(|angle| [radius * angle.cos(), radius * angle.sin()])
+                .collect();
+            path_of(&points, true)
+        };
+        let lines: Vec<Path> = (0..1000).map(ring).collect();
+        let cancel = Cancel::new();
+        let (began, begins) = std::sync::mpsc::channel();
+        let read = std::thread::scope(|scope| {
+            let reading = scope.spawn(|| {
+                began.send(()).expect("the test waits");
+                graph_of(&lines, &cancel).map(|graph| graph.faces.len())
+            });
+            begins.recv().expect("the reading begins");
+            cancel.cancel();
+            reading.join().expect("no panic")
+        });
+        assert_eq!(read, Err(DieError::Canceled));
     }
 }
