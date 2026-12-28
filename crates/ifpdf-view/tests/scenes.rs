@@ -16,7 +16,8 @@ use ifpdf_view::{App, ExportError, Identity, Look, Stamp, draw_scene, update_sen
 use ifpdf_view_commands::Language;
 use ifpdf_view_document::Document;
 use ifpdf_view_drawing::{
-    Composite, DrawError, EngineRender, PageBoxes, PlatesRequest, Render, ShownInks, Tile, testing,
+    Composite, DrawError, EngineRender, OwnColor, PageBoxes, PlatesRequest, Render, ShownInks,
+    Tile, WideColor, testing,
 };
 use ifpdf_view_help::{Help, parse_scene, site};
 use ifpdf_view_updates::Https;
@@ -34,20 +35,25 @@ impl Render for Plates {
         testing::plates(d.hash(), EngineRender.raster(d, r.page, r.ppi)?, r)
     }
 
-    fn composite(&self, _: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+    fn composite(
+        &self,
+        _: &Document,
+        t: &Tile,
+        s: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
         Ok(testing::composite(t, s))
     }
 
-    fn swatch(&self, _: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        Ok(testing::swatch(equivalent))
+    fn tints(&self, _: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        Ok(testing::tints(equivalent))
     }
 
-    fn from_lab(&self, _: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
         Ok(testing::from_lab(lab))
     }
 
-    fn to_lab(&self, _: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        Ok(testing::to_lab(rgb))
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        Ok(testing::to_lab(color))
     }
 
     fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {

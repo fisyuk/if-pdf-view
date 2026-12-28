@@ -22,12 +22,12 @@ use ifpdf_view_document::{Document, InkKind, PROCESS};
 use ifpdf_view_drawing::{
     AreaCell, AreaPlanes, Beneath, Composite, Covered, Cut, DrawError, Field, Finer, GAP, Look,
     OVERLAP, Offsets, OwnColor, Part, Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInks,
-    Substrate, TILE_SIDE, Tile, TileCache, TileKey, TrialLevels, ViewImage, apply_levels,
-    apply_trial, area_layer, area_planes, cells_area, center_out, cover, even_covered, fade_over,
-    faults, fetch, finer, ground_ppi, in_memory, lines_over, lookup, mark_over, moved,
-    on_substrate, outline_over, part, print, printed, printed_cells, quick_first, render_around,
-    render_level, render_map, render_missing, simulate, tile_cells, tile_region, trial_levels,
-    trial_split,
+    Substrate, TILE_SIDE, Tile, TileCache, TileKey, TrialLevels, ViewImage, WideColor,
+    apply_levels, apply_trial, area_layer, area_planes, cells_area, center_out, cover,
+    even_covered, fade_over, faults, fetch, finer, ground_ppi, in_memory, lines_over, lookup,
+    mark_over, moved, on_substrate, outline_over, part, picked_tints, print, printed,
+    printed_cells, quick_first, render_around, render_level, render_map, render_missing, simulate,
+    tile_cells, tile_region, trial_levels, trial_split,
     work::{Budget, Strips, with_call_want, with_strips},
 };
 
@@ -102,7 +102,7 @@ pub(crate) enum What {
 /// a color it is folded over the trial's `bases`, without one it is in the sum of its `owns`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Tried {
-    color: Option<[u8; 3]>,
+    color: Option<WideColor>,
     opacity: u8,
 }
 
@@ -213,6 +213,8 @@ pub(super) struct Composed {
     /// Each with whether it is whole and at its own tile's k: such a one alone is kept across
     /// needs.
     pub composites: Vec<(Composite, bool)>,
+    /// What a base job gives in place of them: the words the apply goes on with.
+    bases: Vec<Composite<u16>>,
     /// The first of a stand-in job's cells that it looked at.
     looked: usize,
     /// What a base job keeps of each tile for the apply.
@@ -2275,12 +2277,12 @@ impl Session {
             })
             .then_some((partial.need.region, partial.need.visible))
         });
-        let owed = |map: &HashMap<TileKey, Arc<Composite>>, own: bool| -> Vec<PictureCell> {
+        let owed = |due: &dyn Fn(&Parts, &PictureCell) -> bool, own: bool| -> Vec<PictureCell> {
             let of = |parts: &Parts, key: &TileKey| {
                 held.is_some_and(|held| held.own(key)) && !parts.low.contains(key)
             };
             let tiles = (parts.iter()).flat_map(|parts| {
-                let cells = parts.cells.iter().filter(|cell| parts.owed(cell, map));
+                let cells = parts.cells.iter().filter(|cell| due(parts, cell));
                 cells.filter(move |cell| !own || of(parts, &cell.key))
             });
             let Some(latest) = latest else {
@@ -2304,13 +2306,13 @@ impl Session {
                 .cloned()
                 .collect()
         };
-        let missing = |map: &HashMap<TileKey, Arc<Composite>>| owed(map, false);
+        let due = |parts: &Parts, cell: &PictureCell| parts.owed(cell, &view.composites);
         let shown_next = || -> Option<Wanted> {
             let [seen, margin] = self.stand_cells(view, &open.document);
             let (tiles, stands) = if seen.is_empty() {
-                (missing(&view.composites), margin)
+                (owed(&due, false), margin)
             } else {
-                (owed(&view.composites, true), seen)
+                (owed(&due, true), seen)
             };
             let (purpose, asked) = if !tiles.is_empty() {
                 (Purpose::Shown, Asked::Held(tiles))
@@ -2326,12 +2328,14 @@ impl Session {
             && let Some((base, fold)) = trial_split(&tried, &trial.ink)
         {
             let bases = || {
-                let tiles = Some(missing(&trial.bases)).filter(|tiles| !tiles.is_empty())?;
+                let due = |parts: &Parts, cell: &PictureCell| parts.owed(cell, &trial.bases);
+                let tiles = Some(owed(&due, false)).filter(|tiles| !tiles.is_empty())?;
                 let (base, fold) = (base.clone(), fold.clone());
                 Some((Purpose::Base, tried.clone(), base, Asked::Held(tiles), fold))
             };
             let owns = || {
-                let tiles = Some(missing(&trial.owns)).filter(|tiles| !tiles.is_empty())?;
+                let due = |parts: &Parts, cell: &PictureCell| parts.owed(cell, &trial.owns);
+                let tiles = Some(owed(&due, false)).filter(|tiles| !tiles.is_empty())?;
                 let mut own = tried.clone();
                 for ink in own.inks.iter_mut().filter(|ink| ink.name == trial.ink) {
                     ink.color = None;
@@ -2526,7 +2530,13 @@ impl Session {
                     kept.filter(|(key, _)| held.contains(key))
                         .map(|(key, fold)| (key, Arc::new(fold))),
                 );
-                map
+                let bases = composed.bases.into_iter();
+                map.extend(
+                    bases
+                        .filter(|base| held.contains(&base.key))
+                        .map(|base| (base.key, Arc::new(base))),
+                );
+                return true;
             }
         };
         let shown = composed.purpose == Purpose::Shown;
@@ -2862,13 +2872,17 @@ impl Session {
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
+        let Some(open) = view.document.and_then(|id| self.documents.get(&id)) else {
+            return false;
+        };
+        let document = open.document.clone();
         let Some((shown, _)) = view.tried_inks() else {
             return false;
         };
-        let colors: Vec<(String, [u8; 3])> = shown
+        let colors: Vec<(String, WideColor)> = shown
             .inks
             .iter()
-            .filter_map(|ink| ink.color.map(|rgb| (ink.name.clone(), rgb)))
+            .filter_map(|ink| ink.color.map(|color| (ink.name.clone(), color)))
             .collect();
         let Some(held) = Self::held_now(view).cloned() else {
             return false;
@@ -2900,12 +2914,13 @@ impl Session {
             Some((Arc::clone(fold), Arc::clone(base)))
         };
         let pairs: Vec<_> = parts.shown().filter_map(pair).collect();
-        let fold: Vec<(String, [u8; 3])> = fold
+        let fold: Vec<(String, WideColor)> = fold
             .into_iter()
             .map(|name| {
                 let own = colors.iter().find(|(ink, _)| *ink == name);
-                let rgb = own.map_or([255; 3], |(_, rgb)| *rgb);
-                (name, rgb)
+                let white = || WideColor::from_srgb([255; 3]);
+                let color = own.map_or_else(white, |(_, color)| *color);
+                (name, color)
             })
             .collect();
         let image = match trial.spare.take() {
@@ -2924,9 +2939,23 @@ impl Session {
             _ => ViewImage::new(key.page, key.ppi, held.need.field, key.region),
         };
         trial.applying = true;
+        let render = Arc::clone(&self.render);
         let handle = jobs.spawn(Job::new(move |_| {
             let mut image = image;
-            apply_bands(&mut image, &pairs, &fold, &opacities, &substrate, back);
+            let fold: Vec<(&str, OwnColor)> = (fold.iter())
+                .map(|(name, color)| {
+                    // Every tile of a page has one color for an ink: the first with its plate.
+                    let plate = pairs.iter().find_map(|(kept, _)| {
+                        let plates = &kept.planes.tile().plates;
+                        plates.iter().find(|plate| plate.name == *name)
+                    });
+                    let tints = guarded(|| picked_tints(&*render, &document, plate, *color));
+                    // Refused, OK is refused by the same call: a move does not repeat it for ever.
+                    let tints = tints.unwrap_or_else(|_| OwnColor::straight(*color));
+                    (name.as_str(), tints)
+                })
+                .collect();
+            apply_bands(&mut image, &pairs, fold, &opacities, &substrate, back);
             Ok(Box::new(Applied { image, key }))
         }));
         let log = self.job_spawned(Some(window), "apply", Vec::new());
@@ -3000,7 +3029,7 @@ impl Session {
             return;
         };
         let page = view.page;
-        type Known = (String, Option<[u16; 4]>, Option<[u8; 3]>);
+        type Known = (String, Option<[u16; 4]>, Option<WideColor>);
         let plates: Vec<Known> = view
             .held
             .as_ref()
@@ -3063,28 +3092,29 @@ impl Session {
             let plate = plates.iter().find(|(plate, ..)| *plate == name);
             let known = view.swatches.get(&name);
             let found = match (plate.and_then(|(.., own)| *own), known) {
-                (Some(rgb), Some(known)) if known.own && known.rgb == rgb => None,
-                (Some(rgb), _) => Some((rgb, true)),
+                (Some(color), Some(known)) if known.own && known.color == color => None,
+                (Some(color), _) => Some((color, true)),
                 (None, Some(_)) => None,
                 (None, None) => equivalent
                     .or_else(|| plate.and_then(|(_, equivalent, _)| *equivalent))
-                    .and_then(|cmyk| guarded(|| render.swatch(&document, cmyk)).ok())
-                    .map(|rgb| (rgb, false)),
+                    .and_then(|cmyk| guarded(|| render.tints(&document, cmyk)).ok())
+                    .map(|tints| (tints.solid(), false)),
             };
-            if let Some((rgb, own)) = found
-                && let Ok(lab) = guarded(|| render.to_lab(&document, rgb))
+            if let Some((color, own)) = found
+                && let Ok(lab) = guarded(|| render.to_lab(color))
             {
-                view.swatches.insert(name.clone(), Swatch { rgb, lab, own });
+                let swatch = Swatch { color, lab, own };
+                view.swatches.insert(name.clone(), swatch);
                 view.shades.remove(&name);
-                if let Some(shade) = shade_of(rgb, &substrate)
-                    && let Ok(lab) = guarded(|| render.to_lab(&document, shade))
+                if let Some(shade) = shade_of(color.srgb(), &substrate)
+                    && let Ok(lab) = guarded(|| render.to_lab(WideColor::from_srgb(shade)))
                 {
                     view.shades.insert(name.clone(), (shade, lab));
                 }
             }
             let known = view.swatches.get(&name);
             list.push(ListedInk {
-                swatch: known.map(|swatch| swatch.rgb),
+                swatch: known.map(|swatch| swatch.color.srgb()),
                 lab: known.map(|swatch| swatch.lab),
                 shade: view.shades.get(&name).copied(),
                 name,
@@ -3163,17 +3193,16 @@ impl Session {
             .unwrap_or_default()
     }
 
-    /// The display sRGB of a Lab color by the render of the window's document; `None` with
-    /// no document or a refusal.
-    pub fn from_lab(&self, window: WindowId, lab: [f32; 3]) -> Option<[u8; 3]> {
-        let document = self.document_of(window)?;
-        guarded(|| self.render.from_lab(document, lab)).ok()
+    /// A Lab color by the render; `None` in a window without a document or by a refusal.
+    pub fn from_lab(&self, window: WindowId, lab: [f32; 3]) -> Option<WideColor> {
+        self.document_of(window)?;
+        guarded(|| self.render.from_lab(lab)).ok()
     }
 
-    /// The Lab of a display sRGB color by the render of the window's document.
+    /// The Lab of a color of sRGB, as [`Session::from_lab`].
     pub fn to_lab(&self, window: WindowId, rgb: [u8; 3]) -> Option<[f32; 3]> {
-        let document = self.document_of(window)?;
-        guarded(|| self.render.to_lab(document, rgb)).ok()
+        self.document_of(window)?;
+        guarded(|| self.render.to_lab(WideColor::from_srgb(rgb))).ok()
     }
 
     /// How long the window's document's hash took in its opening.
@@ -3237,17 +3266,14 @@ impl Session {
         let Some(view) = self.views.get(&window) else {
             return;
         };
-        let Some(document) = self.document_of(window).cloned() else {
-            return;
-        };
         let substrate = view.substrate.drawn();
         let render = Arc::clone(&self.render);
         let shades = view
             .swatches
             .iter()
             .filter_map(|(name, swatch)| {
-                let shade = shade_of(swatch.rgb, &substrate)?;
-                let lab = guarded(|| render.to_lab(&document, shade)).ok()?;
+                let shade = shade_of(swatch.color.srgb(), &substrate)?;
+                let lab = guarded(|| render.to_lab(WideColor::from_srgb(shade))).ok()?;
                 Some((name.clone(), (shade, lab)))
             })
             .collect();
@@ -4133,7 +4159,11 @@ impl Parts {
     /// Whether a held cell's composite is still to be made: it has none, or one that does not hold
     /// the part there is now, for a neighbor came, or one of a lower k, for a sharp neighbor took a
     /// quick one's place. One that holds more than the part stands.
-    pub(super) fn owed(&self, tile: &PictureCell, map: &HashMap<TileKey, Arc<Composite>>) -> bool {
+    pub(super) fn owed<T>(
+        &self,
+        tile: &PictureCell,
+        map: &HashMap<TileKey, Arc<Composite<T>>>,
+    ) -> bool {
         let made = map.get(&tile.key);
         if made.is_some_and(|made| (made.region, made.k) == (tile.region, tile.key.k)) {
             return false;
@@ -4145,7 +4175,7 @@ impl Parts {
 
     /// Whether none of the image's cells is owed a composite. An image made before would have white
     /// strips, and would never be made again, its key being the same.
-    pub(super) fn done(&self, map: &HashMap<TileKey, Arc<Composite>>) -> bool {
+    pub(super) fn done<T>(&self, map: &HashMap<TileKey, Arc<Composite<T>>>) -> bool {
         !self.shown().any(|cell| self.owed(cell, map))
     }
 }
@@ -4271,50 +4301,51 @@ pub(super) fn refused_tile(error: DrawError) -> JobError {
 }
 
 /// One tile as the page shows it, in the window, in small or in an extension's
-/// picture: on the substrate, by `simulate` where the Simulation mode mixes its levels, else covered by
-/// `covering` and composed of `composed`; and the covered tile, where anything covers. A trial's
-/// `base` and one ink in black do not lay: neither has levels here. Last the lines of a page of
-/// lines alone are mixed with the ground's color, but in a base, whose apply
-/// mixes them. A smoothed tile but a base is composed with its ring and cropped, so that an edge at
-/// its border is as in one piece; the covered tile, of the larger region, is then not
-/// given.
+/// picture: on the substrate, by `simulate` where the Simulation mode mixes its levels,
+/// else covered by `covering` and composed of `composed`. One ink in black does not lay, and has no
+/// levels here. A smoothed tile is composed with its ring and cropped, so that an edge at its border
+/// is as in one piece. All of that is in the words of the wide RGB; then the tile goes
+/// to sRGB, once, and last the lines of a page of lines alone are mixed with the ground's color.
+///
 pub(super) fn compose_tile(
     render: &dyn Render,
     document: &Document,
     printed: &Tile,
-    (covering, composed): (&ShownInks, &ShownInks),
-    base: bool,
-) -> Result<(Composite, Option<Covered>), JobError> {
-    let inks = (covering, composed);
-    let larger = (!base && !covering.black).then(|| printed.with_ring(covering));
-    let larger = larger.flatten();
-    let whole = larger.as_ref().unwrap_or(printed);
-    let (mut composite, mut covered) = compose_whole(render, document, whole, inks, base)?;
-    if larger.is_some() {
-        (composite, covered) = (composite.crop(printed), None);
-    }
-    if !base && let Some(lines) = &printed.lines {
+    inks: (&ShownInks, &ShownInks),
+) -> Result<Composite, JobError> {
+    let covering = inks.0;
+    let lays = !covering.black;
+    let words = match lays.then(|| printed.with_ring(covering)).flatten() {
+        Some(larger) => {
+            let (words, _) = compose_whole(render, document, &larger, inks, lays)?;
+            // First, so that no pixel of the ring goes to sRGB.
+            words.crop(printed)
+        }
+        None => compose_whole(render, document, printed, inks, lays)?.0,
+    };
+    let mut composite = words.srgb();
+    if let Some(lines) = &printed.lines {
         let mut grounds = Vec::with_capacity(2);
         for ground in printed.grounds(covering.substrate.kind) {
-            let (ground, _) = compose_whole(render, document, &ground, inks, false)?;
-            grounds.extend(ground.rgba.first_chunk().copied());
+            let (ground, _) = compose_whole(render, document, &ground, inks, lays)?;
+            grounds.extend(ground.srgb().rgba.first_chunk().copied());
         }
         let Region { x, y, width, .. } = printed.region;
         let rgba = &mut composite.rgba;
         lines_over(printed.region, &lines.share, &grounds, rgba, (x, y), width);
     }
-    Ok((composite, covered))
+    Ok(composite)
 }
 
-/// A tile as [`compose_tile`] has it, the lines in their whole inks.
+/// A tile as [`compose_tile`] has it, the lines in their whole inks, in words of the wide RGB; and
+/// the covered tile, where anything covers. A trial's base does not lay either (`lays`).
 fn compose_whole(
     render: &dyn Render,
     document: &Document,
     printed: &Tile,
     (covering, composed): (&ShownInks, &ShownInks),
-    base: bool,
-) -> Result<(Composite, Option<Covered>), JobError> {
-    let lays = !base && !covering.black;
+    lays: bool,
+) -> Result<(Composite<u16>, Option<Covered>), JobError> {
     if lays
         && let Some(composite) =
             simulate(render, document, printed, covering).map_err(refused_tile)?
@@ -4336,7 +4367,7 @@ fn compose_whole(
     Ok((composite, covered))
 }
 
-/// A trial's base of a tile: its composite, the planes the apply lays over it, and in the
+/// A trial's base of a tile: its composite in words, the planes the apply lays over it, and in the
 /// Simulation mode the levels, where the tile has a need of them.
 pub(super) fn trial_base(
     render: &dyn Render,
@@ -4344,14 +4375,14 @@ pub(super) fn trial_base(
     printed: Arc<Tile>,
     (covering, composed): (&ShownInks, &ShownInks),
     fold: &[String],
-) -> Result<(Composite, FoldPlanes, Option<TrialLevels>), JobError> {
+) -> Result<(Composite<u16>, FoldPlanes, Option<TrialLevels>), JobError> {
     let levels =
         trial_levels(render, document, &printed, covering, composed, fold).map_err(refused_tile)?;
     let (composite, covered, levels) = match levels {
         Some((last, covered, levels)) => (last, covered, Some(levels)),
         None => {
             let inks = (covering, composed);
-            let (composite, covered) = compose_tile(render, document, &printed, inks, true)?;
+            let (composite, covered) = compose_whole(render, document, &printed, inks, false)?;
             (composite, covered, None)
         }
     };
@@ -4385,10 +4416,10 @@ pub(super) fn ground_bases(
     grounds.map(one).collect()
 }
 
-/// What a trial's move lays over a base: the colors of the fold's inks and, in the Simulation
+/// What a trial's move lays over a base: the colors of the fold's inks by their tints and, in the Simulation
 /// mode, the opacities, on the substrate by the tile's share.
 pub(super) struct Move<'a> {
-    pub fold: Vec<(&'a str, [u8; 3])>,
+    pub fold: Vec<(&'a str, OwnColor)>,
     pub opacities: Vec<(&'a str, u8)>,
     pub substrate: &'a Substrate,
     pub back: bool,
@@ -4398,7 +4429,7 @@ impl Move<'_> {
     /// The move over one tile's base, in a band `width` pixels wide from `at`.
     fn lay(
         &self,
-        base: &Composite,
+        base: &Composite<u16>,
         (planes, levels): (&FoldPlanes, Option<&TrialLevels>),
         band: &mut [u8],
         at: (u32, u32),
@@ -4437,7 +4468,7 @@ impl Move<'_> {
     /// The move over the base of one tile, its lines mixed with `grounds`.
     pub(super) fn over(
         &self,
-        base: &Composite,
+        base: &Composite<u16>,
         (planes, levels): (&FoldPlanes, Option<&TrialLevels>),
         grounds: &[[u8; 3]],
         band: &mut [u8],
@@ -4514,7 +4545,13 @@ pub(super) fn composite_job(
                 filled.map(|filled| (laid, filled))
             })
             .transpose()?;
-        type Chunk = Result<Vec<(Composite, bool, Option<Fold>)>, JobError>;
+        /// A cell's picture, with whether it is whole and at its own tile's k; or its base with what
+        /// the apply takes.
+        enum Made {
+            Shown(Composite, bool),
+            Base(Composite<u16>, Box<Fold>),
+        }
+        type Chunk = Result<Vec<Made>, JobError>;
         // The threads' priority classes, for the log's `threads` line.
         let read_classes = timed && crate::timing::classes_wanted();
         let classes = std::sync::Mutex::new(Vec::new());
@@ -4559,17 +4596,16 @@ pub(super) fn composite_job(
                                 let grounds = ground_bases(render, document, &printed, inks, fold)?;
                                 let (composite, planes, levels) =
                                     trial_base(render, document, printed, inks, fold)?;
-                                (composite, Some((planes, levels, grounds)))
+                                (None, Some((composite, planes, levels, grounds)))
                             } else {
-                                (
-                                    compose_tile(render, document, &printed, inks, false)?.0,
-                                    None,
-                                )
+                                (Some(compose_tile(render, document, &printed, inks)?), None)
                             };
                             // the artwork faded under View's marks,
                             // with or without the outlines; a base keeps it for the apply.
                             let fade = (shown.wire.as_deref()).map(|wire| wire.artwork);
-                            if !keep && let Some(artwork) = fade {
+                            if let Some(composite) = &mut composite
+                                && let Some(artwork) = fade
+                            {
                                 let Region { x, y, width, .. } = tile.region;
                                 let rgba = &mut composite.rgba;
                                 fade_over(tile.region, artwork, rgba, (x, y), width);
@@ -4577,7 +4613,9 @@ pub(super) fn composite_job(
                             let marked = treatment
                                 .and_then(|treatment| treatment.marking.as_ref())
                                 .map(|marking| (marking.marks.mask(tile), marking.look));
-                            if !keep && let Some((mask, look)) = &marked {
+                            if let Some(composite) = &mut composite
+                                && let Some((mask, look)) = &marked
+                            {
                                 let Region { x, y, width, .. } = tile.region;
                                 mark_over(
                                     tile.region,
@@ -4595,7 +4633,9 @@ pub(super) fn composite_job(
                                 layer: (filled.as_ref())
                                     .and_then(|(laid, filled)| filled.layer(laid, at, part, moves)),
                             });
-                            if !keep && let Some(areas) = &areas {
+                            if let Some(composite) = &mut composite
+                                && let Some(areas) = &areas
+                            {
                                 let Region { x, y, width, .. } = tile.region;
                                 areas.lay(tile.region, &mut composite.rgba, (x, y), width);
                             }
@@ -4609,7 +4649,9 @@ pub(super) fn composite_job(
                                     (moves.faults(part, &shown.printing), fault_look(color))
                                 })
                                 .filter(|(mask, _)| mask.iter().any(|byte| *byte != 0));
-                            if !keep && let Some((mask, look)) = &faults {
+                            if let Some(composite) = &mut composite
+                                && let Some((mask, look)) = &faults
+                            {
                                 let Region { x, y, width, .. } = tile.region;
                                 let rgba = &mut composite.rgba;
                                 mark_over(tile.region, mask, look, rgba, (x, y), width);
@@ -4629,25 +4671,33 @@ pub(super) fn composite_job(
                                     outline_mask(of, at, cancel, refused)?
                                 }
                             };
-                            if !keep && let Some(mask) = &outlines {
+                            if let Some(composite) = &mut composite
+                                && let Some(mask) = &outlines
+                            {
                                 let Region { x, y, width, .. } = tile.region;
                                 let rgba = &mut composite.rgba;
                                 outline_over(tile.region, mask, rgba, (x, y), width);
                             }
-                            let fold = kept.map(|(planes, levels, grounds)| Fold {
-                                planes,
-                                levels,
-                                grounds,
-                                marked,
-                                areas,
-                                faults,
-                                fade,
-                                outlines,
-                            });
-                            composite.k = part.k;
-                            let whole =
-                                (composite.region, composite.k) == (held.region, held.key.k);
-                            out.push((composite, whole, fold));
+                            if let Some(mut composite) = composite {
+                                composite.k = part.k;
+                                let whole =
+                                    (composite.region, composite.k) == (held.region, held.key.k);
+                                out.push(Made::Shown(composite, whole));
+                            }
+                            if let Some((mut base, planes, levels, grounds)) = kept {
+                                base.k = part.k;
+                                let fold = Fold {
+                                    planes,
+                                    levels,
+                                    grounds,
+                                    marked,
+                                    areas,
+                                    faults,
+                                    fade,
+                                    outlines,
+                                };
+                                out.push(Made::Base(base, Box::new(fold)));
+                            }
                         }
                         Ok(out)
                     })
@@ -4664,20 +4714,23 @@ pub(super) fn composite_job(
         });
         drop(grant);
         let mut composites = Vec::with_capacity(cells.len());
-        let mut folds = Vec::new();
+        let (mut bases, mut folds) = (Vec::new(), Vec::new());
         for chunk in chunks {
-            for (composite, whole, fold) in chunk? {
-                if let Some(fold) = fold {
-                    folds.push((composite.key, fold));
+            for made in chunk? {
+                match made {
+                    Made::Shown(composite, whole) => composites.push((composite, whole)),
+                    Made::Base(base, fold) => {
+                        folds.push((base.key, *fold));
+                        bases.push(base);
+                    }
                 }
-                composites.push((composite, whole));
             }
         }
         let log = CallLog {
             start: Some(started),
             end: Some(Instant::now()),
             grant: taken,
-            composites: Some(composites.len()),
+            composites: Some(composites.len() + bases.len()),
             took: Some(started.elapsed()),
             classes: Some(
                 classes
@@ -4693,6 +4746,7 @@ pub(super) fn composite_job(
         Ok(Box::new(Composed {
             purpose,
             composites,
+            bases,
             looked,
             folds,
             refused,
@@ -4712,8 +4766,8 @@ pub(super) fn composite_job(
 /// and in a mode its outlines.
 fn apply_bands(
     image: &mut ViewImage,
-    pairs: &[(Arc<Fold>, Arc<Composite>)],
-    fold: &[(String, [u8; 3])],
+    pairs: &[(Arc<Fold>, Arc<Composite<u16>>)],
+    fold: Vec<(&str, OwnColor)>,
     opacities: &[(String, u8)],
     substrate: &Substrate,
     back: bool,
@@ -4722,9 +4776,7 @@ fn apply_bands(
     let origin = (image.region.x, image.region.y);
     let band_bytes = (TILE_SIDE as usize * width as usize * 4).max(4);
     let made = Move {
-        fold: (fold.iter())
-            .map(|(name, rgb)| (name.as_str(), *rgb))
-            .collect(),
+        fold,
         opacities: (opacities.iter())
             .map(|(name, opacity)| (name.as_str(), *opacity))
             .collect(),

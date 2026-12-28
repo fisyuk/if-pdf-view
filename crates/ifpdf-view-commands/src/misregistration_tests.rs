@@ -494,8 +494,10 @@ fn no_image_from_a_part_owed() {
     let (first, last) = made[made.len() - 36..].split_at(32);
     assert!(first.iter().all(|column| *column != shared), "{first:?}");
     assert_eq!(last, [shared; 4], "the shared cells last");
+    let image = shown(&bench);
+    let mut pixels = image.rgba.chunks(4);
     assert!(
-        shown(&bench).rgba.iter().all(|byte| *byte != 255),
+        pixels.all(|pixel| pixel[..3].iter().all(|byte| *byte != 255)),
         "no paper"
     );
 }

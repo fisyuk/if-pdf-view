@@ -3304,7 +3304,7 @@ fn a_page_of_lines_is_drawn_once_and_a_pdf_as_ever() {
     for tile in bench.tiles(w) {
         let inks = bench.session.shown_inks(w);
         let whole = EngineRender.composite(&document, &tile, &inks);
-        full.extend(colors(&whole.expect("the composite").rgba));
+        full.extend(colors(&whole.expect("the composite").srgb().rgba));
     }
     assert_eq!(full.len(), 3);
     let whole_and_mixed = |shown: &std::collections::BTreeSet<[u8; 4]>, what: &str| {

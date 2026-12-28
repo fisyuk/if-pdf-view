@@ -15,6 +15,7 @@ use std::time::Duration;
 use ifpdf_view_drawing::{
     Composite, Drawn, Field, ImageFilter, InkKind, Look, ObjectProfiles, Offsets, Overlay,
     PageBoxes, Print, ROUGH_K, Region, Repeat, ShownInks, TILE_SIDE, Tile, TileKey, ViewImage,
+    WideColor,
 };
 use ifpdf_view_extension::AreaShapes;
 use ifpdf_view_qc::{Apart, Flexo, Marks};
@@ -801,7 +802,9 @@ pub(crate) struct Overview {
 /// The color of an ink's square in the list.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Swatch {
-    pub(crate) rgb: [u8; 3],
+    /// The last tone of the ink's table. The square is its sRGB, one for many of them; the Lab is
+    /// its own.
+    pub(crate) color: WideColor,
     pub(crate) lab: [f32; 3],
     /// The solid of the color the file gives the ink on the page shown last with it; else that of
     /// its CMYK, which gives way to such a one.

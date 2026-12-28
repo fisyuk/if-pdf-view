@@ -8,15 +8,21 @@ use std::sync::OnceLock;
 
 use ifpdf_view_document::Document;
 
-use crate::compose::{Beneath, Composite, Lay, ShownInk, ShownInks, blend, on_substrate, overlap};
+use crate::colors::OwnColor;
+use crate::compose::{
+    Beneath, Composite, Lay, ShownInk, ShownInks, fold_row, lay_whole, on_substrate, overlap,
+    planes,
+};
 use crate::cover::{
     Covered, InkKind, SUBSTRATE_WHITE, Substrate, SubstrateKind, cover, covered, walk,
 };
 use crate::tiles::Tile;
+use crate::wide::{self, WideColor, ways};
 use crate::{DrawError, Render, edge};
 
 /// The whole of a pixel, 255 · 255: an opacity of 255 at a plate value of 255.
 const WHOLE: u32 = 65025;
+
 
 
 struct Tables {
@@ -130,26 +136,26 @@ pub enum Overlay {
 struct Row {
     /// The share of each pixel not yet given to a level, of [`WHOLE`].
     left: Vec<u32>,
-    /// The light given so far, of 65535 · [`WHOLE`].
-    light: Vec<[u32; 3]>,
+    /// The light given so far, of [`WHOLE`].
+    light: Vec<[f32; 3]>,
 }
 
 impl Row {
     fn new(width: usize) -> Row {
         Row {
             left: vec![WHOLE; width],
-            light: vec![[0; 3]; width],
+            light: vec![[0.0; 3]; width],
         }
     }
 
     fn clear(&mut self) {
         self.left.fill(WHOLE);
-        self.light.fill([0; 3]);
+        self.light.fill([0.0; 3]);
     }
 
     /// The level `rgba` of a covering ink of `opacity` laid by `samples`.
-    fn level(&mut self, rgba: &[u8], samples: &[u8], opacity: u8) {
-        let tables = tables();
+    fn level(&mut self, rgba: &[u16], samples: &[u8], opacity: u8) {
+        let ways = ways();
         let pixels = rgba.as_chunks::<4>().0.iter().zip(samples);
         for ((p, light), (pixel, v)) in self.left.iter_mut().zip(&mut self.light).zip(pixels) {
             let a = u32::from(opacity) * u32::from(*v);
@@ -157,22 +163,23 @@ impl Row {
                 continue;
             }
             let rest = left(*p, a);
-            for (light, c) in light.iter_mut().zip(pixel) {
-                *light += (*p - rest) * tables.light(*c);
+            let given = (*p - rest) as f32;
+            for (light, word) in light.iter_mut().zip(pixel) {
+                *light += given * ways.light(*word);
             }
             *p = rest;
         }
     }
 
     /// The last level, the picture of all the inks, in what is left; the row's colors to `out`.
-    fn end(&self, rgba: &[u8], out: &mut [u8]) {
-        let tables = tables();
+    fn end(&self, rgba: &[u16], out: &mut [u16]) {
+        let ways = ways();
         let pixels = rgba.as_chunks::<4>().0.iter();
         let to = out.as_chunks_mut::<4>().0.iter_mut();
         for (((p, light), pixel), to) in self.left.iter().zip(&self.light).zip(pixels).zip(to) {
-            for ((light, c), to) in light.iter().zip(pixel).zip(to) {
-                let light = light + p * tables.light(*c);
-                *to = tables.code((light + WHOLE / 2) / WHOLE);
+            for ((light, word), to) in light.iter().zip(pixel).zip(to) {
+                let light = light + *p as f32 * ways.light(*word);
+                *to = ways.word(light / WHOLE as f32);
             }
         }
     }
@@ -229,12 +236,8 @@ fn over_mix(substrate: &Substrate, back: bool) -> (Option<[u8; 3]>, Substrate) {
 }
 
 /// Lays a clear film's tint over a mix.
-fn tint_over(rgba: &mut [u8], tint: [u8; 3]) {
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        for (channel, c) in pixel.iter_mut().zip(tint) {
-            *channel = blend(*channel, u8::MAX, c);
-        }
-    }
+fn tint_over(rgba: &mut [u16], tint: [u8; 3]) {
+    lay_whole(rgba.as_chunks_mut::<4>().0, WideColor::from_srgb(tint));
 }
 
 /// A covering ink's level in a tile.
@@ -245,7 +248,7 @@ struct Level<'a> {
     /// The ink's plate as laid.
     samples: &'a [u8],
     /// The picture of the inks from it up, on white paper.
-    rgba: Vec<u8>,
+    rgba: Vec<u16>,
 }
 
 /// A tile's levels, not mixed and without the substrate.
@@ -257,7 +260,7 @@ struct Pictures<'a> {
     /// Their planes as the Technical and the Varnish inks leave them.
     covered: Option<Covered>,
     /// The last level's picture, of all the inks.
-    last: Composite,
+    last: Composite<u16>,
 }
 
 /// The levels of `tile` by the inks `shown`, whose `walk` is given, each a picture of those `drawn`
@@ -319,7 +322,7 @@ fn pictures<'a>(
 /// The two last passes of the even edges over a picture with covering inks: by the planes of the
 /// inks `shown` as `laid`, then as `covered`. The substrate is in the picture already, so an edge on
 /// it is as good as one on paper, and both are told white paper.
-fn last_passes(rgba: &mut [u8], laid: &Tile, covered: &Tile, shown: ShownInks) {
+fn last_passes(rgba: &mut [u16], laid: &Tile, covered: &Tile, shown: ShownInks) {
     let on_paper = ShownInks {
         substrate: Substrate::default(),
         ..shown
@@ -333,7 +336,7 @@ fn last_passes(rgba: &mut [u8], laid: &Tile, covered: &Tile, shown: ShownInks) {
 /// `covered` has it, on its substrate. Nothing where no ink covers another or a substrate other than
 /// white paper, and where each that does hides all or nothing of every pixel: there the composite's
 /// own pass is right, and two more would move even edges.
-pub fn even_covered(rgba: &mut [u8], tile: &Tile, covered: Option<&Covered>, shown: &ShownInks) {
+pub fn even_covered(rgba: &mut [u16], tile: &Tile, covered: Option<&Covered>, shown: &ShownInks) {
     if let Some(covered) = covered.filter(|covered| tile.key.k >= 2 && covered.cuts()) {
         last_passes(rgba, tile, covered.tile(), shown.clone());
     }
@@ -347,7 +350,7 @@ pub fn simulate(
     document: &Document,
     tile: &Tile,
     shown: &ShownInks,
-) -> Result<Option<Composite>, DrawError> {
+) -> Result<Option<Composite<u16>>, DrawError> {
     let walk = walk(shown);
     let Some(pictures) = pictures((render, document), tile, shown, &walk, shown)? else {
         return Ok(None);
@@ -368,7 +371,7 @@ pub fn simulate(
     on_substrate(&mut last.rgba, tile.region, &beneath);
 
     let width = (tile.region.width as usize).max(1);
-    let mut rgba = vec![u8::MAX; last.rgba.len()];
+    let mut rgba = vec![u16::MAX; last.rgba.len()];
     let mut row = Row::new(width);
     let rows = rgba.chunks_mut(width * 4).zip(last.rgba.chunks(width * 4));
     for (y, (out, last)) in rows.enumerate() {
@@ -400,14 +403,14 @@ struct TrialLevel {
     /// The covering ink and its plate as laid.
     ink: String,
     samples: Vec<u8>,
-    rgba: Vec<u8>,
+    rgba: Vec<u16>,
     /// The inks of the fold that it holds.
     holds: Vec<String>,
 }
 
 /// The base of a trial in a tile with levels: the picture of the last, the planes as the Technical
 /// and the Varnish inks leave them, and the levels over it.
-pub type LeveledBase = (Composite, Option<Covered>, TrialLevels);
+pub type LeveledBase = (Composite<u16>, Option<Covered>, TrialLevels);
 
 /// The trial's base of `tile` in the Simulation mode: the levels of the inks `shown`, each of
 /// the inks `base` of [`crate::trial_split`] it holds and without the inks of its `fold`. `None`
@@ -437,21 +440,6 @@ pub fn trial_levels(
     Ok(Some((pictures.last, pictures.covered, TrialLevels(levels))))
 }
 
-/// The planes of a fold laid on a row of pixels, `from` the row's first sample.
-fn fold_row(rgba: &mut [u8], planes: &[(&[u8], [u8; 3])], from: usize) {
-    for (samples, color) in planes {
-        let samples = samples.get(from..).unwrap_or_default();
-        for (pixel, v) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
-            if *v == 0 {
-                continue;
-            }
-            for (channel, c) in pixel.iter_mut().zip(color) {
-                *channel = blend(*channel, *v, *c);
-            }
-        }
-    }
-}
-
 /// A trial's move over the levels of a tile, as [`crate::apply_trial`] over a base without
 /// them, whose arguments it has: on each level the inks of the fold it holds, the substrate under
 /// the last, `base`, the mix by the `opacities` of the covering inks, and a clear film's tint of
@@ -459,10 +447,10 @@ fn fold_row(rgba: &mut [u8], planes: &[(&[u8], [u8; 3])], from: usize) {
 /// the composite after the trial has them.
 #[allow(clippy::too_many_arguments)] // `apply_trial`'s, with the levels and their opacities
 pub fn apply_levels(
-    base: &Composite,
+    base: &Composite<u16>,
     levels: &TrialLevels,
     tile: &Tile,
-    fold: &[(&str, [u8; 3])],
+    fold: &[(&str, OwnColor)],
     opacities: &[(&str, u8)],
     beneath: &Beneath<'_>,
     band: &mut [u8],
@@ -474,19 +462,18 @@ pub fn apply_levels(
     let Some((left, right, top, bottom)) = overlap(band_origin, width, rows, tile.region) else {
         return;
     };
-    let planes = |holds: &dyn Fn(&str) -> bool| -> Vec<(&[u8], [u8; 3])> {
-        (fold.iter().filter(|(name, _)| holds(name)))
-            .filter_map(|(name, color)| Some((&*tile.plate(name)?.samples, *color)))
-            .collect()
-    };
     let over: Vec<_> = (levels.0.iter())
         .map(|level| {
             let opacity = opacities.iter().find(|(name, _)| *name == level.ink);
             let holds = |name: &str| level.holds.iter().any(|held| held == name);
-            (level, opacity.map_or(0, |(_, of)| *of), planes(&holds))
+            (
+                level,
+                opacity.map_or(0, |(_, of)| *of),
+                planes(tile, fold, holds),
+            )
         })
         .collect();
-    let all = planes(&|_| true);
+    let all = planes(tile, fold, |_| true);
     let (tint, substrate) = over_mix(beneath.substrate, beneath.back);
     let lay = Lay::of(&Beneath {
         substrate: &substrate,
@@ -495,6 +482,7 @@ pub fn apply_levels(
     let count = (right - left) as usize;
     let mut row = Row::new(count);
     let mut picture = vec![0; count * 4];
+    let mut mix = vec![u16::MAX; count * 4];
     for y in top..bottom {
         let from = (y - tile.region.y) as usize * tile.region.width as usize
             + (left - tile.region.x) as usize;
@@ -519,18 +507,35 @@ pub fn apply_levels(
         picture.copy_from_slice(last);
         fold_row(&mut picture, &all, from);
         if let Some(lay) = &lay {
-            for (at, pixel) in picture.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let u = beneath
-                    .share
-                    .map_or(255, |share| share.get(from + at).copied().unwrap_or(255));
-                lay.pixel(pixel, u, left + at as u32, y);
-            }
+            let share = beneath
+                .share
+                .and_then(|share| share.get(from..from + count));
+            lay.row(&mut picture, share, left, y);
         }
-        // The alpha is the last level's.
-        out.copy_from_slice(&picture);
-        row.end(&picture, out);
+        row.end(&picture, &mut mix);
         if let Some(tint) = tint {
-            tint_over(out, tint);
+            tint_over(&mut mix, tint);
         }
+        wide::srgb_into(&mix, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every word, alone at its whole weight, returns itself, as the last level and as one over it.
+    /// Defect: a table back that is right to 8 bits and off in the darks.
+    #[test]
+    fn a_word_alone_returns_itself() {
+        let words: Vec<u16> = (0..=u16::MAX).flat_map(|word| [word; 4]).collect();
+        let pixels = words.len() / 4;
+        let mut row = Row::new(pixels);
+        let mut out = words.clone();
+        row.end(&words, &mut out);
+        assert!(out == words, "the last level");
+        row.level(&words, &vec![u8::MAX; pixels], u8::MAX);
+        row.end(&vec![0; words.len()], &mut out);
+        assert!(out == words, "a level that hides what is under it");
     }
 }

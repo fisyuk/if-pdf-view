@@ -174,12 +174,12 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     .arg("reason", "l is 0–100, a and b −128–127"));
             }
             let lab = [s.l, s.a, s.b].map(one_decimal);
-            let rgb = cx
+            let color = cx
                 .session()
                 .from_lab(window, lab)
                 .ok_or_else(|| Error::new("substrate.lab.refused"))?;
             Ok(ViewSubstrate {
-                color: DisplayColor::Lab { lab, rgb },
+                color: DisplayColor::Lab { lab, color },
                 ..substrate
             })
         },

@@ -4,7 +4,7 @@
 
 
 
-use crate::{Composite, Plate, PlatesRequest, ShownInks, Tile, TileKey};
+use crate::{Composite, OwnColor, Plate, PlatesRequest, ShownInks, Tile, TileKey, WideColor};
 use crate::{DrawError, tile_cells, tile_region};
 
 /// The plates of a page and their CMYK equivalents: page 1 Cyan, Magenta, Yellow, Black,
@@ -96,9 +96,14 @@ pub fn swatch(equivalent: [u16; 4]) -> [u8; 3] {
     [c, m, y].map(|e| 255 - u8::try_from((255 * (e + k) / 32760).min(255)).unwrap_or(255))
 }
 
+/// The stub's table of an ink by its CMYK: straight to its [`swatch`].
+pub fn tints(equivalent: [u16; 4]) -> OwnColor {
+    OwnColor::straight(WideColor::from_srgb(swatch(equivalent)))
+}
+
 /// The stub's composite: white, then each shown plane subtracted in its color s (its display
-/// color, else its swatch), ⌊v · (255 − s) / 255⌋ per channel, saturating; alone in black, 255 − v.
-pub fn composite(tile: &Tile, shown: &ShownInks) -> Composite {
+/// color, else its swatch), ⌊v · (255 − s) / 255⌋ per channel, saturating, in sRGB; alone in black, 255 − v.
+pub fn composite(tile: &Tile, shown: &ShownInks) -> Composite<u16> {
     if shown.black {
         let name = shown.inks.first().map_or("", |ink| ink.name.as_str());
         return crate::black(tile, name);
@@ -111,6 +116,7 @@ pub fn composite(tile: &Tile, shown: &ShownInks) -> Composite {
         };
         let color = ink
             .color
+            .map(WideColor::srgb)
             .unwrap_or_else(|| swatch(plate.equivalent.unwrap_or_default()));
         for (pixel, v) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(&plate.samples) {
             for (channel, s) in pixel.iter_mut().zip(color) {
@@ -119,19 +125,39 @@ pub fn composite(tile: &Tile, shown: &ShownInks) -> Composite {
             }
         }
     }
-    Composite::of(tile, rgba)
+    let word = |[r, g, b, _]: &[u8; 4]| {
+        let [r, g, b] = WideColor::from_srgb([*r, *g, *b]).words();
+        [r, g, b, u16::MAX]
+    };
+    let words = rgba.as_chunks::<4>().0.iter().flat_map(word);
+    Composite::of(tile, words.collect())
 }
 
-/// The stub's Lab: an invertible map of its own, L = R / 2.55, a = G − 128, b = B − 128.
-pub fn to_lab(rgb: [u8; 3]) -> [f32; 3] {
-    let [r, g, b] = rgb.map(f32::from);
+/// What `colors` of sRGB, each laid by its share of 255 on a straight line from paper, give over one
+/// another on white paper: their product in the wide RGB, rounded once at the end.
+pub fn overprinted(colors: &[([u8; 3], u8)]) -> [u8; 3] {
+    let mut product = [1.0; 3];
+    for (color, share) in colors {
+        let words = WideColor::from_srgb(*color).words();
+        for (product, word) in product.iter_mut().zip(words) {
+            *product *= 1.0 - f64::from(*share) / 255.0 * (1.0 - f64::from(word) / 65535.0);
+        }
+    }
+    WideColor::new(product.map(|value| (value * 65535.0 + 0.5) as u16)).srgb()
+}
+
+/// The stub's Lab: an invertible map of its own over the sRGB of a color, L = R / 2.55, a = G − 128,
+/// b = B − 128.
+pub fn to_lab(color: WideColor) -> [f32; 3] {
+    let [r, g, b] = color.srgb().map(f32::from);
     [r / 2.55, g - 128.0, b - 128.0]
 }
 
 /// The inverse of [`to_lab`], rounded and clamped.
-pub fn from_lab(lab: [f32; 3]) -> [u8; 3] {
+pub fn from_lab(lab: [f32; 3]) -> WideColor {
     let [l, a, b] = lab;
-    [l * 2.55, a + 128.0, b + 128.0].map(|v| v.round().clamp(0.0, 255.0) as u8)
+    let rgb = [l * 2.55, a + 128.0, b + 128.0].map(|v| v.round().clamp(0.0, 255.0) as u8);
+    WideColor::from_srgb(rgb)
 }
 
 /// Puts into `kept` a value counted as `bytes`, under a key of its own, through the store's

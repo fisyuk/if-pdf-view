@@ -4,9 +4,10 @@
 //! ink near the substrate, and the substrate with the share of it the covering inks leave
 //! uncovered. `light.rs` has the Simulation mode's rule for the Opaque inks and this one for the rest.
 
-use crate::compose::{ShownInk, ShownInks};
+use crate::compose::{ShownInk, ShownInks, times};
 use crate::lines::Lines;
 use crate::tiles::{Plate, Samples, Tile};
+use crate::wide::WideColor;
 
 /// An ink's kind: how the simple mode shows it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -121,10 +122,10 @@ impl Substrate {
     }
 
     /// The front's substrate color at raster pixel (`x`, `y`): the color, or on clear film the
-    /// checker cell there times the tint, ⌊(cell · c + 127) / 255⌋.
+    /// checker cell there times the tint.
     pub fn at(&self, x: u32, y: u32) -> [u8; 3] {
         match self.kind {
-            SubstrateKind::Clear => tinted(checker(x, y), self.color),
+            SubstrateKind::Clear => tinted(checker(x, y), self.color).srgb(),
             SubstrateKind::Paper | SubstrateKind::Metallized => self.color,
         }
     }
@@ -133,7 +134,7 @@ impl Substrate {
     /// middle of its two cells times the tint, for the cells go by a raster's pixels.
     pub fn paper(&self) -> [u8; 3] {
         match self.kind {
-            SubstrateKind::Clear => tinted(CHECKER_LIGHT.midpoint(CHECKER_DARK), self.color),
+            SubstrateKind::Clear => tinted(CHECKER_LIGHT.midpoint(CHECKER_DARK), self.color).srgb(),
             SubstrateKind::Paper | SubstrateKind::Metallized => self.color,
         }
     }
@@ -149,12 +150,10 @@ pub(crate) fn checker(x: u32, y: u32) -> u8 {
     }
 }
 
-/// A checker cell times a tint, per channel: ⌊(cell · c + 127) / 255⌋.
-pub(crate) fn tinted(cell: u8, tint: [u8; 3]) -> [u8; 3] {
-    tint.map(|c| {
-        let out = (u32::from(cell) * u32::from(c) + 127) / 255;
-        u8::try_from(out).unwrap_or(u8::MAX)
-    })
+/// A checker cell times a tint, by the product the page's colors are laid with ([`times`]).
+pub(crate) fn tinted(cell: u8, tint: [u8; 3]) -> WideColor {
+    let cell = u16::from(cell) * 257;
+    WideColor::new((WideColor::from_srgb(tint).words()).map(|word| times(cell, word)))
 }
 
 /// The shade an Opaque, Technical or Varnish ink of own color `own` is shown in on `substrate`:

@@ -384,8 +384,7 @@ fn drawing(
                 return Err(JobError::Stopped);
             }
             let inks = with_every_plate(&inks, &tile);
-            let (composite, _) =
-                compose_tile(render.as_ref(), &document, &tile, (&inks, &inks), false)?;
+            let composite = compose_tile(render.as_ref(), &document, &tile, (&inks, &inks))?;
             image.place(&composite);
         }
         Ok(Box::new(Arc::new(image)))

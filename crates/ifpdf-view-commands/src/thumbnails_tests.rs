@@ -2,6 +2,8 @@
 
 use std::ops::RangeInclusive;
 
+use ifpdf_view_drawing::{OwnColor, WideColor};
+
 use super::*;
 use crate::{Near, Pressure};
 
@@ -275,7 +277,7 @@ fn the_file_not_the_view() {
             for name in ["Cyan", "Magenta", "Yellow", "Black", "White"] {
                 let ink = call.shown.inks.iter().find(|ink| ink.name == name);
                 let shade = (name == "White").then_some([232; 3]);
-                assert_eq!(ink.expect(name).color, shade, "{name}");
+                assert_eq!(ink.expect(name).color.map(WideColor::srgb), shade, "{name}");
             }
         }
     }
@@ -581,20 +583,25 @@ impl Render for Long {
         self.stub.plates(d, r)
     }
 
-    fn composite(&self, d: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+    fn composite(
+        &self,
+        d: &Document,
+        t: &Tile,
+        s: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
         self.stub.composite(d, t, s)
     }
 
-    fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        self.stub.swatch(d, e)
+    fn tints(&self, d: &Document, e: [u16; 4]) -> Result<OwnColor, DrawError> {
+        self.stub.tints(d, e)
     }
 
-    fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        self.stub.from_lab(d, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        self.stub.from_lab(lab)
     }
 
-    fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        self.stub.to_lab(d, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        self.stub.to_lab(color)
     }
 
     fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {

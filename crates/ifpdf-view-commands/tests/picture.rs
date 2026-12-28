@@ -13,8 +13,8 @@ use ifpdf_view_commands::{
 use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{boxed_pages_pdf, separation};
 use ifpdf_view_drawing::{
-    Composite, DrawError, EngineRender, InkKind, Overlay, PlatesRequest, Render, ShownInk,
-    ShownInks, Substrate, SubstrateKind, Tile, canceled,
+    Composite, DrawError, EngineRender, InkKind, Overlay, OwnColor, PlatesRequest, Render,
+    ShownInk, ShownInks, Substrate, SubstrateKind, Tile, WideColor, canceled, testing,
 };
 use serde_json::json;
 
@@ -30,7 +30,6 @@ const WHITE: [u8; 3] = [255; 3];
 /// printed as Normal inks they give [0, 0, 255], neither of them.
 const AQUA: [u8; 3] = [0, 255, 255];
 const PINK: [u8; 3] = [255, 0, 255];
-const BOTH_PRINTED: [u8; 3] = [0, 0, 255];
 /// The place of the mark of the covering tests, and its center.
 const MARKED: [f64; 4] = [30.0, 275.0, 50.0, 285.0];
 const CENTER: [f64; 2] = [40.0, 280.0];
@@ -62,20 +61,20 @@ impl Render for Held {
         document: &Document,
         tile: &Tile,
         shown: &ShownInks,
-    ) -> Result<Composite, DrawError> {
+    ) -> Result<Composite<u16>, DrawError> {
         EngineRender.composite(document, tile, shown)
     }
 
-    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        EngineRender.swatch(document, equivalent)
+    fn tints(&self, document: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        EngineRender.tints(document, equivalent)
     }
 
-    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        EngineRender.from_lab(document, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        EngineRender.from_lab(lab)
     }
 
-    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        EngineRender.to_lab(document, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        EngineRender.to_lab(color)
     }
 
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -200,7 +199,7 @@ impl Bench {
 fn inks(shown: &[(&str, [u8; 3])]) -> ShownInks {
     let ink = |(name, color): &(&str, [u8; 3])| ShownInk {
         name: name.to_string(),
-        color: Some(*color),
+        color: Some(WideColor::from_srgb(*color)),
         kind: InkKind::Normal,
         opacity: 0,
     };
@@ -349,6 +348,11 @@ fn overprinted(name: &str) -> Bench {
     bench
 }
 
+/// The mark's color over the field's.
+fn both_printed() -> [u8; 3] {
+    testing::overprinted(&[(AQUA, 255), (PINK, 255)])
+}
+
 /// The picture of the mark and of the field around it.
 fn marked(bench: &Bench, shown: ShownInks) -> PagePicture {
     bench.picture([20.0, 260.0, 60.0, 300.0], 100, shown)
@@ -359,7 +363,11 @@ fn marked(bench: &Bench, shown: ShownInks) -> PagePicture {
 fn an_opaque_ink_covers_in_the_picture() {
     let bench = overprinted("opaque");
     let printed = marked(&bench, covering(InkKind::Normal, 0, Overlay::Simple));
-    assert_eq!(color(&printed, CENTER), BOTH_PRINTED, "the field is under");
+    assert_eq!(
+        color(&printed, CENTER),
+        both_printed(),
+        "the field is under"
+    );
     let covered = marked(&bench, covering(InkKind::Opaque, 255, Overlay::Simple));
     assert_eq!(color(&covered, CENTER), PINK);
 }
@@ -368,16 +376,33 @@ fn an_opaque_ink_covers_in_the_picture() {
 ///
 ///
 /// 50 % is the opacity 128 of 255, so at a solid it hides a = 128 · 255 = 32640 of 65025 of
-/// the pixel. Its level, the mark alone [255, 0, 255], has that weight; the last level, both inks
-/// [0, 0, 255], the rest, 32385. Red: LIN[255] = 65535 and LIN[0] = 0, so the light is
-/// (32640 · 65535 + 32512) / 65025 = 32896 of 65535, 0.50196; by the sRGB encoding
-/// (IEC 61966-2-1) 1.055 · 0.50196^(1 / 2.4) − 0.055 = 0.73664, 188 of 255. Green is 0 and blue
-/// 255 in both levels, and equal levels give back their own bytes.
+/// the pixel. Its level, the mark alone, has that weight; the last level, the mark over the field,
+/// the rest. Both are mixed as light (IEC 61966-2-1) in the wide RGB.
 #[test]
 fn a_semi_opaque_ink_is_mixed_in_the_picture() {
     let bench = overprinted("semi-opaque");
     let picture = marked(&bench, covering(InkKind::Opaque, 128, Overlay::Simulation));
-    assert_eq!(color(&picture, CENTER), [188, 0, 255]);
+    let light = |word: f64| match word / 65535.0 {
+        low if low <= 0.04045 => low / 12.92,
+        high => ((high + 0.055) / 1.055).powf(2.4),
+    };
+    let word = |light: f64| {
+        let encoded = match light <= 0.003_130_8 {
+            true => 12.92 * light,
+            false => 1.055 * light.powf(1.0 / 2.4) - 0.055,
+        };
+        (encoded * 65535.0 + 0.5) as u16
+    };
+    let [mark, field] = [PINK, AQUA].map(|color| WideColor::from_srgb(color).words());
+    let hides = 32640.0 / 65025.0;
+    let mixed = [0, 1, 2].map(|c| {
+        let [mark, field] = [mark[c], field[c]].map(f64::from);
+        word(hides * light(mark) + (1.0 - hides) * light(mark * field / 65535.0))
+    });
+    let [ours, want] = [color(&picture, CENTER), WideColor::new(mixed).srgb()];
+    for (one, other) in ours.into_iter().zip(want) {
+        assert!(one.abs_diff(other) <= 1, "{ours:?}, not {want:?}");
+    }
 }
 
 /// the picture is over white, whatever substrate the inks asked name.

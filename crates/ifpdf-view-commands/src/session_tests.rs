@@ -12,8 +12,9 @@ use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{inks_pdf, layers_pdf, pages_pdf};
 use ifpdf_view_drawing::{
     Composite, DrawError, EngineRender, Field, GROUND_PIXELS, GROUND_SIDE, KEPT_BYTES, Kept,
-    OVERVIEW, PageBoxes, PlatesRequest, Region, Render, ShownBox, ShownInks, ShownRect, TILE_SIDE,
-    Tile, TileKey, ViewImage, center_out, overview, testing, tile_cells, tile_region,
+    OVERVIEW, OwnColor, PageBoxes, PlatesRequest, Region, Render, ShownBox, ShownInks, ShownRect,
+    TILE_SIDE, Tile, TileKey, ViewImage, WideColor, center_out, overview, testing, tile_cells,
+    tile_region,
 };
 use ifpdf_view_host::HostError;
 use serde_json::{Value, json};
@@ -368,7 +369,7 @@ impl Render for Stub {
         _: &Document,
         tile: &Tile,
         shown: &ShownInks,
-    ) -> Result<Composite, DrawError> {
+    ) -> Result<Composite<u16>, DrawError> {
         let gate = Arc::new((
             Mutex::new(!self.composites_gated.load(Ordering::SeqCst)),
             Condvar::new(),
@@ -392,21 +393,24 @@ impl Render for Stub {
                 .copied()
                 .unwrap_or(0);
             let pixels = (tile.region.width * tile.region.height) as usize;
-            return Ok(Composite::of(tile, vec![number; pixels * 4]));
+            return Ok(Composite::of(
+                tile,
+                vec![u16::from(number) * 257; pixels * 4],
+            ));
         }
         Ok(testing::composite(tile, shown))
     }
 
-    fn swatch(&self, _: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        Ok(testing::swatch(equivalent))
+    fn tints(&self, _: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        Ok(testing::tints(equivalent))
     }
 
-    fn from_lab(&self, _: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
         Ok(testing::from_lab(lab))
     }
 
-    fn to_lab(&self, _: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        Ok(testing::to_lab(rgb))
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        Ok(testing::to_lab(color))
     }
 
     fn size(&self, _: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -1623,20 +1627,20 @@ impl Render for Gathering {
         document: &Document,
         tile: &Tile,
         shown: &ShownInks,
-    ) -> Result<Composite, DrawError> {
+    ) -> Result<Composite<u16>, DrawError> {
         self.stub.composite(document, tile, shown)
     }
 
-    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        self.stub.swatch(document, equivalent)
+    fn tints(&self, document: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        self.stub.tints(document, equivalent)
     }
 
-    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        self.stub.from_lab(document, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        self.stub.from_lab(lab)
     }
 
-    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        self.stub.to_lab(document, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        self.stub.to_lab(color)
     }
 
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -1840,20 +1844,20 @@ impl Render for Stopping {
         document: &Document,
         tile: &Tile,
         shown: &ShownInks,
-    ) -> Result<Composite, DrawError> {
+    ) -> Result<Composite<u16>, DrawError> {
         self.stub.composite(document, tile, shown)
     }
 
-    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        self.stub.swatch(document, equivalent)
+    fn tints(&self, document: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        self.stub.tints(document, equivalent)
     }
 
-    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        self.stub.from_lab(document, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        self.stub.from_lab(lab)
     }
 
-    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        self.stub.to_lab(document, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        self.stub.to_lab(color)
     }
 
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -2016,20 +2020,20 @@ impl Render for Commenting {
         document: &Document,
         tile: &Tile,
         shown: &ShownInks,
-    ) -> Result<Composite, DrawError> {
+    ) -> Result<Composite<u16>, DrawError> {
         self.stub.composite(document, tile, shown)
     }
 
-    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        self.stub.swatch(document, equivalent)
+    fn tints(&self, document: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        self.stub.tints(document, equivalent)
     }
 
-    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        self.stub.from_lab(document, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        self.stub.from_lab(lab)
     }
 
-    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        self.stub.to_lab(document, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        self.stub.to_lab(color)
     }
 
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -2746,20 +2750,20 @@ impl Render for RefusedIntents {
         document: &Document,
         tile: &Tile,
         shown: &ShownInks,
-    ) -> Result<Composite, DrawError> {
+    ) -> Result<Composite<u16>, DrawError> {
         self.0.composite(document, tile, shown)
     }
 
-    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        self.0.swatch(document, equivalent)
+    fn tints(&self, document: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        self.0.tints(document, equivalent)
     }
 
-    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        self.0.from_lab(document, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        self.0.from_lab(lab)
     }
 
-    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        self.0.to_lab(document, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        self.0.to_lab(color)
     }
 
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -2805,20 +2809,20 @@ impl Render for Long {
         document: &Document,
         tile: &Tile,
         shown: &ShownInks,
-    ) -> Result<Composite, DrawError> {
+    ) -> Result<Composite<u16>, DrawError> {
         self.0.composite(document, tile, shown)
     }
 
-    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        self.0.swatch(document, equivalent)
+    fn tints(&self, document: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        self.0.tints(document, equivalent)
     }
 
-    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        self.0.from_lab(document, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        self.0.from_lab(lab)
     }
 
-    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        self.0.to_lab(document, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        self.0.to_lab(color)
     }
 
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -3725,10 +3729,14 @@ fn cell_region((column, row): (u32, u32), raster: (u32, u32)) -> Region {
     tile_region(column, row, raster)
 }
 
-/// The number of the stub call a picture's bytes hold, all its bytes being it.
+/// The number of the stub call a picture holds: every pixel the opaque gray of it.
 fn number(picture: &ViewImage) -> u8 {
     let first = picture.rgba[0];
-    assert!(picture.rgba.iter().all(|b| *b == first), "one call's bytes");
+    let mut pixels = picture.rgba.chunks(4);
+    assert!(
+        pixels.all(|pixel| pixel == [first, first, first, u8::MAX]),
+        "one call's pixels"
+    );
     first
 }
 
@@ -8860,6 +8868,9 @@ fn the_small_picture_rests_while_hidden() {
 /// job comes that would list the inks again. So with the shade an Opaque ink has near the white of
 /// the paper, on the second page alone. Defects: the list kept from the page before, or by the CMYK;
 /// the shade not made with a new square, or left after the old one.
+///
+/// Its Lab is that of its solid, as the file gives it, not the Lab of the square: two Labs outside
+/// sRGB have one square, and the list changes with the page between them too.
 #[test]
 fn an_ink_s_square_is_its_solid_on_the_page_shown() {
     let page = |lab: &str| {
@@ -8872,8 +8883,12 @@ fn an_ink_s_square_is_its_solid_on_the_page_shown() {
     };
     let folder = Folder::new("ink-squares");
     let file = folder.file(
-        "two.pdf",
-        &pages_pdf(100.0, 100.0, &[page("62 65 70"), page("99 0 0")]),
+        "squares.pdf",
+        &pages_pdf(
+            100.0,
+            100.0,
+            &[page("62 65 70"), page("99 0 0"), page("70 79 79")],
+        ),
     );
     let mut bench = Bench::new(Arc::new(EngineRender), 2);
     bench.session.set_area(bench.window, 200.0, 200.0, 1.0);
@@ -8893,12 +8908,18 @@ fn an_ink_s_square_is_its_solid_on_the_page_shown() {
         let ink = bench.view().inks().find("Spot").expect("the ink");
         ink.swatch.expect("its square")
     };
+    let lab = |bench: &Bench| {
+        let ink = bench.view().inks().find("Spot").expect("the ink");
+        (ink.lab.expect("its Lab")).map(|value| (value * 10.0).round() / 10.0)
+    };
     let first = square(&bench);
+    assert_eq!(lab(&bench), [62.0, 65.0, 70.0], "page 1");
     assert!(near(first, solid(&bench), 1), "{first:?} on page 1");
     bench.run("view.page.next", json!({}));
     bench.session.settle(&bench.jobs);
     let second = square(&bench);
     assert!(near(second, solid(&bench), 1), "{second:?} on page 2");
+    assert_eq!(lab(&bench), [99.0, 0.0, 0.0], "page 2");
     assert!(!near(first, second, 100), "{first:?} and {second:?}");
     bench.run("view.page.previous", json!({}));
     bench.session.poll(&bench.jobs);
@@ -8910,6 +8931,12 @@ fn an_ink_s_square_is_its_solid_on_the_page_shown() {
     assert_eq!(square(&bench), first, "back on page 1");
     bench.session.settle(&bench.jobs);
     assert!(near(first, solid(&bench), 1), "back on page 1");
+    bench.run("view.page.last", json!({}));
+    bench.session.settle(&bench.jobs);
+    assert_eq!(square(&bench), first, "one square");
+    assert_eq!(lab(&bench), [70.0, 79.0, 79.0], "page 3");
+    bench.run("view.page.go", json!({ "page": 1 }));
+    bench.session.settle(&bench.jobs);
 
     bench.run("ink.kind", json!({ "ink": "Spot", "kind": "opaque" }));
     bench.run("view.page.next", json!({}));
@@ -10483,20 +10510,25 @@ mod walks {
             self.stub.plates(d, r)
         }
 
-        fn composite(&self, d: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+        fn composite(
+            &self,
+            d: &Document,
+            t: &Tile,
+            s: &ShownInks,
+        ) -> Result<Composite<u16>, DrawError> {
             self.stub.composite(d, t, s)
         }
 
-        fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
-            self.stub.swatch(d, e)
+        fn tints(&self, d: &Document, e: [u16; 4]) -> Result<OwnColor, DrawError> {
+            self.stub.tints(d, e)
         }
 
-        fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-            self.stub.from_lab(d, lab)
+        fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+            self.stub.from_lab(lab)
         }
 
-        fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-            self.stub.to_lab(d, rgb)
+        fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+            self.stub.to_lab(color)
         }
 
         fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {

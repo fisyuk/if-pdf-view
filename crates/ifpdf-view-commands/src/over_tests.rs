@@ -11,8 +11,8 @@ use std::time::Duration;
 use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{inks_pdf, layers_pdf};
 use ifpdf_view_drawing::{
-    Composite, DrawError, InkKind, Look, OVER, PageBoxes, PlatesRequest, Region, Render, ShownInks,
-    TILE_SIDE, Tile, TileCache, TileStore, ViewImage, testing,
+    Composite, DrawError, InkKind, Look, OVER, OwnColor, PageBoxes, PlatesRequest, Region, Render,
+    ShownInks, TILE_SIDE, Tile, TileCache, TileStore, ViewImage, WideColor, testing,
 };
 use ifpdf_view_host::InkClass;
 use ifpdf_view_marks::ask::PageState;
@@ -1881,20 +1881,25 @@ impl Render for Strip {
         Ok(tiles)
     }
 
-    fn composite(&self, d: &Document, tile: &Tile, i: &ShownInks) -> Result<Composite, DrawError> {
+    fn composite(
+        &self,
+        d: &Document,
+        tile: &Tile,
+        i: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
         self.stub.composite(d, tile, i)
     }
 
-    fn swatch(&self, d: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        self.stub.swatch(d, equivalent)
+    fn tints(&self, d: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        self.stub.tints(d, equivalent)
     }
 
-    fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        self.stub.from_lab(d, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        self.stub.from_lab(lab)
     }
 
-    fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        self.stub.to_lab(d, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        self.stub.to_lab(color)
     }
 
     fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {

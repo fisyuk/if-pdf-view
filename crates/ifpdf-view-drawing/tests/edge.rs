@@ -9,8 +9,8 @@ use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{
     Beneath, Covered, Drawn, EngineRender, InkKind, Overlay, PlatesRequest, ROUGH_K, Region,
-    Render, ShownInk, ShownInks, Substrate, SubstrateKind, Tile, cover, even_covered, on_substrate,
-    shaded, simulate,
+    Render, ShownInk, ShownInks, Substrate, SubstrateKind, Tile, WideColor, cover, even_covered,
+    on_substrate, shaded, simulate,
 };
 
 const PPI: u32 = 72;
@@ -138,7 +138,7 @@ fn over_white(names: &[&str]) -> ShownInks {
 }
 
 /// The simple mode's composite of `tile` on its substrate.
-fn simple(document: &Document, tile: &Tile, shown: &ShownInks) -> Vec<u8> {
+fn simple(document: &Document, tile: &Tile, shown: &ShownInks) -> Vec<u16> {
     let covered = cover(tile, shown);
     let laid = covered.as_ref().map_or(tile, Covered::tile);
     let composite = EngineRender.composite(document, laid, shown);
@@ -153,9 +153,9 @@ fn simple(document: &Document, tile: &Tile, shown: &ShownInks) -> Vec<u8> {
     rgba
 }
 
-/// The colors of a page `side` pixels wide composed of `tiles`, covered and laid on the substrate
+/// The colors, in words, of a page `side` pixels wide composed of `tiles`, covered and laid on the substrate
 /// as the view does.
-fn colors(document: &Document, tiles: &[Tile], shown: &ShownInks, side: u32) -> Vec<[u8; 3]> {
+fn colors(document: &Document, tiles: &[Tile], shown: &ShownInks, side: u32) -> Vec<[u16; 3]> {
     let side = side as usize;
     let mut out = vec![[0; 3]; side * side];
     for tile in tiles {
@@ -175,24 +175,43 @@ fn at_k(tiles: &[Tile], k: u8) -> Vec<Tile> {
     tiles
 }
 
-/// The page made at `k` × the ppi, one sample a pixel, each k × k of its colors averaged.
-fn averaged(document: &Document, shown: &ShownInks, k: u8) -> Vec<[u8; 3]> {
+/// The page made at `k` × the ppi, one sample a pixel, each k × k of its colors averaged: in words,
+/// and as each is shown, in sRGB.
+fn averaged(document: &Document, shown: &ShownInks, k: u8) -> (Vec<[u16; 3]>, Vec<[u8; 3]>) {
     let by = u32::from(k);
     let fine = tiles(document, PPI * by, 1, false);
-    let fine = colors(document, &fine, shown, SIDE * by);
+    let words = colors(document, &fine, shown, SIDE * by);
+    let seen = srgb(&words);
     let (side, k) = (SIDE as usize, usize::from(k));
-    let mean = |at: usize, c: usize| {
+    let mean = |of: &dyn Fn(usize) -> usize, at: usize| {
         let first = (at / side * side * k + at % side) * k;
-        let block = (0..k * k).map(|i| usize::from(fine[first + i / k * side * k + i % k][c]));
-        ((block.sum::<usize>() + k * k / 2) / (k * k)) as u8
+        let block = (0..k * k).map(|i| of(first + i / k * side * k + i % k));
+        (block.sum::<usize>() + k * k / 2) / (k * k)
     };
+    let word = |at, c: usize| mean(&|i| usize::from(words[i][c]), at) as u16;
+    let byte = |at, c: usize| mean(&|i| usize::from(seen[i][c]), at) as u8;
     (0..side * side)
-        .map(|at| [0, 1, 2].map(|c| mean(at, c)))
-        .collect()
+        .map(|at| {
+            let channels = [0, 1, 2];
+            (channels.map(|c| word(at, c)), channels.map(|c| byte(at, c)))
+        })
+        .unzip()
 }
 
-/// The largest difference of a channel.
-fn apart(one: [u8; 3], other: [u8; 3]) -> u8 {
+/// The words `colors` as they are shown.
+fn srgb(colors: &[[u16; 3]]) -> Vec<[u8; 3]> {
+    let shown = colors.iter().map(|words| WideColor::new(*words).srgb());
+    shown.collect()
+}
+
+/// The largest difference of a channel, in levels of 255, a part of one counted whole.
+fn apart(one: [u16; 3], other: [u16; 3]) -> u16 {
+    let [r, g, b] = [0, 1, 2].map(|c: usize| one[c].abs_diff(other[c]));
+    r.max(g).max(b).div_ceil(257)
+}
+
+/// The largest difference of a channel of two colors as they are shown.
+fn seen_apart(one: [u8; 3], other: [u8; 3]) -> u8 {
     let [r, g, b] = [0, 1, 2].map(|c: usize| one[c].abs_diff(other[c]));
     r.max(g).max(b)
 }
@@ -216,9 +235,9 @@ fn engines(document: &Document, k: u8) -> Vec<[u8; 3]> {
 }
 
 /// How far off the average the worst pixel of the wedge of several inks was before the rule, or
-/// farther; with it at most a rounding of the mix and one of the average.
+/// farther, as it is shown; with it, in words, at most a rounding of the mix and one of the average.
 const WAS: u8 = 24;
-const IS: u8 = 1;
+const IS: u16 = 1;
 
 /// The wedge's corners on the raster. Within two pixels of one the wedge is narrower than the
 /// neighbors stand apart, and no pair has a side whole.
@@ -228,8 +247,9 @@ const CORNERS: [[usize; 2]; 3] = [[30, 340], [300, 305], [220, 20]];
 /// they lay `floor` off or more before it; at the wedge's corners no pixel lies farther than then.
 fn evened(document: &Document, own: &[Tile], shown: &ShownInks, floor: u8) {
     let k = own[0].key.k;
-    let goal = averaged(document, shown, k);
+    let (goal, seen) = averaged(document, shown, k);
     let before = colors(document, &at_k(own, 1), shown, SIDE);
+    let shown_before = srgb(&before);
     let after = colors(document, &[joined(own)], shown, SIDE);
     let (mut was, mut is) = (0, 0);
     for (at, goal) in goal.iter().enumerate() {
@@ -239,6 +259,7 @@ fn evened(document: &Document, own: &[Tile], shown: &ShownInks, floor: u8) {
         if CORNERS.iter().any(near) {
             assert!(new <= old, "k {k}: {new} off, {old} before, at {place:?}");
         } else {
+            let old = seen_apart(shown_before[at], seen[at]);
             (was, is) = (was.max(old), is.max(new));
         }
     }
@@ -285,7 +306,7 @@ fn an_edge_of_one_ink_alone_is_the_average() {
     let document = page(&content, "");
     let own = joined(&tiles(&document, PPI, 4, false));
     let black = shown(&["Black"]);
-    let goal = averaged(&document, &black, 4);
+    let (goal, _) = averaged(&document, &black, 4);
     let samples = &own.plate("Black").expect("Black").samples;
     let cut: Vec<usize> = (0..goal.len())
         .filter(|at| (1..255).contains(&samples[*at]))
@@ -427,7 +448,7 @@ fn a_tile_border_never_worsens_an_edge() {
     let own = tiles(&document, PPI, 4, false);
     assert_eq!(own.len(), 4, "2 × 2 tiles");
     let shown = shown(&PROCESS);
-    let goal = averaged(&document, &shown, 4);
+    let (goal, _) = averaged(&document, &shown, 4);
     let whole = colors(&document, &[joined(&own)], &shown, SIDE);
     let before = colors(&document, &at_k(&own, 1), &shown, SIDE);
     let cut = colors(&document, &own, &shown, SIDE);
@@ -462,7 +483,10 @@ fn one_sample_a_pixel_and_a_rough_picture_stay() {
     let shown = shown(&PROCESS);
     let one = tiles(&document, PPI, 1, false);
     let ours = colors(&document, &one, &shown, SIDE);
-    assert!(ours == engines(&document, 1), "k 1 is the engine's own");
+    assert!(
+        srgb(&ours) == engines(&document, 1),
+        "k 1 is the engine's own"
+    );
     assert!(
         ours != colors(&document, &at_k(&one, 4), &shown, SIDE),
         "a step like an edge"
@@ -483,15 +507,15 @@ fn an_edge_of_a_covering_ink_never_gets_worse_on_a_board() {
     let document = page(&wedge(&["/W cs 1 scn", "0.6 0.4 0.4 1 k"]), "");
     let own = tiles(&document, PPI, 4, false);
     let shown = over_white(&PROCESS);
-    let goal = averaged(&document, &shown, 4);
+    let (goal, _) = averaged(&document, &shown, 4);
     let before = colors(&document, &at_k(&own, 1), &shown, SIDE);
     let after = colors(&document, &own, &shown, SIDE);
-    let off = |colors: &[[u8; 3]]| {
+    let off = |colors: &[[u16; 3]]| {
         let off = colors
             .iter()
             .zip(&goal)
             .map(|(one, goal)| apart(*one, *goal));
-        off.collect::<Vec<u8>>()
+        off.collect::<Vec<u16>>()
     };
     let (was, is) = (off(&before), off(&after));
     let worse = is.iter().zip(&was).filter(|(is, was)| is > was).count();
@@ -526,11 +550,12 @@ fn an_edge_of_a_soft_image_is_not_dotted() {
     let shown = shown(&PROCESS);
     for k in [4, 2] {
         let own = tiles(&document, PPI, k, false);
-        let goal = averaged(&document, &shown, k);
+        let (_, seen) = averaged(&document, &shown, k);
         let before = colors(&document, &at_k(&own, 1), &shown, SIDE);
         let after = colors(&document, &[joined(&own)], &shown, SIDE);
-        let uneven = |at: &usize| apart(before[*at], goal[*at]) >= 8;
-        let edge: Vec<usize> = (0..goal.len()).filter(uneven).collect();
+        let shown_before = srgb(&before);
+        let uneven = |at: &usize| seen_apart(shown_before[*at], seen[*at]) >= 8;
+        let edge: Vec<usize> = (0..seen.len()).filter(uneven).collect();
         let kept = edge.iter().filter(|at| after[**at] == before[**at]).count();
         eprintln!(
             "k {k}: {kept} of {} uneven pixels keep their color",
@@ -586,7 +611,7 @@ fn under_white(names: &[&str], opacity: u8, board: bool) -> ShownInks {
     if board {
         shown.substrate.color = [181, 137, 94];
     } else {
-        white.color = Some(shaded([255; 3], [232; 3], opacity));
+        white.color = Some(WideColor::from_srgb(shaded([255; 3], [232; 3], opacity)));
     }
     shown
 }
@@ -600,10 +625,10 @@ fn under_white(names: &[&str], opacity: u8, board: bool) -> ShownInks {
 /// the simple rule's planes in place of the opacity's.
 #[test]
 fn the_edges_of_simulation_are_even() {
-    let off = |content: &str, shown: &ShownInks| -> Vec<u8> {
+    let off = |content: &str, shown: &ShownInks| -> Vec<u16> {
         let document = page(content, "");
         let own = tiles(&document, PPI, 2, false);
-        let goal = averaged(&document, shown, 2);
+        let (goal, _) = averaged(&document, shown, 2);
         let ours = colors(&document, &[joined(&own)], shown, SIDE);
         let corner = |at: usize| {
             let (x, y) = (at % SIDE as usize, at / SIDE as usize);

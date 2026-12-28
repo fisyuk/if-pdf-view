@@ -4103,7 +4103,7 @@ pub(crate) mod tests {
         ZOOM_NATURAL, ZOOM_OUT, ZOOM_PIXELS, ZOOM_SET, Zoom,
     };
     use ifpdf_view_document::{Applied, FileKind};
-    use ifpdf_view_drawing::{EngineRender, InkKind, Render, SubstrateKind};
+    use ifpdf_view_drawing::{EngineRender, InkKind, OwnColor, Render, SubstrateKind, WideColor};
     use ifpdf_view_gauge::testing::{DOCUMENT as GIVEN_DOCUMENT, INCH, MARK, SMALL, TAB, giver};
 
     use crate::widgets::amount::Amount;
@@ -5998,32 +5998,30 @@ pub(crate) mod tests {
             d: &ifpdf_view_document::Document,
             t: &ifpdf_view_drawing::Tile,
             s: &ifpdf_view_drawing::ShownInks,
-        ) -> Result<ifpdf_view_drawing::Composite, ifpdf_view_drawing::DrawError> {
+        ) -> Result<ifpdf_view_drawing::Composite<u16>, ifpdf_view_drawing::DrawError> {
             OwnPage.composite(d, t, s)
         }
 
-        fn swatch(
+        fn tints(
             &self,
             d: &ifpdf_view_document::Document,
             e: [u16; 4],
-        ) -> Result<[u8; 3], ifpdf_view_drawing::DrawError> {
-            OwnPage.swatch(d, e)
+        ) -> Result<ifpdf_view_drawing::OwnColor, ifpdf_view_drawing::DrawError> {
+            OwnPage.tints(d, e)
         }
 
         fn from_lab(
             &self,
-            d: &ifpdf_view_document::Document,
             lab: [f32; 3],
-        ) -> Result<[u8; 3], ifpdf_view_drawing::DrawError> {
-            OwnPage.from_lab(d, lab)
+        ) -> Result<ifpdf_view_drawing::WideColor, ifpdf_view_drawing::DrawError> {
+            OwnPage.from_lab(lab)
         }
 
         fn to_lab(
             &self,
-            d: &ifpdf_view_document::Document,
-            rgb: [u8; 3],
+            color: ifpdf_view_drawing::WideColor,
         ) -> Result<[f32; 3], ifpdf_view_drawing::DrawError> {
-            OwnPage.to_lab(d, rgb)
+            OwnPage.to_lab(color)
         }
 
         fn size(
@@ -6110,32 +6108,30 @@ pub(crate) mod tests {
             d: &ifpdf_view_document::Document,
             t: &ifpdf_view_drawing::Tile,
             s: &ifpdf_view_drawing::ShownInks,
-        ) -> Result<ifpdf_view_drawing::Composite, ifpdf_view_drawing::DrawError> {
+        ) -> Result<ifpdf_view_drawing::Composite<u16>, ifpdf_view_drawing::DrawError> {
             OwnPage.composite(d, t, s)
         }
 
-        fn swatch(
+        fn tints(
             &self,
             d: &ifpdf_view_document::Document,
             e: [u16; 4],
-        ) -> Result<[u8; 3], ifpdf_view_drawing::DrawError> {
-            OwnPage.swatch(d, e)
+        ) -> Result<ifpdf_view_drawing::OwnColor, ifpdf_view_drawing::DrawError> {
+            OwnPage.tints(d, e)
         }
 
         fn from_lab(
             &self,
-            d: &ifpdf_view_document::Document,
             lab: [f32; 3],
-        ) -> Result<[u8; 3], ifpdf_view_drawing::DrawError> {
-            OwnPage.from_lab(d, lab)
+        ) -> Result<ifpdf_view_drawing::WideColor, ifpdf_view_drawing::DrawError> {
+            OwnPage.from_lab(lab)
         }
 
         fn to_lab(
             &self,
-            d: &ifpdf_view_document::Document,
-            rgb: [u8; 3],
+            color: ifpdf_view_drawing::WideColor,
         ) -> Result<[f32; 3], ifpdf_view_drawing::DrawError> {
-            OwnPage.to_lab(d, rgb)
+            OwnPage.to_lab(color)
         }
 
         fn size(
@@ -6882,32 +6878,30 @@ pub(crate) mod tests {
             d: &ifpdf_view_document::Document,
             t: &ifpdf_view_drawing::Tile,
             s: &ifpdf_view_drawing::ShownInks,
-        ) -> Result<ifpdf_view_drawing::Composite, ifpdf_view_drawing::DrawError> {
+        ) -> Result<ifpdf_view_drawing::Composite<u16>, ifpdf_view_drawing::DrawError> {
             OwnPage.composite(d, t, s)
         }
 
-        fn swatch(
+        fn tints(
             &self,
             d: &ifpdf_view_document::Document,
             e: [u16; 4],
-        ) -> Result<[u8; 3], ifpdf_view_drawing::DrawError> {
-            OwnPage.swatch(d, e)
+        ) -> Result<ifpdf_view_drawing::OwnColor, ifpdf_view_drawing::DrawError> {
+            OwnPage.tints(d, e)
         }
 
         fn from_lab(
             &self,
-            d: &ifpdf_view_document::Document,
             lab: [f32; 3],
-        ) -> Result<[u8; 3], ifpdf_view_drawing::DrawError> {
-            OwnPage.from_lab(d, lab)
+        ) -> Result<ifpdf_view_drawing::WideColor, ifpdf_view_drawing::DrawError> {
+            OwnPage.from_lab(lab)
         }
 
         fn to_lab(
             &self,
-            d: &ifpdf_view_document::Document,
-            rgb: [u8; 3],
+            color: ifpdf_view_drawing::WideColor,
         ) -> Result<[f32; 3], ifpdf_view_drawing::DrawError> {
-            OwnPage.to_lab(d, rgb)
+            OwnPage.to_lab(color)
         }
 
         fn size(
@@ -7437,32 +7431,30 @@ pub(crate) mod tests {
             d: &ifpdf_view_document::Document,
             t: &ifpdf_view_drawing::Tile,
             s: &ifpdf_view_drawing::ShownInks,
-        ) -> Result<ifpdf_view_drawing::Composite, ifpdf_view_drawing::DrawError> {
+        ) -> Result<ifpdf_view_drawing::Composite<u16>, ifpdf_view_drawing::DrawError> {
             Stub.composite(d, t, s)
         }
 
-        fn swatch(
+        fn tints(
             &self,
             d: &ifpdf_view_document::Document,
             e: [u16; 4],
-        ) -> Result<[u8; 3], ifpdf_view_drawing::DrawError> {
-            Stub.swatch(d, e)
+        ) -> Result<ifpdf_view_drawing::OwnColor, ifpdf_view_drawing::DrawError> {
+            Stub.tints(d, e)
         }
 
         fn from_lab(
             &self,
-            d: &ifpdf_view_document::Document,
             lab: [f32; 3],
-        ) -> Result<[u8; 3], ifpdf_view_drawing::DrawError> {
-            Stub.from_lab(d, lab)
+        ) -> Result<ifpdf_view_drawing::WideColor, ifpdf_view_drawing::DrawError> {
+            Stub.from_lab(lab)
         }
 
         fn to_lab(
             &self,
-            d: &ifpdf_view_document::Document,
-            rgb: [u8; 3],
+            color: ifpdf_view_drawing::WideColor,
         ) -> Result<[f32; 3], ifpdf_view_drawing::DrawError> {
-            Stub.to_lab(d, rgb)
+            Stub.to_lab(color)
         }
 
         fn size(
@@ -7552,20 +7544,20 @@ pub(crate) mod tests {
                 d: &Document,
                 t: &Tile,
                 s: &ShownInks,
-            ) -> Result<Composite, DrawError> {
+            ) -> Result<Composite<u16>, DrawError> {
                 OwnPage.composite(d, t, s)
             }
 
-            fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
-                OwnPage.swatch(d, e)
+            fn tints(&self, d: &Document, e: [u16; 4]) -> Result<OwnColor, DrawError> {
+                OwnPage.tints(d, e)
             }
 
-            fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-                OwnPage.from_lab(d, lab)
+            fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+                OwnPage.from_lab(lab)
             }
 
-            fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-                OwnPage.to_lab(d, rgb)
+            fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+                OwnPage.to_lab(color)
             }
 
             fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -13610,32 +13602,30 @@ pub(crate) mod tests {
             d: &ifpdf_view_document::Document,
             t: &ifpdf_view_drawing::Tile,
             s: &ifpdf_view_drawing::ShownInks,
-        ) -> Result<ifpdf_view_drawing::Composite, ifpdf_view_drawing::DrawError> {
+        ) -> Result<ifpdf_view_drawing::Composite<u16>, ifpdf_view_drawing::DrawError> {
             Stub.composite(d, t, s)
         }
 
-        fn swatch(
+        fn tints(
             &self,
             d: &ifpdf_view_document::Document,
             e: [u16; 4],
-        ) -> Result<[u8; 3], ifpdf_view_drawing::DrawError> {
-            Stub.swatch(d, e)
+        ) -> Result<ifpdf_view_drawing::OwnColor, ifpdf_view_drawing::DrawError> {
+            Stub.tints(d, e)
         }
 
         fn from_lab(
             &self,
-            d: &ifpdf_view_document::Document,
             lab: [f32; 3],
-        ) -> Result<[u8; 3], ifpdf_view_drawing::DrawError> {
-            Stub.from_lab(d, lab)
+        ) -> Result<ifpdf_view_drawing::WideColor, ifpdf_view_drawing::DrawError> {
+            Stub.from_lab(lab)
         }
 
         fn to_lab(
             &self,
-            d: &ifpdf_view_document::Document,
-            rgb: [u8; 3],
+            color: ifpdf_view_drawing::WideColor,
         ) -> Result<[f32; 3], ifpdf_view_drawing::DrawError> {
-            Stub.to_lab(d, rgb)
+            Stub.to_lab(color)
         }
 
         fn size(
@@ -14420,6 +14410,73 @@ pub(crate) mod tests {
         assert_eq!(folded, (Role::Button, Some("Unfold Artwork".to_string())));
     }
 
+    /// An ink the file gives in Lab, in its picker: its Lab is the file's while the color is the
+    /// ink's own, by Reset as by a field put back, so that OK stores nothing nobody picked; and a Lab
+    /// typed stays as typed after a look at its RGB. Defect: the Lab of the square in the place of
+    /// either.
+    #[test]
+    fn the_picker_shows_the_lab_somebody_gave() {
+        let space = "[/Separation /Spot [/Lab << /WhitePoint [0.9642 1 0.8249] \
+                     /Range [-128 127 -128 127] >>] << /FunctionType 2 /Domain [0 1] /C0 [100 0 0] \
+                     /C1 [62 65 70] /N 1 >>]";
+        let resources = format!("<< /ColorSpace << /S {space} >> >>");
+        let page = (resources, b"/S cs 1 scn 0 0 100 100 re f".to_vec());
+        let file = File::new(
+            "picker-lab",
+            &ifpdf_view_document::testing::pages_pdf(100.0, 100.0, &[page]),
+        );
+        let mut bench = bench(Arc::new(EngineRender), 1200, 750);
+        open(&mut bench, &file);
+        let input = |bench: &mut Bench, input: PickerInput| {
+            bench.shell.input(bench.window, Input::Picker(input));
+            pump(bench);
+        };
+        let start = |bench: &mut Bench| {
+            let (ink, top) = ("Spot".to_string(), 100.0);
+            input(bench, PickerInput::Open { ink, top });
+        };
+        let text = |index, text: &str| PickerInput::Text {
+            index,
+            text: text.to_string(),
+        };
+        let fields = |bench: &Bench| data(bench).picker.expect("the picker is open").fields;
+        let color = |bench: &Bench| {
+            let view = bench.shell.session().view(bench.window).expect("its view");
+            view.inks().color("Spot").copied()
+        };
+        let own = ["62.0", "65.0", "70.0"];
+
+        start(&mut bench);
+        input(&mut bench, PickerInput::Reset);
+        input(&mut bench, PickerInput::Switch(Model::Lab));
+        assert_eq!(fields(&bench), own, "after Reset");
+        input(&mut bench, PickerInput::Ok);
+        assert_eq!(color(&bench), None, "after Reset");
+
+        start(&mut bench);
+        let green = fields(&bench)[1].clone();
+        input(&mut bench, text(1, "7"));
+        assert_ne!(fields(&bench)[1], green);
+        input(&mut bench, text(1, &green));
+        input(&mut bench, PickerInput::Switch(Model::Lab));
+        assert_eq!(fields(&bench), own, "a field put back");
+        input(&mut bench, PickerInput::Ok);
+        assert_eq!(color(&bench), None, "a field put back");
+
+        start(&mut bench);
+        input(&mut bench, PickerInput::Switch(Model::Lab));
+        for (index, value) in ["55", "-37", "-50"].into_iter().enumerate() {
+            input(&mut bench, text(index, value));
+        }
+        input(&mut bench, PickerInput::Switch(Model::Rgb));
+        input(&mut bench, PickerInput::Switch(Model::Lab));
+        input(&mut bench, PickerInput::Ok);
+        let typed = color(&bench);
+        let is_typed =
+            matches!(typed, Some(DisplayColor::Lab { lab, .. }) if lab == [55.0, -37.0, -50.0]);
+        assert!(is_typed, "{typed:?}");
+    }
+
 
 
     #[test]
@@ -14525,14 +14582,14 @@ pub(crate) mod tests {
             .map(|text| text.parse::<f32>().expect("a number"));
         let expected = DisplayColor::Lab {
             lab,
-            rgb: ifpdf_view_drawing::testing::from_lab(lab),
+            color: ifpdf_view_drawing::testing::from_lab(lab),
         };
         assert_eq!(
             trial(&bench),
             Some((ink.to_string(), Some(expected))),
             "the switch"
         );
-        let fields = ifpdf_view_drawing::testing::to_lab(shown.new);
+        let fields = ifpdf_view_drawing::testing::to_lab(WideColor::from_srgb(shown.new));
         let one_decimal = |v: f32| format!("{:.1}", (v * 10.0).round() / 10.0);
         assert_eq!(shown.fields, fields.map(one_decimal), "the stub's to_lab");
         in_picker(&mut bench, CANCEL.0, CANCEL.1);
@@ -14794,32 +14851,30 @@ pub(crate) mod tests {
             d: &ifpdf_view_document::Document,
             t: &ifpdf_view_drawing::Tile,
             s: &ifpdf_view_drawing::ShownInks,
-        ) -> Result<ifpdf_view_drawing::Composite, ifpdf_view_drawing::DrawError> {
+        ) -> Result<ifpdf_view_drawing::Composite<u16>, ifpdf_view_drawing::DrawError> {
             Stub.composite(d, t, s)
         }
 
-        fn swatch(
+        fn tints(
             &self,
             d: &ifpdf_view_document::Document,
             e: [u16; 4],
-        ) -> Result<[u8; 3], ifpdf_view_drawing::DrawError> {
-            Stub.swatch(d, e)
+        ) -> Result<ifpdf_view_drawing::OwnColor, ifpdf_view_drawing::DrawError> {
+            Stub.tints(d, e)
         }
 
         fn from_lab(
             &self,
-            d: &ifpdf_view_document::Document,
             lab: [f32; 3],
-        ) -> Result<[u8; 3], ifpdf_view_drawing::DrawError> {
-            Stub.from_lab(d, lab)
+        ) -> Result<ifpdf_view_drawing::WideColor, ifpdf_view_drawing::DrawError> {
+            Stub.from_lab(lab)
         }
 
         fn to_lab(
             &self,
-            d: &ifpdf_view_document::Document,
-            rgb: [u8; 3],
+            color: ifpdf_view_drawing::WideColor,
         ) -> Result<[f32; 3], ifpdf_view_drawing::DrawError> {
-            Stub.to_lab(d, rgb)
+            Stub.to_lab(color)
         }
 
         fn size(
@@ -20783,20 +20838,20 @@ pub(crate) mod tests {
                 d: &Document,
                 t: &Tile,
                 s: &ShownInks,
-            ) -> Result<Composite, DrawError> {
+            ) -> Result<Composite<u16>, DrawError> {
                 EngineRender.composite(d, t, s)
             }
 
-            fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
-                EngineRender.swatch(d, e)
+            fn tints(&self, d: &Document, e: [u16; 4]) -> Result<OwnColor, DrawError> {
+                EngineRender.tints(d, e)
             }
 
-            fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-                EngineRender.from_lab(d, lab)
+            fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+                EngineRender.from_lab(lab)
             }
 
-            fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-                EngineRender.to_lab(d, rgb)
+            fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+                EngineRender.to_lab(color)
             }
 
             fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -21980,21 +22035,21 @@ pub(crate) mod tests {
                 d: &Document,
                 t: &Tile,
                 s: &ShownInks,
-            ) -> Result<Composite, DrawError> {
+            ) -> Result<Composite<u16>, DrawError> {
                 self.stand(1, &self.1, || false);
                 EngineRender.composite(d, t, s)
             }
 
-            fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
-                EngineRender.swatch(d, e)
+            fn tints(&self, d: &Document, e: [u16; 4]) -> Result<OwnColor, DrawError> {
+                EngineRender.tints(d, e)
             }
 
-            fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-                EngineRender.from_lab(d, lab)
+            fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+                EngineRender.from_lab(lab)
             }
 
-            fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-                EngineRender.to_lab(d, rgb)
+            fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+                EngineRender.to_lab(color)
             }
 
             fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -23256,20 +23311,20 @@ pub(crate) mod tests {
                 d: &Document,
                 t: &Tile,
                 s: &ShownInks,
-            ) -> Result<Composite, DrawError> {
+            ) -> Result<Composite<u16>, DrawError> {
                 Stub.composite(d, t, s)
             }
 
-            fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
-                Stub.swatch(d, e)
+            fn tints(&self, d: &Document, e: [u16; 4]) -> Result<OwnColor, DrawError> {
+                Stub.tints(d, e)
             }
 
-            fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-                Stub.from_lab(d, lab)
+            fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+                Stub.from_lab(lab)
             }
 
-            fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-                Stub.to_lab(d, rgb)
+            fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+                Stub.to_lab(color)
             }
 
             fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {

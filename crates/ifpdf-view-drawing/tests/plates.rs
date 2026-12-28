@@ -14,8 +14,9 @@ use ifpdf_view_document::testing::{
 use ifpdf_view_document::{Document, PageColors, WalkEnd, WalkStop, inks};
 use ifpdf_view_drawing::{
     Beneath, CUT_PAGE_BYTES, Composite, DrawError, EngineRender, Field, InkKind, KEPT_BYTES, Kept,
-    Overlay, Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInk, ShownInks, Substrate, Tile,
-    TileCache, ViewImage, apply_trial, blend, fetch, lookup, render_missing, trial_split,
+    Overlay, OwnColor, Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInk, ShownInks,
+    Substrate, Tile, TileCache, ViewImage, WideColor, apply_trial, fetch, lookup, picked_tints,
+    render_missing, trial_split,
 };
 use ifpdf_view_drawing::{TILE_SIDE, tile_cells, tile_region};
 
@@ -99,11 +100,11 @@ fn image_by(
     page: usize,
     raster: (u32, u32),
     tiles: &[Tile],
-    composite: impl Fn(&Tile) -> Result<Composite, DrawError>,
+    composite: impl Fn(&Tile) -> Result<Composite<u16>, DrawError>,
 ) -> ViewImage {
     let mut image = ViewImage::new(page, 72, Field::page(raster), whole(raster));
     for tile in tiles {
-        image.place(&composite(tile).expect("the composite"));
+        image.place(&composite(tile).expect("the composite").srgb());
     }
     image
 }
@@ -111,6 +112,20 @@ fn image_by(
 fn pixel(image: &ViewImage, x: u32, y: u32) -> [u8; 4] {
     let at = (y as usize * image.region.width as usize + x as usize) * 4;
     image.rgba[at..at + 4].try_into().expect("a pixel")
+}
+
+/// The words of the raster pixel (x, y) by the composite of its tile.
+fn words(document: &Document, tiles: &[Tile], shown: &ShownInks, (x, y): (u32, u32)) -> [u16; 3] {
+    let own = |tile: &&Tile| {
+        let r = tile.region;
+        (r.x..r.x + r.width).contains(&x) && (r.y..r.y + r.height).contains(&y)
+    };
+    let tile = tiles.iter().find(own).expect("the pixel's tile");
+    let composite = EngineRender.composite(document, tile, shown);
+    let r = tile.region;
+    let at = (((y - r.y) * r.width + x - r.x) * 4) as usize;
+    let rgba = composite.expect("the composite").rgba;
+    rgba[at..at + 3].try_into().expect("a pixel")
 }
 
 /// The value of plate `name` at raster pixel (x, y), 0 when no tile there has it.
@@ -159,20 +174,20 @@ impl Render for Recording {
         document: &Document,
         tile: &Tile,
         shown: &ifpdf_view_drawing::ShownInks,
-    ) -> Result<ifpdf_view_drawing::Composite, DrawError> {
+    ) -> Result<ifpdf_view_drawing::Composite<u16>, DrawError> {
         EngineRender.composite(document, tile, shown)
     }
 
-    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        EngineRender.swatch(document, equivalent)
+    fn tints(&self, document: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        EngineRender.tints(document, equivalent)
     }
 
-    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        EngineRender.from_lab(document, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        EngineRender.from_lab(lab)
     }
 
-    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        EngineRender.to_lab(document, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        EngineRender.to_lab(color)
     }
 
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -296,7 +311,7 @@ fn the_tiles_compose_to_the_whole_page() {
         key: tiles[0].key,
     };
     let page = EngineRender.composite(&document, &one, &every);
-    let page = page.expect("the page's composite");
+    let page = page.expect("the page's composite").srgb();
     let pixels = |rgba: &[u8]| rgba.as_chunks::<4>().0.to_vec();
     let differ = (pixels(&shown.rgba).iter())
         .zip(&pixels(&page.rgba))
@@ -341,7 +356,7 @@ fn squares_pdf() -> Vec<u8> {
     content += &fill("/S1 cs 1 scn", OVERLAP, height);
     content += &fill("/S1 cs 0.5 scn", HALF, height);
     let mut second = content.clone();
-    second += &fill("0.2 0 0 0 k", TRIAL, height);
+    second += &fill("0.2 0.3 0 0 k", TRIAL, height);
     second += &fill("/S1 cs 0.5 scn", TRIAL, height);
     let resources = format!("<< {} {OVERPRINT} >>", spots());
     pages_pdf(
@@ -427,28 +442,27 @@ fn the_shown_inks_of_a_composite() {
         }
     }
 
-
+    // itself on paper, and over Cyan the product of the two in the wide RGB, of
+    // Cyan's words, not of its color in sRGB. The rest unchanged.
     let red = [255, 0, 0];
     let mut colored = all(&INKS);
-    colored.inks[4].color = Some(red);
+    colored.inks[4].color = Some(WideColor::from_srgb(red));
     let recolored = image(&document, 1, raster, &tiles, &colored);
-    let over = |backdrop: [u8; 4], v: u8| {
-        let [r, g, b, _] = backdrop;
-        [
-            blend(r, v, red[0]),
-            blend(g, v, red[1]),
-            blend(b, v, red[2]),
-            255,
-        ]
-    };
-    for (at, backdrop) in [(s1, paper), (half, paper), (overlap, cyan)] {
-        let v = plate(&tiles, "S1", at.0, at.1);
-        assert_eq!(
-            pixel(&recolored, at.0, at.1),
-            over(backdrop, v),
-            "S1 at {at:?}"
-        );
+    assert_eq!(pixel(&recolored, s1.0, s1.1), [255, 0, 0, 255], "on paper");
+    let ground = EngineRender.tints(&document, [32760, 0, 0, 0]);
+    let ground = ground.expect("Cyan").solid().words();
+    let solid = WideColor::from_srgb(red).words();
+    let ours = words(&document, &tiles, &colored, overlap);
+    for c in 0..3 {
+        let product = f64::from(ground[c]) * f64::from(solid[c]) / 65535.0;
+        let off = (f64::from(ours[c]) - product).abs();
+        assert!(off <= 1.0, "over Cyan: {ours:?}, {ground:?} by {solid:?}");
     }
+    let [r, g, b, _] = pixel(&recolored, overlap.0, overlap.1);
+    // The product of the two in sRGB of 8 bits.
+    let cut = [0, 1, 2].map(|c| (u32::from(cyan[c]) * u32::from(red[c]) / 255) as u8);
+    let apart = [r, g, b].into_iter().zip(cut).map(|(a, b)| a.abs_diff(b));
+    assert!(apart.max() > Some(30), "{r} {g} {b} beside {cut:?}");
     outside(&tiles, &["S1"], raster, |x, y| {
         assert_eq!(
             pixel(&recolored, x, y),
@@ -463,16 +477,20 @@ fn the_shown_inks_of_a_composite() {
 
     // Lab, D50: red lies at +a, blue at −b; a round trip moves a color by at most 1.
     let [r, g, _] = EngineRender
-        .from_lab(&document, [50.0, 60.0, 0.0])
-        .expect("Lab");
+        .from_lab([50.0, 60.0, 0.0])
+        .expect("Lab")
+        .srgb();
     assert!(r > g, "(50, 60, 0) gives R {r} > G {g}");
     let [r, _, b] = EngineRender
-        .from_lab(&document, [50.0, 0.0, -60.0])
-        .expect("Lab");
+        .from_lab([50.0, 0.0, -60.0])
+        .expect("Lab")
+        .srgb();
     assert!(b > r, "(50, 0, −60) gives B {b} > R {r}");
     for color in [[200, 40, 30], [30, 120, 200]] {
-        let lab = EngineRender.to_lab(&document, color).expect("to Lab");
-        let back = EngineRender.from_lab(&document, lab).expect("from Lab");
+        let lab = EngineRender
+            .to_lab(WideColor::from_srgb(color))
+            .expect("to Lab");
+        let back = EngineRender.from_lab(lab).expect("from Lab").srgb();
         for (one, other) in back.iter().zip(color) {
             assert!(one.abs_diff(other) <= 1, "{color:?} → {lab:?} → {back:?}");
         }
@@ -521,9 +539,10 @@ fn fields_of(
 }
 
 /// The color in the middle of field `field` of [`mixes`].
-fn field(picture: &Composite, field: usize) -> [u8; 3] {
+fn field(picture: &Composite<u16>, field: usize) -> [u8; 3] {
     let at = (20 * picture.region.width as usize + 25 + 30 * field) * 4;
-    picture.rgba[at..at + 3].try_into().expect("a pixel")
+    let words = picture.rgba[at..at + 3].try_into();
+    WideColor::new(words.expect("a pixel")).srgb()
 }
 
 /// A spot ink over a process ink is the product of the two in
@@ -563,8 +582,11 @@ fn a_spot_ink_is_multiplied_over_what_lies_under_it() {
         );
     }
 
-    let blue = EngineRender.swatch(&document, [32760, 32760, 0, 0]);
-    let (ours, theirs) = (field(&picture, 3), blue.expect("the color of the CMYK"));
+    let blue = EngineRender.tints(&document, [32760, 32760, 0, 0]);
+    let (ours, theirs) = (
+        field(&picture, 3),
+        blue.expect("the color of the CMYK").solid().srgb(),
+    );
     assert!(
         near(ours, theirs),
         "Cyan with Magenta: {ours:?}, {theirs:?}"
@@ -573,8 +595,10 @@ fn a_spot_ink_is_multiplied_over_what_lies_under_it() {
     for (at, name) in [(4, "Orange"), (5, "Teal")] {
         let equivalent = tile.plate(name).and_then(|plate| plate.equivalent);
         let swatch = EngineRender
-            .swatch(&document, equivalent.expect("its CMYK"))
-            .expect("the swatch");
+            .tints(&document, equivalent.expect("its CMYK"))
+            .expect("the swatch")
+            .solid()
+            .srgb();
         let ours = field(&picture, at);
         assert!(
             near(ours, swatch),
@@ -582,6 +606,8 @@ fn a_spot_ink_is_multiplied_over_what_lies_under_it() {
         );
     }
 }
+
+const LAB: &str = "[/Lab << /WhitePoint [0.9642 1 0.8249] /Range [-128 127 -128 127] >>]";
 
 /// A Separation color space `name` over `alternate`, from its paper to its solid by a tint
 /// transform of the exponent `n`.
@@ -600,7 +626,6 @@ fn curved(name: &str, alternate: &str, [paper, solid]: [&str; 2], n: f32) -> Str
 /// lost where the ring joins the tile.
 #[test]
 fn a_spot_ink_has_the_files_own_color_and_tints() {
-    const LAB: &str = "[/Lab << /WhitePoint [0.9642 1 0.8249] /Range [-128 127 -128 127] >>]";
     let spaces = [
         (
             "Orange",
@@ -633,8 +658,9 @@ fn a_spot_ink_has_the_files_own_color_and_tints() {
             .composite(&document, ringed.as_ref().unwrap_or(first), &shown)
             .expect("the composite");
         let lab = EngineRender
-            .from_lab(&document, [62.0, 65.0, 70.0])
-            .expect("the color of the Lab");
+            .from_lab([62.0, 65.0, 70.0])
+            .expect("the color of the Lab")
+            .srgb();
         let [orange, teal, process] = [0, 1, 2].map(|at| field(&picture, at));
         assert!(near(orange, lab), "k {max_k}: {orange:?}, its Lab {lab:?}");
         assert!(
@@ -642,6 +668,95 @@ fn a_spot_ink_has_the_files_own_color_and_tints() {
             "k {max_k}: {teal:?}, its CMYK {process:?}"
         );
     }
+}
+
+/// An ink picked by a Lab that sRGB does not hold lies over another as an ink the file gives that
+/// Lab. Defect: the Lab cut to sRGB on its way to the picture; on white paper both look the same,
+/// for sRGB is what is shown.
+#[test]
+fn a_picked_lab_is_laid_as_the_files_own() {
+    let spaces = [
+        ("Own", curved("Own", LAB, ["100 0 0", "55 -37 -50"], 1.0)),
+        ("Picked", separation("Picked", [0.0, 0.6, 1.0, 0.0])),
+    ];
+    let fields: [&[&str]; 2] = [
+        &["0 1 0 0 k", "/Own cs 1 scn"],
+        &["0 1 0 0 k", "/Picked cs 1 scn"],
+    ];
+    let (document, tiles) = fields_of(&spaces, &fields, 80.0, 1);
+    let picked = EngineRender.from_lab([55.0, -37.0, -50.0]).expect("Lab");
+    let laid = |color: WideColor| {
+        let mut shown = all(&["Magenta", "Own", "Picked"]);
+        shown.inks[2].color = Some(color);
+        let picture = EngineRender.composite(&document, &tiles[0], &shown);
+        let picture = picture.expect("the composite");
+        [0, 1].map(|at| field(&picture, at))
+    };
+    let [own, ours] = laid(picked);
+    for (one, other) in ours.into_iter().zip(own) {
+        assert!(one.abs_diff(other) <= 2, "{ours:?}, the file's {own:?}");
+    }
+    let [_, cut] = laid(WideColor::from_srgb(picked.srgb()));
+    assert!(cut[0].abs_diff(own[0]) > 40, "{cut:?} beside {own:?}");
+}
+
+/// A picked color keeps the tint curve of its ink: picked in its own solid, an ink of a curved tint
+/// is at 50 % what it was, by the channel the curve is read from; one too pale to have a curve goes
+/// by process Black's. Magenta stands for the inks known by their CMYK alone. Defects: the tints
+/// straight; the curve of another ink; a pale ink on its own; Black's for an ink without a color of
+/// the file's.
+#[test]
+fn a_picked_color_lies_on_its_inks_curve() {
+    let cmyk = |name, solid, n| curved(name, "/DeviceCMYK", ["0 0 0 0", solid], n);
+    let spaces = [
+        ("Teal", cmyk("Teal", "0.9 0 0.2 0.1", 0.5)),
+        ("Cream", cmyk("Cream", "0 0 0.1 0", 1.0)),
+    ];
+    let fields: [&[&str]; 4] = [
+        &["/Teal cs 0.5 scn"],
+        &["/Cream cs 0.5 scn"],
+        &["0 0 0 0.5 k"],
+        &["0 0.5 0 0 k"],
+    ];
+    let (document, tiles) = fields_of(&spaces, &fields, 140.0, 1);
+    let mut shown = all(&["Black", "Teal", "Cream", "Magenta"]);
+    let [teal, cream, process, magenta] = [25, 55, 85, 115].map(|x| (x, 20));
+    let before = words(&document, &tiles, &shown, teal);
+    let tint = words(&document, &tiles, &shown, magenta);
+    let gray = words(&document, &tiles, &shown, process);
+
+    let plates = &tiles[0].plates;
+    let own = plates.iter().find(|plate| plate.name == "Teal");
+    let own = own.and_then(|plate| plate.own()).expect("the file's color");
+    let solid = |cmyk| {
+        let tints = EngineRender.tints(&document, cmyk);
+        tints.expect("the ink's tints").solid()
+    };
+    let black = solid([0, 0, 0, 32760]);
+    shown.inks[1].color = Some(own.solid());
+    shown.inks[2].color = Some(black);
+    shown.inks[3].color = Some(solid([0, 32760, 0, 0]));
+    // The solid's words at the tone of the field, on a straight line from paper.
+    let straight = |solid: WideColor, name, (x, y)| {
+        let share = f64::from(plate(&tiles, name, x, y)) / 255.0;
+        (solid.words()).map(|word| (65535.0 - share * (65535.0 - f64::from(word))) as u16)
+    };
+
+    let ours = words(&document, &tiles, &shown, teal);
+    assert!(ours[0].abs_diff(before[0]) <= 4, "{ours:?}, not {before:?}");
+    let line = straight(own.solid(), "Teal", teal);
+    assert!(line[0].abs_diff(before[0]) > 2000, "{line:?}, {before:?}");
+    let ours = words(&document, &tiles, &shown, magenta);
+    assert!(ours[1].abs_diff(tint[1]) <= 4, "{ours:?}, not {tint:?}");
+
+    let off = |words: [u16; 3]| {
+        let [one, other] = [words, gray].map(|words| WideColor::new(words).srgb());
+        (0..3).map(|c| one[c].abs_diff(other[c])).max()
+    };
+    let ours = words(&document, &tiles, &shown, cream);
+    assert!(off(ours) <= Some(3), "{ours:?}, the process {gray:?}");
+    let line = straight(black, "Cream", cream);
+    assert!(off(line) > Some(3), "{line:?}, the process {gray:?}");
 }
 
 /// A solid plate without an equivalent changes nothing. Defect: shown as a process one, it is
@@ -733,17 +848,17 @@ fn a_plate_is_named_as_its_ink() {
     assert!(listed.iter().any(|ink| ink.name == "Grün"));
 }
 
-
-
+/// a trial's apply over its base is the composite with the trial's color, byte for byte,
+/// where two orders of its fold differ; a trial that changes no pixel has no split.
 #[test]
 fn the_trial_is_the_change() {
     let document = Document::open(squares_pdf()).expect("the squares open");
     let (raster, tiles) = page_tiles(&document, 2);
     let green = [0, 160, 0];
     let mut shown = all(&INKS);
-    shown.inks[4].color = Some(green);
+    shown.inks[4].color = Some(WideColor::from_srgb(green));
     let (base_set, fold) = trial_split(&shown, "Cyan").expect("Cyan is shown");
-    let bases: Vec<Composite> = tiles
+    let bases: Vec<Composite<u16>> = tiles
         .iter()
         .map(|tile| {
             EngineRender
@@ -755,33 +870,46 @@ fn the_trial_is_the_change() {
 
 
     let at = center(TRIAL);
-    let vc = plate(&tiles, "Cyan", at.0, at.1);
-    let vs = plate(&tiles, "S1", at.0, at.1);
-    assert!(vc > 0 && vs > 0, "both inks at the square's center");
-    let mut base_image = ViewImage::new(2, 72, Field::page(raster), whole(raster));
-    for base in &bases {
-        base_image.place(base);
+    for name in ["Cyan", "Magenta", "S1"] {
+        assert!(plate(&tiles, name, at.0, at.1) > 0, "{name} at the center");
     }
-    let backdrop = pixel(&base_image, at.0, at.1);
-    let g = (0..=255u8)
-        .find(|g| {
-            let cyan = [255, *g, 0];
-            (0..3).any(|c| {
-                let first = blend(blend(backdrop[c], vc, cyan[c]), vs, green[c]);
-                let second = blend(blend(backdrop[c], vs, green[c]), vc, cyan[c]);
-                first != second
-            })
+    let white = Substrate::default();
+    let beneath = Beneath {
+        share: None,
+        substrate: &white,
+        back: false,
+    };
+    let there = |tile: &Tile| {
+        let Region { x, y, .. } = tile.region;
+        (x..x + tile.region.width).contains(&at.0) && (y..y + tile.region.height).contains(&at.1)
+    };
+    let own = tiles.iter().position(there).expect("the center's tile");
+    let laid = |fold: &[(&str, OwnColor)]| {
+        let mut pixel = [0; 4];
+        apply_trial(&bases[own], &tiles[own], fold, &beneath, &mut pixel, at, 1);
+        pixel
+    };
+    let colored = |name: &str, color: WideColor| {
+        let plate = tiles[own].plates.iter().find(|plate| plate.name == name);
+        picked_tints(&EngineRender, &document, plate, color).expect("the tints")
+    };
+    let green = colored("S1", WideColor::from_srgb(green));
+    let tried = (0..=255u8)
+        .flat_map(|blue| (0..=255u8).map(move |g| [255, g, blue]))
+        .find(|tried| {
+            let cyan = ("Cyan", colored("Cyan", WideColor::from_srgb(*tried)));
+            let s1 = ("S1", green.clone());
+            laid(&[cyan.clone(), s1.clone()]) != laid(&[s1, cyan])
         })
-        .expect("a g where the orders differ");
-    let tried = [255, g, 0];
+        .expect("a color where the orders differ");
 
     let width = raster.0;
     let mut applied = vec![0u8; (raster.0 * raster.1 * 4) as usize];
-    let folded: Vec<(&str, [u8; 3])> = fold
+    let folded: Vec<(&str, OwnColor)> = fold
         .iter()
         .map(|name| {
             let color = if name == "Cyan" {
-                tried
+                WideColor::from_srgb(tried)
             } else {
                 shown
                     .inks
@@ -790,23 +918,18 @@ fn the_trial_is_the_change() {
                     .and_then(|ink| ink.color)
                     .expect("a folded ink has a color")
             };
-            (name.as_str(), color)
+            (name.as_str(), colored(name, color))
         })
         .collect();
     let band_bytes = (width * TILE_SIDE * 4) as usize;
     for (index, band) in applied.chunks_mut(band_bytes).enumerate() {
         let origin = (0, index as u32 * TILE_SIDE);
         for (tile, base) in tiles.iter().zip(&bases) {
-            let beneath = Beneath {
-                share: None,
-                substrate: &Substrate::default(),
-                back: false,
-            };
             apply_trial(base, tile, &folded, &beneath, band, origin, width);
         }
     }
     let mut changed = shown.clone();
-    changed.inks[0].color = Some(tried);
+    changed.inks[0].color = Some(WideColor::from_srgb(tried));
     let composed = image(&document, 2, raster, &tiles, &changed);
     let differ = applied
         .chunks(4)
@@ -815,7 +938,7 @@ fn the_trial_is_the_change() {
     assert_eq!(
         differ.map(|at| (at as u32 % width, at as u32 / width)),
         None,
-        "the first pixel that differs, g {g}"
+        "the first pixel that differs, tried {tried:?}"
     );
 
     assert_eq!(

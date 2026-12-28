@@ -252,7 +252,8 @@ pub(crate) mod tests {
     };
     use ifpdf_view_document::Document;
     use ifpdf_view_drawing::{
-        Composite, DrawError, EngineRender, PlatesRequest, Render, ShownInks, Tile, testing,
+        Composite, DrawError, EngineRender, OwnColor, PlatesRequest, Render, ShownInks, Tile,
+        WideColor, testing,
     };
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
     use masonry::core::{
@@ -294,20 +295,25 @@ pub(crate) mod tests {
             testing::plates(d.hash(), self.raster(d, r.page, r.ppi)?, r)
         }
 
-        fn composite(&self, _: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+        fn composite(
+            &self,
+            _: &Document,
+            t: &Tile,
+            s: &ShownInks,
+        ) -> Result<Composite<u16>, DrawError> {
             Ok(testing::composite(t, s))
         }
 
-        fn swatch(&self, _: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-            Ok(testing::swatch(equivalent))
+        fn tints(&self, _: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+            Ok(testing::tints(equivalent))
         }
 
-        fn from_lab(&self, _: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+        fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
             Ok(testing::from_lab(lab))
         }
 
-        fn to_lab(&self, _: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-            Ok(testing::to_lab(rgb))
+        fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+            Ok(testing::to_lab(color))
         }
 
         fn size(&self, _: &Document, page: usize) -> Result<[f64; 2], DrawError> {

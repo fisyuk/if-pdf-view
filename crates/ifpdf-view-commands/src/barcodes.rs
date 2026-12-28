@@ -623,7 +623,7 @@ pub(super) fn red_light(
                 scope.spawn(move || {
                     let mut out = Vec::with_capacity(run.len());
                     for tile in run {
-                        let composite = guarded(|| render.composite(document, tile, shown))?;
+                        let composite = guarded(|| render.composite(document, tile, shown))?.srgb();
                         let reds = composite.rgba.as_chunks::<4>().0.iter();
                         // Every byte has its place in `linear`: the 255 is never taken.
                         let light = |red: &u8| linear.get(usize::from(*red)).copied();

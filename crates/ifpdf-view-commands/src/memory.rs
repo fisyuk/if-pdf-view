@@ -49,12 +49,14 @@ impl Once {
 impl View {
     fn add_composites(&self, sum: &mut Once) {
         let ground = self.ground.composites.values();
-        let trial = (self.trial.iter()).flat_map(|t| t.bases.values().chain(t.owns.values()));
         let held = self.composites_kept.iter().chain(self.composites.values());
-        let held = held.chain(ground).chain(trial);
-        for one in held.chain(self.deeper.composites()) {
+        for one in held.chain(ground).chain(self.deeper.composites()) {
             let one: &Arc<Composite> = one;
             sum.add(one, one.rgba.len());
+        }
+        // A trial's bases are in words, two bytes each.
+        for one in (self.trial.iter()).flat_map(|t| t.bases.values().chain(t.owns.values())) {
+            sum.add(one, size_of_val(one.rgba.as_slice()));
         }
     }
 

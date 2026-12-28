@@ -9,7 +9,9 @@ use ifpdf_view_document::testing::{
     objects_pages_pdf, pale_cmyk_profile,
 };
 use ifpdf_view_document::{ColorFacts, FileInfo, WalkStop};
-use ifpdf_view_drawing::{Drawn, EngineRender, ObjectProfiles, PageBoxes, PageNotes};
+use ifpdf_view_drawing::{
+    Drawn, EngineRender, ObjectProfiles, OwnColor, PageBoxes, PageNotes, WideColor,
+};
 use ifpdf_view_extension as wire;
 use ifpdf_view_meter::{By, Outcome};
 use ifpdf_view_qc::block_sums;
@@ -52,20 +54,25 @@ impl Render for Engine {
         Ok((tiles, notes))
     }
 
-    fn composite(&self, d: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+    fn composite(
+        &self,
+        d: &Document,
+        t: &Tile,
+        s: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
         EngineRender.composite(d, t, s)
     }
 
-    fn swatch(&self, d: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        EngineRender.swatch(d, equivalent)
+    fn tints(&self, d: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        EngineRender.tints(d, equivalent)
     }
 
-    fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        EngineRender.from_lab(d, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        EngineRender.from_lab(lab)
     }
 
-    fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        EngineRender.to_lab(d, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        EngineRender.to_lab(color)
     }
 
     fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {

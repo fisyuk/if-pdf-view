@@ -2,10 +2,10 @@
 //! engine's averaged plates at a view's exact ppi ([`Render::plates`], [`fetch`]), cached by the
 //! file's hash in memory ([`TileCache`]) and on disk ([`TileStore`]); the composite of the shown
 //! inks by the engine, each spot ink multiplied over the process ones, with the display colors
-//! multiplied over it ([`Render::composite`]), one image per view ([`ViewImage`]) and the live
-//! trial of a color ([`trial_split`], [`apply_trial`], [`apply_levels`]); the page's size, raster
-//! and boxes, with cancellation and the engine's store of decoded parts kept between renders
-//! ([`Kept`]).
+//! multiplied over it, in words of a wide RGB ([`Render::composite`]), one image per view
+//! ([`ViewImage`]) and the live trial of a color ([`trial_split`], [`apply_trial`],
+//! [`apply_levels`]); the page's size, raster and boxes, with cancellation and the engine's store
+//! of decoded parts kept between renders ([`Kept`]).
 //!
 //! The picture's color goes through the profile the file names its printing condition by, or the
 //! built-in one; the objects in RGB, Lab and ICC-based
@@ -98,10 +98,10 @@ mod wire;
 pub mod work;
 
 pub use areas::{AreaCell, AreaPlanes, Areas, area_layer, area_over, area_planes};
-pub use colors::{Conversion, OwnColor, PictureProfile, prepare, simulation_sha256};
+pub use colors::{Conversion, OwnColor, PictureProfile, picked_tints, prepare, simulation_sha256};
 pub use compose::{
-    Beneath, Composite, Look, OVER, ShownInk, ShownInks, ViewImage, apply_trial, black, blend,
-    fade_over, fold, mark_over, on_substrate, outline_over, trial_split,
+    Beneath, Composite, Look, OVER, ShownInk, ShownInks, ViewImage, apply_trial, black, fade_over,
+    mark_over, on_substrate, outline_over, trial_split,
 };
 pub use cover::{
     CHECKER_CELL, CHECKER_DARK, CHECKER_LIGHT, Covered, InkKind, METALLIZED, SUBSTRATE_NEAR,
@@ -137,6 +137,7 @@ pub use tiles::{
     center_out, fetch, ground_ppi, in_map_call, in_memory, lacking, lacking_near, lookup,
     quick_first, render_around, render_level, render_map, render_missing, tile_cells, tile_region,
 };
+pub use wide::WideColor;
 pub use widths::Widths;
 pub use wire::wire_mask;
 
@@ -474,14 +475,15 @@ pub trait Render: Send + Sync {
         document: &Document,
         tile: &Tile,
         shown: &ShownInks,
-    ) -> Result<Composite, DrawError>;
-    /// The screen color of an ink alone at 100 %, from its CMYK equivalent.
-    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError>;
-    /// A Lab D50 color in the display's sRGB.
+    ) -> Result<Composite<u16>, DrawError>;
+    /// The color of an ink known by its CMYK `equivalent` alone, in all its tones; the last is the
+    /// ink's square.
+    fn tints(&self, document: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError>;
+    /// A Lab D50 color as the page is composed in it.
     #[allow(clippy::wrong_self_convention)]
-    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError>;
-    /// A display sRGB color in Lab D50.
-    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError>;
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError>;
+    /// The Lab D50 of a color.
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError>;
     /// The sides in points of the box a picture shows, after `/UserUnit` and the `/Rotate` swap.
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError>;
     /// The width and height of the page raster at `ppi`, as a picture's region counts them.
@@ -660,7 +662,7 @@ fn process(plate: &Plate) -> bool {
 }
 
 /// The first shown ink alone in black.
-fn alone_in_black(tile: &Tile, shown: &ShownInks) -> Composite {
+fn alone_in_black(tile: &Tile, shown: &ShownInks) -> Composite<u16> {
     let name = shown.inks.first().map_or("", |ink| ink.name.as_str());
     black(tile, name)
 }
@@ -695,10 +697,15 @@ fn engine_plates(tile: &Tile, plates: &[&Plate]) -> Plates {
     }
 }
 
-/// The composite of `tile` from the picture of its other inks: those of a person's colors over it,
-/// then the even edges.
-fn finished(mut rgba: Vec<u8>, tile: &Tile, shown: &ShownInks) -> Composite {
-    fold(&mut rgba, tile, shown);
+/// The composite of `tile` from the picture of its other inks: those of a person's colors, `picked`,
+/// over it, then the even edges.
+fn finished(
+    mut rgba: Vec<u16>,
+    tile: &Tile,
+    shown: &ShownInks,
+    picked: &[(&str, OwnColor)],
+) -> Composite<u16> {
+    compose::fold(&mut rgba, tile, picked);
     edge::even(&mut rgba, tile, shown);
     Composite::of(tile, rgba)
 }
@@ -740,7 +747,7 @@ impl Render for EngineRender {
         document: &Document,
         tile: &Tile,
         shown: &ShownInks,
-    ) -> Result<Composite, DrawError> {
+    ) -> Result<Composite<u16>, DrawError> {
         if shown.black {
             return Ok(alone_in_black(tile, shown));
         }
@@ -767,21 +774,26 @@ impl Render for EngineRender {
         (colors.screen)
             .compose(&engine_plates(tile, &plates), &show, &mut wide)
             .map_err(preview_error)?;
-        Ok(finished(wide::srgb(&wide), tile, shown))
+        let picked = (shown.inks.iter())
+            .filter_map(|ink| Some((ink.name.as_str(), ink.color?)))
+            .map(|(name, color)| {
+                let plate = tile.plates.iter().find(|plate| plate.name == name);
+                Ok((name, picked_tints(self, document, plate, color)?))
+            })
+            .collect::<Result<Vec<_>, DrawError>>()?;
+        Ok(finished(wide, tile, shown, &picked))
     }
 
-    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        Ok(colors(document)?.table(equivalent)?.solid())
+    fn tints(&self, document: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        colors(document)?.table(equivalent)
     }
 
-    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        (colors(document)?.link)
-            .from_lab(lab)
-            .map_err(preview_error)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        colors::from_lab(lab)
     }
 
-    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        (colors(document)?.link).to_lab(rgb).map_err(preview_error)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        colors::to_lab(color)
     }
 
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {

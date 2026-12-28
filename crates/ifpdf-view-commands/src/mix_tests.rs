@@ -4,7 +4,7 @@
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{
     Drawn, EngineRender, InkKind, Lines, Overlay, PREVIEW_OPTIONS, PlatesRequest, ShownInk,
-    SubstrateKind,
+    SubstrateKind, picked_tints,
 };
 
 use super::*;
@@ -65,15 +65,15 @@ fn row(rgba: &[u8]) -> Row {
 fn the_mix_is_last() {
     let pdf = pages_pdf(72.0, 72.0, &[(String::from("<< >>"), Vec::new())]);
     let document = Document::open(pdf).expect("the page opens");
-    let ink = |name: &str, kind, opacity, color| ShownInk {
+    let ink = |name: &str, kind, opacity, color: Option<[u8; 3]>| ShownInk {
         name: name.to_string(),
-        color,
+        color: color.map(WideColor::from_srgb),
         kind,
         opacity,
     };
     let picture = |tile: &Tile, shown: &ShownInks| {
-        let made = compose_tile(&EngineRender, &document, tile, (shown, shown), false);
-        row(&made.unwrap_or_else(|_| panic!("the picture")).0.rgba)
+        let made = compose_tile(&EngineRender, &document, tile, (shown, shown));
+        row(&made.unwrap_or_else(|_| panic!("the picture")).rgba)
     };
     let board = Substrate {
         kind: SubstrateKind::Paper,
@@ -163,7 +163,9 @@ fn the_mix_is_last() {
                 assert_eq!(levels.is_some(), overlay == Overlay::Simulation, "{what}");
                 let color = |name: &String| {
                     let ink = shown.inks.iter().find(|ink| ink.name == *name);
-                    ink.and_then(|ink| ink.color).expect("a color")
+                    let color = ink.and_then(|ink| ink.color).expect("a color");
+                    let plate = tile.plates.iter().find(|plate| plate.name == *name);
+                    picked_tints(&EngineRender, &document, plate, color).expect("the tints")
                 };
                 let made = Move {
                     fold: fold
@@ -315,8 +317,8 @@ fn a_tile_is_its_place_of_the_page_in_one_piece() {
             ring: None,
         };
         let picture = |tile: &Tile| {
-            let made = compose_tile(&EngineRender, document, tile, (shown, shown), false);
-            made.unwrap_or_else(|_| panic!("{what}: the picture")).0
+            let made = compose_tile(&EngineRender, document, tile, (shown, shown));
+            made.unwrap_or_else(|_| panic!("{what}: the picture"))
         };
         let whole = picture(&page).rgba;
         let mut differ = 0;

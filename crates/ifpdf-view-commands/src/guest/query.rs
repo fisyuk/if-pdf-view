@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ifpdf_view_document::{FileInfo, NotUsed};
-use ifpdf_view_drawing::{Overlay, PictureProfile};
+use ifpdf_view_drawing::{Overlay, PictureProfile, WideColor};
 use ifpdf_view_extension as wire;
 use ifpdf_view_qc::Of;
 use serde_json::Value;
@@ -572,7 +572,7 @@ pub(crate) fn inks(session: &Session, window: WindowId) -> Option<wire::Inks> {
             .filter(|ink| view.inks().holds(&ink.name))
             .map(|ink| wire::ShownInk {
                 name: ink.name,
-                color: ink.color,
+                color: ink.color.map(WideColor::srgb),
                 kind: ink_kind(ink.kind),
                 opacity: ink.opacity,
             })

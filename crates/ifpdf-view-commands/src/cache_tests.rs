@@ -374,6 +374,16 @@ fn every_holder_is_counted_once() {
         "a state without its picture"
     );
 
+    // The trial's bases, four words of two bytes a pixel, by the sides of their regions.
+    let composites = bench.session.memory().composites;
+    let view = bench.session.views.get_mut(&w).expect("a view");
+    let bases = std::mem::take(&mut view.trial.as_mut().expect("a trial").bases);
+    let pixels = |region: Region| u64::from(region.width) * u64::from(region.height);
+    let words: u64 = bases.values().map(|base| 8 * pixels(base.region)).sum();
+    assert!(words > 0, "a trial without a base");
+    let without = bench.session.memory().composites;
+    assert_eq!(composites - without, words, "the trial's bases");
+
     bench.session.set_window_bytes(w, 3 << 18);
     bench.session.set_window_bytes(WindowId(u64::MAX), 1);
     assert_eq!(bench.session.memory().window, 3 << 18);

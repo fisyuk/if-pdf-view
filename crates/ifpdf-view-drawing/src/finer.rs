@@ -668,7 +668,7 @@ fn index(value: u64) -> usize {
 mod tests {
     use super::*;
     use crate::tiles::tests::document;
-    use crate::{Composite, PlatesRequest, ShownInks, TileStore, tile_cells};
+    use crate::{Composite, OwnColor, PlatesRequest, ShownInks, TileStore, WideColor, tile_cells};
     use ifpdf_view_document::Document;
 
     /// A page of these points, its raster rounded as the engine's; it draws nothing.
@@ -678,16 +678,21 @@ mod tests {
         fn plates(&self, _: &Document, _: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
             unreachable!("a stand-in asks no plates")
         }
-        fn composite(&self, _: &Document, _: &Tile, _: &ShownInks) -> Result<Composite, DrawError> {
+        fn composite(
+            &self,
+            _: &Document,
+            _: &Tile,
+            _: &ShownInks,
+        ) -> Result<Composite<u16>, DrawError> {
             unreachable!()
         }
-        fn swatch(&self, _: &Document, _: [u16; 4]) -> Result<[u8; 3], DrawError> {
+        fn tints(&self, _: &Document, _: [u16; 4]) -> Result<OwnColor, DrawError> {
             unreachable!()
         }
-        fn from_lab(&self, _: &Document, _: [f32; 3]) -> Result<[u8; 3], DrawError> {
+        fn from_lab(&self, _: [f32; 3]) -> Result<WideColor, DrawError> {
             unreachable!()
         }
-        fn to_lab(&self, _: &Document, _: [u8; 3]) -> Result<[f32; 3], DrawError> {
+        fn to_lab(&self, _: WideColor) -> Result<[f32; 3], DrawError> {
             unreachable!()
         }
         fn size(&self, _: &Document, _: usize) -> Result<[f64; 2], DrawError> {

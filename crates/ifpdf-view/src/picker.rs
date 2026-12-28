@@ -306,6 +306,9 @@ pub(crate) struct PickerState {
     number: Number,
     /// What the page tries ([`PickerState::trying`]), of the last refresh.
     tried: Option<(InkKind, u8)>,
+    /// The Lab somebody gave, that the picker opened with or that was typed last, and its sRGB:
+    /// the square's color alone does not tell it.
+    given: Option<([f32; 3], [u8; 3])>,
 }
 
 /// The sRGB of a hue (degrees), saturation and value, each channel rounded.
@@ -411,9 +414,10 @@ impl PickerState {
             substrate: None,
             number: Number::default(),
             tried: None,
+            given: None,
         };
         match display {
-            Some(DisplayColor::Lab { lab, .. }) => picker.shown.fields = lab.map(one_decimal),
+            Some(DisplayColor::Lab { lab, .. }) => picker.give(*lab),
             _ => picker.fields_of_new(session, window),
         }
         picker.refresh(session, window);
@@ -646,9 +650,10 @@ impl PickerState {
             substrate: Some(substrate),
             number: Number::default(),
             tried: None,
+            given: None,
         };
         match substrate.color {
-            DisplayColor::Lab { lab, .. } => picker.shown.fields = lab.map(one_decimal),
+            DisplayColor::Lab { lab, .. } => picker.give(lab),
             DisplayColor::Rgb(_) => picker.fields_of_new(session, window),
         }
         Some(picker)
@@ -706,6 +711,7 @@ impl PickerState {
             substrate: None,
             number: Number::default(),
             tried: None,
+            given: None,
         };
         picker.fields_of_new(session, window);
         Some(picker)
@@ -723,16 +729,37 @@ impl PickerState {
         &self.shown.ink
     }
 
-    /// The fields' texts from the new color in the model: RGB as integers, Lab by the session's
-    /// `to_lab` at one decimal.
+    /// Takes `lab` as given for the new color, and shows it.
+    fn give(&mut self, lab: [f32; 3]) {
+        self.given = Some((lab, self.shown.new));
+        self.shown.fields = lab.map(one_decimal);
+    }
+
+    /// The Lab of the new color: the one given for it; else, for the ink's own color in the kind
+    /// pending, the ink's; else that of its sRGB. The square's Lab in place of the first two would
+    /// be a color nobody picked.
+    fn lab_of_new(&self, session: &Session, window: WindowId) -> Option<[f32; 3]> {
+        let new = self.shown.new;
+        let given = self.given.filter(|(_, rgb)| *rgb == new);
+        let own = || {
+            let inks = session.view(window)?.inks();
+            let ink = (self.shown.form == Form::Ink).then(|| inks.find(&self.shown.ink))??;
+            let (rgb, lab) = ink.own(self.pending_kind(inks).ink_kind());
+            lab.filter(|_| rgb == Some(new))
+        };
+        (given.map(|(lab, _)| lab))
+            .or_else(own)
+            .or_else(|| session.to_lab(window, new))
+    }
+
+    /// The fields' texts from the new color in the model: RGB as integers, Lab at one decimal.
     fn fields_of_new(&mut self, session: &Session, window: WindowId) {
+        let lab = (self.shown.model == Model::Lab).then(|| self.lab_of_new(session, window));
         let shown = &mut self.shown;
         shown.invalid = [false; 3];
-        shown.fields = match shown.model {
-            Model::Rgb => shown.new.map(|channel| channel.to_string()),
-            Model::Lab => session
-                .to_lab(window, shown.new)
-                .map_or_else(Default::default, |lab| lab.map(one_decimal)),
+        shown.fields = match lab {
+            None => shown.new.map(|channel| channel.to_string()),
+            Some(lab) => lab.map_or_else(Default::default, |lab| lab.map(one_decimal)),
         };
     }
 
@@ -774,8 +801,8 @@ impl PickerState {
             Model::Rgb => Some(DisplayColor::Rgb(values.map(|value| value as u8))),
             Model::Lab => {
                 let lab = values.map(|value| (value * 10.0).round() / 10.0);
-                let rgb = session.from_lab(window, lab)?;
-                Some(DisplayColor::Lab { lab, rgb })
+                let color = session.from_lab(window, lab)?;
+                Some(DisplayColor::Lab { lab, color })
             }
         }
     }
@@ -801,6 +828,7 @@ impl PickerState {
         self.shown.new = rgb;
         self.shown.hsv = hsv_of(rgb, h);
         self.changed = true;
+        self.given = None;
         self.fields_of_new(session, window);
     }
 
@@ -897,25 +925,13 @@ impl PickerState {
                     return Step::Stay;
                 };
                 let kind = self.pending_kind(inks);
-                let Some((own, lab)) = inks
+                let Some(own) = inks
                     .find(&self.shown.ink)
-                    .map(|listed| listed.own(kind.ink_kind()))
+                    .and_then(|listed| listed.own(kind.ink_kind()).0)
                 else {
                     return Step::Stay;
                 };
-                let Some(own) = own else {
-                    return Step::Stay;
-                };
-                self.shown.new = own;
-                self.shown.hsv = hsv_of(own, h);
-                self.changed = true;
-                match (self.shown.model, lab) {
-                    (Model::Lab, Some(lab)) => {
-                        self.shown.fields = lab.map(one_decimal);
-                        self.shown.invalid = [false; 3];
-                    }
-                    _ => self.fields_of_new(session, window),
-                }
+                self.set_new(session, window, own);
                 self.try_color(session, window);
             }
             PickerInput::Ok => return self.ok(session, window),
@@ -1062,10 +1078,10 @@ impl PickerState {
         let [h, ..] = self.shown.hsv;
         self.shown.new = color.rgb();
         self.shown.hsv = hsv_of(color.rgb(), h);
-        self.shown.fields = match &color {
-            DisplayColor::Rgb(rgb) => rgb.map(|channel| channel.to_string()),
-            DisplayColor::Lab { lab, .. } => lab.map(one_decimal),
-        };
+        match color {
+            DisplayColor::Rgb(rgb) => self.shown.fields = rgb.map(|channel| channel.to_string()),
+            DisplayColor::Lab { lab, .. } => self.give(lab),
+        }
         self.changed = true;
         self.trial(session, window, color);
     }
@@ -1304,6 +1320,7 @@ mod tests {
             substrate: None,
             number: Number::default(),
             tried: None,
+            given: None,
         }
     }
 

@@ -42,7 +42,7 @@ const NEAR: i32 = 4;
 /// brown board came out lighter than both its sides. Such an edge keeps its color here. It is even
 /// after the two passes that follow the substrate (`light.rs`), in both overlay modes: the substrate
 /// is in the picture then, and this is told white paper.
-pub(crate) fn even(rgba: &mut [u8], tile: &Tile, shown: &ShownInks) {
+pub(crate) fn even(rgba: &mut [u16], tile: &Tile, shown: &ShownInks) {
     if tile.key.k < 2 {
         return;
     }
@@ -74,7 +74,7 @@ pub(crate) fn even(rgba: &mut [u8], tile: &Tile, shown: &ShownInks) {
         return;
     }
     let taken = i32::from(tile.key.k) * i32::from(tile.key.k);
-    let mut mixed: Vec<(usize, [u8; 3])> = Vec::new();
+    let mut mixed: Vec<(usize, [u16; 3])> = Vec::new();
     let mut far = vec![0; width];
     for y in 0..height {
         if !stands(&mut far, &leads, y, height) {
@@ -90,14 +90,15 @@ pub(crate) fn even(rgba: &mut [u8], tile: &Tile, shown: &ShownInks) {
                 continue;
             }
             let color = |at: usize| rgba.get(at * 4..at * 4 + 3)?.try_into().ok();
-            let (Some(one), Some(other)): (Option<[u8; 3]>, Option<[u8; 3]>) = (color(a), color(b))
+            let (Some(one), Some(other)): (Option<[u16; 3]>, Option<[u16; 3]>) =
+                (color(a), color(b))
             else {
                 continue;
             };
             let mix = [0, 1, 2].map(|c: usize| {
-                let of = |color: [u8; 3]| color.get(c).copied().map_or(0, i32::from);
+                let of = |color: [u16; 3]| color.get(c).copied().map_or(0, i32::from);
                 let sum = of(one) * (d - n) + of(other) * n;
-                u8::try_from((sum + d / 2) / d).unwrap_or(u8::MAX)
+                u16::try_from((sum + d / 2) / d).unwrap_or(u16::MAX)
             });
             mixed.push((y * width + x, mix));
         }

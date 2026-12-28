@@ -15,8 +15,8 @@ use ifpdf_view_document::testing::{
     layers_pdf_unordered,
 };
 use ifpdf_view_drawing::{
-    Composite, DrawError, EngineRender, ImageFilter, PlatesRequest, Region, Render, ShownInks,
-    Tile, ViewImage,
+    Composite, DrawError, EngineRender, ImageFilter, OwnColor, PlatesRequest, Region, Render,
+    ShownInks, Tile, ViewImage, WideColor,
 };
 use serde_json::json;
 
@@ -566,20 +566,20 @@ impl Render for Filtering {
         document: &Document,
         tile: &Tile,
         shown: &ShownInks,
-    ) -> Result<Composite, DrawError> {
+    ) -> Result<Composite<u16>, DrawError> {
         self.stub.composite(document, tile, shown)
     }
 
-    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        self.stub.swatch(document, equivalent)
+    fn tints(&self, document: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        self.stub.tints(document, equivalent)
     }
 
-    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        self.stub.from_lab(document, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        self.stub.from_lab(lab)
     }
 
-    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        self.stub.to_lab(document, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        self.stub.to_lab(color)
     }
 
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {

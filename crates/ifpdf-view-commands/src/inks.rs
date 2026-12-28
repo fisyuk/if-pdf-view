@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use ifpdf_view_document::{Applied, FileKind, FileValues, source_order};
 use ifpdf_view_drawing::{
-    InkKind, Overlay, ShownInk, ShownInks, Substrate, SubstrateKind, shade, shaded,
+    InkKind, Overlay, ShownInk, ShownInks, Substrate, SubstrateKind, WideColor, shade, shaded,
 };
 use ifpdf_view_host::{InkClass, InkDefinition};
 use schemars::JsonSchema;
@@ -52,19 +52,28 @@ pub(crate) const PLACE_KEYS: [Key; 9] = [
     Key::Digit9,
 ];
 
-/// An ink's display color: RGB as entered, or Lab (D50) as entered with its sRGB by the
-/// engine's `from_lab`, so a picker reopens in its model.
+/// An ink's display color: RGB as entered, or Lab (D50) as entered with its color by the
+/// render's `from_lab`, so a picker reopens in its model.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DisplayColor {
     Rgb([u8; 3]),
-    Lab { lab: [f32; 3], rgb: [u8; 3] },
+    Lab { lab: [f32; 3], color: WideColor },
 }
 
 impl DisplayColor {
-    /// The display sRGB the composite multiplies.
+    /// The sRGB of a swatch, the picker's and an extension's.
     pub fn rgb(&self) -> [u8; 3] {
         match self {
-            DisplayColor::Rgb(rgb) | DisplayColor::Lab { rgb, .. } => *rgb,
+            DisplayColor::Rgb(rgb) => *rgb,
+            DisplayColor::Lab { color, .. } => color.srgb(),
+        }
+    }
+
+    /// The color the page is composed with: a Lab is not cut to sRGB.
+    pub fn wide(&self) -> WideColor {
+        match self {
+            DisplayColor::Rgb(rgb) => WideColor::from_srgb(*rgb),
+            DisplayColor::Lab { color, .. } => *color,
         }
     }
 }
@@ -85,7 +94,8 @@ pub struct ListedInk {
     /// gives it on the page, else that of its CMYK equivalent. `None` while unknown: an ink with
     /// neither, whose plate no drawn page has given yet.
     pub swatch: Option<[u8; 3]>,
-    /// The Lab of the swatch (`to_lab`), a color of sRGB: not the Lab the file may give the ink.
+    /// The Lab of that solid itself (`to_lab`), the one the file may give the ink: where sRGB does
+    /// not hold it, not the Lab of the swatch, which is cut.
     pub lab: Option<[f32; 3]>,
     /// The shade near the substrate and its Lab: `Some` when the swatch lies near
     /// it; the own color while the ink's kind is Opaque, Technical or Varnish.
@@ -770,10 +780,10 @@ impl Inks {
     }
 
     /// The color `ink` is shown in in `overlay`: the user's, else [`Inks::shade_drawn`].
-    pub(crate) fn shown_color(&self, ink: &str, overlay: Overlay) -> Option<[u8; 3]> {
+    pub(crate) fn shown_color(&self, ink: &str, overlay: Overlay) -> Option<WideColor> {
         self.color(ink)
-            .map(DisplayColor::rgb)
-            .or_else(|| self.shade_drawn(ink, overlay))
+            .map(DisplayColor::wide)
+            .or_else(|| self.shade_drawn(ink, overlay).map(WideColor::from_srgb))
     }
 
     /// The shade while it is the own color of `ink` in `overlay`: that of its solid, whatever its
@@ -1011,7 +1021,9 @@ impl Inks {
             let shade = (ink.swatch.filter(|_| kind.shaded())).and_then(near);
             ShownInk {
                 name: ink.name.clone(),
-                color: shade.map(|(swatch, shade)| shade_of_kind(swatch, shade, (kind, opacity))),
+                color: shade.map(|(swatch, shade)| {
+                    WideColor::from_srgb(shade_of_kind(swatch, shade, (kind, opacity)))
+                }),
                 kind,
                 opacity,
             }
@@ -1485,11 +1497,11 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
             }
             inks.known(&s.ink)?;
             let lab = [s.l, s.a, s.b].map(one_decimal);
-            let rgb = cx
+            let color = cx
                 .session()
                 .from_lab(window, lab)
                 .ok_or_else(|| Error::new("ink.lab.refused").arg("ink", s.ink.clone()))?;
-            set_color(inks, s.ink, DisplayColor::Lab { lab, rgb });
+            set_color(inks, s.ink, DisplayColor::Lab { lab, color });
             Ok(())
         },
     })?;

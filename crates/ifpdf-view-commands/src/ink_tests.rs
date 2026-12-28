@@ -12,8 +12,8 @@ use ifpdf_view_document::{
     Applied, Document, FileInfo, FileInk, FileKind, FileOrder, FileValues, Origin, Reading, Refused,
 };
 use ifpdf_view_drawing::{
-    Composite, DrawError, EngineRender, InkKind, Overlay, PlatesRequest, Render, ShownInks, Tile,
-    ViewImage, blend,
+    Composite, DrawError, EngineRender, InkKind, Overlay, OwnColor, PlatesRequest, Render,
+    ShownInks, Tile, ViewImage, WideColor, testing::overprinted,
 };
 use ifpdf_view_extension as wire;
 use ifpdf_view_host::{Handle, HostError, InkClass, InkDefinition, Resources};
@@ -128,7 +128,7 @@ fn the_ink_state() {
         bench.view().inks().color("Die cut"),
         Some(&DisplayColor::Lab {
             lab,
-            rgb: ifpdf_view_drawing::testing::from_lab(lab)
+            color: ifpdf_view_drawing::testing::from_lab(lab)
         })
     );
     let [l, a, b] = own.lab.expect("a Lab").map(crate::inks::one_decimal);
@@ -288,23 +288,28 @@ impl Render for Refusing {
         self.0.plates(d, r)
     }
 
-    fn composite(&self, d: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+    fn composite(
+        &self,
+        d: &Document,
+        t: &Tile,
+        s: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
         self.0.composite(d, t, s)
     }
 
-    fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        self.0.swatch(d, e)
+    fn tints(&self, d: &Document, e: [u16; 4]) -> Result<OwnColor, DrawError> {
+        self.0.tints(d, e)
     }
 
-    fn from_lab(&self, _: &Document, _: [f32; 3]) -> Result<[u8; 3], DrawError> {
+    fn from_lab(&self, _: [f32; 3]) -> Result<WideColor, DrawError> {
         Err(DrawError::Refused {
             code: "color.stub",
             message: "a stub's refusal".to_string(),
         })
     }
 
-    fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        self.0.to_lab(d, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        self.0.to_lab(color)
     }
 
     fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -633,7 +638,7 @@ fn bases_since(stub: &Stub, from: usize) -> Vec<bool> {
 
 fn tried(color: [u8; 3]) -> [u8; 3] {
     let base = [PANTONE_AT.0 as u8, PANTONE_AT.1 as u8, 40];
-    [0, 1, 2].map(|i| blend(base[i], 255, color[i]))
+    overprinted(&[(base, 255), (color, 255)])
 }
 
 
@@ -1014,7 +1019,7 @@ fn the_kinds_and_the_order() {
     let of = |bench: &Bench, name: &str| {
         let shown = bench.session.shown_inks(bench.window);
         let ink = shown.inks.iter().find(|ink| ink.name == name).cloned();
-        ink.map(|ink| (ink.kind, ink.opacity, ink.color))
+        ink.map(|ink| (ink.kind, ink.opacity, ink.color.map(WideColor::srgb)))
     };
     let listed = |bench: &Bench| -> Vec<String> {
         let list = bench.view().inks().list();
@@ -1236,11 +1241,9 @@ fn the_composite_job_lays_the_substrate() {
         .1
         .chunks(4)
         .flat_map(|pixel| {
-            let mut out = [pixel[0], pixel[1], pixel[2], pixel[3]];
-            for (channel, s) in out.iter_mut().zip(KRAFT) {
-                *channel = blend(*channel, 255, s);
-            }
-            out
+            let own = [pixel[0], pixel[1], pixel[2]];
+            let [r, g, b] = overprinted(&[(own, 255), (KRAFT, 255)]);
+            [r, g, b, pixel[3]]
         })
         .collect();
     assert!(laid != paper.1, "(a) kraft changes the image");
@@ -1395,7 +1398,7 @@ fn the_substrate_state() {
             kind: Paper,
             color: DisplayColor::Lab {
                 lab,
-                rgb: testing::from_lab(lab)
+                color: testing::from_lab(lab)
             }
         },
         "kept as Lab"
@@ -1432,7 +1435,7 @@ fn the_substrate_state() {
     let white = |bench: &Bench| {
         let shown = bench.session.shown_inks(bench.window);
         let ink = shown.inks.iter().find(|ink| ink.name == "White").cloned();
-        ink.map(|ink| ink.color)
+        ink.map(|ink| ink.color.map(WideColor::srgb))
     };
     bench.run("ink.kind", json!({ "ink": "White", "kind": "opaque" }));
     assert_eq!(
@@ -1559,20 +1562,25 @@ impl Render for Sourced {
         self.stub.plates(d, r)
     }
 
-    fn composite(&self, d: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+    fn composite(
+        &self,
+        d: &Document,
+        t: &Tile,
+        s: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
         self.stub.composite(d, t, s)
     }
 
-    fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        self.stub.swatch(d, e)
+    fn tints(&self, d: &Document, e: [u16; 4]) -> Result<OwnColor, DrawError> {
+        self.stub.tints(d, e)
     }
 
-    fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        self.stub.from_lab(d, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        self.stub.from_lab(lab)
     }
 
-    fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        self.stub.to_lab(d, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        self.stub.to_lab(color)
     }
 
     fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -2012,20 +2020,25 @@ impl Render for Edited {
         self.stub.plates(d, r)
     }
 
-    fn composite(&self, d: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+    fn composite(
+        &self,
+        d: &Document,
+        t: &Tile,
+        s: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
         self.stub.composite(d, t, s)
     }
 
-    fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        self.stub.swatch(d, e)
+    fn tints(&self, d: &Document, e: [u16; 4]) -> Result<OwnColor, DrawError> {
+        self.stub.tints(d, e)
     }
 
-    fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        self.stub.from_lab(d, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        self.stub.from_lab(lab)
     }
 
-    fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        self.stub.to_lab(d, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        self.stub.to_lab(color)
     }
 
     fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -2270,7 +2283,7 @@ fn opacities(white: f64, pantone: f64, folder: &Folder) -> (Bench, Arc<Stub>) {
 fn drawn(bench: &Bench, ink: &str) -> (InkKind, u8, Option<[u8; 3]>) {
     let shown = bench.view().shown_inks();
     let ink = shown.inks.iter().find(|one| one.name == ink);
-    ink.map(|ink| (ink.kind, ink.opacity, ink.color))
+    ink.map(|ink| (ink.kind, ink.opacity, ink.color.map(WideColor::srgb)))
         .expect("a shown ink")
 }
 
@@ -2565,21 +2578,26 @@ impl Render for Counted {
         EngineRender.plates(d, r)
     }
 
-    fn composite(&self, d: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+    fn composite(
+        &self,
+        d: &Document,
+        t: &Tile,
+        s: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
         self.composites.fetch_add(1, Ordering::SeqCst);
         EngineRender.composite(d, t, s)
     }
 
-    fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        EngineRender.swatch(d, e)
+    fn tints(&self, d: &Document, e: [u16; 4]) -> Result<OwnColor, DrawError> {
+        EngineRender.tints(d, e)
     }
 
-    fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        EngineRender.from_lab(d, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        EngineRender.from_lab(lab)
     }
 
-    fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        EngineRender.to_lab(d, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        EngineRender.to_lab(color)
     }
 
     fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {

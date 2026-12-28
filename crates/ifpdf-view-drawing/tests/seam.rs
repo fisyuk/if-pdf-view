@@ -88,7 +88,8 @@ fn the_seam() {
         .map(|tile| {
             let composite = render
                 .composite(&document, tile, &normal)
-                .expect("composes");
+                .expect("composes")
+                .srgb();
             (tile.clone(), composite)
         })
         .collect();
@@ -98,7 +99,8 @@ fn the_seam() {
             let laid = cover(tile, &opaque).map_or_else(|| tile.clone(), |c| c.tile().clone());
             let composite = render
                 .composite(&document, &laid, &opaque)
-                .expect("composes");
+                .expect("composes")
+                .srgb();
             (laid, composite)
         })
         .collect();

@@ -15,9 +15,9 @@ use ifpdf_view_document::testing::{
     pages_pdf, pharmacodes_pdf, separation,
 };
 use ifpdf_view_drawing::{
-    Composite, DrawError, EngineRender, InkKind, Kept, Overlay, PageBoxes, Plate, PlatesRequest,
-    Region, Render, ShownInk, ShownInks, Substrate, Tile, TileCache, TileKey, TileStore, canceled,
-    testing as drawn, tile_cells, tile_region,
+    Composite, DrawError, EngineRender, InkKind, Kept, Overlay, OwnColor, PageBoxes, Plate,
+    PlatesRequest, Region, Render, ShownInk, ShownInks, Substrate, Tile, TileCache, TileKey,
+    TileStore, WideColor, canceled, testing as drawn, tile_cells, tile_region,
 };
 use serde_json::{Value, json};
 
@@ -292,20 +292,25 @@ impl Render for Stub {
         Ok(cells.into_iter().map(tile).collect())
     }
 
-    fn composite(&self, _: &Document, tile: &Tile, i: &ShownInks) -> Result<Composite, DrawError> {
+    fn composite(
+        &self,
+        _: &Document,
+        tile: &Tile,
+        i: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
         Ok(drawn::composite(tile, i))
     }
 
-    fn swatch(&self, _: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        Ok(drawn::swatch(equivalent))
+    fn tints(&self, _: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        Ok(drawn::tints(equivalent))
     }
 
-    fn from_lab(&self, _: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
         Ok(drawn::from_lab(lab))
     }
 
-    fn to_lab(&self, _: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        Ok(drawn::to_lab(rgb))
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        Ok(drawn::to_lab(color))
     }
 
     fn size(&self, _: &Document, _: usize) -> Result<[f64; 2], DrawError> {
@@ -1106,20 +1111,25 @@ impl Render for Stores {
         EngineRender.plates(document, request)
     }
 
-    fn composite(&self, d: &Document, tile: &Tile, i: &ShownInks) -> Result<Composite, DrawError> {
+    fn composite(
+        &self,
+        d: &Document,
+        tile: &Tile,
+        i: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
         EngineRender.composite(d, tile, i)
     }
 
-    fn swatch(&self, d: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        EngineRender.swatch(d, equivalent)
+    fn tints(&self, d: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        EngineRender.tints(d, equivalent)
     }
 
-    fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        EngineRender.from_lab(d, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        EngineRender.from_lab(lab)
     }
 
-    fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        EngineRender.to_lab(d, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        EngineRender.to_lab(color)
     }
 
     fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {

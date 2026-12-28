@@ -5,8 +5,8 @@ use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::pages_pdf;
 use ifpdf_view_drawing::{
     Beneath, Covered, EngineRender, InkKind, Overlay, PREVIEW_OPTIONS, Plate, Region, Render,
-    ShownInk, ShownInks, Substrate, SubstrateKind, Tile, TileKey, cover, on_substrate, shaded,
-    simulate,
+    ShownInk, ShownInks, Substrate, SubstrateKind, Tile, TileKey, WideColor, cover, on_substrate,
+    shaded, simulate,
 };
 
 /// The tiles' sides: two cells of a clear film's checker.
@@ -63,7 +63,7 @@ fn tile(plates: &[(&str, &dyn Fn(usize) -> u8)]) -> Tile {
 fn ink(name: &str, kind: InkKind, opacity: u8, color: Option<[u8; 3]>) -> ShownInk {
     ShownInk {
         name: name.to_string(),
-        color,
+        color: color.map(WideColor::from_srgb),
         kind,
         opacity,
     }
@@ -82,7 +82,7 @@ fn simulated(inks: Vec<ShownInk>) -> ShownInks {
 }
 
 /// The simple mode's picture of `tile`, as the view makes it.
-fn simple(tile: &Tile, shown: &ShownInks) -> Vec<u8> {
+fn simple(tile: &Tile, shown: &ShownInks) -> Vec<u16> {
     let covered = cover(tile, shown);
     let laid = covered.as_ref().map_or(tile, Covered::tile);
     let composite = EngineRender.composite(&document(), laid, shown);
@@ -96,7 +96,7 @@ fn simple(tile: &Tile, shown: &ShownInks) -> Vec<u8> {
     rgba
 }
 
-fn simulation(tile: &Tile, shown: &ShownInks) -> Vec<u8> {
+fn simulation(tile: &Tile, shown: &ShownInks) -> Vec<u16> {
     simulate(&EngineRender, &document(), tile, shown)
         .expect("the composite")
         .expect("the tile needs its levels")
@@ -104,10 +104,13 @@ fn simulation(tile: &Tile, shown: &ShownInks) -> Vec<u8> {
 }
 
 /// The picture of the inks of `shown` named in `names`, every one Normal, on white paper.
-fn level(tile: &Tile, shown: &ShownInks, names: &[&str]) -> Vec<u8> {
+fn level(tile: &Tile, shown: &ShownInks, names: &[&str]) -> Vec<u16> {
     let inks = (shown.inks.iter())
         .filter(|ink| names.contains(&ink.name.as_str()))
-        .map(|one| ink(&one.name, InkKind::Normal, 0, one.color));
+        .map(|one| ShownInk {
+            color: one.color,
+            ..normal(&one.name)
+        });
     let shown = ShownInks {
         inks: inks.collect(),
         ..ShownInks::default()
@@ -116,8 +119,9 @@ fn level(tile: &Tile, shown: &ShownInks, names: &[&str]) -> Vec<u8> {
     composite.expect("the composite").rgba
 }
 
-fn light(c: u8) -> f64 {
-    let c = f64::from(c) / 255.0;
+/// The light of a word.
+fn light(c: u16) -> f64 {
+    let c = f64::from(c) / 65535.0;
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -125,8 +129,9 @@ fn light(c: u8) -> f64 {
     }
 }
 
+/// The word of a light.
 fn code(light: f64) -> f64 {
-    255.0
+    65535.0
         * if light <= 0.003_130_8 {
             12.92 * light
         } else {
@@ -135,17 +140,19 @@ fn code(light: f64) -> f64 {
 }
 
 /// A level's picture and its share at a place.
-type Shared<'a> = (&'a [u8], &'a dyn Fn(usize) -> f64);
+type Shared<'a> = (&'a [u16], &'a dyn Fn(usize) -> f64);
 
-/// Every channel of `rgba` lies within 1 of the light mix of `levels` by their shares at a place.
-fn mixed(rgba: &[u8], levels: &[Shared<'_>]) {
+/// Whether a word lies within a level of 255 of `goal`.
+fn near(word: u16, goal: f64) -> bool {
+    (f64::from(word) - goal).abs() <= 257.0
+}
+
+/// Every channel of `rgba` lies [`near`] the light mix of `levels` by their shares at a place.
+fn mixed(rgba: &[u16], levels: &[Shared<'_>]) {
     for (at, value) in rgba.iter().enumerate().filter(|(at, _)| at % 4 != 3) {
         let light = levels.iter().map(|(rgba, w)| w(at / 4) * light(rgba[at]));
         let goal = code(light.sum());
-        assert!(
-            (f64::from(*value) - goal).abs() <= 1.0,
-            "byte {at}: {value} for {goal:.2}"
-        );
+        assert!(near(*value, goal), "word {at}: {value} for {goal:.2}");
     }
 }
 
@@ -279,13 +286,10 @@ fn a_white_on_a_substrate_mixes_with_it() {
         kind: SubstrateKind::Paper,
         color: BOARD,
     };
-    let near = |value: u8, goal: f64, what: &str| {
-        let off = (f64::from(value) - goal).abs();
-        assert!(off <= 1.0, "{what}: {value} for {goal:.2}");
-    };
     for pixel in simulation(&tile, &shown).as_chunks::<4>().0 {
-        for (value, board) in pixel.iter().zip(BOARD) {
-            near(*value, code(0.6 + 0.4 * light(board)), "the board");
+        for (value, board) in pixel.iter().zip(WideColor::from_srgb(BOARD).words()) {
+            let goal = code(0.6 + 0.4 * light(board));
+            assert!(near(*value, goal), "the board: {value} for {goal:.2}");
         }
     }
     let tint = [200, 230, 255];
@@ -300,9 +304,10 @@ fn a_white_on_a_substrate_mixes_with_it() {
     };
     for (at, pixel) in (simulation(&tile, &shown).as_chunks::<4>().0.iter()).enumerate() {
         let (x, y) = ((at % SIDE) as u32, (at / SIDE) as u32);
-        for ((value, cell), tint) in pixel.iter().zip(untinted.at(x, y)).zip(tint) {
-            let mix = code(0.6 + 0.4 * light(cell));
-            near(*value, mix * f64::from(tint) / 255.0, "the film");
+        let [cell, tint] = [untinted.at(x, y), tint].map(|of| WideColor::from_srgb(of).words());
+        for ((value, cell), tint) in pixel.iter().zip(cell).zip(tint) {
+            let goal = code(0.6 + 0.4 * light(cell)) * f64::from(tint) / 65535.0;
+            assert!(near(*value, goal), "the film: {value} for {goal:.2}");
         }
     }
 }

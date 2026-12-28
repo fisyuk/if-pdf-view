@@ -4,23 +4,20 @@
 //! ISO Coated v2. One set serves every document of one profile, for as long as one of them lives.
 
 use std::collections::HashMap;
-use std::panic::resume_unwind;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 use std::thread;
 
 use ifpdf_icc::{ErrorKind, Intent, Limits, Model, Options, Precalc, Profile, Transform};
-use ifpdf_preview::{ScreenLink, SpotColour, SrgbLink};
+use ifpdf_preview::{ScreenLink, SpotColour, wide_profile};
 use ifpdf_render::{Error, Profiles};
 use ifpdf_view_document::{Document, IntentProfile, NotUsed};
 
-use crate::{DrawError, preview_error, wide};
+use crate::{DrawError, Plate, Render, WideColor, preview_error, refused};
 
 /// What a document's plates and picture are made by.
 pub(crate) struct Colors {
     /// Into the profile's inks: the objects of a page in RGB, Lab and ICC colors.
     pub(crate) profiles: Profiles,
-    /// Between Lab and the sRGB of the screen: the colors a person picks, the Lab of a swatch.
-    pub(crate) link: SrgbLink,
     /// From the profile's inks to the wide RGB of the page's picture, on the calling thread: the
     /// tiles are split over threads by their job.
     pub(crate) screen: ScreenLink,
@@ -43,6 +40,20 @@ impl OwnColor {
         OwnColor::new(SpotColour::from_tints(tints))
     }
 
+    /// A straight line in the words from paper to `solid`: a substrate's, by the share left
+    /// uncovered.
+    pub fn straight(solid: WideColor) -> OwnColor {
+        // Paper alone has no curve to give.
+        let paper = SpotColour::from_tints([[u16::MAX; 3]; 256]);
+        OwnColor::new(paper.with_solid(solid.words(), &paper))
+    }
+
+    /// The color `solid` on the tint curve of this ink, or on that of `pale` where this one is too
+    /// near white to have a curve.
+    fn with_solid(&self, solid: WideColor, pale: &OwnColor) -> OwnColor {
+        OwnColor::new(self.0.with_solid(solid.words(), &pale.0))
+    }
+
     pub(crate) fn tints(&self) -> &[[u16; 3]; 256] {
         self.0.tints()
     }
@@ -52,37 +63,44 @@ impl OwnColor {
         &self.0
     }
 
-    /// The solid in sRGB, by the way the page's picture goes: the ink's square is its pixel there.
-    pub fn solid(&self) -> [u8; 3] {
-        let [.., [red, green, blue]] = *self.tints();
-        let rgba = wide::srgb(&[red, green, blue, u16::MAX]);
-        rgba.first_chunk().copied().unwrap_or_default()
+    /// The solid. In sRGB it is the ink's square, by the way the page's picture goes: its pixel
+    /// there.
+    pub fn solid(&self) -> WideColor {
+        let [.., solid] = *self.tints();
+        WideColor::new(solid)
     }
+}
+
+/// The CMYK of process Black, whose curve serves an ink too pale for one of its own.
+const BLACK: [u16; 4] = [0, 0, 0, 32760];
+
+/// The `color` a person picked for the ink of `plate`, in all its tones: on the ink's own curve, by
+/// the color the file gives it, else by its CMYK; an ink of neither, or a pale one, on Black's. The
+/// picture and a trial both take it from here, so OK changes nothing on the page.
+pub fn picked_tints(
+    render: &dyn Render,
+    document: &Document,
+    plate: Option<&Plate>,
+    color: WideColor,
+) -> Result<OwnColor, DrawError> {
+    let black = render.tints(document, BLACK)?;
+    let own = match plate.map(|plate| (plate.own(), plate.equivalent)) {
+        Some((Some(own), _)) => own.clone(),
+        Some((None, Some(equivalent))) => render.tints(document, equivalent)?,
+        Some((None, None)) | None => black.clone(),
+    };
+    Ok(own.with_solid(color, &black))
 }
 
 /// The most tables a profile keeps, 1.5 MB of them.
 const TABLES: usize = 1024;
 
 impl Colors {
-    /// The profiles with both links, built side by side.
+    /// The profiles with their link, some 50 ms.
     fn new(profiles: Profiles) -> Result<Colors, Error> {
-        let screen = || ScreenLink::new(&profiles, 1);
-        let (link, screen) = thread::scope(|scope| {
-            let beside = thread::Builder::new()
-                .name("screen link".into())
-                .spawn_scoped(scope, screen);
-            let link = SrgbLink::new(&profiles);
-            let screen = match beside {
-                Ok(beside) => beside.join().unwrap_or_else(|panic| resume_unwind(panic)),
-                // The system gives no thread.
-                Err(_) => screen(),
-            };
-            (link, screen)
-        });
-        let (link, screen) = (link?, screen?);
+        let screen = ScreenLink::new(&profiles, 1)?;
         Ok(Colors {
             profiles,
-            link,
             screen,
             tables: Mutex::default(),
         })
@@ -106,6 +124,62 @@ impl Colors {
         tables.insert(equivalent, table.clone());
         Ok(table)
     }
+}
+
+/// Between Lab D50 and the wide RGB, for the colors a person picks and the Lab of an ink: one pair
+/// for the process, of no document's profile. Relative colorimetric with black point compensation,
+/// as the page's colors go; without a table, which would only interpolate, for they serve one color
+/// at a time.
+struct LabLinks {
+    from: Transform,
+    to: Transform,
+}
+
+fn lab_links() -> Result<&'static LabLinks, DrawError> {
+    static LINKS: LazyLock<Result<LabLinks, DrawError>> = LazyLock::new(|| {
+        let limits = Limits::default();
+        let lab = Profile::lab_d50();
+        let wide = Profile::from_bytes(wide_profile(), &limits).map_err(link_error)?;
+        let options = Options {
+            intent: Intent::RelativeColorimetric,
+            black_point_compensation: true,
+            precalc: Precalc::Off,
+        };
+        let link = |(from, model), (to, into)| {
+            Transform::new(from, model, to, into, &options, &limits).map_err(link_error)
+        };
+        Ok(LabLinks {
+            from: link((&lab, Model::Lab), (&wide, Model::Rgb))?,
+            to: link((&wide, Model::Rgb), (&lab, Model::Lab))?,
+        })
+    });
+    LINKS.as_ref().map_err(DrawError::clone)
+}
+
+fn link_error(error: ifpdf_icc::Error) -> DrawError {
+    refused("draw.link", error)
+}
+
+/// A Lab color in the wide RGB, cut to it channel by channel, by the words of the profile connection
+/// space (ICC.1:2022, 6.3.4.2): a value outside its range is cut to it, no number is its low end.
+pub(crate) fn from_lab([l, a, b]: [f32; 3]) -> Result<WideColor, DrawError> {
+    let word = |part: f32| (f64::from(part) * 65535.0 + 0.5).clamp(0.0, 65535.0) as u16;
+    let lab = [l / 100.0, (a + 128.0) / 255.0, (b + 128.0) / 255.0].map(word);
+    let mut words = [0; 3];
+    (lab_links()?.from)
+        .apply(&lab, &mut words)
+        .map_err(link_error)?;
+    Ok(WideColor::new(words))
+}
+
+/// The way back.
+pub(crate) fn to_lab(color: WideColor) -> Result<[f32; 3], DrawError> {
+    let mut lab = [0; 3];
+    (lab_links()?.to)
+        .apply(&color.words(), &mut lab)
+        .map_err(link_error)?;
+    let [l, a, b] = lab.map(|word| f64::from(word) / 65535.0);
+    Ok([l * 100.0, a * 255.0 - 128.0, b * 255.0 - 128.0].map(|value| value as f32))
 }
 
 /// The profile a document's picture is shown through.
@@ -380,7 +454,7 @@ mod tests {
         let picture = EngineRender
             .composite(document, &tile, &shown)
             .expect("the picture");
-        (tile, picture.rgba)
+        (tile, picture.srgb().rgba)
     }
 
     /// The samples of the plates of CMYK at the middle of each of the `N` equal fields side by
@@ -423,7 +497,7 @@ mod tests {
             assert_ne!(pixel(&ours.1), pixel(&before.1), "at {at}");
         }
 
-        let swatch = |document: &Document| EngineRender.swatch(document, [0, 19656, 29484, 0]);
+        let swatch = |document: &Document| EngineRender.tints(document, [0, 19656, 29484, 0]);
         assert_ne!(swatch(&own).expect("ours"), swatch(&twin).expect("beside"));
         for (name, (tile, picture)) in [("beside", beside), ("after", drawn(&twin))] {
             assert_eq!(samples(&tile), samples(&before.0), "{name}");

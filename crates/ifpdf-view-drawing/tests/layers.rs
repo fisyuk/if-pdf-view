@@ -80,7 +80,7 @@ fn composite(
         let composite = EngineRender
             .composite(document, tile, &shown)
             .expect("the composite");
-        image.place(&composite);
+        image.place(&composite.srgb());
     }
     let rgb = image
         .rgba

@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
 use ifpdf_view_drawing::{
-    Composite, DrawError, EngineRender, Kind, NOT_DRAWN_YET_CODE, Omission, PageNote, PageNotes,
-    PlatesRequest, ROUGH_K, Region, Render, Repair, ShownInks, Tile, testing as drawn,
+    Composite, DrawError, EngineRender, Kind, NOT_DRAWN_YET_CODE, Omission, OwnColor, PageNote,
+    PageNotes, PlatesRequest, ROUGH_K, Region, Render, Repair, ShownInks, Tile, WideColor,
+    testing as drawn,
 };
 use serde_json::{Value, json};
 
@@ -77,20 +78,25 @@ impl Render for Noted {
         drawn::plates(document.hash(), self.pixels(request.ppi), request)
     }
 
-    fn composite(&self, _: &Document, tile: &Tile, i: &ShownInks) -> Result<Composite, DrawError> {
+    fn composite(
+        &self,
+        _: &Document,
+        tile: &Tile,
+        i: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
         Ok(drawn::composite(tile, i))
     }
 
-    fn swatch(&self, _: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        Ok(drawn::swatch(equivalent))
+    fn tints(&self, _: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        Ok(drawn::tints(equivalent))
     }
 
-    fn from_lab(&self, _: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
         Ok(drawn::from_lab(lab))
     }
 
-    fn to_lab(&self, _: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        Ok(drawn::to_lab(rgb))
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        Ok(drawn::to_lab(color))
     }
 
     fn size(&self, _: &Document, _: usize) -> Result<[f64; 2], DrawError> {
@@ -174,20 +180,25 @@ impl Render for Staged {
         self.noted.plates(document, request)
     }
 
-    fn composite(&self, d: &Document, tile: &Tile, i: &ShownInks) -> Result<Composite, DrawError> {
+    fn composite(
+        &self,
+        d: &Document,
+        tile: &Tile,
+        i: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
         self.noted.composite(d, tile, i)
     }
 
-    fn swatch(&self, document: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-        self.noted.swatch(document, equivalent)
+    fn tints(&self, document: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        self.noted.tints(document, equivalent)
     }
 
-    fn from_lab(&self, document: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-        self.noted.from_lab(document, lab)
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        self.noted.from_lab(lab)
     }
 
-    fn to_lab(&self, document: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-        self.noted.to_lab(document, rgb)
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        self.noted.to_lab(color)
     }
 
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {

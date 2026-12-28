@@ -1428,17 +1428,18 @@ fn an_extension_fills_areas() {
     filled_over("blue", region, [&before, &after], blue, in_near(scale));
     bench.drain(&stub);
 
-    // 5. An ink's color tried, then taken: one picture.
+    // 5. An ink's color tried, then taken: one picture. In black, for the stub subtracts in
+    // sRGB and a trial multiplies in the wide RGB: the tints of a color part them.
     let ink = "PANTONE 485 C";
     let (_, own) = seen(&bench);
     bench.session.trial_start(window, ink);
-    let color = crate::inks::DisplayColor::Rgb([0, 255, 0]);
+    let color = crate::inks::DisplayColor::Rgb([0, 0, 0]);
     bench.session.trial_color(window, color);
     bench.drain(&stub);
     let (_, tried) = seen(&bench);
     bench.run(
         "ink.color.rgb",
-        json!({ "ink": ink, "r": 0, "g": 255, "b": 0 }),
+        json!({ "ink": ink, "r": 0, "g": 0, "b": 0 }),
     );
     bench.session.trial_end(window);
     bench.drain(&stub);

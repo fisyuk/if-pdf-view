@@ -1779,7 +1779,7 @@ pub fn quick_first(
 pub(crate) mod tests {
     use super::*;
     use crate::format::cut_tiles;
-    use crate::{Composite, ShownInks};
+    use crate::{Composite, OwnColor, ShownInks, WideColor};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A counting stub: tiles of `planes` planes of value 7, a raster of 2048 × 2048, each call
@@ -1858,19 +1858,19 @@ pub(crate) mod tests {
             _: &Document,
             tile: &Tile,
             _: &ShownInks,
-        ) -> Result<Composite, DrawError> {
+        ) -> Result<Composite<u16>, DrawError> {
             Ok(Composite::of(tile, Vec::new()))
         }
 
-        fn swatch(&self, _: &Document, _: [u16; 4]) -> Result<[u8; 3], DrawError> {
-            Ok([0; 3])
+        fn tints(&self, _: &Document, _: [u16; 4]) -> Result<OwnColor, DrawError> {
+            Ok(crate::testing::tints([0; 4]))
         }
 
-        fn from_lab(&self, _: &Document, _: [f32; 3]) -> Result<[u8; 3], DrawError> {
-            Ok([0; 3])
+        fn from_lab(&self, _: [f32; 3]) -> Result<WideColor, DrawError> {
+            Ok(WideColor::from_srgb([0; 3]))
         }
 
-        fn to_lab(&self, _: &Document, _: [u8; 3]) -> Result<[f32; 3], DrawError> {
+        fn to_lab(&self, _: WideColor) -> Result<[f32; 3], DrawError> {
             Ok([0.0; 3])
         }
 
@@ -2352,19 +2352,24 @@ pub(crate) mod tests {
             panic!("the engine called for a tile on disk")
         }
 
-        fn composite(&self, _: &Document, _: &Tile, _: &ShownInks) -> Result<Composite, DrawError> {
+        fn composite(
+            &self,
+            _: &Document,
+            _: &Tile,
+            _: &ShownInks,
+        ) -> Result<Composite<u16>, DrawError> {
             panic!("no composite")
         }
 
-        fn swatch(&self, _: &Document, _: [u16; 4]) -> Result<[u8; 3], DrawError> {
+        fn tints(&self, _: &Document, _: [u16; 4]) -> Result<OwnColor, DrawError> {
             panic!("no swatch")
         }
 
-        fn from_lab(&self, _: &Document, _: [f32; 3]) -> Result<[u8; 3], DrawError> {
+        fn from_lab(&self, _: [f32; 3]) -> Result<WideColor, DrawError> {
             panic!("no color")
         }
 
-        fn to_lab(&self, _: &Document, _: [u8; 3]) -> Result<[f32; 3], DrawError> {
+        fn to_lab(&self, _: WideColor) -> Result<[f32; 3], DrawError> {
             panic!("no color")
         }
 

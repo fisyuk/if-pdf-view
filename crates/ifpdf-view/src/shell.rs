@@ -3733,7 +3733,8 @@ mod tests {
         use ifpdf_view_commands::{Prepare, Registrar, ViewExtension};
         use ifpdf_view_document::Document;
         use ifpdf_view_drawing::{
-            Composite, DrawError, PlatesRequest, Render, ShownInks, Tile, canceled,
+            Composite, DrawError, OwnColor, PlatesRequest, Render, ShownInks, Tile, WideColor,
+            canceled,
         };
 
         use super::{OpenFrom, Shell};
@@ -3765,20 +3766,20 @@ mod tests {
                 d: &Document,
                 t: &Tile,
                 s: &ShownInks,
-            ) -> Result<Composite, DrawError> {
+            ) -> Result<Composite<u16>, DrawError> {
                 Stub.composite(d, t, s)
             }
 
-            fn swatch(&self, d: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-                Stub.swatch(d, equivalent)
+            fn tints(&self, d: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+                Stub.tints(d, equivalent)
             }
 
-            fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-                Stub.from_lab(d, lab)
+            fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+                Stub.from_lab(lab)
             }
 
-            fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-                Stub.to_lab(d, rgb)
+            fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+                Stub.to_lab(color)
             }
 
             fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
@@ -4473,7 +4474,9 @@ mod tests {
         Registrar, Shape, SurfacePoint, ViewExtension, WindowId,
     };
     use ifpdf_view_document::Document;
-    use ifpdf_view_drawing::{Composite, DrawError, PlatesRequest, Render, ShownInks, Tile};
+    use ifpdf_view_drawing::{
+        Composite, DrawError, OwnColor, PlatesRequest, Render, ShownInks, Tile, WideColor,
+    };
     use serde_json::{Value, json};
 
     use super::{Input, OpenFrom, Shell, Turn};
@@ -4901,20 +4904,25 @@ mod tests {
             Stub.plates(d, &PlatesRequest { max_k, ..r.clone() })
         }
 
-        fn composite(&self, d: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+        fn composite(
+            &self,
+            d: &Document,
+            t: &Tile,
+            s: &ShownInks,
+        ) -> Result<Composite<u16>, DrawError> {
             Stub.composite(d, t, s)
         }
 
-        fn swatch(&self, d: &Document, equivalent: [u16; 4]) -> Result<[u8; 3], DrawError> {
-            Stub.swatch(d, equivalent)
+        fn tints(&self, d: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+            Stub.tints(d, equivalent)
         }
 
-        fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
-            Stub.from_lab(d, lab)
+        fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+            Stub.from_lab(lab)
         }
 
-        fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
-            Stub.to_lab(d, rgb)
+        fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+            Stub.to_lab(color)
         }
 
         fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {

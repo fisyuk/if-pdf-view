@@ -49,7 +49,7 @@ impl FoldPlanes {
 /// is the tile's.
 #[derive(Debug)]
 pub(crate) struct GroundBase {
-    pub base: Composite,
+    pub base: Composite<u16>,
     pub planes: FoldPlanes,
     pub levels: Option<TrialLevels>,
 }
@@ -103,12 +103,12 @@ pub(crate) struct Trial {
     /// The kind and the opacity tried.
     pub value: Option<(InkKind, u8)>,
     /// The bases by tile, at the view's composite and trial generations.
-    pub bases: HashMap<TileKey, Arc<Composite>>,
+    pub bases: HashMap<TileKey, Arc<Composite<u16>>>,
     /// The fold's planes by tile, covered by the full shown list, and the tile's mask
     /// of the marked places, for the apply.
     pub folds: HashMap<TileKey, Arc<Fold>>,
     /// The bases of a trial that leaves the ink no color: of all the inks, this one uncolored.
-    pub owns: HashMap<TileKey, Arc<Composite>>,
+    pub owns: HashMap<TileKey, Arc<Composite<u16>>>,
     /// What the apply takes of a tile over `owns`: their levels hold the ink, those of `bases`
     /// do not.
     pub own_folds: HashMap<TileKey, Arc<Fold>>,
