@@ -192,6 +192,107 @@ impl Bench {
     }
 }
 
+impl Bench {
+    /// The command in the window: whether it asks for a picture of it.
+    fn asks(&mut self, id: &str, settings: serde_json::Value) -> bool {
+        let mut cx = crate::RunContext::new(&mut self.session, Some(self.window), &self.jobs);
+        (self.registrar.registry())
+            .run_json(&mut cx, id, settings)
+            .expect("the command");
+        (cx.take_requests()).contains(&crate::WindowRequest::Snapshot(self.window))
+    }
+
+    fn report_asks(&mut self) -> bool {
+        self.asks("help.report", serde_json::json!({}))
+    }
+
+    /// Opens a document of its own in the window, in place of what it shows.
+    fn open_another(&mut self) -> Scratch {
+        let file = scratch_file("report-shot.pdf", &ifpdf_view_document::testing::info_pdf());
+        let (window, before) = (self.window, self.session.shown_document(self.window));
+        let path = file.0.to_str().unwrap();
+        (self.run("file.open", serde_json::json!({ "path": path }))).expect("file.open");
+        self.until(|session| {
+            let shown = session.shown_document(window);
+            shown.is_some() && shown != before
+        });
+        file
+    }
+
+    /// The picture a `help.report` or a Retake asked for comes.
+    fn shoot(&mut self) {
+        let window = self.window;
+        (self.session).set_report_snapshot(window, picture_bytes(true, 3_000));
+    }
+}
+
+/// A report sent from a window without a document leaves no picture to keep: with a document
+/// opened since, the next Report a Problem asks for one.
+#[test]
+fn a_report_after_a_sent_one_takes_its_own_picture() {
+    let stub = Stub::new(taken_reply);
+    let mut bench = Bench::new();
+    (bench.session).set_reports(Some(stub.service()), None, "ifPDF View");
+    assert!(bench.report_asks(), "the first report");
+    bench.shoot();
+    let words = serde_json::json!({ "title": "No window", "description": "Empty." });
+    bench.run("report.edit", words).expect("report.edit");
+    send_to_end(&mut bench);
+    // The Report window, still open, takes the picture again after the sending.
+    bench.shoot();
+    let _document = bench.open_another();
+    assert!(bench.report_asks());
+}
+
+/// Words already written keep their picture while the window shows the same document, and lose
+/// it to a new one once it shows another, also after an edit of the draft has seen that other.
+#[test]
+fn written_words_keep_the_picture_of_their_document() {
+    let mut bench = Bench::new();
+    let _first = bench.open_another();
+    assert!(bench.report_asks(), "the first report");
+    bench.shoot();
+    assert!(bench.report_asks(), "no words yet");
+    bench.shoot();
+    let words = serde_json::json!({ "title": "Hairlines vanish" });
+    bench.run("report.edit", words).expect("report.edit");
+    assert!(!bench.report_asks(), "the same document");
+    let _second = bench.open_another();
+    assert!(bench.report_asks(), "another document");
+    bench.shoot();
+    let _third = bench.open_another();
+    let words = serde_json::json!({ "description": "At 400 %." });
+    bench.run("report.edit", words).expect("report.edit");
+    assert!(bench.report_asks(), "another document, seen by an edit");
+}
+
+/// No picture is asked for where the draft takes none, or while it is being sent.
+#[test]
+fn no_picture_for_a_draft_without_one_or_being_sent() {
+    let gate = std::sync::Arc::<Gate>::default();
+    let held = gate.clone();
+    let stub = Stub::new(move |request| Reply::Held(held.clone(), Box::new(taken_reply(request))));
+    let mut bench = Bench::new();
+    (bench.session).set_reports(Some(stub.service()), None, "ifPDF View");
+    assert!(bench.report_asks(), "the first report");
+    bench.shoot();
+    let off = serde_json::json!({ "snapshot": false });
+    bench.run("report.edit", off).expect("report.edit");
+    let _first = bench.open_another();
+    assert!(!bench.report_asks(), "the picture is off");
+    let words =
+        serde_json::json!({ "snapshot": true, "title": "Hairlines", "description": "Gone." });
+    assert!(
+        bench.asks("report.edit", words),
+        "on again, another document"
+    );
+    (bench.run("report.send", serde_json::json!({}))).expect("report.send");
+    let _second = bench.open_another();
+    assert!(bench.session.report_draft().sending());
+    assert!(!bench.report_asks(), "a draft being sent");
+    gate.open();
+}
+
 /// The Timing Log's lines of the ends of the sendings, each without its time.
 fn ends(session: &crate::Session) -> Vec<serde_json::Value> {
     (session.timing().events().iter())

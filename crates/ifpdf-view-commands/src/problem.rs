@@ -263,6 +263,9 @@ pub struct Draft {
     saved_at: u64,
     reported: Option<WindowId>,
     document: Option<DocumentId>,
+    /// The document the window showed when `shot` was taken; none with it, or with no picture.
+    /// Not `document`, which moves on with the window.
+    shot_of: Option<DocumentId>,
     facts: Facts,
 }
 
@@ -286,6 +289,7 @@ impl Default for Draft {
             saved_at: 0,
             reported: None,
             document: None,
+            shot_of: None,
             facts: Facts::default(),
         }
     }
@@ -866,6 +870,7 @@ impl Report {
             draft.pictures.clear();
             draft.attach = false;
             draft.shot = None;
+            draft.shot_of = None;
             draft.keyed = None;
         }
     }
@@ -1205,9 +1210,11 @@ impl Session {
     /// A snapshot of `window` drawn for the report: kept when `window` is still the
     /// reported one, else dropped.
     pub fn set_report_snapshot(&mut self, window: WindowId, png: Vec<u8>) {
+        let shot_of = self.shown_document(window);
         let draft = self.draft_mut();
         if draft.reported == Some(window) && !draft.busy() {
             draft.shot = Some(Arc::new(png));
+            draft.shot_of = shot_of;
             draft.changed();
         }
     }
@@ -1229,25 +1236,38 @@ impl Session {
 
     /// Makes `reported` the draft's reported window: another window, or another document
     /// in it, turns `attach` off; another window drops the snapshot. The window whose new
-    /// snapshot the draft needs, if any.
+    /// snapshot the draft needs, if any: where the snapshot goes and the draft is not busy,
+    /// the window is another one, or the draft has no words and no pictures of the person's,
+    /// or the window shows another document than the snapshot was taken of, none and some
+    /// included. Else the snapshot stays, for the words are of it. In the same window it stays
+    /// until the new one comes. Where no snapshot goes, one not to keep is dropped, so that
+    /// turning it on again asks for a new one.
     fn report_to(&mut self, reported: Option<WindowId>) -> Option<WindowId> {
         let document = reported.and_then(|window| self.shown_document(window));
         let draft = self.draft_mut();
-        if draft.busy() || (draft.reported == reported && draft.document == document) {
+        if draft.busy() {
             return None;
         }
         let other = draft.reported != reported;
         if other {
             draft.changed();
+            draft.shot = None;
+            draft.shot_of = None;
+        }
+        if other || draft.document != document {
+            draft.attach = false;
         }
         draft.reported = reported;
         draft.document = document;
-        draft.attach = false;
-        if !other {
-            return None;
+        let blank = draft.title.trim().is_empty()
+            && draft.description.trim().is_empty()
+            && draft.pictures.is_empty();
+        let stale = blank || draft.shot_of != document;
+        if !draft.snapshot && stale {
+            draft.shot = None;
+            draft.shot_of = None;
         }
-        draft.shot = None;
-        reported.filter(|_| draft.snapshot)
+        reported.filter(|_| draft.snapshot && (other || stale))
     }
 
     /// The draft's reported window as it is now: closed, none; its document changed,
@@ -1279,7 +1299,9 @@ impl Session {
 }
 
 /// `help.report`: shows the Report window for the window it ran in; from an application
-/// window, for the document window last in front.
+/// window, for the document window last in front. Asks for a new snapshot of it where
+/// the draft's is not one to keep: another window, a draft without the person's words and
+/// pictures, or another document than the snapshot shows ([`Session::report_to`]).
 struct ShowReport;
 
 impl Command for ShowReport {
