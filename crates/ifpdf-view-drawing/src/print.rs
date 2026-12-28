@@ -66,5 +66,6 @@ pub fn print(tile: &Tile, shown: &ShownInks, by: &Print) -> Option<Tile> {
             ground: plates().map(|plate| ground(&plate.name)).collect(),
         }),
         ring: None,
+        free: false,
     })
 }

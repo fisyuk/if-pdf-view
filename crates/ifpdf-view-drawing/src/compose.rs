@@ -768,6 +768,7 @@ mod tests {
             plates: vec![Plate::new("F", None, vec![200; pixels])],
             lines: None,
             ring: None,
+            free: false,
         };
         let base = Composite::of(&tile, white(pixels));
         let share: Vec<u8> = (0..pixels)

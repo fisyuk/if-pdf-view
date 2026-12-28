@@ -52,6 +52,7 @@ fn tile(black: u8, lines: bool) -> Tile {
             ground: vec![0, black],
         }),
         ring: None,
+        free: false,
     }
 }
 
@@ -429,6 +430,7 @@ fn a_tile_is_its_place_of_the_page_in_one_piece() {
             plates: plates.collect(),
             lines: None,
             ring: None,
+            free: false,
         };
         let picture = |tile: &Tile| {
             let made = compose_tile(&EngineRender, document, tile, (shown, shown));

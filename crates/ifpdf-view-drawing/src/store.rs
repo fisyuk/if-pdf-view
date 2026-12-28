@@ -23,7 +23,7 @@ use crate::notes::{CmykProfile, Kind, PageNote, PageNotes, Record, Told};
 use crate::tiles::{Plate, Ring, Samples, Tile, TileKey, tile_region};
 use crate::work::{Budget, beside_last_grant};
 
-use beside::{Beside, Making, Places, Reading, Routes, is_folder, make_folders};
+use beside::{Beside, Making, Places, Reading, Routes, is_folder, make_folders, read_first};
 use deletion::{
     After, Asked, Deletion, Ppis, SLICE, after_message, hash_of, is_ours, mark, marker,
 };
@@ -67,7 +67,8 @@ const MOST_FILES: u64 = 262_144;
 
 
 
-pub const TILE_FORMAT: u32 = 20;
+
+pub const TILE_FORMAT: u32 = 21;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");
@@ -1227,6 +1228,16 @@ impl TileStore {
         self.reading(&key.hash).iter().any(|place| place.has(key))
             || !self.0.clearing() && self.0.path(key).is_file()
     }
+
+    /// Whether the tile of `key` on disk is free ([`Tile::free`]), by the first bytes of its file: read
+    /// where [`TileStore::read`] reads, but nothing is unpacked, stamped, sent or removed.
+    pub(crate) fn free(&self, key: &TileKey) -> bool {
+        (self.reading(&key.hash).iter())
+            .find_map(|place| place.free(key))
+            .unwrap_or_else(|| {
+                !self.0.clearing() && is_free(&self.0.path(key), key).unwrap_or(false)
+            })
+    }
 }
 
 /// What [`TileStore::write_waiting`] did with its tiles.
@@ -1776,6 +1787,7 @@ fn encode(tile: &Tile, notes: &PageNotes) -> Vec<u8> {
     ] {
         out.extend_from_slice(&value.to_le_bytes());
     }
+    out.push(u8::from(tile.free));
     let count = u32::try_from(tile.plates.len()).unwrap_or(u32::MAX);
     out.extend_from_slice(&count.to_le_bytes());
     for plate in &tile.plates {
@@ -2106,14 +2118,12 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// The tile of a file when it is whole, of this format, of `key` and of its region on a raster of
-/// `raster` pixels (a crafted region would overflow the composites' sums).
-fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, PageNotes)> {
-    let (body, crc) = bytes.split_last_chunk::<4>()?;
-    if crc32fast::hash(body) != u32::from_le_bytes(*crc) {
-        return None;
-    }
-    let mut at = Cursor(body);
+/// How long the head of a tile's file is ([`head`]).
+const HEAD: usize = 90;
+
+/// The head of a tile's file, when it is of this format and of `key`: the tile's region, and whether
+/// it is free ([`Tile::free`]).
+fn head(at: &mut Cursor, key: &TileKey) -> Option<(Region, bool)> {
     if at.take(8)? != MAGIC || at.u32()? != TILE_FORMAT {
         return None;
     }
@@ -2135,7 +2145,30 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
         width: at.u32()?,
         height: at.u32()?,
     };
-    if region != tile_region(read.column, read.row, raster) {
+    match at.array::<1>()?[0] {
+        0 => Some((region, false)),
+        1 => Some((region, true)),
+        _ => None,
+    }
+}
+
+/// Whether the tile of the file `path` is free, by the head alone; `None` where it is no file of
+/// `key`.
+fn is_free(path: &Path, key: &TileKey) -> Option<bool> {
+    let bytes = read_first(path, HEAD)?;
+    head(&mut Cursor(&bytes), key).map(|(_, free)| free)
+}
+
+/// The tile of a file when it is whole, of this format, of `key` and of its region on a raster of
+/// `raster` pixels (a crafted region would overflow the composites' sums).
+fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, PageNotes)> {
+    let (body, crc) = bytes.split_last_chunk::<4>()?;
+    if crc32fast::hash(body) != u32::from_le_bytes(*crc) {
+        return None;
+    }
+    let mut at = Cursor(body);
+    let (region, free) = head(&mut at, key)?;
+    if region != tile_region(key.column, key.row, raster) {
         return None;
     }
     let pixels = (region.width * region.height) as usize;
@@ -2245,11 +2278,12 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
         return None;
     }
     let tile = Tile {
-        key: read,
+        key: *key,
         region,
         plates,
         lines,
         ring,
+        free,
     };
     Some((tile, notes))
 }
@@ -2433,6 +2467,33 @@ mod tests {
             assert_eq!(read(), None, "{what}: a miss");
             assert!(!path.exists(), "{what}: the file is gone");
         }
+        fs::remove_dir_all(&folder).ok();
+    }
+
+
+
+    #[test]
+    fn a_free_tile_is_taken_over_from_the_disk() {
+        use crate::ObjectProfiles::Used;
+        use crate::colors::tests::{ALL, Asked, TWO_SPOTS, asked_of, given_of, page_for};
+        use ifpdf_view_document::testing::{cmyk_profile, pale_cmyk_profile};
+        let folder = folder("free");
+        let own = cmyk_profile("Free, the file's");
+        let page = page_for(&own, &own, TWO_SPOTS);
+        let under = page.under(Some(given_of(&pale_cmyk_profile("Free, the given"))));
+        let render = Asked::default();
+        let open = || TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        let store = open();
+        let cache = TileCache::new(1 << 30, Some(store.clone()));
+        asked_of(&cache, &render, &page, Used, ALL);
+        store.settle();
+        assert_eq!(render.cells(), 6);
+
+        let cache = TileCache::new(1 << 30, Some(open()));
+        let taken = asked_of(&cache, &render, &under, Used, ALL);
+        assert_eq!(render.cells(), 1, "the cell for the colors of the inks");
+        let anew = TileCache::new(1 << 30, None);
+        assert!(taken == asked_of(&anew, &render, &under, Used, ALL));
         fs::remove_dir_all(&folder).ok();
     }
 
@@ -2723,6 +2784,7 @@ mod tests {
                 plates: vec![Plate::new("P0", None, samples.to_vec())],
                 lines: None,
                 ring: Ring::read(region, (2048, 2048), 1, about),
+                free: false,
             }
         };
         // Three files by their number; four by it and three by their bytes, 17 blocks each.
@@ -3322,6 +3384,7 @@ mod tests {
             )],
             lines: None,
             ring: None,
+            free: false,
         })
     }
 

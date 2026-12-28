@@ -525,6 +525,7 @@ impl Finer {
             plates,
             lines,
             ring: None,
+            free: false,
         }
     }
 }
@@ -729,6 +730,7 @@ mod tests {
             plates,
             lines: None,
             ring: None,
+            free: false,
         }));
     }
 
@@ -865,6 +867,7 @@ mod tests {
                 .collect(),
             lines: None,
             ring: None,
+            free: false,
         };
         for cell in whole(fine) {
             store.write(Arc::new(tile(cell)), Arc::default(), 1);
@@ -1016,6 +1019,7 @@ mod tests {
                     plates: (0..plates).map(plate).collect(),
                     lines: None,
                     ring: None,
+                    free: false,
                 }));
             }
         }

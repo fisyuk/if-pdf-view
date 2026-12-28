@@ -133,6 +133,7 @@ fn expected(bench: &Bench, stand: &ViewImage) -> Vec<u8> {
         plates: plates.collect(),
         lines: None,
         ring: None,
+        free: false,
     });
     let field = view.partial.as_ref().unwrap().need.field;
     let part = Part { region, k: 2 };

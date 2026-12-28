@@ -72,6 +72,7 @@ pub(crate) fn cut_tiles(
                 plates,
                 lines: None,
                 ring: ring.flatten(),
+                free: false,
             }
         })
         .collect()

@@ -84,6 +84,7 @@ pub fn plates(
                 plates,
                 lines: None,
                 ring: None,
+                free: false,
             }
         })
         .collect())

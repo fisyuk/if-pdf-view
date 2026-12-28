@@ -405,6 +405,7 @@ impl Tile {
                 .collect(),
             lines: None,
             ring: None,
+            free: false,
         };
         places.iter().map(ground).collect()
     }
@@ -509,6 +510,7 @@ mod tests {
                 ground: PLATES.map(|(_, ground, _)| ground).to_vec(),
             }),
             ring: None,
+            free: false,
         }
     }
 

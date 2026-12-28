@@ -213,6 +213,7 @@ impl Covered {
             plates,
             lines,
             ring: _,
+            free: _,
         } = *self.tile;
         let plates = plates.into_iter().filter(|plate| held(&plate)).collect();
         let lines = lines.map(|lines| Lines {
@@ -226,6 +227,7 @@ impl Covered {
                 plates,
                 lines,
                 ring: None,
+                free: false,
             }),
             share: self.share,
             cuts: self.cuts,
@@ -380,6 +382,7 @@ pub fn cover(tile: &Tile, shown: &ShownInks) -> Option<Covered> {
             plates,
             lines,
             ring: None,
+            free: false,
         }),
         share,
         cuts,
@@ -478,6 +481,7 @@ mod tests {
                 .collect(),
             lines: None,
             ring: None,
+            free: false,
         }
     }
 

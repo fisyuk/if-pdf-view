@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::deletion::{Asked, is_ours, marker};
 use super::{
     Cells, ENGINE_REV, MOST_FILES, Message, Names, PageNotes, QUEUE, Shared, Tile, TileKey,
-    WAIT_STEP, cells_of, decode, hex, k_of, revision, tile_name,
+    WAIT_STEP, cells_of, decode, hex, is_free, k_of, revision, tile_name,
 };
 
 /// How long an operation next to a file may take; over it the place is silent until the file is
@@ -543,6 +543,18 @@ fn read_plain(path: &Path, most: u64) -> Option<Vec<u8>> {
     (u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= most).then_some(bytes)
 }
 
+/// The first `count` bytes of the plain file `path`, or all of a shorter one.
+pub(super) fn read_first(path: &Path, count: usize) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(count);
+    let most = u64::try_from(count).ok()?;
+    file.take(most).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
 /// The place next to one file.
 pub(super) struct Place {
     root: PathBuf,
@@ -609,6 +621,15 @@ impl Reading {
                 None
             }
         }
+    }
+
+    /// Whether the tile of `key` here is free ([`super::TileStore::free`]); `None` where there is none.
+    pub fn free(&self, key: &TileKey) -> Option<bool> {
+        if !self.has(key) || !self.voice.speaks() {
+            return None;
+        }
+        let (key, path) = (*key, self.root.join(hex(&key.hash)).join(tile_name(key)));
+        self.voice.limited(move || is_free(&path, &key))?
     }
 
     /// The k of a ppi's record here ([`super::TileStore::ppi_k`]).

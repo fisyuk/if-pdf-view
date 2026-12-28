@@ -512,6 +512,7 @@ fn parts(without: &Tile, with: &Tile) -> (Vec<f32>, Tile) {
         plates: plates.collect(),
         lines: None,
         ring: None,
+        free: false,
     };
     (left, own)
 }
@@ -589,6 +590,7 @@ mod tests {
                 .map(|(plate, name)| Plate::new(*name, None, of(region, plate, &|_, _| true)))
                 .collect(),
             lines: None,
+            free: false,
             ring: (k > 1 && about != region).then(|| Ring {
                 region: about,
                 samples: (0..4)

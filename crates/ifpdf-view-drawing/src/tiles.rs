@@ -441,6 +441,10 @@ pub struct Tile {
     /// The samples about it, for the edges at its border; `None` at k 1, in a rough tile, in one
     /// made of others and in one that is the whole page. A tile has a ring or lines, never both.
     pub ring: Option<Ring>,
+    /// The plates are the same by the file's own profile and by any given one.
+    /// The colors of the inks are not: a tile goes to
+    /// another profile only with those of the inks there ([`lookup`]). False is always safe.
+    pub free: bool,
 }
 
 impl Tile {
@@ -516,6 +520,31 @@ impl Tile {
             plates,
             lines: None,
             ring: None,
+            free: false,
+        })
+    }
+
+    /// The tile's inks: its plates without samples.
+    fn inks(&self) -> Arc<[Plate]> {
+        let inks = self.plates.iter();
+        inks.map(|plate| plate.like(Samples::empty(0))).collect()
+    }
+
+    /// The free tile under `options`, which differ by the profile alone, with the colors of `inks`, the
+    /// page's there. `None` where the inks are not the same ones.
+    fn taken_over(self, options: u64, inks: &[Plate]) -> Option<Tile> {
+        let names = inks.iter().map(|ink| &ink.name);
+        if !names.eq(self.plates.iter().map(|plate| &plate.name)) {
+            return None;
+        }
+        let plates = inks.iter().zip(self.plates);
+        Some(Tile {
+            key: TileKey {
+                options,
+                ..self.key
+            },
+            plates: plates.map(|(ink, plate)| ink.like(plate.samples)).collect(),
+            ..self
         })
     }
 
@@ -624,6 +653,11 @@ struct Notes {
     closed: HashSet<[u8; 32]>,
     /// Counts the sets that gained a note ([`TileCache::notes_changes`]).
     changes: u64,
+    /// The given profiles a document was asked under since it was opened, by its hash.
+    outputs: HashMap<[u8; 32], Vec<[u8; 32]>>,
+    /// The inks of a page, plates without samples, as the first tile put under its key has them: the
+    /// colors of a spot one are by the profile in force.
+    inks: HashMap<PageKey, Arc<[Plate]>>,
 }
 
 /// The memory cache of tiles, one per process; a clone shares it.
@@ -687,6 +721,51 @@ impl TileCache {
             map.changes += 1;
         }
         set
+    }
+
+    /// Keeps that the document of `hash` is asked under the given profile `output`.
+    fn asked_under(&self, hash: [u8; 32], output: Option<[u8; 32]>) {
+        let Some(output) = output else {
+            return;
+        };
+        let mut notes = self.notes_lock();
+        if notes.closed.contains(&hash) {
+            return;
+        }
+        let known = notes.outputs.entry(hash).or_default();
+        if !known.contains(&output) {
+            known.push(output);
+        }
+    }
+
+    /// The document of `request` under the other profiles it was asked under, its own first: the
+    /// options of each and its k of the request's ppi, 1 for a `quick` request. Those without a k
+    /// there have no tile.
+    fn others(&self, hash: [u8; 32], request: &PlatesRequest, quick: bool) -> Vec<(u64, u8)> {
+        let given = self.notes_lock().outputs.get(&hash).cloned();
+        let given = given.unwrap_or_default().into_iter().map(Some);
+        (std::iter::once(None).chain(given))
+            .filter(|output| *output != request.drawn.output)
+            .filter_map(|output| {
+                let drawn = Drawn {
+                    output,
+                    ..request.drawn.clone()
+                };
+                let options = drawn.options();
+                let ppi_key = (hash, options, request.page, request.ppi, request.ceiling);
+                let k = if quick { Some(1) } else { self.ppi_k(ppi_key) };
+                Some((options, k?))
+            })
+            .collect()
+    }
+
+    /// Keeps the inks of the page of `tile`, where none are known.
+    fn keep_inks(&self, tile: &Tile) {
+        let key = (tile.key.hash, tile.key.options, tile.key.page);
+        let mut notes = self.notes_lock();
+        if !notes.closed.contains(&key.0) && !notes.inks.contains_key(&key) {
+            notes.inks.insert(key, tile.inks());
+        }
     }
 
     /// The engine's notes of a page of a document under the options of `drawn`, known once a
@@ -815,6 +894,7 @@ impl TileCache {
         let gone = evict(inner, inner.bound);
         drop(guard);
         let_go(gone);
+        self.keep_inks(&tile);
         tile
     }
 
@@ -899,6 +979,8 @@ impl TileCache {
         let mut notes = self.notes_lock();
         notes.closed.insert(*hash);
         notes.pages.retain(|key, _| key.0 != *hash);
+        notes.outputs.remove(hash);
+        notes.inks.retain(|key, _| key.0 != *hash);
         Dropped(gone)
     }
 
@@ -1205,8 +1287,10 @@ pub type Found = (Vec<Arc<Tile>>, Vec<(u32, u32)>);
 /// `fresh` set takes from memory only the tiles whose key it
 /// holds, at the k memory knows, and reads nothing on disk; `None` takes every tile. A rough
 /// request takes a cell's rough tile, in memory only, where its exact one is found nowhere.
-/// The disk's tiles are read and decoded at once on a job's threads. The
-/// returned `Arc`s are the caller's pins.
+/// The disk's tiles are read and decoded at once on a job's threads. The cells
+/// found nowhere are taken over from the document under another profile where their tiles are free
+/// ([`take_over`]), but for a `fresh` set; that may draw one cell. The returned `Arc`s are the
+/// caller's pins.
 pub fn lookup(
     cache: &TileCache,
     render: &dyn Render,
@@ -1217,6 +1301,7 @@ pub fn lookup(
 ) -> Result<Found, DrawError> {
     let raster = render.raster(document, request.page, request.ppi)?;
     let hash = document.hash();
+    cache.asked_under(hash, request.drawn.output);
     let quick = request.quick();
     let k = if quick {
         Some(1)
@@ -1228,7 +1313,11 @@ pub fn lookup(
     let mut found = Vec::with_capacity(cells.len());
     let mut missing = Vec::new();
     let Some(k) = k else {
-        return Ok((found, cells.to_vec()));
+        let missing = cells.to_vec();
+        return match fresh {
+            Some(_) => Ok((found, missing)),
+            None => take_over(cache, render, document, request, None, (found, missing)),
+        };
     };
     let kept = |key: &TileKey| match fresh {
         Some(fresh) => fresh.contains(key).then(|| cache.get(key)).flatten(),
@@ -1254,7 +1343,7 @@ pub fn lookup(
             let keys: Vec<TileKey> = absent.map(|(key, _)| *key).collect();
             // A quick request's tiles are no ppi's of a record.
             let ceiling = if quick { 1 } else { request.ceiling };
-            read_all(store, &keys, raster, ceiling)
+            read_all(&keys, |key| store.read(key, raster, ceiling))
         }
         None => Vec::new(),
     }
@@ -1273,23 +1362,129 @@ pub fn lookup(
             missing.push((key.column, key.row));
         }
     }
+    match fresh {
+        Some(_) => Ok((found, missing)),
+        None => take_over(cache, render, document, request, Some(k), (found, missing)),
+    }
+}
+
+/// A free tile ([`Tile::free`]) of a document under another profile.
+enum Free {
+    Held(Arc<Tile>),
+    /// On disk, known by the head of its file.
+    Stored,
+}
+
+/// Where a free tile of `key` is: in memory, its recency left as it is, else on disk.
+fn free_of(cache: &TileCache, key: &TileKey) -> Option<Free> {
+    match cache.peek(key) {
+        Some(tile) => tile.free.then_some(Free::Held(tile)),
+        None => cache.store()?.free(key).then_some(Free::Stored),
+    }
+}
+
+/// The cells `missing` of a [`lookup`] whose tiles are free under the file's own profile, or under
+/// another given one of those the document was asked under since it was opened, copied into the
+/// memory cache under the request's own key, with the page's notes there.
+/// `k` is the k of the request's tiles; none known is
+/// that of the tiles taken. The colors of spot inks are by the profile in force, and no mark tells of
+/// them: where the page's are not known one cell is drawn for them, a cell that is free nowhere if
+/// there is one, and with a single cell missing nothing is taken over.
+fn take_over(
+    cache: &TileCache,
+    render: &dyn Render,
+    document: &Document,
+    request: &PlatesRequest,
+    mut k: Option<u8>,
+    (mut found, mut missing): Found,
+) -> Result<Found, DrawError> {
+    if missing.is_empty() {
+        return Ok((found, missing));
+    }
+    let (hash, quick) = (document.hash(), request.quick());
+    let raster = render.raster(document, request.page, request.ppi)?;
+    let mut taken: HashMap<(u32, u32), (Tile, Arc<PageNotes>)> = HashMap::new();
+    for (options, of) in cache.others(hash, request, quick) {
+        if k.is_some_and(|k| k != of) {
+            continue;
+        }
+        let keys: Vec<TileKey> = (missing.iter())
+            .filter(|cell| !taken.contains_key(cell))
+            .map(|&(column, row)| TileKey {
+                hash,
+                options,
+                page: request.page,
+                ppi: request.ppi,
+                k: of,
+                column,
+                row,
+            })
+            .collect();
+        let ceiling = if quick { 1 } else { request.ceiling };
+        let read = read_all(&keys, |key| match free_of(cache, key)? {
+            Free::Held(tile) => Some((Tile::clone(&tile), None)),
+            Free::Stored => {
+                let (tile, notes) = cache.store()?.read(key, raster, ceiling)?;
+                tile.free.then(|| (tile, Some(Arc::new(notes))))
+            }
+        });
+        let known = cache
+            .notes_lock()
+            .pages
+            .get(&(hash, options, request.page))
+            .cloned();
+        for (tile, notes) in read.into_iter().flatten() {
+            k = Some(of);
+            let notes = notes.or_else(|| known.clone()).unwrap_or_default();
+            taken.insert((tile.key.column, tile.key.row), (tile, notes));
+        }
+    }
+    let Some(k) = k.filter(|_| !taken.is_empty()) else {
+        return Ok((found, missing));
+    };
+    let options = request.drawn.options();
+    let page = (hash, options, request.page);
+    let mut inks = cache.notes_lock().inks.get(&page).cloned();
+    let spots = |(tile, _): &(Tile, _)| tile.plates.iter().any(|plate| !crate::process(plate));
+    let unknown = inks.is_none() && taken.values().any(spots);
+    if unknown && missing.len() == 1 {
+        return Ok((found, missing));
+    }
+    if !quick && cache.set_ppi_k(request.ppi_key(hash), k) != k {
+        return Ok((found, missing));
+    }
+    if unknown {
+        let bound = missing.iter().position(|cell| !taken.contains_key(cell));
+        let cell = missing.remove(bound.unwrap_or(0));
+        let (drawn, _) = render_missing(cache, render, document, request, &[cell])?;
+        inks = drawn.first().map(|tile| tile.inks());
+        found.extend(drawn);
+        if inks.is_none() {
+            return Ok((found, missing));
+        }
+    }
+    missing.retain(|cell| {
+        let Some((tile, notes)) = taken.remove(cell) else {
+            return true;
+        };
+        // Without a spot ink the page's inks have no color of the profile's.
+        let inks = inks.clone().unwrap_or_else(|| tile.inks());
+        let Some(tile) = tile.taken_over(options, &inks) else {
+            return true;
+        };
+        cache.merge_notes(page, &notes);
+        found.push(cache.put(tile));
+        false
+    });
     Ok((found, missing))
 }
 
-/// What the store reads for each of `keys`, in their order, split over a job's grant as the
+/// What `read` gives for each of `keys`, in their order, split over a job's grant as the
 /// composites are, of half the budget at most: at an opening the engine's own work goes on beside
 /// it, and on all the threads the reading slowed that down.
-fn read_all(
-    store: &TileStore,
-    keys: &[TileKey],
-    raster: (u32, u32),
-    ceiling: u8,
-) -> Vec<Option<(Tile, PageNotes)>> {
+fn read_all<T: Send>(keys: &[TileKey], read: impl Fn(&TileKey) -> T + Sync) -> Vec<T> {
     if let [] | [_] = keys {
-        return keys
-            .iter()
-            .map(|key| store.read(key, raster, ceiling))
-            .collect();
+        return keys.iter().map(read).collect();
     }
     let budget = Budget::process();
     let grant = budget.job(keys.len().min(budget.threads().div_ceil(2)));
@@ -1297,13 +1492,9 @@ fn read_all(
     let _ = last_grant();
     let per = keys.len().div_ceil(grant.threads().max(1)).max(1);
     std::thread::scope(|scope| {
-        let read = |keys: &'_ [TileKey]| -> Vec<_> {
-            keys.iter()
-                .map(|key| store.read(key, raster, ceiling))
-                .collect()
-        };
+        let read = &read;
         let parts: Vec<_> = (keys.chunks(per))
-            .map(|keys| scope.spawn(move || read(keys)))
+            .map(|keys| scope.spawn(move || keys.iter().map(read).collect::<Vec<T>>()))
             .collect();
         let ended = parts.into_iter().map(|part| part.join());
         ended
@@ -1749,9 +1940,9 @@ pub fn render_map(
 
 /// Whether a need of the cells `cells` asks the quick k = 1 tiles first:
 /// only when no tile of it at the ppi's k under the request's ceiling is in memory or on
-/// disk (a file drawn before at that ppi draws from there at once; a ppi's k record alone, its
-/// tiles evicted, is not drawn). A `fresh` set counts only its tiles in memory and tests
-/// nothing on disk, as [`lookup`] does.
+/// disk, nor a free one under another profile, which [`lookup`] takes over (a file drawn before at
+/// that ppi draws from there at once; a ppi's k record alone, its tiles evicted, is not drawn). A
+/// `fresh` set counts only its tiles in memory and tests nothing on disk, as [`lookup`] does.
 pub fn quick_first(
     cache: &TileCache,
     document: &Document,
@@ -1764,8 +1955,28 @@ pub fn quick_first(
         Some(_) => cache.memory_k(request.ppi_key(hash)),
         None => cache.ppi_k(request.ppi_key(hash)),
     };
+    let elsewhere = |k: Option<u8>| {
+        let others = match fresh {
+            Some(_) => Vec::new(),
+            None => cache.others(hash, request, false),
+        };
+        (others.iter().filter(|(_, of)| k.is_none_or(|k| k == *of))).any(|&(options, k)| {
+            cells.iter().any(|&(column, row)| {
+                let key = TileKey {
+                    hash,
+                    options,
+                    page: request.page,
+                    ppi: request.ppi,
+                    k,
+                    column,
+                    row,
+                };
+                free_of(cache, &key).is_some()
+            })
+        })
+    };
     let Some(k) = k else {
-        return true;
+        return !elsewhere(None);
     };
     let drawn = (cells.iter()).any(|&(column, row)| {
         let key = TileKey {
@@ -1782,7 +1993,7 @@ pub fn quick_first(
             None => cache.get(&key).is_some() || cache.store().is_some_and(|store| store.has(&key)),
         }
     });
-    !drawn
+    !(drawn || elsewhere(Some(k)))
 }
 
 #[cfg(test)]
@@ -1858,6 +2069,7 @@ pub(crate) mod tests {
                             .collect(),
                         lines: None,
                         ring: None,
+                        free: false,
                     }
                 })
                 .collect())
@@ -2178,6 +2390,7 @@ pub(crate) mod tests {
             plates: vec![Plate::new("", None, vec![7; 16])],
             lines: None,
             ring: None,
+            free: false,
         }
     }
 

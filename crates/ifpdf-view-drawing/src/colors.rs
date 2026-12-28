@@ -493,18 +493,20 @@ fn check(own: &[u8]) -> Result<(), Unfit> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use ifpdf_host::Cancel;
     use ifpdf_view_document::testing::{
         Embedded, black_points_pdf, cmyk_profile, converted_pdf, fields_for_pdf, fields_pdf,
         icc_stream, intents_page_pdf, pale_cmyk_profile, printed_pdf, profile_of, profile_of_black,
-        stream,
+        separation, stream,
     };
 
     use super::*;
     use crate::{
-        Drawn, EngineRender, ObjectProfiles, PlatesRequest, Region, Render, ShownInk, ShownInks,
-        Tile,
+        Composite, Drawn, EngineRender, ObjectProfiles, PageNotes, PlatesRequest, Region, Render,
+        ShownInk, ShownInks, Tile, TileCache, WideColor, fetch, tile_cells,
     };
 
     fn document(profile: Option<Vec<u8>>) -> Document {
@@ -703,7 +705,7 @@ mod tests {
         assert_ne!(rgb, [0; 4], "the RGB object is inked");
     }
 
-    fn given_of(profile: &[u8]) -> Arc<GivenProfile> {
+    pub(crate) fn given_of(profile: &[u8]) -> Arc<GivenProfile> {
         given("Given", Arc::from(profile)).expect("the profile is taken")
     }
 
@@ -821,6 +823,179 @@ mod tests {
         assert_eq!(output_key(&same), None);
         assert_eq!(tile_of(&same, 200), tile_of(&file, 200));
         assert_eq!(prepare(&same), prepare(&file));
+    }
+
+    /// The engine, counting the cells asked of it.
+    #[derive(Default)]
+    pub(crate) struct Asked(AtomicUsize);
+
+    impl Asked {
+        /// The cells asked since the last look.
+        pub(crate) fn cells(&self) -> usize {
+            self.0.swap(0, Ordering::SeqCst)
+        }
+    }
+
+    impl Render for Asked {
+        fn plates(&self, d: &Document, request: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+            Ok(self.plates_noted(d, request)?.0)
+        }
+
+        fn plates_noted(
+            &self,
+            document: &Document,
+            request: &PlatesRequest,
+        ) -> Result<(Vec<Tile>, PageNotes), DrawError> {
+            let raster = self.raster(document, request.page, request.ppi)?;
+            let cells = tile_cells(request.region, raster)?.len();
+            self.0.fetch_add(cells, Ordering::SeqCst);
+            EngineRender.plates_noted(document, request)
+        }
+
+        fn composite(
+            &self,
+            document: &Document,
+            tile: &Tile,
+            shown: &ShownInks,
+        ) -> Result<Composite<u16>, DrawError> {
+            EngineRender.composite(document, tile, shown)
+        }
+
+        fn tints(&self, d: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+            EngineRender.tints(d, equivalent)
+        }
+
+        fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+            EngineRender.from_lab(lab)
+        }
+
+        fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+            EngineRender.to_lab(color)
+        }
+
+        fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+            EngineRender.size(d, page)
+        }
+
+        fn raster(&self, d: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+            EngineRender.raster(d, page, ppi)
+        }
+    }
+
+    /// Over DeviceCMYK two spot inks, one by DeviceCMYK and one by Lab, half transparent.
+    pub(crate) const TWO_SPOTS: &str = "0.1 0.2 0.3 0.4 k 0 0 200 100 re f /S cs 0.7 sc \
+         10 10 100 60 re f q /Half gs /T cs 0.8 sc 50 20 110 70 re f Q";
+
+    /// A page of 200 × 100 points for print by `intent`, with the spot inks of [`TWO_SPOTS`] and the
+    /// space `/P` of the profile `tag`: 3 × 2 tiles at [`PPI`].
+    pub(crate) fn page_for(intent: &[u8], tag: &[u8], content: &str) -> Document {
+        let resources = format!(
+            "<< /ColorSpace << /P [/ICCBased 5 0 R] /S {} /T [/Separation /Varnish [/Lab << \
+             /WhitePoint [0.9642 1 0.8249] /Range [-128 127 -128 127] >>] << /FunctionType 2 \
+             /Domain [0 1] /C0 [100 0 0] /C1 [50 60 -30] /N 1 >>] >> /ExtGState << /Half \
+             << /ca 0.5 >> >> >>",
+            separation("Spot", [0.0, 0.6, 0.9, 0.0])
+        );
+        let intent = [("GTS_PDFX", "Custom", Embedded::Profile(intent.to_vec()))];
+        let pdf = intents_page_pdf(&intent, &resources, content, vec![icc_stream(tag)]);
+        Document::open(pdf).expect("the file opens")
+    }
+
+    /// The columns of pixels of the page of [`page_for`] at this ppi, of 600 × 300.
+    pub(crate) const PPI: u32 = 216;
+    pub(crate) const ALL: std::ops::Range<u32> = 0..600;
+
+    /// The smoothed tiles of `columns` through `cache`, in the order of their cells.
+    pub(crate) fn asked_of(
+        cache: &TileCache,
+        render: &Asked,
+        document: &Document,
+        profiles: ObjectProfiles,
+        columns: std::ops::Range<u32>,
+    ) -> Vec<Arc<Tile>> {
+        let request = PlatesRequest {
+            page: 1,
+            ppi: PPI,
+            region: Region {
+                x: columns.start,
+                y: 0,
+                width: columns.end - columns.start,
+                height: 300,
+            },
+            max_k: 4,
+            kept: None,
+            cancel: Cancel::new(),
+            drawn: Drawn {
+                profiles,
+                output: output_key(document),
+                ..Drawn::default()
+            },
+            spots: None,
+            ceiling: 4,
+            rough: false,
+        };
+        let mut tiles = fetch(cache, render, document, &request).expect("the tiles");
+        tiles.sort_unstable_by_key(|tile| (tile.key.row, tile.key.column));
+        tiles
+    }
+
+
+
+
+    #[test]
+    fn a_tile_taken_over_is_the_engines() {
+        use ObjectProfiles::{Ignored, Used};
+        let [own, first, second, third] = [
+            cmyk_profile("Taken over, the file's"),
+            pale_cmyk_profile("Taken over, P"),
+            profile_of_black("Taken over, Q", 0.5),
+            profile_of_black("Taken over, a third", 0.7),
+        ];
+        let [p, q] = [&first, &second].map(|profile| Some(given_of(profile)));
+        let plain = "0.1 0.2 0.3 0.4 k 0 0 200 100 re f 0.5 g 20 20 90 60 re f";
+        let tagged = "0.1 0.2 0.3 0.4 k 0 0 200 100 re f /P cs 0.9 0.9 0.7 0.4 sc 20 5 160 90 re f";
+        let logo = format!("{TWO_SPOTS} 0.2 0.5 0.8 rg 176 5 15 90 re f");
+        let (whole, apart) = (&[ALL][..], &[0..512, 512..600][..]);
+        for (what, content, tag, profiles, [from, to], requests, cells) in [
+            ("spots", TWO_SPOTS, &third, Used, [&None, &p], whole, 1),
+            ("P to Q", TWO_SPOTS, &third, Used, [&p, &q], whole, 1),
+            ("no spot", plain, &third, Used, [&None, &p], whole, 0),
+            ("RGB", &logo, &third, Used, [&None, &p], apart, 2),
+            ("a third", tagged, &third, Ignored, [&None, &p], whole, 0),
+            ("of P", tagged, &first, Ignored, [&p, &q], whole, 6),
+            ("of the file", tagged, &own, Used, [&p, &None], whole, 6),
+        ] {
+            let page = page_for(&own, tag, content);
+            let [from, to] = [from, to].map(|given| page.under(given.clone()));
+            let (render, cache) = (Asked::default(), TileCache::new(1 << 30, None));
+            let ask = |cache: &TileCache, document: &Document, columns: &std::ops::Range<u32>| {
+                asked_of(cache, &render, document, profiles, columns.clone())
+            };
+            for columns in requests {
+                ask(&cache, &from, columns);
+            }
+            assert_eq!(render.cells(), 6, "{what}: the first state");
+            let tiles = ask(&cache, &to, &ALL);
+            assert_eq!(render.cells(), cells, "{what}: the cells asked");
+            let anew = TileCache::new(1 << 30, None);
+            for columns in requests {
+                ask(&anew, &to, columns);
+            }
+            assert!(tiles == ask(&anew, &to, &ALL), "{what}: the tiles");
+            let drawn = Drawn {
+                profiles,
+                output: output_key(&to),
+                ..Drawn::default()
+            };
+            let [told, wanted] = [&cache, &anew].map(|cache| {
+                cache
+                    .notes(&to, 1, &drawn)
+                    .expect("notes")
+                    .profiles()
+                    .to_vec()
+            });
+            assert_eq!(told, wanted, "{what}: the profiles");
+        }
     }
 
     /// Check 3, the reason only the links tell.

@@ -479,6 +479,8 @@ impl Session {
             };
             let render = render.as_ref();
             let mut request = request;
+            // Those in sight first: a look-up may draw one for the colors of the inks.
+            let cells = field.order(&cells, visible);
             // The visible cells lacking at the start: not held, not in memory at k 1.
             let (hash, options) = (document.hash(), request.drawn.options());
             let lacking: Vec<(u32, u32)> = (screen.iter().copied())
@@ -518,22 +520,15 @@ impl Session {
                     // A pan over drawn tiles: its new cells at k = 1 first, the ring's found;
                     // with Off only a rough need is quick.
                     (request.max_k, request.rough) = (1, rough);
-                    let (quick, _) =
-                        lookup(&cache, render, &document, &request, &cells, fresh.as_ref())
-                            .map_err(failed)?;
-                    let new: HashSet<(u32, u32)> = missing.iter().copied().collect();
-                    let quick: Vec<Arc<Tile>> = quick
-                        .into_iter()
-                        .filter(|tile| new.contains(&(tile.key.column, tile.key.row)))
-                        .collect();
-                    let found_quick: HashSet<(u32, u32)> = quick
-                        .iter()
-                        .map(|tile| (tile.key.column, tile.key.row))
-                        .collect();
-                    let missing = missing
-                        .into_iter()
-                        .filter(|cell| !found_quick.contains(cell))
-                        .collect();
+                    let (quick, missing) = lookup(
+                        &cache,
+                        render,
+                        &document,
+                        &request,
+                        &missing,
+                        fresh.as_ref(),
+                    )
+                    .map_err(failed)?;
                     let mut tiles = found;
                     tiles.extend(quick);
                     (tiles, missing, true)
@@ -3998,6 +3993,7 @@ fn tile_of(tile: &Tile, planes: Vec<(String, Vec<u8>)>) -> Tile {
         plates: planes.into_iter().map(plate).collect(),
         lines: None,
         ring: None,
+        free: false,
     }
 }
 

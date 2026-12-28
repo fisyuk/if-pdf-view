@@ -10,7 +10,7 @@ use ifpdf_view_document::testing::{
 };
 use ifpdf_view_document::{ColorWalk, FileInfo, WalkEnd, WalkStop};
 use ifpdf_view_drawing::{
-    EngineRender, OwnColor, PageBoxes, PageNotes, WideColor, output_key, output_profile,
+    EngineRender, OwnColor, PageBoxes, PageNotes, WideColor, output_key, output_profile, tile_cells,
 };
 use ifpdf_view_extension as wire;
 
@@ -43,6 +43,8 @@ struct Engine {
     /// The [`output_key`] of the calls for plates, composites and tints.
     asked: Mutex<Vec<Option<[u8; 32]>>>,
     plates: AtomicUsize,
+    /// The cells of each call for plates.
+    cells: Mutex<Vec<usize>>,
     /// How often the information was gathered.
     gathered: AtomicUsize,
     walked: Mutex<Vec<u32>>,
@@ -82,6 +84,11 @@ impl Engine {
         self.plates.load(Ordering::SeqCst)
     }
 
+    /// The cells of each call for plates since the last look.
+    fn cells_asked(&self) -> Vec<usize> {
+        std::mem::take(&mut self.cells.lock().unwrap())
+    }
+
     /// The pages walked, in order.
     fn walks(&self) -> Vec<u32> {
         let mut walked = self.walked.lock().unwrap().clone();
@@ -111,6 +118,9 @@ impl Render for Engine {
     ) -> Result<(Vec<Tile>, PageNotes), DrawError> {
         self.plates.fetch_add(1, Ordering::SeqCst);
         self.notes(request.drawn.output);
+        let raster = self.raster(document, request.page, request.ppi)?;
+        let cells = tile_cells(request.region, raster)?.len();
+        self.cells.lock().unwrap().push(cells);
         EngineRender.plates_noted(document, request)
     }
 
@@ -546,6 +556,43 @@ fn a_profile_given_again_draws_nothing() {
     assert_eq!(render.walks(), walked);
     let now = beside(&bench);
     assert!(Arc::ptr_eq(&now.0, &kept.0) && now.1 == kept.1);
+}
+
+
+
+#[test]
+fn a_given_profile_asks_for_one_tile_of_a_page_it_does_not_touch() {
+    let folder = Folder::new("simulation-untouched");
+    let [press, own, _] = profiles();
+    let zoomed = |intent: &[u8]| {
+        let paints: [&[&str]; 2] = [&["0.1 0.2 0.3 0.4 k"], &["/S cs 0.7 sc"]];
+        let render = Engine::holding(Held::Nothing);
+        let pdf = fields_for_pdf(Some(intent), &[], &paints);
+        let mut bench = opened(&render, &folder, &pdf);
+        // The first picture here is a rough one: it leaves no tile of k 1.
+        bench.run("view.zoom.set", json!({ "scale": 8.0 }));
+        bench.session.settle(&bench.jobs);
+        let shown = bench.view().shown().expect("a picture");
+        let cells = tile_cells(shown.region, shown.raster).expect("its cells");
+        let (part, whole) = (shown.region, shown.raster);
+        assert!(cells.len() >= 4 && (part.width, part.height) != whole);
+        (render, bench)
+    };
+    let (_, of_file) = zoomed(&press);
+    let (render, mut bench) = zoomed(&own);
+    let first = picture(&bench);
+    render.cells_asked();
+
+    give(&mut bench, &press);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(render.cells_asked(), [1]);
+    assert!(picture(&bench) == picture(&of_file), "the picture");
+    assert!(picture(&bench) != first, "nothing is shown by it");
+
+    take_back(&mut bench);
+    bench.session.settle(&bench.jobs);
+    assert!(picture(&bench) == first, "taken back");
+    assert_eq!(render.cells_asked(), [0; 0]);
 }
 
 /// An extension whose format `.sheet` is a PDF behind eight bytes.

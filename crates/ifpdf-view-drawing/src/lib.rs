@@ -1161,6 +1161,7 @@ impl EngineRender {
             &preview.output_dependence,
             kept_intent(document),
         ));
+        let free = free(&preview.output_dependence, request.drawn.profiles);
         let plates = preview.plates;
         if plates.width != region.width || plates.height != region.height {
             return Err(refused(
@@ -1201,6 +1202,9 @@ impl EngineRender {
             },
             None => None,
         };
+        // The colors of View's own lines come by the walk, which the engine's marks do not cover.
+        let free = free && painted.is_none();
+        tiles.iter_mut().for_each(|tile| tile.free = free);
         if let Some(painted) = painted
             && let Ok(matrix) = self.raster_matrix(document, request.page, request.ppi, raster)
         {
@@ -1233,6 +1237,22 @@ impl EngineRender {
         let rounding = f64::from(raster.1) - height * scale;
         Ok([a, b, c, d, e, f + rounding])
     }
+}
+
+/// Whether the plates of an engine call are the same under the file's profile and under any given
+/// one. The engine's mark speaks of the output alone, while
+/// the mode of the tagged objects differs too: with their profiles used the call may have met none.
+/// With them ignored each was read as DeviceCMYK, and one that is the output's own is left out of the
+/// page's notes, where another output may need it.
+fn free(dependence: &ifpdf_render::OutputDependence, profiles: ObjectProfiles) -> bool {
+    let sources = &dependence.cmyk_sources;
+    let same = match profiles {
+        ObjectProfiles::Used => sources.is_empty(),
+        ObjectProfiles::Ignored => {
+            (sources.iter()).all(|source| source.replaced && !source.equals_output)
+        }
+    };
+    same && !dependence.plates
 }
 
 /// The walk of the request's page where its document is of lines alone:

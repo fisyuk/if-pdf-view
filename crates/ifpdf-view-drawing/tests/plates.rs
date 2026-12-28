@@ -308,6 +308,7 @@ fn the_tiles_compose_to_the_whole_page() {
             .collect(),
         lines: None,
         ring: None,
+        free: false,
         key: tiles[0].key,
     };
     let page = EngineRender.composite(&document, &one, &every);

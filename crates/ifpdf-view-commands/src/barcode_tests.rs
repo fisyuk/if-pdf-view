@@ -287,6 +287,7 @@ impl Render for Stub {
                 plates: plates.collect(),
                 lines: None,
                 ring: None,
+                free: false,
             }
         };
         Ok(cells.into_iter().map(tile).collect())

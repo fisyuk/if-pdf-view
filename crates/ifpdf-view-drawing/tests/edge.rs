@@ -100,6 +100,7 @@ fn joined(tiles: &[Tile]) -> Tile {
         plates,
         lines: None,
         ring: None,
+        free: false,
     }
 }
 
