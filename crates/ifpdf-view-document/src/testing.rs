@@ -404,11 +404,141 @@ pub(crate) fn mask_form(content: &str) -> Vec<u8> {
 }
 
 /// A stream object's body: the dictionary `dict` with its `/Length`, then the bytes.
-fn stream(dict: &str, bytes: &[u8]) -> Vec<u8> {
+pub fn stream(dict: &str, bytes: &[u8]) -> Vec<u8> {
     let mut out = format!("<< {dict} /Length {} >>\nstream\n", bytes.len()).into_bytes();
     out.extend_from_slice(bytes);
     out.extend_from_slice(b"\nendstream");
     out
+}
+
+/// A page of [`objects_pages_pdf`]: more entries of its dictionary, its resources, its content.
+pub type ObjectsPage = [String; 3];
+
+/// A PDF of pages of 200 × 100 points with `objects`, numbered from 3, and more entries of the
+/// catalog.
+pub fn objects_pages_pdf(catalog: &str, objects: Vec<Vec<u8>>, pages: &[ObjectsPage]) -> Vec<u8> {
+    let first = 3 + objects.len();
+    let kids: String = (0..pages.len())
+        .map(|index| format!("{} 0 R ", first + 2 * index))
+        .collect();
+    let mut all = vec![
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>").into_bytes(),
+        format!("<< /Type /Pages /Kids [{kids}] /Count {} >>", pages.len()).into_bytes(),
+    ];
+    all.extend(objects);
+    for (index, [entries, resources, content]) in pages.iter().enumerate() {
+        all.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] {entries} \
+                 /Resources {resources} /Contents {} 0 R >>",
+                first + 2 * index + 1
+            )
+            .into_bytes(),
+        );
+        all.push(stream("", content.as_bytes()));
+    }
+    assemble(&all, "")
+}
+
+/// A form of 200 × 100 points, `entries` more of its dictionary.
+pub fn form(entries: &str, resources: &str, content: &str) -> Vec<u8> {
+    let dict = format!(
+        "/Type /XObject /Subtype /Form /BBox [0 0 200 100] /Resources {resources} {entries}"
+    );
+    stream(&dict, content.as_bytes())
+}
+
+/// The color a JPEG 2000 file declares (ISO/IEC 15444-1, I.5.3.3, the box `colr`).
+pub enum Jp2Color {
+    /// No such box.
+    None,
+    Enumerated(u32),
+    Profile(Vec<u8>),
+}
+
+/// An image XObject without `/ColorSpace` of a JPEG 2000 file of 8 × 8 samples, each 128 of 255 in
+/// each of `components`, with `more` bytes of data that mean nothing. The code stream (ISO/IEC
+/// 15444-1, annex A) has one tile of one resolution without loss; with every sample at the level
+/// shift its packets, one a component, are empty.
+pub fn jpeg2000(components: u8, color: &Jp2Color, more: usize) -> Vec<u8> {
+    let numbers = |numbers: &[u32]| -> Vec<u8> {
+        (numbers.iter().flat_map(|number| number.to_be_bytes())).collect()
+    };
+    let count = u16::from(components).to_be_bytes();
+    let mut data = b"\xff\x4f\xff\x51".to_vec(); // SOC, SIZ
+    data.extend((38 + 3 * u16::from(components)).to_be_bytes());
+    data.extend([0, 0]);
+    data.extend(numbers(&[8, 8, 0, 0, 8, 8, 0, 0]));
+    data.extend(count);
+    data.extend([7, 1, 1].repeat(usize::from(components)));
+    data.extend(b"\xff\x52\x00\x0c\x00\x00\x00\x01\x00\x00\x04\x04\x00\x01"); // COD
+    data.extend(b"\xff\x5c\x00\x04\x40\x40"); // QCD
+    data.extend(b"\xff\x90\x00\x0a\x00\x00"); // SOT
+    data.extend(numbers(&[14 + u32::from(components) + more as u32]));
+    data.extend(b"\x00\x01\xff\x93"); // SOD
+    data.extend(std::iter::repeat_n(0x80, usize::from(components)));
+    data.extend(std::iter::repeat_n(0, more));
+    data.extend(b"\xff\xd9"); // EOC
+
+    let boxed = |name: &[u8; 4], body: &[u8]| {
+        let mut out = numbers(&[8 + body.len() as u32]);
+        out.extend(name);
+        out.extend(body);
+        out
+    };
+    let declared = match color {
+        Jp2Color::None => Vec::new(),
+        Jp2Color::Enumerated(space) => {
+            boxed(b"colr", &[&[1, 0, 0], &numbers(&[*space])[..]].concat())
+        }
+        Jp2Color::Profile(profile) => boxed(b"colr", &[&[2, 0, 0], &profile[..]].concat()),
+    };
+    let header = [&numbers(&[8, 8])[..], &count, &[7, 7, 0, 0]].concat();
+    let file = [
+        boxed(b"jP  ", b"\r\n\x87\n"),
+        boxed(b"ftyp", b"jp2 \0\0\0\0jp2 "),
+        boxed(b"jp2h", &[boxed(b"ihdr", &header), declared].concat()),
+        boxed(b"jp2c", &data),
+    ];
+    let dict = "/Type /XObject /Subtype /Image /Width 8 /Height 8 /Filter /JPXDecode";
+    stream(dict, &file.concat())
+}
+
+/// A page for CMYK print whose one isolated RGB group places a form of 50 fills `times` over.
+pub fn repeats_pdf(times: usize) -> Vec<u8> {
+    let fills: String = (0..50)
+        .map(|at| format!("0 0 0 {} k {at} 0 1 1 re f\n", f64::from(at) / 50.0))
+        .collect();
+    let placed: String = (0..times)
+        .map(|at| format!("q 1 0 0 1 {} {} cm /F Do Q\n", at % 150, at / 150))
+        .collect();
+    let objects = vec![
+        form("", "<< >>", &fills),
+        form(
+            "/Group << /S /Transparency /I true /CS /DeviceRGB >>",
+            "<< /XObject << /F 3 0 R >> >>",
+            &placed,
+        ),
+    ];
+    let page = ["", "<< /XObject << /G 4 0 R >> >>", "/G Do"].map(String::from);
+    objects_pages_pdf("", objects, &[page])
+}
+
+/// A page of `count` images of JPEG 2000 data of `bytes` each without `/ColorSpace`, in DeviceRGB.
+pub fn jpeg2000_pdf(count: usize, bytes: usize) -> Vec<u8> {
+    let objects = (0..count).map(|_| jpeg2000(3, &Jp2Color::Enumerated(16), bytes));
+    let names: String = (0..count)
+        .map(|at| format!("/I{at} {} 0 R ", 3 + at))
+        .collect();
+    let content: String = (0..count)
+        .map(|at| format!("q 10 0 0 10 {} 0 cm /I{at} Do Q\n", 10 * at))
+        .collect();
+    let page = [
+        String::new(),
+        format!("<< /XObject << {names} >> >>"),
+        content,
+    ];
+    objects_pages_pdf("", objects.collect(), &[page])
 }
 
 /// The file with the output intent's `/S` given as `subtype`: header, body, cross-reference

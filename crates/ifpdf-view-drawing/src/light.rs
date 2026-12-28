@@ -10,7 +10,7 @@ use ifpdf_view_document::Document;
 
 use crate::compose::{Beneath, Composite, Lay, ShownInk, ShownInks, blend, on_substrate, overlap};
 use crate::cover::{
-    Covered, InkKind, SUBSTRATE_WHITE, Substrate, SubstrateKind, cover, covered, laid, walk,
+    Covered, InkKind, SUBSTRATE_WHITE, Substrate, SubstrateKind, cover, covered, walk,
 };
 use crate::tiles::Tile;
 use crate::{DrawError, Render, edge};
@@ -92,7 +92,7 @@ fn leveled(tile: &Tile, walk: &[&ShownInk], substrate: &Substrate) -> Vec<usize>
     let mut over = !substrate.white();
     let mut places = Vec::new();
     for (at, ink) in walk.iter().enumerate() {
-        let laid = (tile.plate(&ink.name)).is_some_and(|plate| laid(&plate.samples));
+        let laid = (tile.plate(&ink.name)).is_some_and(|plate| plate.samples.laid());
         if ink.kind == InkKind::Opaque && laid && over {
             places.push(at);
         }
@@ -185,7 +185,7 @@ fn left_by(laid: &Tile, tile: &Tile, walk: &[&ShownInk]) -> Tile {
     let mut product: Vec<u32> = Vec::new();
     for ink in walk.iter().rev() {
         if let Some(plate) = laid.plate(&ink.name) {
-            let mut samples = plate.samples.clone();
+            let mut samples = plate.samples.to_vec();
             for (v, p) in samples.iter_mut().zip(&product) {
                 *v = covered(*v, *p);
             }
@@ -276,7 +276,7 @@ fn pictures<'a>(
         .into_iter()
         .filter_map(|at| {
             let ink = *walk.get(at)?;
-            Some((at, ink, tile.plate(&ink.name)?.samples.as_slice()))
+            Some((at, ink, &*tile.plate(&ink.name)?.samples))
         })
         .collect();
     if (covers.iter()).all(|(_, ink, samples)| sheer(samples, ink.opacity)) {
@@ -476,7 +476,7 @@ pub fn apply_levels(
     };
     let planes = |holds: &dyn Fn(&str) -> bool| -> Vec<(&[u8], [u8; 3])> {
         (fold.iter().filter(|(name, _)| holds(name)))
-            .filter_map(|(name, color)| Some((tile.plate(name)?.samples.as_slice(), *color)))
+            .filter_map(|(name, color)| Some((&*tile.plate(name)?.samples, *color)))
             .collect()
     };
     let over: Vec<_> = (levels.0.iter())

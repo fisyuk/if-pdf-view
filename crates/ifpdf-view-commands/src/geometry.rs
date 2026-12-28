@@ -7,7 +7,8 @@
 //! and asked by [`Session::gauge_edge`] and [`Session::snap_place`] at the tool's
 //! pointer events alone. Both gather their lines by one function. The box asked goes to the engine through the inverse of the page's device matrix, the edges come back through
 //! it, each where its ink's plate stands in the picture shown and in each copy of a repeat
-//! that reaches the strip, none under a staggered cut.
+//! that reaches the strip, none under a staggered cut. For the Tape Measure a second job
+//! gives the widths of the strokes.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -15,7 +16,8 @@ use std::sync::{Arc, Weak};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_drawing::{
-    Areas, DrawError, LayerChoice, PageBoxes, PageNote, PageWalk, Painted, Strokes, wire_mask,
+    Areas, DrawError, LayerChoice, PageBoxes, PageNote, PageWalk, Painted, Strokes, Widths,
+    wire_mask,
 };
 use ifpdf_view_extension::{AreaShapes, FillRule};
 use ifpdf_view_qc::snap::{FINE, Near, Of, Spot, middle_box, side_box, snapped};
@@ -46,6 +48,9 @@ pub(crate) struct Geometry {
     /// The walk of `key`, held with its geometry so that every other taker of the page finds it, or
     /// the code of its refusal; `None` in flight.
     held: Option<Result<PageWalk, &'static str>>,
+    /// The widths of its strokes, asked once a walk: an inner none where they are not known, their
+    /// job stopped or failed too; none before the job and in it.
+    widths: Option<Option<Arc<Widths>>>,
     /// The user stopped the walk: none starts while the view stands stopped
     /// ([`Session::hold_geometry`]).
     pub(crate) stopped: bool,
@@ -128,6 +133,7 @@ impl Session {
             return None;
         }
         self.stop_jobs(window, Some(Kind::Geometry));
+        self.stop_jobs(window, Some(Kind::Widths));
         let held = self.views.get_mut(&window)?.geometry.reset().held?;
         held.ok().map(PageWalk::into_painted)
     }
@@ -154,6 +160,7 @@ impl Session {
             let now = self.geometry_key(view);
             if view.geometry.key.is_some() && view.geometry.key != now {
                 self.stop_jobs(window, Some(Kind::Geometry));
+                self.stop_jobs(window, Some(Kind::Widths));
                 if let Some(view) = self.views.get_mut(&window) {
                     view.geometry.reset();
                 }
@@ -168,6 +175,8 @@ impl Session {
                 && !self.notes_read_walk(window);
             if wanted && !view.stands_still() && view.geometry.held.is_none() && !walks && !waits {
                 self.start_geometry(window, key, jobs);
+            } else if wanted && self.snaps_in_hand(window) && !view.stands_still() {
+                self.start_widths(window, jobs);
             } else if !wanted && let Some(view) = self.views.get_mut(&window) {
                 view.geometry.stopped = false;
             }
@@ -209,6 +218,75 @@ impl Session {
             view.geometry.key = Some(key);
             view.geometry.stopped = false;
         }
+    }
+
+    /// Whether the tool in hand of `window` snaps to the page's lines.
+    fn snaps_in_hand(&self, window: WindowId) -> bool {
+        self.reads_in_hand(window, crate::extension::ToolRead::Geometry)
+            && self.tool(window) == Some(crate::TAPE)
+    }
+
+    /// The widths of the strokes of the walk held, asked once: a stroke's sides count by its width
+    /// ([`Session::snap_place`]), and until it is known by the lines near them. No read a tool
+    /// declares says so: the one that snaps is known by its name.
+    fn start_widths(&mut self, window: WindowId, jobs: &Jobs) {
+        let Some(view) = self.views.get(&window) else {
+            return;
+        };
+        let geometry = &view.geometry;
+        let (Some(Ok(walk)), None, Some(key)) = (&geometry.held, &geometry.widths, &geometry.key)
+        else {
+            return;
+        };
+        let flies = |job: &Running| {
+            job.window == window
+                && job.kind == Kind::Widths
+                && job.generation == geometry.generation
+        };
+        let Some(open) = view.document.and_then(|id| self.documents.get(&id)) else {
+            return;
+        };
+        if self.running.iter().any(flies) {
+            return;
+        }
+        let (document, walk, page) = (open.document.clone(), walk.clone(), key.page);
+        let generation = geometry.generation;
+        let handle = jobs.spawn(Job::new(move |stop| {
+            let cancel = Cancel::new();
+            let flag = cancel.clone();
+            stop.on_stop(move || flag.cancel());
+            match guarded(|| walk.widths(&document, page, &cancel)) {
+                Ok(widths) => Ok(Box::new(widths)),
+                Err(DrawError::Canceled) => Err(JobError::Stopped),
+                Err(error) => Err(JobError::Failed(draw_error(&error))),
+            }
+        }));
+        let log = self.job_spawned(Some(window), "widths", Vec::new());
+        self.running.push(Running {
+            window,
+            kind: Kind::Widths,
+            generation,
+            trial: 0,
+            handle,
+            log,
+        });
+    }
+
+    /// The widths of the view's geometry generation: nothing shown changes by them, the next move
+    /// asks.
+    pub(crate) fn apply_widths(
+        &mut self,
+        window: WindowId,
+        generation: u64,
+        result: JobResult,
+    ) -> bool {
+        let view = self.views.get_mut(&window);
+        if let Some(view) = view.filter(|view| view.geometry.generation == generation) {
+            let widths = result.ok().and_then(|value| value.downcast().ok());
+            let widths = widths.and_then(|widths: Box<Option<Widths>>| *widths);
+            view.geometry.widths = Some(widths.map(Arc::new));
+        }
+        false
     }
 
     /// A walk's answer of the view's geometry generation, held for its key: the geometry, or a
@@ -362,6 +440,9 @@ impl Session {
         });
         Basis {
             painted: painted.map(|walk| Arc::downgrade(walk.painted())),
+            widths: (geometry.widths.as_ref().filter(|_| known))
+                .and_then(Option::as_ref)
+                .map(Arc::downgrade),
             device: view.device(),
             pixel: pixel(view),
             shifts: shifts(view, &inks),
@@ -380,6 +461,8 @@ pub(super) struct Basis {
     /// The walk held, by a weak hold, so that no question kept holds a page left behind; none with no
     /// geometry of the view's key, a refused walk, the shift not known or a staggered cut.
     painted: Option<Weak<Painted>>,
+    /// The widths of its strokes, by a weak hold too; none where they are not known or not in yet.
+    widths: Option<Weak<Widths>>,
     device: Option<[f64; 6]>,
     /// A logical pixel in shown points.
     pub pixel: f64,
@@ -394,7 +477,8 @@ pub(super) struct Basis {
 }
 
 impl PartialEq for Basis {
-    /// The walk itself by its pointer.
+    /// The walk itself by its pointer. The widths are left out: they come once a walk, and what was
+    /// answered before them stands until the next move.
     fn eq(&self, other: &Basis) -> bool {
         let walk = match (&self.painted, &other.painted) {
             (Some(one), Some(other)) => one.ptr_eq(other),
@@ -458,6 +542,8 @@ impl Basis {
         let mut lines: Vec<Near> = Vec::new();
         // A stroke's number: one for each object, copy and shift.
         let mut numbers: BTreeMap<(u32, usize, usize), usize> = BTreeMap::new();
+        let widths = self.widths.as_ref().and_then(Weak::upgrade);
+        let scale = (self.device).map(|[a, b, c, d, ..]| (a * d - b * c).abs().sqrt());
         for (area, strokes) in [
             (middle_box(&spot), Strokes::Middle),
             (side_box(&spot), Strokes::Outline),
@@ -476,9 +562,11 @@ impl Basis {
                     // The fills came with the middles.
                     Strokes::Outline => continue,
                 };
+                let width = (widths.as_ref()).and_then(|widths| widths.of(line.of.0));
                 lines.push(Near {
                     points: line.points,
                     of,
+                    width: width.zip(scale).map(|(width, scale)| width * scale),
                     asked: Some(line.asked),
                 });
             }
@@ -486,6 +574,7 @@ impl Basis {
         lines.extend(self.boxes.iter().map(|[l, t, r, b]| Near {
             points: vec![[*l, *t], [*r, *t], [*r, *b], [*l, *b], [*l, *t]],
             of: Of::Edge,
+            width: None,
             asked: None,
         }));
         snapped(&lines, &spot, stage)

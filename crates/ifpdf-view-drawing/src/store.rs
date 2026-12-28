@@ -20,7 +20,7 @@ use crate::Region;
 use crate::colors::OwnColor;
 use crate::lines::Lines;
 use crate::notes::{CmykProfile, Kind, PageNote, PageNotes, Record, Told};
-use crate::tiles::{Plate, Ring, Tile, TileKey, tile_region};
+use crate::tiles::{Plate, Ring, Samples, Tile, TileKey, tile_region};
 use crate::work::{Budget, beside_last_grant};
 
 use beside::{Beside, Making, Places, Reading, Routes, is_folder, make_folders};
@@ -2230,7 +2230,7 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
         None => None,
     };
     let ring = if ringed {
-        let block = |pixels| decode_samples(&mut at, pixels);
+        let block = |pixels| decode_samples(&mut at, pixels).map(Samples::from);
         Some(Ring::read(region, raster, count, block)?)
     } else {
         None
@@ -2338,7 +2338,7 @@ mod tests {
             tile.region = region(tile.region);
             let pixels = (tile.region.width * tile.region.height) as usize;
             for plate in &mut tile.plates {
-                plate.samples = vec![7; pixels];
+                plate.samples = vec![7; pixels].into();
             }
             fs::write(path, encode(&tile, &PageNotes::default())).unwrap();
         };
@@ -2392,7 +2392,7 @@ mod tests {
                 40_000 ^ (tone * tone),
             ]
         }))));
-        tile.plates[0].samples = noise(1, tile.plates[0].samples.len());
+        tile.plates[0].samples = noise(1, tile.plates[0].samples.len()).into();
         let path = store.0.path(&tile.key);
         store.write(Arc::new(tile.clone()), Arc::default(), 4);
         store.settle();
@@ -2702,7 +2702,7 @@ mod tests {
         // Smoothed, so with its ring.
         let tile = |column: u32, row: u32, samples: &[u8]| {
             let region = tile_region(column, row, (2048, 2048));
-            let about = |pixels: usize| samples.get(..pixels).map(<[u8]>::to_vec);
+            let about = |pixels: usize| samples.get(..pixels).map(|of| of.to_vec().into());
             Tile {
                 key: TileKey {
                     hash: one.hash(),
@@ -2797,9 +2797,10 @@ mod tests {
         let mut tiles = Counting::new(1).plates(&document(1), &request).unwrap();
         for (seed, tile) in (1..).zip(&mut tiles) {
             // Of a length of its own each: the more noise, the longer.
-            let samples = &mut tile.plates[0].samples;
+            let mut samples = tile.plates[0].samples.to_vec();
             let count = samples.len() / 7 * seed as usize;
             samples[..count].copy_from_slice(&noise(seed, count));
+            tile.plates[0].samples = samples.into();
         }
         for tile in tiles {
             store.write(Arc::new(tile), Arc::default(), 1);
@@ -2917,7 +2918,7 @@ mod tests {
         .unwrap()[0])
             .clone();
         // Noise: the bytes stop the files, not their number.
-        tile.plates[0].samples = noise(1, tile.plates[0].samples.len());
+        tile.plates[0].samples = noise(1, tile.plates[0].samples.len()).into();
 
         pin_full(&store, &tile);
         let bound = 10 * ONE_FILE;

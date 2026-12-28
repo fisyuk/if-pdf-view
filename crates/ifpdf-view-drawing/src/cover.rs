@@ -6,7 +6,7 @@
 
 use crate::compose::{ShownInk, ShownInks};
 use crate::lines::Lines;
-use crate::tiles::{Plate, Tile};
+use crate::tiles::{Plate, Samples, Tile};
 
 /// An ink's kind: how the simple mode shows it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -287,7 +287,7 @@ pub fn cover(tile: &Tile, shown: &ShownInks) -> Option<Covered> {
         .map(|ink| {
             let (name, kind) = (ink.name.as_str(), ink.kind);
             let plate = tile.plate(name);
-            let laid = plate.is_some_and(|plate| laid(&plate.samples));
+            let laid = plate.is_some_and(|plate| plate.samples.laid());
             Step {
                 name,
                 kind,
@@ -330,7 +330,7 @@ pub fn cover(tile: &Tile, shown: &ShownInks) -> Option<Covered> {
         };
         let scaled = varnished(step);
         if scaled || (passed && step.laid) {
-            let mut samples = plate.samples.clone();
+            let mut samples = plate.samples.to_vec();
             if scaled {
                 for v in &mut samples {
                     *v = strength(*v);
@@ -366,7 +366,8 @@ pub fn cover(tile: &Tile, shown: &ShownInks) -> Option<Covered> {
         if !step.laid && tile.lines.is_none() {
             continue;
         }
-        plates.push(plate.like(step.changed.take().unwrap_or_else(|| plate.samples.clone())));
+        let changed = step.changed.take().map(Samples::from);
+        plates.push(plate.like(changed.unwrap_or_else(|| plate.samples.clone())));
     }
     // The ground is covered as a tile of its own: its values stay.
     let lines = tile.lines.as_ref().map(|lines| Lines {
@@ -504,7 +505,7 @@ mod tests {
         covered
             .tile()
             .plate(name)
-            .map(|plate| plate.samples.clone())
+            .map(|plate| plate.samples.to_vec())
             .unwrap_or_default()
     }
 

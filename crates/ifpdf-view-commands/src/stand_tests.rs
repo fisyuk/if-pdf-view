@@ -115,7 +115,7 @@ fn expected(bench: &Bench, stand: &ViewImage) -> Vec<u8> {
             Some(equivalent),
             (region.y..region.y + region.height)
                 .flat_map(|y| (region.x..region.x + region.width).map(move |x| mean(index, x, y)))
-                .collect(),
+                .collect::<Vec<u8>>(),
         )
     });
     let (column, row) = cell(stand);

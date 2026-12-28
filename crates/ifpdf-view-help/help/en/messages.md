@@ -1,7 +1,7 @@
 ---
 covers: panel:view.messages
 related: opening-a-file, dxf-unit
-words: messages, not known, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, engine notes, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, pure black in four inks, wrong color operator, empty bounding box, BBox
+words: messages, not known, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, engine notes, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, transparency group, blending, CMYK in RGB group, gray in RGB group, pure black in four inks, wrong color operator, empty bounding box, BBox
 ---
 # Messages
 
@@ -38,8 +38,11 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - The row about the unit of a DXF drawing that names none leads to no object: a click opens the window that asks for the unit. See {page:dxf-unit}.
 - In a file for CMYK print, "About This File" warns of RGB objects, of Lab objects and of output intents that differ, as soon as the file information is read. A file counts as one for CMYK print when it has an output intent with a CMYK profile, a color space of four components, or a painted spot or registration color.
 - The warnings of RGB and Lab objects name the profile their ink values are converted to and, in a file of several pages, the pages; another program may give other values. Gray, spot inks with an RGB or Lab alternate and colors used only in a soft mask do not count. No warning says that the file breaks a standard.
+- A while after the file opens, when its pages have been read, these two warnings also name the kinds of the objects with their pages: images, inline images, text, fills and strokes, shadings. With more than two different lists of pages, all the kinds stand first and then all the pages. Where a page could not be read, a warning gives its pages alone.
+- When the pages have been read, such a file also gets warnings of CMYK or gray objects in an RGB transparency group, and of CMYK objects in a gray transparency group, with their pages: the colors pass through the group's color space, so their ink values are converted. Spot inks do not count.
 - While {cmd:profiles.used} is on, "About This File" also warns of CMYK objects with an embedded profile other than the Simulation profile: the pages, the profile, the profile their ink values are converted to and, where it is known, what pure black becomes. Take Their Numbers as They Are, under these warnings, turns {cmd:profiles.used} off.
-- A file that an extension turned into a PDF, such as a DXF drawing, gets no warnings of RGB objects, Lab objects or output intents. It has the extension's own messages and, where such profiles are in it, the warnings of embedded profiles.
+- In a file for CMYK print, a profile that only a transparency group, the alternate of a spot ink or a JPEG 2000 image uses is also told with all its pages once they have been read, before you look at them. Where embedded profiles could not be read, being too large, too many or damaged, one more warning names the pages.
+- A file that an extension turned into a PDF, such as a DXF drawing, gets no warnings of RGB objects, Lab objects, transparency groups or output intents. It has the extension's own messages and, where such profiles are in it, the warnings of embedded profiles.
 - Output intents differ when they embed different profiles or, without profiles, name different conditions. The warning names the one in use and the others, three at most by name; when none is in use, the ink values are for ISO Coated v2 (built-in).
 - Warnings about the file also put a yellow triangle at the page's corner, red where the file has an error or something is not drawn. The status line gives the number of warnings about the file, without those on embedded profiles.
 - After a click the rows of "Not Drawn" and "Repaired" stay where they are until you move the page yourself; a dimmed row has nothing in the window.

@@ -12,7 +12,8 @@ use std::sync::{Mutex, PoisonError};
 
 use ifpdf_view_document::{Document, FormatError, FormatFile, FormatInk, FormatPage};
 
-use crate::tiles::{Plate, PlatesRequest, Ring, Tile, TileKey, tile_cells, tile_region};
+use crate::cover::laid;
+use crate::tiles::{Plate, PlatesRequest, Ring, Samples, Tile, TileKey, tile_cells, tile_region};
 use crate::{DrawError, PageBoxes, Region, ShownBox, ShownRect, TILE_SIDE, refused, work};
 
 /// The most tiles a side of a block has: 1024 × 1024 pixels.
@@ -39,6 +40,8 @@ pub(crate) fn cut_tiles(
     key: impl Fn(u32, u32) -> TileKey,
 ) -> Vec<Tile> {
     let stride = region.width as usize;
+    // Most planes of a page of many inks are empty in the whole region: nothing of them is copied.
+    let laid: Vec<bool> = planes.iter().map(|(.., samples)| laid(samples)).collect();
     (cells.iter())
         .map(|&(column, row)| {
             let cell = tile_region(column, row, raster);
@@ -47,7 +50,12 @@ pub(crate) fn cut_tiles(
             let span = cell.width as usize;
             let plates = planes
                 .iter()
-                .map(|(name, equivalent, samples)| {
+                .zip(&laid)
+                .map(|((name, equivalent, samples), laid)| {
+                    if !laid {
+                        let empty = Samples::empty(span * cell.height as usize);
+                        return Plate::new(name.clone(), *equivalent, empty);
+                    }
                     let mut cut = Vec::with_capacity(span * cell.height as usize);
                     for line in top..top + cell.height as usize {
                         let from = line * stride + left;
@@ -57,7 +65,7 @@ pub(crate) fn cut_tiles(
                 })
                 .collect();
             let key = key(column, row);
-            let ring = (key.k >= 2).then(|| Ring::cut(cell, raster, region, planes));
+            let ring = (key.k >= 2).then(|| Ring::cut(cell, raster, region, planes, &laid));
             Tile {
                 key,
                 region: cell,

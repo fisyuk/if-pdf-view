@@ -2210,7 +2210,9 @@ name = "ifpdf-view-document"
 version = "0.0.0"
 dependencies = [
  "ifpdf-conform",
+ "ifpdf-content",
  "ifpdf-host",
+ "ifpdf-image",
  "ifpdf-info",
  "ifpdf-inks",
  "ifpdf-model",
@@ -2225,6 +2227,7 @@ name = "ifpdf-view-drawing"
 version = "0.0.0"
 dependencies = [
  "crc32fast",
+ "ifpdf-content",
  "ifpdf-geometry",
  "ifpdf-host",
  "ifpdf-icc",

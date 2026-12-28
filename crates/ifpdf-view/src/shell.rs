@@ -2134,6 +2134,11 @@ impl Shell {
         self.session.frame_drawn(window, times, parts, paint, atlas);
     }
 
+    /// The bytes of the pieces `window` holds of its pictures.
+    pub(crate) fn set_window_bytes(&mut self, window: WindowId, bytes: u64) {
+        self.session.set_window_bytes(window, bytes);
+    }
+
     /// A refresh of what `window` shows, for the session's log.
     pub(crate) fn refresh_line(
         &mut self,

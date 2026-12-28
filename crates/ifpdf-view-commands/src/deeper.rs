@@ -123,6 +123,16 @@ impl Deeper {
         }
     }
 
+    /// The composites held.
+    pub(crate) fn composites(&self) -> impl Iterator<Item = &Arc<Composite>> {
+        self.composites.values()
+    }
+
+    /// The pictures held.
+    pub(crate) fn images(&self) -> impl Iterator<Item = &Arc<ViewImage>> {
+        self.images.values()
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -601,7 +611,7 @@ impl Session {
         // The map's call gives way only to the engine's: its composites and its reads from
         // memory or disk wait for none.
         if let Work::Fetch(cells, _) = &work
-            && self.map_flying()
+            && (self.map_flying() || self.walk_whole())
             && self.lens_lacks(window, cells)
         {
             self.stop_maps();

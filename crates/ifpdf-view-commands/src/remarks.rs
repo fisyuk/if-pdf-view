@@ -1,7 +1,8 @@
 //! The remarks about a file. What the maker of a made PDF says of it:
 //! the remarks of an extension's `Made`, by level, errors first, known as the document opens. And of a
 //! PDF no extension made, View's own warnings of the colors it converts,
-//! known as its information arrives, after the first picture. The order
+//! known as its information arrives, after the first picture, and
+//! fuller once its pages are walked. The order
 //! and the limit are made once, as the maker's answer is taken ([`kept`]), so every reader of
 //! [`Session::remarks`] has them: Messages ([`messages`]), the status line
 //! ([`Session::remarks_status`]), the sign at the page ([`worst`]) and the log ([`count`]), which tells
@@ -9,8 +10,8 @@
 
 use std::collections::HashMap;
 
-use ifpdf_view_document::PrintColors;
-use ifpdf_view_document::info::IntentData;
+use ifpdf_view_document::info::{IntentData, Pages};
+use ifpdf_view_document::{ObjectKind, PrintColors};
 use ifpdf_view_drawing::{PageBoxes, PictureProfile};
 use ifpdf_view_extension as wire;
 use ifpdf_view_extension::{Level, PLACES_MAX, REMARKS_MAX, disturbs};
@@ -170,22 +171,26 @@ pub(crate) fn of_colors(
     picture: &PictureProfile,
     pages: usize,
 ) -> Vec<Remark> {
-    let converted = |id: &str, on: &[[u32; 2]]| {
+    let converted = |id: &str, on: &[[u32; 2]], kinds: &[(ObjectKind, Pages)]| {
         (!on.is_empty()).then(|| {
             let mut parts = vec![key(id)];
-            if pages > 1 {
+            if !kinds.is_empty() {
+                parts.extend([plain(": "), of_kinds(kinds, pages)]);
+            } else if pages > 1 {
                 parts.extend([plain(": "), units::pages(on, pages)]);
-                if !colors.whole {
-                    parts.extend([plain(" "), key("colors-partly")]);
-                }
+            }
+            if pages > 1 && !colors.whole {
+                parts.extend([plain(" "), key("colors-partly")]);
             }
             parts.extend([plain(". "), conversion(picture)]);
             Text::Join(parts)
         })
     };
     let texts = [
-        converted("colors-rgb", &colors.rgb),
-        converted("colors-lab", &colors.lab),
+        converted("colors-rgb", &colors.rgb, &colors.rgb_kinds),
+        converted("colors-lab", &colors.lab, &colors.lab_kinds),
+        converted("colors-rgb-group", &colors.rgb_group, &[]),
+        converted("colors-gray-group", &colors.gray_group, &[]),
         (colors.intents.as_ref()).map(|differing| intents(differing.used, &differing.others)),
     ];
     (texts.into_iter().flatten())
@@ -197,6 +202,51 @@ pub(crate) fn of_colors(
             asks: false,
         })
         .collect()
+}
+
+/// The most lists of pages a warning gives its kinds of objects by.
+const LISTS_MAX: usize = 2;
+
+/// The kinds of objects with their pages, those of the same pages together: "images, text (pages 3,
+/// 7); fills and strokes (page 1)". With more lists of pages than [`LISTS_MAX`] all the kinds, then
+/// the pages of all; in a document of one page no pages.
+fn of_kinds(kinds: &[(ObjectKind, Pages)], count: usize) -> Text {
+    let mut lists: Vec<(Vec<ObjectKind>, Pages)> = Vec::new();
+    for (kind, pages) in kinds {
+        match lists.iter_mut().find(|(_, on)| on == pages) {
+            Some((of, _)) => of.push(*kind),
+            None => lists.push((vec![*kind], pages.clone())),
+        }
+    }
+    if lists.len() > LISTS_MAX {
+        let pages = kinds.iter().flat_map(|(_, pages)| pages.iter().copied());
+        lists = vec![(
+            kinds.iter().map(|(kind, _)| *kind).collect(),
+            pages.collect(),
+        )];
+    }
+    let mut parts = Vec::new();
+    for (index, (of, pages)) in lists.into_iter().enumerate() {
+        if index > 0 {
+            parts.push(plain("; "));
+        }
+        for (index, kind) in of.into_iter().enumerate() {
+            if index > 0 {
+                parts.push(plain(", "));
+            }
+            parts.push(key(match kind {
+                ObjectKind::Image => "colors-kind-image",
+                ObjectKind::InlineImage => "colors-kind-inline",
+                ObjectKind::Text => "colors-kind-text",
+                ObjectKind::Path => "colors-kind-path",
+                ObjectKind::Shading => "colors-kind-shading",
+            }));
+        }
+        if count > 1 {
+            parts.extend([plain(" ("), units::pages(&pages, count), plain(")")]);
+        }
+    }
+    Text::Join(parts)
 }
 
 /// The warnings of the embedded profiles of CMYK objects that convert them, one a profile,
@@ -215,8 +265,8 @@ pub(crate) fn of_profiles(
             (false, true) => "page",
             (false, false) => "pages",
         };
-        // What the information does not name is known by the engine's answer alone: neither its bytes
-        // nor what uses it.
+        // What the information does not name is known by the walk of the pages or by the engine's
+        // answer alone: not what uses it, and by the latter not its bytes either.
         let [on, have, converted] = match of.by_info {
             true => ["profiles-objects", "profiles-have", "profiles-converted"],
             false => ["profiles-uses", "profiles-embedded", "profiles-colors"],
@@ -260,6 +310,29 @@ pub(crate) fn of_profiles(
             asks: false,
         })
         .collect()
+}
+
+/// The warning of the embedded profiles that were not read, of the pages `on` of `pages`; none where
+/// all were.
+fn of_unread(on: &[[u32; 2]], pages: usize) -> Option<Remark> {
+    let all = pages > 1 && on.first() == Some(&[1, u32::try_from(pages).ok()?]);
+    let mut parts = match on {
+        [] => return None,
+        _ if all => vec![key("profiles-uses-all")],
+        [[first, last]] if first == last => vec![key("profiles-uses-page")],
+        _ => vec![key("profiles-uses-pages")],
+    };
+    if !all {
+        parts.extend([plain(" "), units::page_numbers(on)]);
+    }
+    parts.extend([plain(" "), key("profiles-unread")]);
+    Some(Remark {
+        level: Level::Warning,
+        text: Text::Join(parts),
+        places: Vec::new(),
+        more: false,
+        asks: false,
+    })
 }
 
 /// Samples of 255 in whole percent.
@@ -493,7 +566,8 @@ pub(crate) fn numbers_button() -> Content {
 }
 
 impl Session {
-    /// The warnings of the embedded profiles that convert CMYK objects in `window`.
+    /// The warnings of the embedded profiles that convert CMYK objects in `window`, then of those that
+    /// may.
     pub(crate) fn profile_remarks(&self, window: WindowId) -> Vec<Remark> {
         let converting = self.converting(window);
         let id = self.view(window).and_then(crate::View::document);
@@ -501,7 +575,9 @@ impl Session {
             return Vec::new();
         };
         let pages = self.view(window).map_or(0, crate::View::pages);
-        of_profiles(converting, picture, pages)
+        let mut remarks = of_profiles(converting, picture, pages);
+        remarks.extend(of_unread(self.unread_profiles(window), pages));
+        remarks
     }
 
     /// The status line's part on the remarks of the PDF `window` shows: its errors, its warnings or
@@ -531,8 +607,10 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use ifpdf_host::Cancel;
-    use ifpdf_view_document::Document;
-    use ifpdf_view_document::testing::{Embedded, cmyk_profile, intents_page_pdf};
+    use ifpdf_view_document::testing::{
+        Embedded, Jp2Color, cmyk_profile, form, intents_page_pdf, jpeg2000, objects_pages_pdf,
+    };
+    use ifpdf_view_document::{ColorFacts, Document, WalkEnd, WalkStop};
 
     use super::*;
     use crate::{Registrar, ViewExtension};
@@ -562,7 +640,7 @@ mod tests {
         let document = Document::open(pdf).expect("the file opens");
         let info = document.info(&Cancel::new());
         let sha256 = (document.intent_profile().and_then(Result::ok)).map(|own| own.sha256);
-        let colors = info.print_colors(sha256.as_ref().filter(|_| used));
+        let colors = info.print_colors(sha256.as_ref().filter(|_| used), None);
         let picture = if used {
             own("Any")
         } else {
@@ -626,10 +704,8 @@ mod tests {
     #[test]
     fn the_pages_and_the_profile_of_converted_objects() {
         let colors = |whole| PrintColors {
-            rgb: vec![[1, 1]],
-            lab: Vec::new(),
-            intents: None,
             whole,
+            ..of_rgb(vec![[1, 1]], Vec::new())
         };
         let rest = "Their ink values are converted to Press; another program may give others.";
         for (pages, whole, on) in [
@@ -652,6 +728,200 @@ mod tests {
                     "RGB objects in a CMYK file. {}",
                     rest.replace("Press", name)
                 )]
+            );
+        }
+    }
+
+    /// The facts of RGB objects alone.
+    fn of_rgb(rgb: Pages, rgb_kinds: Vec<(ObjectKind, Pages)>) -> PrintColors<'static> {
+        PrintColors {
+            rgb,
+            lab: Vec::new(),
+            rgb_kinds,
+            lab_kinds: Vec::new(),
+            rgb_group: Vec::new(),
+            gray_group: Vec::new(),
+            intents: None,
+            whole: true,
+        }
+    }
+
+    /// the kinds by their pages, and no list told by half.
+    #[test]
+    fn the_kinds_of_converted_objects_by_their_pages() {
+        use ObjectKind::{Image, InlineImage, Path, Shading, Text};
+        let page = |page: u32| vec![[page, page]];
+        let rest = "Their ink values are converted to Press; another program may give others.";
+        for (kinds, count, whole, on) in [
+            (
+                vec![(Image, page(1)), (Text, page(1))],
+                1,
+                true,
+                "images, text",
+            ),
+            (
+                vec![(InlineImage, page(3))],
+                8,
+                true,
+                "inline images (page 3)",
+            ),
+            (
+                vec![
+                    (Image, vec![[3, 3], [7, 7]]),
+                    (Text, vec![[3, 3], [7, 7]]),
+                    (Path, page(1)),
+                ],
+                8,
+                true,
+                "images, text (pages 3, 7); fills and strokes (page 1)",
+            ),
+            (
+                vec![
+                    (Image, page(1)),
+                    (Text, vec![[1, 5]]),
+                    (Shading, vec![[4, 7]]),
+                ],
+                8,
+                true,
+                "images, text, shadings (pages 1–7)",
+            ),
+            (
+                vec![(Image, page(1)), (Text, page(2))],
+                8,
+                false,
+                "images (page 1); text (page 2) (not every page was read)",
+            ),
+        ] {
+            let pages = kinds.iter().flat_map(|(_, pages)| pages.clone()).collect();
+            let colors = PrintColors {
+                whole,
+                ..of_rgb(pages, kinds)
+            };
+            assert_eq!(
+                english(&colors, &own("Press"), count),
+                [format!("RGB objects in a CMYK file: {on}. {rest}")]
+            );
+        }
+
+        // Of pages 1 and 2 with RGB the walk could not read the second.
+        let page = |paint: &str| ["", "<< >>", paint].map(String::from);
+        let rgb = page("0 0 0 1 k 60 0 9 9 re f 1 0 0 rg 0 0 9 9 re f");
+        let pages = [rgb.clone(), rgb, page("0 0 0 1 k 60 0 9 9 re f")];
+        let pdf = objects_pages_pdf("", Vec::new(), &pages);
+        let sentence = |on| vec![format!("RGB objects in a CMYK file: {on}. {rest}")];
+        assert_eq!(
+            walked(pdf.clone(), None),
+            sentence("fills and strokes (pages 1–2)")
+        );
+        assert_eq!(walked(pdf, Some(2)), sentence("pages 1–2"));
+    }
+
+    /// The warnings of `pdf` drawn by "Press" once its pages are walked, the page `refused` not read.
+    fn walked(pdf: Vec<u8>, refused: Option<u32>) -> Vec<String> {
+        let document = Document::open(pdf).expect("the file opens");
+        let info = document.info(&Cancel::new());
+        let walk = document.color_walk(&info).expect("a report");
+        let ended = std::sync::Mutex::new(Vec::new());
+        walk.walk(walk.chosen(), 1, &WalkStop::default(), &|page, end| {
+            let end = if Some(page) == refused {
+                WalkEnd::Refused
+            } else {
+                end
+            };
+            ended.lock().expect("no panic").push((page, end));
+        });
+        let ended = ended.into_inner().expect("no panic");
+        let facts = ColorFacts::of(ended.iter().map(|(page, end)| (*page, end)));
+        let colors = info.print_colors(None, Some(&facts));
+        colors.map_or_else(Vec::new, |colors| {
+            english(&colors, &own("Press"), document.page_count())
+        })
+    }
+
+    /// the sentences of the groups after those of RGB and Lab and before the output intents'; one
+    /// for gray alone in an RGB group, none in a file not meant for CMYK print. An image whose
+    /// space its own data tell has its kind too.
+    #[test]
+    fn the_groups_and_the_images_of_the_walk() {
+        let ends = "Their ink values are converted to Press; another program may give others.";
+        let bare = ["A", "B"].map(|name| ("GTS_PDFX", name, Embedded::None));
+        let pdf = intents_page_pdf(&bare, "<< >>", "0 0 0 1 k 0 0 9 9 re f", Vec::new());
+        let document = Document::open(pdf).expect("the file opens");
+        let info = document.info(&Cancel::new());
+        let intents = info
+            .print_colors(None, None)
+            .expect("for CMYK print")
+            .intents;
+        let colors = PrintColors {
+            lab: vec![[2, 2]],
+            rgb_group: vec![[3, 3], [5, 5]],
+            gray_group: vec![[4, 4]],
+            intents,
+            ..of_rgb(vec![[1, 1]], Vec::new())
+        };
+        let said = english(&colors, &own("Press"), 8);
+        let firsts = said
+            .iter()
+            .map(|text| text.split(". ").next().expect("a sentence"));
+        assert_eq!(
+            firsts.collect::<Vec<_>>(),
+            [
+                "RGB objects in a CMYK file: page 1",
+                "Lab objects in a CMYK file: page 2",
+                "CMYK or gray objects in an RGB transparency group: pages 3, 5",
+                "CMYK objects in a gray transparency group: page 4",
+                "The output intents differ, and none is used: A (PDF/X), B (PDF/X)",
+            ]
+        );
+
+        let group = || {
+            form(
+                "/Group << /S /Transparency /I true /CS /DeviceRGB >>",
+                "<< >>",
+                "0 g 0 0 50 50 re f",
+            )
+        };
+        let image = |space| jpeg2000(3, &Jp2Color::Enumerated(space), 0);
+        let cmyk = jpeg2000(4, &Jp2Color::Enumerated(12), 0);
+        let resources = "<< /XObject << /X 3 0 R >> >>";
+        let of_page = "/Group << /S /Transparency /CS /DeviceRGB >>";
+        let rgb = format!("RGB objects in a CMYK file: images. {ends}");
+        let rows = [
+            (
+                "gray in an RGB group",
+                ("", "0 0 0 1 k 60 0 9 9 re f /X Do", group()),
+                vec![format!(
+                    "CMYK or gray objects in an RGB transparency group. {ends}"
+                )],
+            ),
+            (
+                "gray on a page of RGB, not for CMYK print",
+                (of_page, "0 g 60 0 9 9 re f 1 0 0 rg 0 0 9 9 re f", group()),
+                Vec::new(),
+            ),
+            (
+                "an RGB image",
+                (
+                    "",
+                    "0 0 0 1 k 60 0 9 9 re f q 9 0 0 9 0 0 cm /X Do Q",
+                    image(16),
+                ),
+                vec![rgb],
+            ),
+            (
+                "a CMYK image beside RGB",
+                ("", "1 0 0 rg 60 0 9 9 re f q 9 0 0 9 0 0 cm /X Do Q", cmyk),
+                vec![format!(
+                    "RGB objects in a CMYK file: fills and strokes. {ends}"
+                )],
+            ),
+        ];
+        for (what, (entries, content, object), wanted) in rows {
+            let page = [entries, resources, content].map(String::from);
+            assert_eq!(
+                walked(objects_pages_pdf("", vec![object], &[page]), None),
+                wanted,
+                "{what}"
             );
         }
     }

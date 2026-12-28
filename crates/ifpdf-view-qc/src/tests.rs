@@ -81,7 +81,7 @@ fn tiles() -> Vec<Arc<Tile>> {
                         (region.y..region.y + region.height)
                             .flat_map(|y| (region.x..region.x + region.width).map(move |x| (x, y)))
                             .map(|(x, y)| value(x, y))
-                            .collect(),
+                            .collect::<Vec<u8>>(),
                     )
                 })
                 .collect();

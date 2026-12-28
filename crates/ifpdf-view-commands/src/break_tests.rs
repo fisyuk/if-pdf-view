@@ -554,9 +554,8 @@ impl Render for Filtering {
         if document.hash() == self.filtered {
             let weak = request.page == 1 && images == ImageFilter::Document;
             for plate in tiles.iter_mut().flat_map(|tile| tile.plates.iter_mut()) {
-                plate
-                    .samples
-                    .fill(if weak && plate.name == "Cyan" { 3 } else { 0 });
+                let value = if weak && plate.name == "Cyan" { 3 } else { 0 };
+                plate.samples = vec![value; plate.samples.len()].into();
             }
         }
         Ok(tiles)

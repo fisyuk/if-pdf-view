@@ -50,6 +50,7 @@ fn busy(kind: Kind) -> bool {
         | Kind::Search
         | Kind::Frame
         | Kind::Geometry
+        | Kind::Widths
         | Kind::Letters
         | Kind::Objects => true,
         // The makings run apart from the workers that draw, up to a minute each; the catch takes no

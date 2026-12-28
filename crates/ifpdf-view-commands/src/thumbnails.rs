@@ -209,11 +209,16 @@ pub(super) struct Small {
 }
 
 impl Small {
-    pub(super) fn drop_store(&mut self) {
-        self.store = None;
+    pub(super) fn take_store(&mut self) -> Option<Kept> {
+        self.store.take()
     }
 
-    #[cfg(test)]
+    /// The bytes the store holds.
+    pub(super) fn held(&self) -> u64 {
+        self.store.as_ref().map_or(0, Kept::held)
+    }
+
+    /// The bytes of the pictures.
     pub(super) fn bytes(&self) -> usize {
         let pictures = self.at_hand.values();
         pictures.map(|one| one.image.rgba.len()).sum()
@@ -715,7 +720,7 @@ impl Session {
             let away = |page: usize| nears.clone().map(|(_, near)| away(page, near)).min();
             let small = &mut open.small;
             if nears.clone().next().is_none() {
-                stores.extend(small.store.take());
+                stores.extend(small.take_store());
             }
             if pressed {
                 small.at_hand.retain(|page, _| away(*page) == Some(0));

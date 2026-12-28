@@ -1,7 +1,8 @@
 //! Where an end of the Tape Measure snaps: the rule on
 //! the page's lines as polylines in shown points, its sizes logical pixels at the view's zoom. A
 //! point (an end, a corner, a crossing) before the nearest place on a line, both within the tool's
-//! reach; a stroke by its middle, and by its sides only where it is over twice the reach wide.
+//! reach; a stroke by its middle, and by its sides only where it is over twice the reach wide, told
+//! by its width where the caller knows it, else by the lines.
 //! No window and no engine: the caller brings the lines and asks the engine for them by
 //! [`middle_box`] and [`side_box`].
 
@@ -60,6 +61,8 @@ pub enum Of {
 pub struct Near {
     pub points: Vec<[f64; 2]>,
     pub of: Of,
+    /// The width of its stroke in shown points, where it is known.
+    pub width: Option<f64>,
     /// The area the engine was asked for, `[left, top, right, bottom]` in shown points, moved with
     /// its line: an end on its boundary is the query's cut, no end of the drawing. `None` for a
     /// page box.
@@ -184,7 +187,8 @@ impl Lines<'_> {
     }
 
     /// Whether `place` on `line` counts, at its vertex `at` with `after` 1, on its segment `at`
-    /// with 2. On the side of a stroke it does not
+    /// with 2. On the side of a stroke whose width is known it does where that is over twice
+    /// `REACH`; of another it does not
     ///
     /// - within `REACH` of the middle;
     /// - where the stroke is at most twice `REACH` wide: a middle runs that near beside the
@@ -199,6 +203,9 @@ impl Lines<'_> {
         let Of::Side(number) = near.of else {
             return true;
         };
+        if let Some(width) = near.width {
+            return width > 2.0 * REACH * self.spot.pixel;
+        }
         // The line's points from the one before `at`, round a ring.
         let round = points.len().saturating_sub(1);
         let ring = points.len() > 2 && points.first() == points.last();
@@ -502,6 +509,7 @@ mod tests {
         Near {
             points: points.to_vec(),
             of,
+            width: None,
             asked: Some([-13.0, -13.0, 13.0, 13.0]),
         }
     }
@@ -642,6 +650,25 @@ mod tests {
                 }
             }
         }
+        // with the width known the tip of a sharp corner of a
+        // wide stroke counts, and no place on the side of a thin one, behind its tip: 7.5 under the
+        // spot, the leg beside it going up at 45°, the middle's corner out of the box asked.
+        let known = |mut lines: Vec<Near>, width: f64| {
+            lines.iter_mut().for_each(|line| line.width = Some(width));
+            lines
+        };
+        let (tip, wide) = corner(30.0, 20.0, 0.0);
+        assert_eq!(free(&wide), None, "the tip, the width not known");
+        near(free(&known(wide, 20.0)), tip);
+        let mut spike = [
+            of(Of::Side(3), &[[0.5, -7.0], [7.0, -0.5]]),
+            of(Of::Side(3), &[[1.866, -7.0], [7.0, -5.624]]),
+        ];
+        spike
+            .iter_mut()
+            .for_each(|line| line.asked = Some([-7.0, -7.0, 7.0, 7.0]));
+        near(free(&spike), [3.75, -3.75]);
+        assert_eq!(free(&known(spike.to_vec(), 8.0)), None, "behind the tip");
         // A frame of four strokes 16 wide, each to the corner of their middles: the end of the one
         // stands on the line of the other's middle, and the side catches.
         let level = of(Of::Middle(3), &[[-13.0, 10.0], [4.0, 10.0]]);
@@ -677,6 +704,7 @@ mod tests {
         let line = |of: Of, at: [f64; 2], by: f64| Near {
             points: vec![cut(at, legs[0], by), at, cut(at, legs[1], by)],
             of,
+            width: None,
             asked: Some([-by, -by, by, by]),
         };
         let (tip, middle) = (from(1.0), from(1.0 + wide / 2.0 / half.sin()));

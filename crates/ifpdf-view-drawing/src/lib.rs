@@ -64,7 +64,7 @@ use ifpdf_render::{
     ColorLimits, KeptDocument, KeptStats, Limits, Options, Plane, Plates, Profiles, Window,
 };
 use ifpdf_view_document::comments::{self, Comments, Stopped};
-use ifpdf_view_document::{Document, FileInfo};
+use ifpdf_view_document::{ColorWalk, Document, FileInfo, WalkEnd, WalkStop};
 
 mod areas;
 mod colors;
@@ -93,6 +93,7 @@ pub mod testing;
 mod tiles;
 mod walk;
 mod wide;
+mod widths;
 mod wire;
 pub mod work;
 
@@ -132,10 +133,11 @@ pub use store::{
 pub use tiles::{
     AroundCall, CacheStats, Drawn, Dropped, FREED_AT_ONCE, GROUND_PIXELS, GROUND_SIDE, ImageFilter,
     LayerChoice, LineWeight, MapCall, ObjectProfiles, PREVIEW_OPTIONS, Plate, PlatesRequest,
-    ROUGH_K, Ring, TILE_CACHE_BYTES, Tile, TileCache, TileKey, blocks, cells_area, center_out,
-    fetch, ground_ppi, in_map_call, in_memory, lacking, lacking_near, lookup, quick_first,
-    render_around, render_level, render_map, render_missing, tile_cells, tile_region,
+    ROUGH_K, Ring, Samples, TILE_CACHE_BYTES, Tile, TileCache, TileKey, blocks, cells_area,
+    center_out, fetch, ground_ppi, in_map_call, in_memory, lacking, lacking_near, lookup,
+    quick_first, render_around, render_level, render_map, render_missing, tile_cells, tile_region,
 };
+pub use widths::Widths;
 pub use wire::wire_mask;
 
 use colors::colors;
@@ -493,6 +495,19 @@ pub trait Render: Send + Sync {
     fn info(&self, document: &Document, cancel: &Cancel) -> FileInfo {
         document.info(cancel)
     }
+    /// Walks `pages` for the facts of their colors and tells `ended` of each page begun, until
+    /// `stop` ends it; by default [`ColorWalk::walk`] on as many of the machine's threads as a walk
+    /// takes.
+    fn color_walk(
+        &self,
+        walk: &ColorWalk,
+        pages: &[u32],
+        stop: &WalkStop,
+        ended: &(dyn Fn(u32, WalkEnd) + Sync),
+    ) {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        walk.walk(pages, cores.min(ColorWalk::THREADS), stop, ended);
+    }
     /// The comments of the file, by default the Document crate's reader, which a set `cancel` ends.
     fn comments(&self, document: &Document, cancel: &Cancel) -> Result<Comments, Stopped> {
         comments::read(document, cancel)
@@ -658,7 +673,7 @@ fn laid_plates<'a>(tile: &'a Tile, shown: &ShownInks) -> Vec<&'a Plate> {
         .map(|ink| ink.name.as_str())
         .collect();
     (tile.plates.iter())
-        .filter(|plate| own.contains(&plate.name.as_str()) && cover::laid(&plate.samples))
+        .filter(|plate| own.contains(&plate.name.as_str()) && plate.samples.laid())
         .collect()
 }
 
@@ -666,7 +681,7 @@ fn laid_plates<'a>(tile: &'a Tile, shown: &ShownInks) -> Vec<&'a Plate> {
 fn engine_plates(tile: &Tile, plates: &[&Plate]) -> Plates {
     let planes = plates.iter().map(|plate| Plane {
         name: ifpdf_model::Name::new(plate.name.as_bytes()),
-        samples: ifpdf_render::Samples::U8(plate.samples.clone()),
+        samples: ifpdf_render::Samples::U8(plate.samples.to_vec()),
         equivalent: plate.equivalent,
     });
     Plates {

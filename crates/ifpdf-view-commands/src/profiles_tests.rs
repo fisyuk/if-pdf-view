@@ -1,12 +1,14 @@
 //! The choice about the embedded profiles of CMYK objects:
 //! pages of `testing::fields_pdf` drawn by the engine, read through the commands.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 
-use ifpdf_view_document::FileInfo;
 use ifpdf_view_document::testing::{
-    cmyk_profile, converted_pdf, fields_pdf, inner_profile_pdf, pale_cmyk_profile,
+    cmyk_profile, converted_pdf, fields_pdf, form, icc_stream, inner_profile_pdf,
+    objects_pages_pdf, pale_cmyk_profile,
 };
+use ifpdf_view_document::{ColorFacts, FileInfo, WalkStop};
 use ifpdf_view_drawing::{Drawn, EngineRender, ObjectProfiles, PageBoxes, PageNotes};
 use ifpdf_view_extension as wire;
 use ifpdf_view_meter::{By, Outcome};
@@ -17,7 +19,7 @@ use super::over::pick;
 use super::*;
 use crate::extension::{Content, ToolView};
 use crate::session::meter::METER;
-use crate::session::object_profiles::{APP_PROFILES, PROFILES_USED};
+use crate::session::object_profiles::{self, APP_PROFILES, PROFILES_USED};
 use crate::session::originals::Original;
 
 /// The color of the fields, as the operators and as the samples have it.
@@ -319,6 +321,154 @@ fn the_choice_is_there_for_a_profile_that_converts() {
             .collect();
         assert_eq!(states, [converted]);
     }
+}
+
+/// a profile the walk alone finds stands with all its pages
+/// and its black, and one that the information, the walk and the drawing all tell of stands once. So
+/// does one the walk does not read, longer than its header says, but the engine converts by.
+#[test]
+fn a_profile_of_the_walk_stands_once() {
+    let folder = Folder::new("profiles-walk");
+    let own = cmyk_profile("Shop");
+    let longer = [&own[..], &[0; 4]].concat();
+    let objects = |own: &[u8]| {
+        let group = "/Group << /S /Transparency /I true /CS [/ICCBased 3 0 R] >>";
+        vec![
+            icc_stream(own),
+            form(group, "<< >>", "0 0 0 1 k 0 0 200 100 re f"),
+        ]
+    };
+    let resources = "<< /ColorSpace << /P0 [/ICCBased 3 0 R] >> /XObject << /F 4 0 R >> >>";
+    let page = |content: &str| ["", resources, content].map(String::from);
+    let object = format!("/P0 cs {COLOR} sc 0 0 9 9 re f");
+    for (own, first, by_info) in [
+        (&own, "/F Do", false),
+        (&own, &*format!("/F Do {object}"), true),
+        (&longer, "/F Do", false),
+        (&longer, &*format!("/F Do {object}"), true),
+    ] {
+        let pages = [page(first), page("/F Do"), page("/F Do")];
+        let pdf = objects_pages_pdf("", objects(own), &pages);
+        let mut bench = opened(&Arc::default(), &folder, &pdf, true);
+        let window = bench.window;
+        bench.poll_until(|session| session.walked(window));
+        let [of] = bench.session.converting(window) else {
+            panic!("one profile: {:?}", bench.session.converting(window));
+        };
+        assert_eq!((of.pages.as_slice(), of.by_info), (&[[1, 3]][..], by_info));
+        assert_eq!(of.description.as_deref(), Some("Shop"));
+        let known = by_info || *own != longer;
+        assert_eq!(of.black.is_some(), known, "its bytes are known");
+        assert!(bench.session.unread_profiles(window).is_empty());
+    }
+}
+
+/// The profiles the walk of a hostile file found: no more than 16 are tried, the pages of the others
+/// are told as not read; the reading ends where it is stopped, not where the walk gives way; and the
+/// walk has their bytes until the reading ends, and no longer.
+#[test]
+fn the_reading_of_the_walks_profiles_is_bounded_and_stopped() {
+    const COUNT: usize = 18;
+    let objects = (0..COUNT).map(|at| icc_stream(&cmyk_profile(&format!("Shop {at}"))));
+    let page = |at: usize| {
+        let spot = format!(
+            "<< /ColorSpace << /S [/Separation /Spot [/ICCBased {} 0 R] << /FunctionType 2 \
+             /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.6 0.9 0] /N 1 >>] >> >>",
+            3 + at
+        );
+        [String::new(), spot, "/S cs 1 scn 0 0 60 60 re f".into()]
+    };
+    let pages: Vec<_> = (0..COUNT).map(page).collect();
+    let document = Document::open(objects_pages_pdf("", objects.collect(), &pages));
+    let document = document.expect("the file opens");
+    let info = document.info(&Cancel::new());
+    let walk = document.color_walk(&info).expect("a report");
+    let ended = Mutex::new(Vec::new());
+    walk.walk(walk.chosen(), 2, &WalkStop::default(), &|page, end| {
+        ended.lock().expect("no panic").push((page, end));
+    });
+    let ended = ended.into_inner().expect("no panic");
+    let facts = ColorFacts::of(ended.iter().map(|(page, end)| (*page, end)));
+    let read =
+        |stopped: &dyn Fn() -> bool| object_profiles::walked(&document, &walk, &facts, stopped);
+    let held = || {
+        let kept = facts
+            .profiles()
+            .map(|(of, _)| walk.profile_bytes(&of.sha256));
+        kept.flatten().count()
+    };
+
+    // Closed while they are read, after the second.
+    let asked = Cell::new(0);
+    let closed = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 2
+    };
+    assert!(read(&closed).is_none());
+    assert_eq!(held(), COUNT);
+
+    let stop = WalkStop::default();
+    stop.give_way();
+    let found = read(&|| stop.is_stopped()).expect("a walk that gives way goes on");
+    assert_eq!(found.list.len(), 16);
+    let unread = found.unread.iter().flat_map(|(_, pages)| pages);
+    assert_eq!(unread.map(|[first, last]| last - first + 1).sum::<u32>(), 2);
+    assert_eq!(held(), 0);
+    stop.stop();
+    assert!(read(&|| stop.is_stopped()).is_none());
+}
+
+/// A profile the walk did not read, here one of another size than its header says, is told as such:
+/// in Messages, by an entry without a name in Document and by the choice about it, never as a file
+/// without profiles.
+#[test]
+fn a_profile_not_read_is_not_the_absence_of_profiles() {
+    let folder = Folder::new("profiles-not-read");
+    let mut damaged = cmyk_profile("Shop");
+    damaged.extend([0; 4]);
+    let objects = vec![
+        icc_stream(&damaged),
+        form(
+            "/Group << /S /Transparency /I true /CS [/ICCBased 3 0 R] >>",
+            "<< >>",
+            "0 0 0 1 k 0 0 200 100 re f",
+        ),
+    ];
+    let resources = "<< /XObject << /F 4 0 R >> >>";
+    let pages = ["0 0 0 1 k 0 0 9 9 re f", "/F Do"]
+        .map(|content| ["", resources, content].map(String::from));
+    let stub = Stub::inks();
+    let render = Arc::new(super::inks::Edited {
+        stub: stub.clone(),
+        edit: Box::new(|_| ()),
+    });
+    let mut bench = Bench::new(render, 2);
+    bench.session.set_rest(Duration::from_millis(20));
+    bench.open(&folder.file("damaged.pdf", &objects_pages_pdf("", objects, &pages)));
+    bench.drain(&stub);
+    let window = bench.window;
+    bench.poll_until(|session| session.walked(window));
+
+    assert!(bench.session.converting(window).is_empty());
+    let texts = bench.registrar.text_tables();
+    let said: Vec<_> = (bench.session.profile_remarks(window).iter())
+        .map(|remark| remark.text.words(Some(texts), &crate::Language::ENGLISH))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            "Page 2 may use embedded CMYK profiles that were not read: too large, too many or damaged. \
+          Colors with them may be converted."
+        ]
+    );
+    let told = bench.session.profiles_told(window).expect("a list");
+    let others: Vec<_> = (told.others.iter())
+        .map(|of| (of.description.as_deref(), of.pages.as_slice()))
+        .collect();
+    assert_eq!(others, [(None, &[[2, 2]][..])]);
+    bench.run(PROFILES_USED.as_str(), json!({ "on": false }));
+    assert!(bench.session.profile_remarks(window).is_empty());
+    assert!(bench.session.profiles_status(window).is_some());
 }
 
 /// The command on a file whose information was not read, the gathering failed or its report refused:

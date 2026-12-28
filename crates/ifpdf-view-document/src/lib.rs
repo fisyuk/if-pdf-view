@@ -61,6 +61,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 
+mod color_walk;
 pub mod comments;
 mod file_info;
 mod format;
@@ -76,6 +77,10 @@ mod screens;
 pub mod testing;
 mod values;
 
+pub use color_walk::{
+    Begun, ColorClass, ColorFacts, ColorWalk, ObjectKind, PageColors, UnreadProfile, WalkEnd,
+    WalkProfile, WalkStop,
+};
 pub use file_info::{Claims, FileInfo, Refused};
 pub use format::{FormatError, FormatFile, FormatInfo, FormatInk, FormatPage, format_hash};
 pub use ifpdf_conform::{Carrier, Claim};
@@ -114,6 +119,8 @@ pub struct Document {
     made: Option<Arc<MadeOf>>,
     /// [`Document::intent_profile`], read at its first call.
     intent: Arc<intent_profile::Read>,
+    /// [`Document::color_walk`], made at its first call.
+    colors: Arc<color_walk::Made>,
 }
 
 /// What holds the document. The engine's is in an `Arc`: the engine's page store kept between
@@ -185,6 +192,7 @@ impl Document {
             hash_time,
             made: None,
             intent: Arc::default(),
+            colors: Arc::default(),
         })
     }
 
@@ -207,6 +215,7 @@ impl Document {
             hash_time,
             made: None,
             intent: Arc::default(),
+            colors: Arc::default(),
         }
     }
 

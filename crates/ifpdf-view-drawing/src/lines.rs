@@ -353,7 +353,7 @@ pub(crate) fn smooth_tiles(
         };
         let (inks, share) = smooth((&lines.lines, weight), matrix, cell, raster);
         for (plate, samples) in tile.plates.iter_mut().zip(inks) {
-            plate.samples = samples;
+            plate.samples = samples.into();
         }
         tile.lines = Some(Lines {
             share,
@@ -865,8 +865,8 @@ mod tests {
 
         // The disk: a plate of noise beside one of a single value.
         let mut own = own;
-        own.plates[0].samples = noise(1, own.plates[0].samples.len());
-        own.plates[1].samples.fill(9);
+        own.plates[0].samples = noise(1, own.plates[0].samples.len()).into();
+        own.plates[1].samples = vec![9; own.plates[1].samples.len()].into();
         let name = format!("ifpdf-view-tiles-lines-{}", std::process::id());
         let folder = std::env::temp_dir().join(name);
         let store = TileStore::open(&folder, u64::MAX).expect("a store");

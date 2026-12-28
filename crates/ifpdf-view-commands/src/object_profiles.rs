@@ -3,15 +3,16 @@
 //! such profiles ([`Known`]), by which alone the command, the checkbox of the drawer Document, the
 //! status line and the warning in Messages are there.
 //!
-//! Two sources tell of a profile: the file information, with all its pages, and the
-//! engine's answers to the drawings, which find what the first does not name: the space of a
-//! transparency group, the alternate of a spot ink, a profile inside a JPEG 2000 image.
+//! Three sources tell of a profile: the file information, with all its pages; the walk
+//! of the pages, with all the pages of what the first does not
+//! name: the space of a transparency group, the alternate of a spot ink, a profile inside a JPEG
+//! 2000 image; and the engine's answers to the drawings, which find the same on the pages drawn.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use ifpdf_view_document::info::Context;
-use ifpdf_view_document::{Document, FileInfo};
+use ifpdf_view_document::info::{Context, Pages};
+use ifpdf_view_document::{ColorFacts, ColorWalk, Document, FileInfo, UnreadProfile};
 use ifpdf_view_drawing::{
     Conversion, Drawn, ImageFilter, LayerChoice, LineWeight, ObjectProfiles, TileCache,
     simulation_sha256,
@@ -33,7 +34,7 @@ pub const APP_PROFILES: CommandId = CommandId::new("app.profiles");
 /// page has several.
 const CONVERSIONS_MAX: usize = 16;
 
-/// A profile the file information names, as the gathering's worker read it.
+/// A profile the file information names or the walk of the pages finds, as their worker read it.
 pub(crate) struct Read {
     pub sha256: [u8; 32],
     description: Option<String>,
@@ -52,8 +53,7 @@ pub(crate) fn read(document: &Document, info: &FileInfo, stopped: impl Fn() -> b
     let used = (used.iter()).filter(|used| {
         used.components == 4 && used.contexts.iter().any(|of| *of != Context::Smask)
     });
-    let mut simulation = None;
-    let mut list = Vec::new();
+    let mut readings = Readings::of(document);
     for used in used {
         if stopped() {
             break;
@@ -61,29 +61,107 @@ pub(crate) fn read(document: &Document, info: &FileInfo, stopped: impl Fn() -> b
         let Some(sha256) = digest(&used.profile.sha256) else {
             continue;
         };
-        if sha256 == *simulation.get_or_insert_with(|| simulation_sha256(document)) {
-            continue;
-        }
-        let conversion = match &used.object {
+        let conversion = || match &used.object {
             Some(object) => {
-                let bytes = document.embedded_profile(object);
-                match bytes.and_then(|bytes| Conversion::new(document, &bytes)) {
-                    Some(conversion) => Some(Arc::new(conversion)),
-                    None => continue,
-                }
+                let bytes = document.embedded_profile(object)?;
+                Some(Some(Conversion::new(document, &bytes)?))
             }
-            None => None,
+            None => Some(None),
+        };
+        let description = used.profile.description.clone();
+        readings.take(sha256, description, used.pages.clone(), conversion);
+    }
+    readings.list
+}
+
+/// The profiles the walk of the pages found.
+#[derive(Default)]
+pub(crate) struct Walked {
+    /// Those that convert, as [`read`] has those of the information.
+    pub list: Vec<Read>,
+    /// The profiles that were not read, or not tried once [`CONVERSIONS_MAX`] were, each with its
+    /// pages.
+    pub unread: Vec<(UnreadProfile, Pages)>,
+}
+
+/// The profiles `walk`, that of the pages of `document`, found, `facts` what its pages tell. Asks
+/// `stopped` before each, and gives none where it says so; else the walk lets go of their bytes.
+pub(crate) fn walked(
+    document: &Document,
+    walk: &ColorWalk,
+    facts: &ColorFacts,
+    stopped: impl Fn() -> bool,
+) -> Option<Walked> {
+    let mut readings = Readings::of(document);
+    let mut unread: Vec<_> = facts.unread_profiles().collect();
+    let mut tried = 0;
+    for (profile, pages) in facts.profiles() {
+        if stopped() {
+            return None;
+        }
+        let mut past = false;
+        let conversion = || {
+            // Of a hostile file each may cost a conversion that fails.
+            past = tried == CONVERSIONS_MAX;
+            let bytes = walk.profile_bytes(&profile.sha256).filter(|_| !past)?;
+            tried += 1;
+            Some(Some(Conversion::new(document, &bytes)?))
+        };
+        let description = profile.description.clone();
+        readings.take(profile.sha256, description, pages.clone(), conversion);
+        if past {
+            unread.push((Some(profile.sha256), pages));
+        }
+    }
+    walk.release_profiles();
+    Some(Walked {
+        list: readings.list,
+        unread,
+    })
+}
+
+/// The reading of a document's profiles one after another.
+struct Readings<'a> {
+    document: &'a Document,
+    simulation: Option<[u8; 32]>,
+    list: Vec<Read>,
+}
+
+impl Readings<'_> {
+    fn of(document: &Document) -> Readings<'_> {
+        Readings {
+            document,
+            simulation: None,
+            list: Vec::new(),
+        }
+    }
+
+    /// Takes the profile of the digest unless it is the simulation profile or `conversion` gives
+    /// none: it has no way into that one. An inner none is of one whose bytes are not known.
+    fn take(
+        &mut self,
+        sha256: [u8; 32],
+        description: Option<String>,
+        pages: Vec<[u32; 2]>,
+        conversion: impl FnOnce() -> Option<Option<Conversion>>,
+    ) {
+        let document = self.document;
+        if sha256 == *(self.simulation).get_or_insert_with(|| simulation_sha256(document)) {
+            return;
+        }
+        let Some(conversion) = conversion() else {
+            return;
         };
         let black = (conversion.as_ref()).and_then(|of| of.convert([0, 0, 0, 255]));
-        list.push(Read {
+        let kept = self.list.len() < CONVERSIONS_MAX;
+        self.list.push(Read {
             sha256,
-            description: used.profile.description.clone(),
-            pages: used.pages.clone(),
+            description,
+            pages,
             black,
-            conversion: conversion.filter(|_| list.len() < CONVERSIONS_MAX),
+            conversion: conversion.filter(|_| kept).map(Arc::new),
         });
     }
-    list
 }
 
 /// The bytes of a digest in hexadecimal.
@@ -114,7 +192,7 @@ pub(crate) struct ObjectProfile {
     pub description: Option<String>,
     /// Its pages, sorted, the ranges joined.
     pub pages: Vec<[u32; 2]>,
-    /// The file information names it, not an answer of the engine alone.
+    /// The file information names it, not the walk of the pages or an answer of the engine alone.
     pub by_info: bool,
     /// The samples of pure black converted ([`Read::black`]).
     pub black: Option<[u8; 4]>,
@@ -133,6 +211,12 @@ impl ObjectProfile {
 #[derive(Default)]
 pub(crate) struct Known {
     read: Vec<Read>,
+    /// Those the walk of the pages found.
+    walked: Vec<Read>,
+    /// Those the walk did not read.
+    not_read: Vec<(UnreadProfile, Pages)>,
+    /// The pages with one of them that nothing else names.
+    unread: Pages,
     told: BTreeMap<[u8; 32], Told>,
     /// Those with the earlier page first.
     list: Vec<ObjectProfile>,
@@ -141,13 +225,30 @@ pub(crate) struct Known {
 impl Known {
     /// The conversion of a profile.
     pub fn conversion(&self, sha256: &[u8; 32]) -> Option<Arc<Conversion>> {
-        let of = self.read.iter().find(|read| read.sha256 == *sha256)?;
-        of.conversion.clone()
+        let mut read = self.read.iter().chain(&self.walked);
+        read.find(|read| read.sha256 == *sha256)?.conversion.clone()
     }
 
     pub fn set_read(&mut self, read: Vec<Read>) {
         self.read = read;
         self.join();
+    }
+
+    /// Takes what the walk of the pages found, with no more conversions than [`CONVERSIONS_MAX`] in
+    /// all.
+    pub fn set_walked(&mut self, Walked { mut list, unread }: Walked) {
+        let room = CONVERSIONS_MAX.saturating_sub(self.read.len());
+        for of in list.iter_mut().skip(room) {
+            of.conversion = None;
+        }
+        self.walked = list;
+        self.not_read = unread;
+        self.join();
+    }
+
+    /// Whether no profile is known, and none is known to be there unread.
+    fn is_empty(&self) -> bool {
+        self.list.is_empty() && self.unread.is_empty()
     }
 
     /// Takes the engine's answers to the drawings of `document` under `layers`, its lines of the
@@ -197,15 +298,21 @@ impl Known {
                 .map(|at| [page(at); 2])
                 .collect::<Vec<_>>()
         };
-        let mut list: Vec<ObjectProfile> = (self.read.iter())
-            .map(|read| {
+        let by_info = |sha256: &[u8; 32]| self.read.iter().any(|read| read.sha256 == *sha256);
+        let walked = |sha256: &[u8; 32]| self.walked.iter().find(|of| of.sha256 == *sha256);
+        let found = self.walked.iter().filter(|of| !by_info(&of.sha256));
+        let mut list: Vec<ObjectProfile> = (self.read.iter().map(|read| (read, true)))
+            .chain(found.map(|of| (of, false)))
+            .map(|(read, by_info)| {
                 let told = self.told.get(&read.sha256);
-                let pages = [read.pages.clone(), told.map(of).unwrap_or_default()].concat();
+                let mut pages = read.pages.clone();
+                pages.extend(walked(&read.sha256).iter().flat_map(|of| &of.pages));
+                pages.extend(told.map(of).unwrap_or_default());
                 ObjectProfile {
                     sha256: read.sha256,
                     description: read.description.clone(),
                     pages: ranges(pages),
-                    by_info: true,
+                    by_info,
                     black: read.black,
                     kept: told.is_some_and(|told| told.kept),
                 }
@@ -221,6 +328,19 @@ impl Known {
             black: None,
             kept: told.kept,
         }));
+        // One the walk did not read may be known all the same, by the information or by a drawing that
+        // converts by it: it does so on the walk's pages too.
+        let mut unread = Pages::new();
+        for (sha256, pages) in &self.not_read {
+            match list.iter_mut().find(|of| Some(of.sha256) == *sha256) {
+                Some(of) => {
+                    of.pages.extend(pages);
+                    of.pages = ranges(std::mem::take(&mut of.pages));
+                }
+                None => unread.extend(pages),
+            }
+        }
+        self.unread = ranges(unread);
         list.sort_by_key(|of| of.pages.first().copied());
         self.list = list;
     }
@@ -247,9 +367,19 @@ impl Session {
     }
 
     /// Whether the document of `window` has a CMYK object with an embedded profile other than the
-    /// simulation profile: by it alone the command is on, the checkbox and the status are there.
+    /// simulation profile, or one that was not read and may be such: by it alone the command is on,
+    /// the checkbox and the status are there.
     pub(crate) fn has_object_profiles(&self, window: WindowId) -> bool {
-        (self.object_profiles(window)).is_some_and(|known| !known.list.is_empty())
+        (self.object_profiles(window)).is_some_and(|known| !known.is_empty())
+    }
+
+    /// The pages of `window` that may have objects converted by a profile that was not read: none
+    /// while the profiles are ignored.
+    pub(crate) fn unread_profiles(&self, window: WindowId) -> &[[u32; 2]] {
+        let honored =
+            (self.views.get(&window)).is_some_and(|view| view.profiles == ObjectProfiles::Used);
+        let known = self.object_profiles(window).filter(|_| honored);
+        known.map_or(&[], |known| known.unread.as_slice())
     }
 
     /// The profiles that convert objects in `window` now: none while they are ignored.
@@ -267,7 +397,8 @@ impl Session {
         window: WindowId,
     ) -> Option<ifpdf_view_browse::ObjectProfiles> {
         let view = self.views.get(&window)?;
-        let list = &self.object_profiles(window)?.list;
+        let known = self.object_profiles(window)?;
+        let list = &known.list;
         let used = view.profiles == ObjectProfiles::Used;
         let told = |of: &ObjectProfile| ifpdf_view_browse::ObjectProfile {
             description: of.description.clone(),
@@ -282,10 +413,17 @@ impl Session {
             let sha256 = digest(&used.profile.sha256)?;
             list.iter().find(|of| of.sha256 == sha256).map(told)
         });
-        (!list.is_empty()).then(|| ifpdf_view_browse::ObjectProfiles {
+        // One entry without a name stands for those not read, or the list would say that there are none.
+        let unread = (!known.unread.is_empty()).then(|| ifpdf_view_browse::ObjectProfile {
+            description: None,
+            pages: known.unread.clone(),
+            converted: used,
+        });
+        let others = list.iter().filter(|of| !of.by_info).map(told);
+        (!known.is_empty()).then(|| ifpdf_view_browse::ObjectProfiles {
             used,
             listed: listed.collect(),
-            others: list.iter().filter(|of| !of.by_info).map(told).collect(),
+            others: others.chain(unread).collect(),
         })
     }
 

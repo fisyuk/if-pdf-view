@@ -1,11 +1,15 @@
 //! What of a file meant for CMYK print makes its ink values View's conversion, not the file's own
 //! numbers: the pages with RGB and with Lab
-//! objects, and output intents that differ. Facts out of the file information alone, without a word of
-//! a text; that a file has none of them says nothing of the file.
+//! objects, and output intents that differ. Facts out of the file information, and out of the walk of
+//! the pages once it is done, without a word of a text; that a file
+//! has none of them says nothing of the file.
 
+use std::collections::BTreeSet;
+
+use crate::color_walk::{numbers, ranges};
 use crate::info::{ColorSpaceData, Context, InkKind, IntentData, Pages};
 use crate::intent_profile::PDFX;
-use crate::{FileInfo, info};
+use crate::{ColorClass, ColorFacts, FileInfo, ObjectKind, info};
 
 /// The facts of a file meant for CMYK print.
 #[derive(Clone, Debug, PartialEq)]
@@ -14,6 +18,15 @@ pub struct PrintColors<'a> {
     pub rgb: Pages,
     /// The pages with Lab objects, likewise.
     pub lab: Pages,
+    /// The kinds of the RGB objects, each with its pages; empty while they are not known of every
+    /// page of `rgb`.
+    pub rgb_kinds: Vec<(ObjectKind, Pages)>,
+    /// The kinds of the Lab objects, likewise.
+    pub lab_kinds: Vec<(ObjectKind, Pages)>,
+    /// The pages with CMYK or gray objects in an RGB transparency group, once the pages are walked.
+    pub rgb_group: Pages,
+    /// The pages with CMYK objects in a gray transparency group, likewise.
+    pub gray_group: Pages,
     /// The output intents that differ; none where they do not.
     pub intents: Option<Differing<'a>>,
     /// Whether every page was read: with one that was not, the pages are those known.
@@ -31,13 +44,19 @@ pub struct Differing<'a> {
 }
 
 impl FileInfo {
-    /// The facts, `used` the SHA-256 of the output intent's profile the document is drawn by. `None`
-    /// for a file not meant for CMYK print, and for a refused report.
+    /// The facts, `used` the SHA-256 of the output intent's profile the document is drawn by, `walked`
+    /// what the walk of the pages found, none until it is done. `None` for a file not meant for CMYK
+    /// print, and for a refused report.
     ///
     /// Meant for CMYK print is a file with a CMYK profile in an output intent, a space of four
-    /// components, or a painted spot ink or `All`. Process inks do not count, for RGB paints them too;
-    /// nor does an intent that only names its condition, for a name does not tell the space.
-    pub fn print_colors(&self, used: Option<&[u8; 32]>) -> Option<PrintColors<'_>> {
+    /// components, or a painted spot ink or `All`. Process inks do
+    /// not count, for RGB paints them too; nor does an intent that only names its condition, for a name
+    /// does not tell the space.
+    pub fn print_colors(
+        &self,
+        used: Option<&[u8; 32]>,
+        walked: Option<&ColorFacts>,
+    ) -> Option<PrintColors<'_>> {
         let data = &self.report.as_ref().ok()?.data;
         let intents = self.output_intents().unwrap_or_default();
         let of_intent = |intent: &IntentData| {
@@ -56,9 +75,18 @@ impl FileInfo {
             return None;
         }
         let (rgb, lab) = converted(data);
+        let [rgb_group, gray_group] = walked.map(ColorFacts::groups).unwrap_or_default();
+        let kinds = |class, pages: &Pages| match walked {
+            Some(facts) => facts.kinds_on(class, pages),
+            None => Vec::new(),
+        };
         Some(PrintColors {
+            rgb_kinds: kinds(ColorClass::Rgb, &rgb),
+            lab_kinds: kinds(ColorClass::Lab, &lab),
             rgb,
             lab,
+            rgb_group,
+            gray_group,
             intents: differing(intents, used),
             whole: data.unread.is_empty(),
         })
@@ -71,15 +99,20 @@ fn prints(contexts: &[Context]) -> bool {
 }
 
 /// The pages with RGB and the pages with Lab. An `ICCBased` space of three components is RGB; where
-/// one of its profiles is of Lab data, the pages are told apart by the profiles.
-fn converted(data: &info::Data) -> (Pages, Pages) {
+/// one of its profiles is of Lab data, the pages are told apart by the profiles; one without any, whose
+/// space is that of JPEG 2000 data, stays RGB.
+pub(crate) fn converted(data: &info::Data) -> (Pages, Pages) {
     let (mut rgb, mut lab) = (Vec::new(), Vec::new());
     let of_lab = |used: &info::ProfileUseData| used.profile.space.as_deref() == Some("Lab");
     let profiles = || (data.profiles.iter()).filter(|used| used.components == 3);
     let by_profile = profiles().any(of_lab);
     for space in data.color_spaces.iter().filter(|s| prints(&s.contexts)) {
         match (space.family.as_str(), space.components) {
-            ("ICCBased", 3) if by_profile => {}
+            ("ICCBased", 3) if by_profile => {
+                let named: BTreeSet<u32> = profiles().flat_map(|of| numbers(&of.pages)).collect();
+                let rest = numbers(&space.pages).difference(&named).copied().collect();
+                rgb.extend(ranges(&rest));
+            }
             ("DeviceRGB" | "CalRGB", _) | ("ICCBased", 3) => rgb.extend(&space.pages),
             ("Lab", _) => lab.extend(&space.pages),
             _ => {}
@@ -179,7 +212,7 @@ mod tests {
         let document = Document::open(pdf).expect("the file opens");
         let info = document.info(&Cancel::new());
         let used = (document.intent_profile()).and_then(|own| own.ok().map(|own| own.sha256));
-        let Some(colors) = info.print_colors(used.as_ref()) else {
+        let Some(colors) = info.print_colors(used.as_ref(), None) else {
             return Told::Nothing;
         };
         assert!(colors.whole);

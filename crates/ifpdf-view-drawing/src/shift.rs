@@ -10,7 +10,7 @@ use crate::compose::ShownInks;
 use crate::cut::{CUT_NEAR, Cut, CutPlace, Mask};
 use crate::field::Field;
 use crate::lines::Lines;
-use crate::tiles::{Plate, Tile, TileKey};
+use crate::tiles::{Plate, Samples, Tile, TileKey};
 use crate::{Region, TILE_SIDE};
 
 /// How far each ink stands from its place at one ppi, whole pixels right and down; an ink not
@@ -296,7 +296,7 @@ enum Plane<'n> {
 impl Plane<'_> {
     fn of(self, tile: &Tile) -> Option<&[u8]> {
         match self {
-            Plane::Ink(name) => tile.plate(name).map(|plate| plate.samples.as_slice()),
+            Plane::Ink(name) => tile.plate(name).map(|plate| &plate.samples[..]),
             Plane::Share => tile.lines.as_ref().map(|lines| lines.share.as_slice()),
         }
     }
@@ -881,7 +881,7 @@ pub fn moved<'a>(
     {
         let is_shown = shown.inks.iter().any(|ink| ink.name == plate.name);
         if is_shown && !plates.iter().any(|known| known.name == plate.name) {
-            plates.push(plate.like(vec![0; pixels]));
+            plates.push(plate.like(Samples::empty(pixels)));
         }
     }
     let mut ways: Vec<[i32; 2]> = Vec::new();
@@ -925,7 +925,7 @@ pub fn moved<'a>(
             let read = printed(at, size, &names, (field, cut), tiles);
             for (name, samples) in names.iter().zip(read) {
                 if let Some(plate) = plates.iter_mut().find(|plate| plate.name == *name) {
-                    plate.samples = samples;
+                    plate.samples = samples.into();
                 }
             }
             if let Some(lines) = &mut lines {
@@ -966,7 +966,9 @@ pub fn moved<'a>(
     };
     for plate in &mut plates {
         let way = offsets.of(&plate.name);
-        lay(Plane::Ink(&plate.name), way, &mut plate.samples);
+        let mut samples = vec![0; pixels];
+        lay(Plane::Ink(&plate.name), way, &mut samples);
+        plate.samples = samples.into();
     }
     if let Some(lines) = &mut lines {
         for way in ways {
@@ -1028,7 +1030,7 @@ mod tests {
             width: RASTER.0,
             height: RASTER.1,
         };
-        let cut = |region: Region, samples: &[u8]| {
+        let cut = |region: Region, samples: &[u8]| -> Vec<u8> {
             (region.y..region.y + region.height)
                 .flat_map(|y| {
                     let at = (y * RASTER.0 + region.x) as usize;

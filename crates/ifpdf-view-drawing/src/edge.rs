@@ -55,7 +55,7 @@ pub(crate) fn even(rgba: &mut [u8], tile: &Tile, shown: &ShownInks) {
         let Some(plate) = tile.plate(&ink.name) else {
             continue;
         };
-        let samples = plate.samples.as_slice();
+        let samples = &plate.samples[..];
         if samples.len() != width * height {
             return;
         }

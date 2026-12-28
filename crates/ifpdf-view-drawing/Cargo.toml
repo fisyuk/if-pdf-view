@@ -12,6 +12,7 @@ testing = []
 
 [dependencies]
 crc32fast = { workspace = true }
+ifpdf-content = { workspace = true }
 ifpdf-geometry = { workspace = true }
 ifpdf-host = { workspace = true }
 ifpdf-icc = { workspace = true }

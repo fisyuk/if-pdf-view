@@ -1343,6 +1343,7 @@ impl Session {
                     || view.around.in_flight
                     || self.around_ready(window)
                     || self.map_flying()
+                    || self.walk_goes()
                     || self.map_ready(window))
             {
                 return false;
@@ -1756,8 +1757,9 @@ impl Session {
     /// Whether a window's map may start its next call now but for the session's rest:
     /// its own state lets it; no window with work of its own (an ask, a call or a composite in
     /// flight, an image still to be made, its lens's), no ring or map call in flight, no tool's
-    /// search and no check of the total coverage due or in flight, no tool's reading; with a measuring tool before the ring, else once the ring is done or
-    /// unable to run; no window further in front whose map may go.
+    /// search and no check of the total coverage due or in flight, no tool's reading, no walk for the
+    /// warnings of colors ([`Session::walk_holds_map`]); with a measuring tool before the ring, else
+    /// once the ring is done or unable to run; no window further in front whose map may go.
     pub(super) fn map_ready(&self, window: WindowId) -> bool {
         self.map_may(window, true)
     }
@@ -1765,7 +1767,7 @@ impl Session {
     /// [`Session::map_ready`], with `composites` false but for the composites in flight: what the
     /// ring waits for with a measuring tool.
     fn map_may(&self, window: WindowId, composites: bool) -> bool {
-        if !self.map_own(window, composites) || self.level_first(window) {
+        if !self.map_own(window, composites) || self.level_first(window) || self.walk_holds_map() {
             return false;
         }
         let works = |other: &WindowId| {

@@ -15,7 +15,7 @@ use ifpdf_view_document::Document;
 use ifpdf_view_drawing::{Drawn, Region, Render, TILE_SIDE, Tile, tile_region};
 use ifpdf_view_extension as wire;
 
-use super::barcodes::{bound, drawing, to_page, trim};
+use super::barcodes::{User, bound, drawing, to_page, trim};
 use super::held_frame::{Find, Finder, read_error};
 use super::schedule::{census_spots, plates_counted, plates_request};
 use super::timing::{CallLog, Value};
@@ -614,11 +614,8 @@ impl Session {
                 pages.insert(page, PageRun { end: None, ..of });
             }
         }
-        if another
-            && !held
-            && let Some(open) = self.documents.get_mut(&id)
-        {
-            open.codes.drop_store(finder);
+        if another && !held {
+            self.leave_store(id, User::Finder(finder));
         }
     }
 
@@ -749,8 +746,8 @@ impl Session {
         if run.work.take_if(|work| work.window == window).is_none() {
             return;
         }
-        if !held && let Some(open) = self.documents.get_mut(&id) {
-            open.codes.drop_store(finder);
+        if !held {
+            self.leave_store(id, User::Finder(finder));
         }
         self.stop_finder(window, finder);
     }
@@ -913,7 +910,7 @@ impl Session {
             return false;
         };
         let document = open.document.clone();
-        let kept = open.codes.own_store(finder, &document, most);
+        let kept = (open.codes).own_store(User::Finder(finder), &document, most);
         let handle = jobs.spawn(Job::new(move |stop| {
             let _flies = flies;
             let start = Instant::now();
@@ -1155,9 +1152,14 @@ impl Session {
             self.stop_reading(window, finder, |_| true);
             self.pass_done(window, finder);
         }
-        if let Some(open) = id.and_then(|id| self.documents.get_mut(&id)) {
-            open.codes.drop_store(finder);
+        if let Some(id) = id {
+            self.leave_store(id, User::Finder(finder));
         }
+    }
+
+    /// Whether a finder has a page in work.
+    pub(super) fn passes_work(&self) -> bool {
+        self.passes.runs.values().any(|run| run.work.is_some())
     }
 
     /// The plates a page's memory is counted for: 4 and the spot plates of the page by the census;
@@ -1195,16 +1197,13 @@ impl Session {
         }
     }
 
-    /// A finder's own store goes with a frame's answer, unless its search or another frame draws
-    /// through it.
+    /// A finder leaves the finders' store with a frame's answer, unless its search or another frame
+    /// draws through it.
     pub(crate) fn frame_store_done(&mut self, id: DocumentId, finder: Finder) {
         let run = self.passes.runs.get(&(id, finder));
         let works = run.is_some_and(|run| run.work.is_some());
-        if !works
-            && !self.frame_holds_store(id, finder)
-            && let Some(open) = self.documents.get_mut(&id)
-        {
-            open.codes.drop_store(finder);
+        if !works && !self.frame_holds_store(id, finder) {
+            self.leave_store(id, User::Finder(finder));
         }
     }
 }

@@ -1,12 +1,13 @@
 //! View's reading of the codes in a frame, for Barcodes:
 //! the frame's region, drawn and read, the red light a measure
-//! reads and the store of each finder. What is made of the answers is the guest's
+//! reads and the one store of a document's finders. What is made of the answers is the guest's
 //! ([`ifpdf_view_codes::barcodes`]): it plans the region ([`wire::Reader::Codes`]) and is handed what
 //! is read ([`Handed`]). A page whole is a pass of the guest's (`pass.rs`).
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use ifpdf_host::Cancel;
@@ -24,7 +25,7 @@ use ifpdf_view_extension as wire;
 
 use super::held_frame::{Calls, Finder, FrameState, HeldFrame, InkLook, PieceRead};
 use super::schedule::{census_spots, plates_request};
-use super::{Kind, Pressure, Running, Session, WindowId, draw_error, guarded};
+use super::{DocumentId, Kind, Pressure, Running, Session, WindowId, draw_error, guarded};
 use crate::Error;
 use crate::info::InfoState;
 use crate::jobs::{Job, JobError, JobStop, Jobs};
@@ -47,8 +48,9 @@ pub const BARCODES_POPUPS: CommandId = CommandId::new("barcodes.popups");
 /// The bound of a frame's bits, at most an eighth of the memory.
 pub(super) const BITS: u64 = 1 << 30;
 
-/// The bound of a finder's own kept store, at most an eighth of the memory: with 512 MiB one of
-/// twenty production files took nine times as long.
+/// The bound of the finders' kept stores of all documents together, at most an eighth of the memory:
+/// with 512 MiB one of twenty production files took nine times as long.
+///
 pub(super) const KEPT: u64 = 2048 << 20;
 
 /// The tiles of a block, a side.
@@ -63,9 +65,14 @@ pub(super) fn bound(limit: u64) -> u64 {
 /// piece's memory.
 #[derive(Default)]
 pub(crate) struct Codes {
-    /// The own store of each finder: 551 blocks in the document's would push out what the window
-    /// draws from.
-    kept: HashMap<Finder, Kept>,
+    /// One store for all of them: 551 blocks in the document's would push out what the window draws
+    /// from. A call holds it while it runs.
+    kept: Option<Arc<Kept>>,
+    /// Who draws through it: it goes with the last. One let go by its bound or by the memory's
+    /// pressure leaves them here, and the next piece makes it anew.
+    users: HashSet<User>,
+    /// When a call last asked for it.
+    used: Option<Instant>,
     /// The bound of a measure's bits: [`BITS`]
     /// where none is set.
     pub(super) measure_bits: Option<u64>,
@@ -74,23 +81,150 @@ pub(crate) struct Codes {
 }
 
 impl Codes {
-    /// The own store of a finder, made where there is none.
-    pub(super) fn own_store(&mut self, finder: Finder, document: &Document, most: u64) -> Kept {
-        let kept = self.kept.entry(finder);
-        kept.or_insert_with(|| Kept::new(document, most)).clone()
+    /// The store, for a call of `user`; made where there is none, of at most `most` bytes.
+    pub(super) fn own_store(&mut self, user: User, document: &Document, most: u64) -> Arc<Kept> {
+        self.users.insert(user);
+        self.used = Some(Instant::now());
+        let made = || Arc::new(Kept::new(document, most));
+        Arc::clone(self.kept.get_or_insert_with(made))
     }
 
-    pub(super) fn drop_store(&mut self, finder: Finder) {
-        self.kept.remove(&finder);
+    /// `user` draws through the store no more; the store, where it was the last.
+    fn leave(&mut self, user: User) -> Option<Arc<Kept>> {
+        self.users.remove(&user);
+        self.kept.take_if(|_| self.users.is_empty())
     }
 
-    pub(crate) fn drop_kept(&mut self) {
-        self.kept.clear();
+    /// The store, out of the document, whoever draws through it.
+    pub(super) fn take_store(&mut self) -> Option<Arc<Kept>> {
+        self.kept.take()
     }
 
-    /// The finders that have a store of their own.
+    /// The bytes the store holds.
+    pub(super) fn held(&self) -> u64 {
+        self.kept.as_ref().map_or(0, |kept| kept.held())
+    }
+
+    /// Whether there is a store: for the tests of this crate.
+    #[cfg(test)]
+    pub(super) fn has_store(&self) -> bool {
+        self.kept.is_some()
+    }
+
+    /// The finders that draw through the store.
     pub(super) fn finders(&self) -> Vec<Finder> {
-        self.kept.keys().copied().collect()
+        let finder = |user: &User| match user {
+            User::Finder(finder) => Some(*finder),
+            User::Check => None,
+        };
+        self.users.iter().filter_map(finder).collect()
+    }
+}
+
+/// Who draws through the finders' store of a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum User {
+    /// A finder, by its pass or its frame.
+    Finder(Finder),
+    /// The check of the total coverage.
+    Check,
+}
+
+/// The threads that free the finders' stores let go: dropped, it waits for them.
+#[derive(Default)]
+pub(super) struct Going(Vec<JoinHandle<()>>);
+
+impl Drop for Going {
+    fn drop(&mut self) {
+        for thread in self.0.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Session {
+    /// The bytes the finders' stores of the open documents hold.
+    pub(crate) fn finders_held(&self) -> u64 {
+        self.documents.values().map(|open| open.codes.held()).sum()
+    }
+
+    /// `user` draws through the finders' store of a document no more: the store goes with the last.
+    pub(super) fn leave_store(&mut self, id: DocumentId, user: User) {
+        let open = self.documents.get_mut(&id);
+        let store = open.and_then(|open| open.codes.leave(user));
+        self.let_store_go(store);
+    }
+
+    /// Frees a finders' store on a thread of its own, up to 2 GiB of it. No reclaim follows here: at
+    /// a page's end it would purge the memory the next page's store takes again;
+    /// [`Session::reclaim_stores`] makes up for it.
+    fn let_store_go(&mut self, store: Option<Arc<Kept>>) {
+        let Some(store) = store else {
+            return;
+        };
+        #[cfg(test)]
+        let slow = self.stores_freed.clone();
+        // Where no thread starts, the store is freed here with the closure.
+        let freed = std::thread::Builder::new().name("store freed".to_string());
+        let freed = freed.spawn(move || {
+            #[cfg(test)]
+            if slow.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            drop(store);
+            #[cfg(test)]
+            if let Some(freed) = slow {
+                freed.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let going = &mut self.stores_going.get_or_insert_default().0;
+        going.retain(|thread| !thread.is_finished());
+        going.extend(freed);
+    }
+
+    /// Keeps the finders' stores of all documents within the bound of one: while they are over it, the
+    /// store longest unused goes, but for one a call draws through. One that stands alone keeps to the
+    /// bound by itself. At every poll.
+    pub(super) fn keep_finders_within(&mut self) {
+        let most = bound(self.search_store);
+        let mut held = self.finders_held();
+        while held > most {
+            let stores = (self.documents.values_mut())
+                .map(|open| &mut open.codes)
+                .filter(|codes| codes.kept.is_some());
+            let mut stores: Vec<&mut Codes> = stores.collect();
+            stores.sort_by_key(|codes| codes.used);
+            let alone = stores.len() < 2;
+            let quiet = |codes: &&mut Codes| {
+                (codes.kept.as_ref()).is_some_and(|kept| Arc::strong_count(kept) == 1)
+            };
+            let Some(codes) = stores.into_iter().find(quiet).filter(|_| !alone) else {
+                break;
+            };
+            held -= codes.held();
+            let store = codes.take_store();
+            self.let_store_go(store);
+        }
+    }
+
+    /// The reclaim for the finders' stores let go, once, after they are freed: when no finder has a
+    /// page in work, no call of theirs or of the check runs, a stopped one counted, and no check is
+    /// waited for. In the poll, after [`Session::keep_finders_within`].
+    pub(super) fn reclaim_stores(&mut self) {
+        let draws = |job: &Running| {
+            matches!(
+                job.kind,
+                Kind::Search | Kind::Frame | Kind::Codes | Kind::Coverage
+            )
+        };
+        if self.stores_going.is_some()
+            && !self.passes_work()
+            && !self.running.iter().any(draws)
+            && !self.check_waited()
+        {
+            let going = self.stores_going.take();
+            self.drop_and_reclaim(going, true);
+        }
     }
 }
 
@@ -356,8 +490,8 @@ impl Session {
         // One call goes through the document's store, which the view has just drawn from; more
         // through the search's own, or they would push out what the window draws from.
         let kept = match plan.one_call {
-            true => open.kept.clone(),
-            false => open.codes.own_store(frame.finder, &document, most),
+            true => Arc::new(open.kept.clone()),
+            false => (open.codes).own_store(User::Finder(frame.finder), &document, most),
         };
         let calls: Arc<Calls> = Arc::default();
         let input = FrameInput {
@@ -449,7 +583,7 @@ struct FrameInput {
     /// The frame and `AROUND`, whole tiles.
     area: [u32; 4],
     within: [f64; 4],
-    kept: Kept,
+    kept: Arc<Kept>,
     how: Drawn,
     spots: Option<usize>,
     calls: Arc<Calls>,

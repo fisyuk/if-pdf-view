@@ -1875,7 +1875,7 @@ impl Render for Strip {
                 .map(|x| if measured && x == STRIP { 255 } else { 10 })
                 .collect();
             for plate in &mut tile.plates {
-                plate.samples = row.repeat(tile.region.height as usize);
+                plate.samples = row.repeat(tile.region.height as usize).into();
             }
         }
         Ok(tiles)

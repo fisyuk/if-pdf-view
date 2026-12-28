@@ -90,10 +90,22 @@ fn the_tiles_of_a_region_over_blocks() {
                 .flat_map(|y| (x..x + width).map(move |x| formula(ink, x, y)))
                 .collect()
         };
-        assert!(tile.plates[1].samples == of(1), "{:?}: Magenta", tile.key);
-        assert!(tile.plates[4].samples == of(0), "{:?}: Varnish", tile.key);
+        assert!(
+            tile.plates[1].samples[..] == of(1),
+            "{:?}: Magenta",
+            tile.key
+        );
+        assert!(
+            tile.plates[4].samples[..] == of(0),
+            "{:?}: Varnish",
+            tile.key
+        );
         let nothing = vec![0; (width * height) as usize];
-        assert!(tile.plates[0].samples == nothing, "{:?}: Cyan", tile.key);
+        assert!(
+            tile.plates[0].samples[..] == nothing,
+            "{:?}: Cyan",
+            tile.key
+        );
     }
     let asked = file.asked.lock().unwrap();
     assert_eq!(asked.len(), 4, "one draw a block: {asked:?}");

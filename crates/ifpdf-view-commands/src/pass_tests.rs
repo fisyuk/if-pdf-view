@@ -5,6 +5,9 @@
 use ifpdf_view_codes::barcodes::middle;
 
 use super::*;
+use crate::COVERAGE;
+use crate::session::DocumentId;
+use crate::session::barcodes::User;
 use crate::session::counting::{Look, PPI, Step, Trial};
 
 /// The trial's search of the page shown.
@@ -70,10 +73,10 @@ fn document(bench: &Bench) -> u64 {
     (bench.session.view(bench.window).unwrap().document.unwrap()).0
 }
 
-/// Whether the trial's finder has a store of its own for the document of `window`.
+/// Whether the finders have their store for the document of `window`.
 fn stored(bench: &Bench, window: WindowId) -> bool {
     let id = bench.session.view(window).unwrap().document.unwrap();
-    !bench.session.documents[&id].codes.finders().is_empty()
+    bench.session.documents[&id].codes.has_store()
 }
 
 /// Polls until a call of the search waits for its stop.
@@ -571,8 +574,27 @@ fn each_page_of_a_run_draws_through_a_store_of_its_own() {
     let (registrar, _trial) = placed(&[AT], u64::MAX);
     let stub = Arc::new(Stub::default());
     let mut bench = Bench::by(registrar, render.clone(), stub, "k5-stores", &inks_pdf());
+    bench.settle();
+    // The stores freed, each 50 ms late, and how many were at each reclaim.
+    let freed = Arc::new(AtomicUsize::new(0));
+    bench.session.stores_freed = Some(Arc::clone(&freed));
+    let reclaims: Arc<Mutex<Vec<usize>>> = Arc::default();
+    let at = Arc::clone(&reclaims);
+    bench.session.set_reclaim(Some(Arc::new(move || {
+        at.lock().unwrap().push(freed.load(Ordering::SeqCst));
+    })));
     bench.run("barcodes.read", json!({ "pages": [1, 2, 3] }));
     bench.settle();
+    // Ten seconds at the least: with no reclaim the count below fails.
+    for _ in 0..500 {
+        if !reclaims.lock().unwrap().is_empty() {
+            break;
+        }
+        polls(&mut bench);
+    }
+    polls(&mut bench);
+    assert_eq!(*reclaims.lock().unwrap(), [3], "once, all three freed");
+    bench.session.set_reclaim(None);
     let stores = render.0.lock().unwrap().clone();
     let firsts: Vec<(usize, u64)> = (stores.iter().enumerate())
         .filter(|(at, (page, _))| *at == 0 || stores[at - 1].0 != *page)
@@ -587,6 +609,111 @@ fn each_page_of_a_run_draws_through_a_store_of_its_own() {
     let page = far(&bench, 1).page;
     assert_eq!(page.trim, Some([60.0, 40.0, 360.0, 560.0]));
     assert_eq!(page.to_page, [0.0, 0.5, 0.5, 0.0, 0.0, 0.0]);
+}
+
+/// The finders of a document and the check of its total coverage draw through one store, which goes
+/// with the last of them. The finder asked last is inside its page
+/// when the one asked first begins: one piece runs at a time.
+#[test]
+fn the_finders_of_a_document_share_a_store() {
+    const MARK: u64 = 1_000_000;
+    let (mut registrar, first) = placed(&[AT], u64::MAX);
+    let last = Trial::open("shop.last", "last");
+    last.passes[0].ppis.set(vec![AT]).unwrap();
+    registrar.guest_module(Arc::new(last.maker())).unwrap();
+    let stub = Stub::default();
+    let mut bench = Bench::of_registrar(registrar, "shared", &inks_pdf(), stub);
+    let w = bench.window;
+    let id = bench.session.view(w).unwrap().document.unwrap();
+    bench.stub.let_through(0);
+    bench.run("last.read", json!({}));
+    held(&mut bench);
+    let most = bench.session.search_store;
+    let document = bench.session.documents[&id].document.clone();
+    let codes = &mut bench.session.documents.get_mut(&id).unwrap().codes;
+    let user = User::Finder(Finder("last"));
+    ifpdf_view_drawing::testing::fill_kept(&codes.own_store(user, &document, most), MARK);
+    let from = bench.stub.stores.lock().unwrap().len();
+
+    // The first finder draws a block; its next one is held.
+    bench.run("barcodes.read", json!({}));
+    bench.stub.let_through(2);
+    bench.until("a block of the first finder", |_| {
+        !first.passes[0].blocks(1).is_empty()
+    });
+    assert_eq!(last.passes[0].blocks(1).len(), 1, "inside its page");
+    held(&mut bench);
+
+    // The check: its calls go before the finders' next blocks.
+    bench.stub.gate.store(true, Ordering::SeqCst);
+    bench.run("coverage.measured", json!({ "on": true }));
+    bench.session.views.get_mut(&w).unwrap().check = Some(COVERAGE);
+    bench.stub.let_all();
+    bench.until("a call of the check", |bench| bench.session.check_flying());
+    assert_eq!(bench.session.finders_held(), MARK, "one store");
+    bench.stub.gate.store(false, Ordering::SeqCst);
+
+    bench.until("the first finder's end", |bench| {
+        whole(&first, 1) && begun(bench, 1).is_some_and(|far| far.next.is_none())
+    });
+    assert!(!whole(&last, 1) && !bench.session.check_waited());
+    assert!(stored(&bench, w), "the last finder draws through it still");
+    bench.settle();
+    assert!(whole(&last, 1) && !stored(&bench, w), "gone with the last");
+    let stores = bench.stub.stores.lock().unwrap()[from..].to_vec();
+    let ppi = bench.session.meter_ppi(w);
+    assert!(stores.iter().any(|(at, _)| *at == ppi), "the check's");
+    assert!(stores.iter().all(|(_, held)| *held == MARK), "{stores:?}");
+}
+
+/// The finders' stores of all documents keep the bound of one:
+/// the one longest unused goes, but one a call draws through stays; a rise of the memory's pressure
+/// leaves none.
+#[test]
+fn the_finders_stores_keep_one_bound() {
+    use ifpdf_view_drawing::testing::fill_kept;
+    const MB: u64 = 1_000_000;
+    let (mut bench, _trial) = trial("bound");
+    let second = other_window(&mut bench, "bound-other");
+    let ids = [bench.window, second].map(|w| bench.session.view(w).unwrap().document.unwrap());
+    bench.session.search_store = 10 * MB;
+    for id in ids {
+        fill_kept(&bench.session.documents[&id].kept, MB);
+    }
+    let own = ids.map(|id| bench.session.documents[&id].kept.held());
+    let fill = |bench: &mut Bench, id: DocumentId| {
+        let open = bench.session.documents.get_mut(&id).unwrap();
+        let user = User::Finder(Finder::BARCODES);
+        fill_kept(&open.codes.own_store(user, &open.document, 10 * MB), 6 * MB);
+    };
+    let bytes = |bench: &Bench| ids.map(|id| bench.session.documents[&id].codes.held() / MB);
+
+    fill(&mut bench, ids[0]);
+    fill(&mut bench, ids[1]);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(bytes(&bench), [0, 6], "the one longest unused");
+
+    // The first document's again, by a call that waits, and the second's used after it.
+    bench.stub.let_through(0);
+    bench.find();
+    held(&mut bench);
+    fill(&mut bench, ids[0]);
+    let open = bench.session.documents.get_mut(&ids[1]).unwrap();
+    let user = User::Finder(Finder::BARCODES);
+    drop(open.codes.own_store(user, &open.document, 10 * MB));
+    assert_eq!(bytes(&bench), [6, 6]);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(bytes(&bench), [6, 0], "a call draws through the first");
+    let kept = ids.map(|id| bench.session.documents[&id].kept.held());
+    assert_eq!(kept, own, "the documents' own");
+
+    bench.session.on_pressure(Pressure::Warning);
+    assert_eq!(bench.session.finders_held(), 0, "under pressure");
+    assert!(
+        ids.iter()
+            .all(|id| !bench.session.documents[id].codes.has_store())
+    );
+    bench.stub.let_all();
 }
 
 /// an urgent reading due while a long one runs stops it and goes first; the long one is then

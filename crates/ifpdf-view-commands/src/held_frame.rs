@@ -12,7 +12,7 @@ use ifpdf_view_barcodes::Bits;
 use ifpdf_view_drawing::{DrawError, Drawn, Region, TILE_SIDE};
 use ifpdf_view_extension as wire;
 
-use super::barcodes::{BLOCK, Lit, bound, tiles_around};
+use super::barcodes::{BLOCK, Lit, User, bound, tiles_around};
 use super::meter::shown_rect;
 use super::places::Brought;
 use super::quality::key;
@@ -1027,7 +1027,7 @@ impl Session {
             .documents
             .get(&document)
             .ok_or_else(|| find.outside())?;
-        let (doc, mut kept) = (open.document.clone(), open.kept.clone());
+        let (doc, mut kept) = (open.document.clone(), Arc::new(open.kept.clone()));
         let limit = match piece.red {
             true => open.codes.measure_bits,
             false => open.codes.look_bits,
@@ -1084,7 +1084,7 @@ impl Session {
                 return Ok(!known);
             }
             if own && let Some(open) = self.documents.get_mut(&document) {
-                kept = open.codes.own_store(finder, &doc, most);
+                kept = (open.codes).own_store(User::Finder(finder), &doc, most);
             }
         }
         // A guest's reader gets a plate for each name the piece gives, held by the page or not; the

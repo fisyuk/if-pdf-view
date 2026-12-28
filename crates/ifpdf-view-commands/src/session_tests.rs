@@ -8541,7 +8541,11 @@ fn a_move_stops_every_ring() {
     let queued: u64 = unwritten
         .iter()
         .filter_map(|key| store.read(key, raster, 4))
-        .map(|(tile, _)| tile.bytes())
+        // The disk is shared out by a byte a pixel of each plane, an empty one too.
+        .map(|(tile, _)| {
+            let pixels = u64::from(tile.region.width) * u64::from(tile.region.height);
+            pixels * tile.planes() as u64
+        })
         .sum();
     assert!(queued > 0, "the stopped call's tiles queued");
     let (grown_after, bytes_after) = spent(&bench, id);
@@ -10416,6 +10420,423 @@ fn a_file_too_long_is_refused_unread() {
 
 #[path = "thumbnails_tests.rs"]
 mod thumbnails;
+
+
+mod walks {
+    use std::collections::BTreeSet;
+    use std::sync::MutexGuard;
+
+    use ifpdf_view_document::testing::{ObjectsPage, objects_pages_pdf};
+    use ifpdf_view_document::{ColorWalk, FileInfo, MadeOf, Refused, WalkEnd, WalkStop};
+
+    use super::*;
+
+    /// What is done to a file's information.
+    type Edit = fn(&mut FileInfo);
+
+    /// What a [`Walker`] was asked and what it is told.
+    #[derive(Default)]
+    struct Walks {
+        /// The information of a file waits.
+        info_waits: bool,
+        /// The pages each walk was given.
+        calls: Vec<Vec<u32>>,
+        begun: BTreeSet<u32>,
+        /// The pages ended, and whether walked whole.
+        ended: Vec<(u32, bool)>,
+        /// The pages let go; the others wait.
+        open: BTreeSet<u32>,
+        panics: bool,
+    }
+
+    /// The stub with walks of three threads, each page held until it is let go or stopped.
+    struct Walker {
+        stub: Arc<Stub>,
+        edit: Edit,
+        walks: Mutex<Walks>,
+    }
+
+    impl Walker {
+        fn walks(&self) -> MutexGuard<'_, Walks> {
+            self.walks.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn free(&self, pages: impl IntoIterator<Item = u32>) {
+            self.walks().open.extend(pages);
+        }
+
+        fn whole(&self, page: u32) -> bool {
+            self.walks().ended.contains(&(page, true))
+        }
+
+        fn stopped(&self, page: u32) -> bool {
+            self.walks().ended.contains(&(page, false))
+        }
+
+        fn count(&self) -> usize {
+            self.walks().calls.len()
+        }
+    }
+
+    impl Render for Walker {
+        fn plates(&self, d: &Document, r: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+            self.stub.plates(d, r)
+        }
+
+        fn composite(&self, d: &Document, t: &Tile, s: &ShownInks) -> Result<Composite, DrawError> {
+            self.stub.composite(d, t, s)
+        }
+
+        fn swatch(&self, d: &Document, e: [u16; 4]) -> Result<[u8; 3], DrawError> {
+            self.stub.swatch(d, e)
+        }
+
+        fn from_lab(&self, d: &Document, lab: [f32; 3]) -> Result<[u8; 3], DrawError> {
+            self.stub.from_lab(d, lab)
+        }
+
+        fn to_lab(&self, d: &Document, rgb: [u8; 3]) -> Result<[f32; 3], DrawError> {
+            self.stub.to_lab(d, rgb)
+        }
+
+        fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+            self.stub.size(d, page)
+        }
+
+        fn raster(&self, d: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+            self.stub.raster(d, page, ppi)
+        }
+
+        fn info(&self, document: &Document, cancel: &Cancel) -> FileInfo {
+            while self.walks().info_waits && !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let mut info = document.info(cancel);
+            (self.edit)(&mut info);
+            info
+        }
+
+        fn color_walk(
+            &self,
+            walk: &ColorWalk,
+            pages: &[u32],
+            stop: &WalkStop,
+            ended: &(dyn Fn(u32, WalkEnd) + Sync),
+        ) {
+            self.walks().calls.push(pages.to_vec());
+            assert!(!self.walks().panics, "the walk panics");
+            let work = || {
+                while let Some(begun) = stop.begin(pages) {
+                    self.walks().begun.insert(begun.page);
+                    while !begun.cancel.is_cancelled() && !self.walks().open.contains(&begun.page) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    let end = Mutex::new(WalkEnd::Stopped);
+                    if !begun.cancel.is_cancelled() {
+                        walk.walk(&[begun.page], 1, &WalkStop::default(), &|_, of| {
+                            *end.lock().unwrap() = of;
+                        });
+                    }
+                    stop.done(&begun);
+                    let end = end.into_inner().unwrap();
+                    let whole = !matches!(end, WalkEnd::Stopped);
+                    ended(begun.page, end);
+                    self.walks().ended.push((begun.page, whole));
+                }
+            };
+            std::thread::scope(|scope| {
+                (0..3).for_each(|_| drop(scope.spawn(work)));
+            });
+        }
+    }
+
+    /// A page of DeviceCMYK and of `paint`.
+    fn page(paint: &str) -> ObjectsPage {
+        let resources = "<< /ColorSpace << /L [/Lab << /WhitePoint [0.9642 1 0.8249] >>] >> >>";
+        let content = format!("0 0 0 1 k 0 0 60 100 re f {paint}");
+        [String::new(), resources.to_string(), content]
+    }
+
+    fn file(folder: &Folder, name: &str, paints: &[&str]) -> std::path::PathBuf {
+        let pages: Vec<ObjectsPage> = paints.iter().map(|paint| page(paint)).collect();
+        folder.file(name, &objects_pages_pdf("", Vec::new(), &pages))
+    }
+
+    const RGB: &str = "0.8 0.2 0.1 rg 70 0 60 100 re f";
+    const LAB: &str = "/L cs 60 40 30 sc 70 0 60 100 re f";
+
+    /// A bench whose renderer is a [`Walker`] over `stub`, at a short rest, the map as `map`.
+    fn bench(stub: &Arc<Stub>, edit: Edit, map: bool) -> (Bench, Arc<Walker>) {
+        let walker = Arc::new(Walker {
+            stub: Arc::clone(stub),
+            edit,
+            walks: Mutex::default(),
+        });
+        let mut bench = Bench::new(walker.clone(), 4);
+        bench.session.set_rest(Duration::from_millis(20));
+        bench.session.set_area(bench.window, 300.0, 300.0, 1.0);
+        bench.session.set_map(map);
+        (bench, walker)
+    }
+
+    fn walked(bench: &Bench) -> bool {
+        bench.session.walked(bench.window)
+    }
+
+    /// Polls past a rest: what is not to come would.
+    fn wait(bench: &mut Bench) {
+        for _ in 0..60 {
+            bench.session.poll(&bench.jobs);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `walked` and the texts of `remarks.list`.
+    fn told(bench: &mut Bench) -> (bool, Vec<String>) {
+        let mut cx = RunContext::new(&mut bench.session, Some(bench.window), &bench.jobs)
+            .with_texts(bench.registrar.text_tables());
+        let registry = bench.registrar.registry();
+        let list = (registry.run_json(&mut cx, "remarks.list", json!({}))).expect("the list");
+        let texts = list["remarks"].as_array().expect("a list").iter();
+        let first = |text: &str| text.split(". ").next().unwrap_or_default().to_string();
+        (
+            list["walked"].as_bool().expect("a flag"),
+            texts
+                .map(|remark| first(remark["text"].as_str().expect("a text")))
+                .collect(),
+        )
+    }
+
+    /// The sentence of today until the walk ends, its kinds in the same place then: with the map
+    /// off, on, and done before the information came; the map waits while the walk runs.
+    #[test]
+    fn the_kinds_come_when_the_pages_are_walked() {
+        let folder = Folder::new("walk-kinds");
+        let path = file(&folder, "kinds.pdf", &[RGB, LAB]);
+        for (map, before) in [(false, false), (true, false), (true, true)] {
+            let what = format!("the map {map}, before {before}");
+            let (mut bench, walker) = bench(&Stub::new(A4, false), |_| (), map);
+            let window = bench.window;
+            walker.walks().info_waits = before;
+            bench.open(&path);
+            if before {
+                bench.poll_until(|session| {
+                    let map = &session.view(window).expect("a view").map;
+                    !map.pins.is_empty() && !map.in_flight && !session.map_ready(window)
+                });
+                assert!(!walked(&bench), "{what}: the information is to come");
+                walker.walks().info_waits = false;
+            }
+            bench.poll_until(|_| walker.walks().begun.len() == 2);
+            wait(&mut bench);
+            assert!(!bench.view().map.in_flight, "{what}: it waits");
+            let pages = [
+                "RGB objects in a CMYK file: page 1",
+                "Lab objects in a CMYK file: page 2",
+            ];
+            assert_eq!(
+                told(&mut bench),
+                (false, pages.map(String::from).to_vec()),
+                "{what}"
+            );
+            walker.free(1..=2);
+            bench.poll_until(|session| session.walked(window));
+            let kinds = [
+                "RGB objects in a CMYK file: fills and strokes (page 1)",
+                "Lab objects in a CMYK file: fills and strokes (page 2)",
+            ];
+            assert_eq!(
+                told(&mut bench),
+                (true, kinds.map(String::from).to_vec()),
+                "{what}"
+            );
+            assert_eq!(walker.walks().calls, [[1, 2]], "{what}");
+            if map {
+                bench.poll_until(|session| {
+                    !session.view(window).expect("a view").map.pins.is_empty()
+                });
+            }
+        }
+    }
+
+    /// A zoom in the middle: the page begun first runs on, the map beside it, and the next rest walks
+    /// those left and no other; the one page of a file ends without a second start.
+    #[test]
+    fn a_walk_gives_way_and_keeps_its_pages() {
+        let folder = Folder::new("walk-way");
+        let path = file(&folder, "four.pdf", &[RGB; 4]);
+        let (mut bench, walker) = bench(&Stub::new(A4, false), |_| (), true);
+        let window = bench.window;
+        bench.open(&path);
+        bench.poll_until(|_| walker.walks().begun.len() == 3);
+        bench.run("view.zoom.set", json!({ "scale": 1.6 }));
+        bench.poll_until(|_| walker.stopped(2) && walker.stopped(3));
+        assert!(!walker.stopped(1), "the first runs on");
+        bench.poll_until(|session| session.view(window).expect("a view").map.in_flight);
+        wait(&mut bench);
+        assert_eq!(walker.count(), 1, "no second walk beside it");
+        walker.free([1]);
+        bench.poll_until(|_| walker.count() == 2);
+        assert!(walker.whole(1));
+        assert_eq!(walker.walks().calls[1], [2, 3, 4], "those left");
+        assert!(!walked(&bench));
+        walker.free(2..=4);
+        bench.poll_until(|session| session.walked(window));
+        assert_eq!(walker.count(), 2);
+
+        let path = file(&folder, "one.pdf", &[RGB]);
+        let (mut bench, walker) = self::bench(&Stub::new(A4, false), |_| (), true);
+        bench.open(&path);
+        bench.poll_until(|_| !walker.walks().begun.is_empty());
+        for scale in [1.6, 0.8] {
+            bench.run("view.zoom.set", json!({ "scale": scale }));
+            wait(&mut bench);
+        }
+        walker.free([1]);
+        bench.poll_until(|session| session.walked(window));
+        assert_eq!(walker.walks().ended, [(1, true)], "one start");
+        assert_eq!(walker.count(), 1);
+    }
+
+    /// The walk waits for a picture, a search and a page in small in flight, and gives way to the
+    /// last two; a page in small without room holds nothing. A document forgotten stops it whole.
+    #[test]
+    fn the_walk_comes_after_what_a_person_waits_for() {
+        let folder = Folder::new("walk-order");
+        let path = file(&folder, "three.pdf", &[RGB; 3]);
+        let stub = Stub::new(A4, true);
+        let (mut bench, walker) = bench(&stub, |_| (), false);
+        super::inks::points(&mut bench);
+        let window = bench.window;
+        bench.open(&path);
+        bench.poll_until(|_| stub.calls() > 0);
+        let read = |session: &Session| {
+            let id = session.view(window).and_then(View::document);
+            id.is_some_and(|id| matches!(session.file_info(id), Some(InfoState::Ready(_))))
+        };
+        bench.poll_until(read);
+        wait(&mut bench);
+        assert_eq!(walker.count(), 0, "a picture is due");
+        let (_, held) = bench.hold(Kind::Search, u64::MAX);
+        for _ in 0..60 {
+            stub.open_all();
+            bench.session.poll(&bench.jobs);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(walker.count(), 0, "a search runs");
+
+        // Pages in small wanted, one at once and none with room.
+        bench.session.set_thumbnail_calls(1);
+        let room = std::mem::take(&mut bench.session.thumbnailing.bytes);
+        bench.run("window.drawer", json!({ "id": crate::PAGES, "open": true }));
+        let near = crate::Near {
+            cells: 1..=3,
+            pages: 1..=3,
+            scale: 1.0,
+        };
+        bench.session.set_near(window, near);
+        drop(held);
+        let start = crate::hang_tests::start();
+        while walker.walks().begun.len() < 3 {
+            stub.open_all();
+            bench.session.poll(&bench.jobs);
+            start.check("the walk begins");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // With room for one: its picture is held by the stub.
+        let calls = stub.calls();
+        bench.session.thumbnailing.bytes = room;
+        bench.poll_until(|_| walker.stopped(2) && walker.stopped(3));
+        assert!(
+            stub.calls() > calls && !walker.stopped(1),
+            "a page in small"
+        );
+        walker.free([1]);
+        bench.poll_until(|_| walker.whole(1));
+        wait(&mut bench);
+        assert_eq!(walker.count(), 1, "a page in small is in flight");
+        walker.walks().begun.clear();
+        while walker.count() < 2 {
+            stub.open_all();
+            bench.session.poll(&bench.jobs);
+            start.check("the walk goes on");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        bench.poll_until(|_| walker.walks().begun.len() > 1);
+        assert_eq!(walker.walks().calls[1], [2, 3]);
+
+        walker.walks().ended.clear();
+        bench.run(
+            "window.drawer",
+            json!({ "id": crate::PAGES, "open": false }),
+        );
+        bench.open(&file(&folder, "other.pdf", &["0 0 0 0.5 k 9 9 9 9 re f"]));
+        while !(walker.stopped(2) && walker.stopped(3)) {
+            stub.open_all();
+            bench.session.poll(&bench.jobs);
+            start.check("a forgotten document's walk stops whole");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// `walked` is true wherever no walk will come, and after one that panicked.
+    #[test]
+    fn no_walk_to_wait_for() {
+        let folder = Folder::new("walk-none");
+        let rgb = file(&folder, "rgb.pdf", &[RGB]);
+        let cmyk = file(&folder, "cmyk.pdf", &["0 0 0 0.5 k 9 9 9 9 re f"]);
+        let refused = |info: &mut FileInfo| {
+            info.report = Err(Refused {
+                code: "pdf.malformed".to_string(),
+                message: "a refused report".to_string(),
+            });
+        };
+        let none: [(&str, _, Edit); 3] = [
+            ("no page to walk", &cmyk, |_| ()),
+            ("a refused report", &rgb, refused),
+            ("failed information", &rgb, |_| panic!("a failed gathering")),
+        ];
+        for (what, path, edit) in none {
+            let (mut bench, walker) = bench(&Stub::new(A4, false), edit, false);
+            let window = bench.window;
+            bench.open(path);
+            bench.poll_until(|session| session.walked(window));
+            wait(&mut bench);
+            assert_eq!(walker.count(), 0, "{what}");
+        }
+
+        let (mut bench, walker) = bench(&Stub::new(A4, false), |_| (), false);
+        let window = bench.window;
+        walker.walks().panics = true;
+        bench.open(&rgb);
+        bench.poll_until(|_| walker.count() == 1);
+        bench.poll_until(|session| session.walked(window));
+        wait(&mut bench);
+        let page = vec!["RGB objects in a CMYK file".to_string()];
+        assert_eq!(told(&mut bench), (true, page), "as before the walk");
+        assert_eq!(walker.count(), 1, "not begun again");
+
+        let (mut bench, walker) = self::bench(&Stub::new(A4, false), |_| (), false);
+        walker.walks().info_waits = true;
+        bench.open(&rgb);
+        bench.first_picture(bench.window);
+        assert!(!walked(&bench), "the information is to come");
+        let id = bench.view().document().expect("the document");
+        let made = MadeOf {
+            id: "test.made".to_string(),
+            format: "Made".to_string(),
+            bytes: 1,
+            hash: [1; 32],
+            hash_time: Duration::ZERO,
+            time: Duration::ZERO,
+            lines: false,
+        };
+        let pdf = std::fs::read(&rgb).expect("the file");
+        let open = bench.session.documents.get_mut(&id).expect("open");
+        open.document = Document::open_made(pdf, made).expect("it opens");
+        assert!(walked(&bench), "a made PDF");
+    }
+}
 
 /// the page's sheet right after a zoom, before any poll, is the raster of the new ppi:
 /// with the old one's the page would jump there and back; and the engine is asked for it once a page

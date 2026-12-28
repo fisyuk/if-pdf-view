@@ -1,14 +1,17 @@
 //! Plates, composites and the trial on the engine.
 //!
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use ifpdf_host::Cancel;
 use ifpdf_preview::PreviewOptions;
 use ifpdf_render::{Options, Profiles, Samples};
-use ifpdf_view_document::testing::{names_pdf, pages_pdf, separation};
-use ifpdf_view_document::{Document, inks};
+use ifpdf_view_document::testing::{
+    Jp2Color, cmyk_profile, form, icc_stream, inner_profile_pdf, jpeg2000, names_pdf,
+    objects_pages_pdf, pages_pdf, separation,
+};
+use ifpdf_view_document::{Document, PageColors, WalkEnd, WalkStop, inks};
 use ifpdf_view_drawing::{
     Beneath, CUT_PAGE_BYTES, Composite, DrawError, EngineRender, Field, InkKind, KEPT_BYTES, Kept,
     Overlay, Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInk, ShownInks, Substrate, Tile,
@@ -1415,6 +1418,241 @@ fn the_tiles_of_straight_lines_are_the_whole_page() {
                 "the tile at {:?} is not that place of the page, k {k}",
                 tile.region
             );
+        }
+    }
+}
+
+/// What the color walk tells of each page. One with a group or a profile to tell of is a page the
+/// information lets have it.
+fn walked(document: &Document) -> BTreeMap<u32, PageColors> {
+    let info = document.info(&Cancel::new());
+    let walk = document.color_walk(&info).expect("a report");
+    let ended = Mutex::new(BTreeMap::new());
+    walk.walk(walk.pages(), 1, &WalkStop::default(), &|page, end| {
+        let WalkEnd::Walked(colors) = end else {
+            panic!("page {page}: {end:?}");
+        };
+        let has = colors.in_rgb_group || colors.in_gray_group || !colors.profiles.is_empty();
+        assert!(
+            !has || walk.chosen().contains(&page),
+            "page {page} not chosen"
+        );
+        ended.lock().expect("no panic").insert(page, colors);
+    });
+    ended.into_inner().expect("no panic")
+}
+
+/// The plates of a page with ink on them.
+fn inked(document: &Document, page: usize) -> BTreeMap<String, Vec<u8>> {
+    let raster = EngineRender.raster(document, page, 72).expect("the raster");
+    let tiles = EngineRender.plates(document, &request(page, whole(raster), 1));
+    let [tile] = &tiles.expect("the plates")[..] else {
+        panic!("a page of one tile");
+    };
+    (tile.plates.iter())
+        .filter(|plate| plate.samples.iter().any(|sample| *sample != 0))
+        .map(|plate| (plate.name.clone(), plate.samples.to_vec()))
+        .collect()
+}
+
+/// Whether two pages have the same plates. One level of 255 is no change: a group with a space is
+/// converted from samples of 8 bits, an object from its own numbers.
+fn same(one: &BTreeMap<String, Vec<u8>>, other: &BTreeMap<String, Vec<u8>>) -> bool {
+    one.keys().eq(other.keys())
+        && (one.values().flatten().zip(other.values().flatten())).all(|(a, b)| a.abs_diff(*b) <= 1)
+}
+
+/// the walk names a page for its groups exactly where the
+/// plates differ from those of its twin, the same page whose groups have no space. ISO 32000-2,
+/// 11.6.6, Table 145.
+#[test]
+fn a_group_is_told_where_it_changes_the_plates() {
+    /// What the space does to the plates.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Space {
+        Nothing,
+        Changes,
+        /// The page has no ink at all.
+        TakesAll,
+    }
+    use Space::{Changes, Nothing, TakesAll};
+    // Black alone beside a tone of four inks.
+    const INKED: &str = "0 0 0 1 k 0 0 60 100 re f 0.6 0.4 0.4 0.3 k 60 0 60 100 re f";
+    const RGB: &str = "/CS /DeviceRGB";
+    const NESTED: &str = "<< /XObject << /In 3 0 R /Plain 4 0 R >> >>";
+    let separate = separation("Spot", [0.0, 0.6, 0.9, 0.0]);
+    let black = separation("Black", [0.0, 0.0, 0.0, 1.0]);
+    let spots = format!("<< /ColorSpace << /Spot {separate} /K {black} >> >>");
+    let of_spot = format!("/CS {separate}");
+    // The space of the page's group, that of the form's, whether the form is isolated, the form's
+    // resources and content, what the page paints.
+    type Row<'a> = (&'a str, &'a str, bool, &'a str, &'a str, &'a str, Space);
+    let gray = "/CS /DeviceGray";
+    let named = "/ColorSpace /DeviceRGB";
+    let lab = "/CS [/Lab << /WhitePoint [0.9642 1 0.8249] >>]";
+    let of_lab_data = "/CS [/ICCBased 5 0 R]";
+    let mut profile = cmyk_profile("Lab data");
+    profile[16..20].copy_from_slice(b"Lab ");
+    let rows: &[Row] = &[
+        ("", RGB, true, "<< >>", INKED, "/F Do", Changes),
+        ("", RGB, false, "<< >>", INKED, "/F Do", Nothing),
+        (RGB, "", true, "<< >>", INKED, "/F Do", Changes),
+        ("", RGB, true, NESTED, "/In Do", "/F Do", Changes),
+        ("", gray, true, "<< >>", INKED, "/F Do", Changes),
+        (
+            "",
+            RGB,
+            true,
+            "<< >>",
+            "0 g 0 0 60 100 re f",
+            "/F Do",
+            Changes,
+        ),
+        (
+            "",
+            gray,
+            true,
+            "<< >>",
+            "0 g 0 0 60 100 re f",
+            "/F Do",
+            Nothing,
+        ),
+        (
+            "",
+            RGB,
+            true,
+            "<< >>",
+            "1 0 0 rg 0 0 60 100 re f",
+            "/F Do",
+            Nothing,
+        ),
+        (
+            "",
+            RGB,
+            true,
+            &spots,
+            "/Spot cs 1 scn 0 0 60 100 re f",
+            "/F Do",
+            Nothing,
+        ),
+        (
+            "",
+            RGB,
+            true,
+            &spots,
+            "/K cs 1 scn 0 0 60 100 re f",
+            "/F Do",
+            Changes,
+        ),
+        (
+            "",
+            RGB,
+            true,
+            NESTED,
+            "/Plain Do",
+            "/Plain Do 1 0 0 1 60 0 cm /F Do",
+            Changes,
+        ),
+        ("", named, true, "<< >>", INKED, "/F Do", Changes),
+        (named, "", true, "<< >>", INKED, "/F Do", Changes),
+        ("", lab, true, "<< >>", INKED, "/F Do", Nothing),
+        ("", of_lab_data, true, "<< >>", INKED, "/F Do", TakesAll),
+        ("", &of_spot, true, "<< >>", INKED, "/F Do", TakesAll),
+    ];
+    let made = |spaces: bool| {
+        let space = |space: &str| {
+            if spaces {
+                space.to_owned()
+            } else {
+                String::new()
+            }
+        };
+        let mut objects = vec![
+            form(
+                &format!(
+                    "/Group << /S /Transparency /I true {} >>",
+                    space("/CS /DeviceCMYK")
+                ),
+                "<< >>",
+                INKED,
+            ),
+            form("", "<< >>", INKED),
+            icc_stream(&profile),
+        ];
+        let mut pages = Vec::new();
+        for (at, (page, own, isolated, resources, inside, content, _)) in rows.iter().enumerate() {
+            let own = space(own);
+            let group = format!("/Group << /S /Transparency /I {isolated} {own} >>");
+            objects.push(form(&group, resources, inside));
+            pages.push([
+                format!("/Group << /S /Transparency {} >>", space(page)),
+                format!("<< /XObject << /F {} 0 R /Plain 4 0 R >> >>", 6 + at),
+                (*content).to_owned(),
+            ]);
+        }
+        Document::open(objects_pages_pdf("", objects, &pages)).expect("the pages open")
+    };
+    let (document, twin) = (made(true), made(false));
+    let told = walked(&document);
+    for (page, row) in (1..).zip(rows) {
+        let (own, other) = (inked(&document, page), inked(&twin, page));
+        assert!(!other.is_empty(), "page {page} has ink without its spaces");
+        let found = match own.is_empty() {
+            true => TakesAll,
+            false if same(&own, &other) => Nothing,
+            false => Changes,
+        };
+        assert_eq!(found, row.6, "page {page}: {row:?}");
+        let named = (told.get(&(page as u32)))
+            .is_some_and(|colors| colors.in_rgb_group || colors.in_gray_group);
+        assert_eq!(named, found == Changes, "page {page}: {row:?}");
+    }
+}
+
+
+#[test]
+fn the_profiles_of_the_walk_are_those_of_the_drawing() {
+    let own = ["Of a spot ink", "Of a group", "Of an image"].map(cmyk_profile);
+    let [_, _, of_image] = &own;
+    let mut objects: Vec<_> = own.iter().map(|profile| icc_stream(profile)).collect();
+    objects.push(form(
+        "/Group << /S /Transparency /I true /CS [/ICCBased 4 0 R] >>",
+        "<< >>",
+        "0.2 0.4 0.6 0.1 k 0 0 60 60 re f",
+    ));
+    objects.push(jpeg2000(4, &Jp2Color::Profile(of_image.clone()), 0));
+    let spot = "<< /ColorSpace << /S [/Separation /Spot [/ICCBased 3 0 R] << /FunctionType 2 \
+                /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.6 0.9 0] /N 1 >>] >> >>";
+    let pages = [
+        ["", spot, "/S cs 1 scn 0 0 60 60 re f"],
+        ["", "<< /XObject << /F 6 0 R >> >>", "/F Do"],
+        [
+            "",
+            "<< /XObject << /I 7 0 R >> >>",
+            "q 60 0 0 60 0 0 cm /I Do Q",
+        ],
+    ]
+    .map(|page| page.map(String::from));
+    let mask = inner_profile_pdf(&cmyk_profile("Of a soft mask"), true);
+    for (pdf, has) in [
+        (objects_pages_pdf("", objects, &pages), true),
+        (mask, false),
+    ] {
+        let document = Document::open(pdf).expect("the pages open");
+        let told = walked(&document);
+        for page in 1..=document.page_count() {
+            let raster = EngineRender
+                .raster(&document, page, 72)
+                .expect("the raster");
+            let (_, notes) = EngineRender
+                .plates_noted(&document, &request(page, whole(raster), 1))
+                .expect("the plates");
+            let drawn: BTreeSet<_> = notes.profiles().iter().map(|own| own.sha256).collect();
+            let found = (told.get(&(page as u32)).iter())
+                .flat_map(|colors| colors.profiles.iter().map(|own| own.sha256))
+                .collect();
+            assert_eq!(drawn, found, "page {page}");
+            assert_eq!(!drawn.is_empty(), has, "page {page}");
         }
     }
 }

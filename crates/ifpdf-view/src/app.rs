@@ -2128,6 +2128,9 @@ impl Driver {
             if let Ok(mut cell) = cell.lock() {
                 cell.paint = paint;
             }
+            if let Some(bytes) = counted.held {
+                self.shell.set_window_bytes(window, bytes);
+            }
             if counted.changed {
                 self.shell.refresh_line(
                     window,

@@ -1,18 +1,21 @@
 //! The Memory Cache and the Disk Cache of Settings: what a machine
 //! offers, what a stored choice works as, and what the caches let go of.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use ifpdf_view_drawing::{
-    FREED_AT_ONCE, Plate, Region, TILE_DISK_BYTES, Tile, TileCache, TileKey, TileStore,
+    FREED_AT_ONCE, Plate, Region, TILE_DISK_BYTES, Tile, TileCache, TileKey, TileStore, ViewImage,
 };
 use serde_json::{Value, json};
 
 use super::{A4, Bench, Folder, Stub, choices, pdf};
 use crate::arrangement::NO_TILE_MEMORY;
 use crate::session::JobStop;
-use crate::{Arrangement, Content, Pressure, SettingsTab, Text, WindowId};
+use crate::session::barcodes::User;
+use crate::session::held_frame::Finder;
+use crate::{Arrangement, Content, DisplayColor, Pressure, SettingsTab, Text, WindowId};
 
 const GIB: u64 = 1 << 30;
 
@@ -43,6 +46,13 @@ fn memory_row(bench: &Bench) -> (Vec<u32>, Option<u32>, Option<String>) {
         other => panic!("{other:?}"),
     });
     (offered.clone(), chosen.map(|at| offered[at]), figure)
+}
+
+/// A plane of `bytes` samples, the first of them laid: an empty one holds none of its bytes.
+fn plane(bytes: usize) -> Vec<u8> {
+    let mut samples = vec![0; bytes];
+    samples[0] = 1;
+    samples
 }
 
 /// what machines of 8, 16, 32, 128 and 512 GB and of unknown memory offer, and what no
@@ -273,6 +283,106 @@ fn unlimited_is_shared_with_the_kept_stores() {
     kept.clear();
     bench.run("app.cache.memory", json!({ "mib": 0 }));
     assert_eq!(cache.bound(), 64 * GIB);
+
+    // The finders' store beside the document's.
+    let open = bench.session.documents.get_mut(&id).unwrap();
+    let user = User::Finder(Finder::BARCODES);
+    let finders = open.codes.own_store(user, &open.document, 80_000_000);
+    ifpdf_view_drawing::testing::fill_kept(&finders, 70_000_000);
+    ifpdf_view_drawing::testing::fill_kept(&kept, 40_000_000);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(cache.bound(), 64 * GIB - 110_000_000);
+}
+
+/// The bytes of a view's pictures by its own fields, each buffer once, whether two of them hold one,
+/// and which hold any: the shown, a pass's, the ground's, the overview's, the deeper zoom's, the
+/// trial's spare.
+fn pictures_of(view: &crate::View) -> (u64, bool, [bool; 6]) {
+    let of = |images: Vec<&Arc<ViewImage>>| {
+        let of = |image: &&Arc<ViewImage>| (image.rgba.as_ptr(), image.rgba.len());
+        images.iter().map(of).collect::<Vec<_>>()
+    };
+    let passes = view.partial.iter();
+    let holders = [
+        of(view.shown.iter().collect()),
+        of(passes
+            .flat_map(|p| p.pictures.values().chain(p.stands.values()))
+            .collect()),
+        of(view.ground.image.iter().collect()),
+        of(view
+            .overview
+            .iter()
+            .map(|overview| &overview.image)
+            .collect()),
+        of(view.deeper.images().collect()),
+        (view.trial.iter().flat_map(|trial| &trial.spare))
+            .map(|spare| (spare.rgba.as_ptr(), spare.rgba.len()))
+            .collect(),
+    ];
+    let hold = holders.each_ref().map(|buffers| !buffers.is_empty());
+    let all: Vec<_> = holders.concat();
+    let once: HashMap<_, _> = all.iter().copied().collect();
+    let bytes = once.values().map(|bytes| *bytes as u64).sum();
+    (bytes, once.len() < all.len(), hold)
+}
+
+/// Each holder of the pictures is counted, and a picture two of them hold once; the pieces a window
+/// told of go with it.
+#[test]
+fn every_holder_is_counted_once() {
+    let (mut bench, stub, _folder) = super::small_bench("memory-holders", &pdf(&[[595, 842]]));
+    let w = bench.window;
+    let (mut shared, mut held) = (false, [false; 6]);
+    let mut look = |bench: &Bench, at: &str| {
+        let (bytes, twice, hold) = pictures_of(bench.view());
+        assert_eq!(bench.session.memory().pictures, bytes, "{at}");
+        shared |= twice;
+        for (held, hold) in held.iter_mut().zip(hold) {
+            *held |= hold;
+        }
+    };
+    look(&bench, "fit");
+    // The ground takes the picture it bridges to by its `Arc`.
+    let view = bench.session.views.get_mut(&w).expect("a view");
+    let own = std::mem::replace(&mut view.ground.image, view.shown.clone());
+    look(&bench, "a picture held twice");
+    let view = bench.session.views.get_mut(&w).expect("a view");
+    view.ground.image = own;
+    bench.run("view.zoom.set", json!({ "scale": 4.0 }));
+    bench.session.poll(&bench.jobs);
+    look(&bench, "zoomed");
+    bench.poll_until(|s| s.view(w).is_some_and(|view| view.partial.is_some()));
+    look(&bench, "a pass under way");
+    bench.drain(&stub);
+    let at = bench
+        .view()
+        .user_point([400.0, 300.0])
+        .expect("on the page");
+    bench.session.set_deeper(w, Some((at, None, 2)));
+    bench.drain(&stub);
+    look(&bench, "the deeper zoom");
+    bench.session.set_deeper(w, None);
+    bench.session.trial_start(w, "Cyan");
+    for tried in [[0, 128, 0], [0, 255, 0]] {
+        bench.session.trial_color(w, DisplayColor::Rgb(tried));
+        bench.drain(&stub);
+        look(&bench, "a color tried");
+    }
+    assert_eq!(
+        (shared, held),
+        (true, [true; 6]),
+        "a state without its picture"
+    );
+
+    bench.session.set_window_bytes(w, 3 << 18);
+    bench.session.set_window_bytes(WindowId(u64::MAX), 1);
+    assert_eq!(bench.session.memory().window, 3 << 18);
+    bench.session.close_window(w);
+    let memory = bench.session.memory();
+    assert_eq!(
+        (memory.window, memory.pictures, memory.composites),
+        (0, 0, 0)
+    );
 }
 
 /// under Unlimited, the cache at its bound, a kept store that grew takes tiles
@@ -297,7 +407,7 @@ fn a_poll_evicts_without_a_reclaim() {
     let kept = bench.session.documents[&id].kept.clone();
     bench.session.poll(&bench.jobs);
     for column in 0..18 {
-        // Zeros the system gives without memory of its own until they are written.
+        // Zeros but the first, which the system gives without memory of their own until written.
         drop::<Arc<Tile>>(cache.put(Tile {
             key: TileKey {
                 hash: [7; 32],
@@ -314,7 +424,7 @@ fn a_poll_evicts_without_a_reclaim() {
                 width: SIDE,
                 height: SIDE,
             },
-            plates: vec![Plate::new("", None, vec![0; TILE as usize])],
+            plates: vec![Plate::new("", None, plane(TILE as usize))],
             lines: None,
             ring: None,
         }));
@@ -353,7 +463,7 @@ fn a_warning_shrinks_the_memory_cache_once() {
         column,
         row: 0,
     };
-    // Zeros the system gives without memory of its own until they are written.
+    // Zeros but the first, which the system gives without memory of their own until written.
     let put = |column| {
         let region = Region {
             x: 0,
@@ -361,7 +471,7 @@ fn a_warning_shrinks_the_memory_cache_once() {
             width: SIDE,
             height: SIDE,
         };
-        let samples = vec![0; TILE as usize];
+        let samples = plane(TILE as usize);
         let plates = vec![Plate::new("", None, samples)];
         drop::<Arc<Tile>>(cache.put(Tile {
             key: key(column),
@@ -435,7 +545,7 @@ fn closing_a_document_drops_off_thread_and_triggers_reclaim_after_drop() {
                 width: SIDE,
                 height: SIDE,
             },
-            plates: vec![Plate::new("", None, vec![0; size])],
+            plates: vec![Plate::new("", None, plane(size))],
             lines: None,
             ring: None,
         });
@@ -675,7 +785,7 @@ fn free_on_close_setting_persists_and_controls_tile_forgetting() {
             width: 256,
             height: 256,
         },
-        plates: vec![Plate::new("", None, vec![0; 1024])],
+        plates: vec![Plate::new("", None, plane(1024))],
         lines: None,
         ring: None,
     });

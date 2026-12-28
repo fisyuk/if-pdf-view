@@ -2072,12 +2072,17 @@ pub struct ListedRemark {
 #[derive(Serialize, JsonSchema)]
 pub struct RemarksList {
     /// Whether the file's information is read: before, View's own warnings are not known. Later
-    /// ones may still join: of a profile that only the drawing of its page finds, of an extension.
+    /// ones may still join: those of the walk of the pages, until `walked`, one of a profile that
+    /// only the drawing of its page finds, one of an extension.
     /// A page or a list that could not be read leaves it true.
     pub known: bool,
     /// Whether the information as a whole could not be read: `known` stays false, and no waiting
     /// helps.
     pub failed: bool,
+    /// Whether the warnings of colors are whole: the pages were walked for the kinds of the
+    /// objects, their transparency groups and profiles, or no walk will come. False while the
+    /// information is still to come. A page the walk could not read leaves it true.
+    pub walked: bool,
     pub remarks: Vec<ListedRemark>,
 }
 
@@ -2129,6 +2134,7 @@ impl Command for ListRemarks {
         Ok(RemarksList {
             known,
             failed,
+            walked: session.walked(window),
             remarks,
         })
     }

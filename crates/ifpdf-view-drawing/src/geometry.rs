@@ -343,6 +343,11 @@ impl Painted {
         self.layers.get(&object).copied()
     }
 
+    /// The engine's own, for the widths of its strokes ([`crate::Widths`]).
+    pub(crate) fn engine(&self) -> &PageGeometry {
+        &self.geometry
+    }
+
     /// The bytes the walked page is taken to hold: the engine tells its objects alone,
     /// and the paths kept for the dashes and the
     /// fills are counted.

@@ -53,7 +53,10 @@ pub fn print(tile: &Tile, shown: &ShownInks, by: &Print) -> Option<Tile> {
         plates: plates()
             .map(|plate| {
                 plate.like(match by.table(&plate.name) {
-                    Some(table) => plate.samples.iter().map(|v| printed(table, *v)).collect(),
+                    Some(table) => {
+                        let printed = plate.samples.iter().map(|v| printed(table, *v));
+                        printed.collect::<Vec<u8>>().into()
+                    }
                     None => plate.samples.clone(),
                 })
             })

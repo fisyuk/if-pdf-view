@@ -930,7 +930,7 @@ mod tests {
                 assert_eq!(reads(&second, &tile).is_some(), there, "{place:?} {looks}");
 
                 let mut other = Tile::clone(&tile);
-                other.plates[0].samples.fill(9);
+                other.plates[0].samples = vec![9; other.plates[0].samples.len()].into();
                 second.write(Arc::new(other.clone()), Arc::default(), 4);
                 second.settle();
                 let first = if there { &*tile } else { &other };

@@ -452,10 +452,7 @@ pub fn apply_trial(
     };
     let planes: Vec<(&[u8], [u8; 3])> = fold
         .iter()
-        .filter_map(|(name, color)| {
-            tile.plate(name)
-                .map(|plate| (plate.samples.as_slice(), *color))
-        })
+        .filter_map(|(name, color)| tile.plate(name).map(|plate| (&plate.samples[..], *color)))
         .collect();
     let lay = Lay::of(beneath);
     let tile_width = tile.region.width as usize;

@@ -11,14 +11,14 @@ use std::time::Instant;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_drawing::{
-    DrawError, Drawn, Kept, Region, TILE_SIDE,
+    DrawError, Drawn, Region, TILE_SIDE,
     work::{Budget, last_grant, with_call_want},
 };
 use ifpdf_view_marks::ask::{PageCheck, PageState};
 use ifpdf_view_marks::{COVERAGE, CoverageSettings};
 use ifpdf_view_qc::{Marks, PageSums, Sums, block_sums, cell_for, sums_bytes};
 
-use super::barcodes::bound;
+use super::barcodes::{User, bound};
 use super::meter::meter_inks;
 use super::schedule::{census_spots, plates_request};
 use super::timing::{CallLog, Value};
@@ -116,9 +116,9 @@ pub(crate) struct Coverage {
     most: [u64; 2],
     /// The page longest unseen first.
     pages: Vec<Page>,
-    /// The store the calls draw through, of one document: a whole page in the document's own would
-    /// push out what the window draws from.
-    store: Option<(DocumentId, Kept)>,
+    /// The document through whose finders' store the calls draw: a whole page in the document's own
+    /// would push out what the window draws from.
+    store: Option<DocumentId>,
     flights: Vec<Flight>,
     number: u64,
 }
@@ -254,24 +254,37 @@ impl Session {
             .retain(|flight| documents.contains_key(&flight.key.document));
         let shown = |page: &mut Page| !documents.contains_key(&page.key.document);
         let pages: Vec<Page> = held.pages.extract_if(.., shown).collect();
-        let store = held.store.take_if(|(id, _)| !documents.contains_key(id));
-        self.drop_sums(pages, store);
+        // Its store went with the document.
+        held.store.take_if(|id| !documents.contains_key(id));
+        self.drop_sums(pages);
     }
 
-    /// Rising memory pressure: the calls, their store and the pages not shown go.
+    /// Rising memory pressure: the calls and the pages not shown go; the finders' stores went.
     pub(crate) fn check_pressed(&mut self) {
         self.stop_check();
         let shown = self.checks_shown();
         let hidden = |page: &mut Page| !page.failed && !shown.contains(&page.key);
         let pages: Vec<Page> = self.coverage.pages.extract_if(.., hidden).collect();
-        let store = self.coverage.store.take();
-        self.drop_sums(pages, store);
+        self.check_leaves_store();
+        self.drop_sums(pages);
     }
 
-    /// Drops sums and a store away from the interface's thread: they may be large.
-    fn drop_sums(&self, pages: Vec<Page>, store: Option<(DocumentId, Kept)>) {
-        if !pages.is_empty() || store.is_some() {
-            self.drop_and_reclaim((pages, store), true);
+    /// The bytes of the pages checked.
+    pub(crate) fn check_bytes(&self) -> u64 {
+        self.coverage.pages.iter().map(Page::bytes).sum()
+    }
+
+    /// Drops sums away from the interface's thread: they may be large.
+    fn drop_sums(&self, pages: Vec<Page>) {
+        if !pages.is_empty() {
+            self.drop_and_reclaim(pages, true);
+        }
+    }
+
+    /// The check draws through the finders' store no more.
+    fn check_leaves_store(&mut self) {
+        if let Some(id) = self.coverage.store.take() {
+            self.leave_store(id, User::Check);
         }
     }
 
@@ -289,8 +302,8 @@ impl Session {
         if !(self.measured() && self.extension_on(COVERAGE)) {
             self.stop_check();
             let pages = std::mem::take(&mut self.coverage.pages);
-            let store = self.coverage.store.take();
-            self.drop_sums(pages, store);
+            self.check_leaves_store();
+            self.drop_sums(pages);
             return;
         }
         let needed = |flight: &Flight| {
@@ -319,11 +332,10 @@ impl Session {
                 page.used = page.whole.is_some();
             }
         }
-        let store = match self.check_waited() {
-            true => None,
-            false => self.coverage.store.take(),
-        };
-        self.drop_sums(gone, store);
+        if !self.check_waited() {
+            self.check_leaves_store();
+        }
+        self.drop_sums(gone);
     }
 
     /// The sums the marking of a window's page reads: those of its page in use.
@@ -409,12 +421,16 @@ impl Session {
     /// and may start.
     fn check_may(&self) -> bool {
         let calls = (self.running.iter()).filter(|job| job.kind == Kind::Coverage);
-        let level = |window: &WindowId| {
-            self.waiting(*window) || (self.level_first(*window) && self.prepare_ready(*window))
-        };
         calls.count() < self.prepare_n()
             && self.at_last(|kind| kind != Kind::Coverage)
-            && !self.windows.iter().any(level)
+            && !self.level_comes()
+    }
+
+    /// Whether a window waits for its level, or has one that goes first and may start.
+    pub(super) fn level_comes(&self) -> bool {
+        self.windows.iter().any(|window| {
+            self.waiting(*window) || (self.level_first(*window) && self.prepare_ready(*window))
+        })
     }
 
     /// Starts the calls of the check that may start, and nothing else.
@@ -487,20 +503,24 @@ impl Session {
             height: side.min(raster.1 - y),
         };
         let document = open.document.clone();
-        let other = (self.coverage.store).take_if(|(id, _)| *id != key.document);
-        let (_, kept) =
-            (self.coverage.store).get_or_insert_with(|| (key.document, Kept::new(&document, most)));
+        if self.coverage.store.is_some_and(|id| id != key.document) {
+            self.check_leaves_store();
+        }
+        self.coverage.store = Some(key.document);
+        let Some(open) = self.documents.get_mut(&key.document) else {
+            return false;
+        };
+        let kept = (open.codes).own_store(User::Check, &document, most);
         let drawn = key.how.clone();
         let mut request = plates_request(
             key.page,
             key.ppi,
             region,
             (1, 4),
-            kept,
+            &kept,
             drawn,
             Cancel::new(),
         );
-        self.drop_sums(Vec::new(), other);
         request.spots = census_spots(self.info.get(&key.document), key.page);
         let render = Arc::clone(&self.render);
         let want = Budget::process().threads().div_ceil(n);
@@ -518,6 +538,8 @@ impl Session {
             ("block", Value::Ints(vec![column.into(), row.into()])),
         ];
         let handle = jobs.spawn(Job::new(move |stop| {
+            // Held while the call runs: the store is not let go under it.
+            let _kept = kept;
             let cancel = request.cancel.clone();
             stop.on_stop(move || cancel.cancel());
             let start = Instant::now();

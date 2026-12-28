@@ -140,7 +140,7 @@ fn the_mix_is_last() {
     let inks = both(Overlay::Simple, 100, board);
     let mut bare = tile(0, false);
     for plate in &mut bare.plates {
-        plate.samples.fill(0);
+        plate.samples = vec![0; plate.samples.len()].into();
     }
     let row_of = picture(&tile(255, true), &inks);
     assert_eq!(row_of[GAP_AT], picture(&bare, &inks)[GAP_AT], "a gap");

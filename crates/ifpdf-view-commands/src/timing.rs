@@ -1968,7 +1968,7 @@ impl Session {
         if busy || std::mem::take(&mut self.timing.commanded) {
             let cache = self.cache.stats();
             let composites: usize = self.views.values().map(|v| v.composites_kept.len()).sum();
-            let kept_held = self.kept_held();
+            let memory = self.memory();
             let resident = self.timing.resident_mib(hook);
             let idle = std::mem::take(&mut self.timing.idle);
             self.timing.push_via(
@@ -1990,9 +1990,14 @@ impl Session {
                             ("bound", cache.bound.into()),
                         ]),
                     )
-                    .with("kept_held", kept_held)
+                    .with("kept_held", memory.stores)
                     .with("walks", self.kept_walks_started())
                     .with("composites_kept", composites)
+                    .with("composite_bytes", memory.composites)
+                    .with("picture_bytes", memory.pictures)
+                    .with("window_bytes", memory.window)
+                    .with("finder_bytes", memory.finders)
+                    .with("small_bytes", memory.small)
                     .maybe("resident_mib", resident)
                     .with("idle", idle),
                 Via::Touched(touched),
@@ -2206,6 +2211,7 @@ impl Session {
             Kind::Codes => "codes",
             Kind::Frame => "frame",
             Kind::Geometry => "geometry",
+            Kind::Widths => "widths",
             Kind::Letters => "letters",
             Kind::Catch => "catch",
             Kind::Objects => "objects",
@@ -2236,7 +2242,8 @@ impl Session {
                 Kind::Coverage => Kind::Codes,
                 Kind::Codes => Kind::Frame,
                 Kind::Frame => Kind::Geometry,
-                Kind::Geometry => Kind::Letters,
+                Kind::Geometry => Kind::Widths,
+                Kind::Widths => Kind::Letters,
                 Kind::Letters => Kind::Catch,
                 Kind::Catch => Kind::Objects,
                 Kind::Objects => return None,

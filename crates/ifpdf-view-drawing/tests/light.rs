@@ -51,7 +51,7 @@ fn tile(plates: &[(&str, &dyn Fn(usize) -> u8)]) -> Tile {
                 Plate::new(
                     *name,
                     Some(equivalent(name)),
-                    (0..SIDE * SIDE).map(sample).collect(),
+                    (0..SIDE * SIDE).map(sample).collect::<Vec<u8>>(),
                 )
             })
             .collect(),

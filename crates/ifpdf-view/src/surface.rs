@@ -142,6 +142,8 @@ pub(crate) struct Counted {
     pub set: Duration,
     pub cut: usize,
     pub cut_bytes: u64,
+    /// The bytes of all the pieces it holds, once they changed.
+    pub held: Option<u64>,
     pub changed: bool,
 }
 
@@ -979,6 +981,11 @@ impl Surface {
         cell.set += began.elapsed();
         cell.cut += cut;
         cell.cut_bytes += cut as u64 * PIECE_BYTES;
+        if !same || !same_own {
+            let cuts = this.widget.pictures.iter().chain(&this.widget.deeper);
+            let pieces: usize = cuts.map(|(_, pieces)| pieces.len()).sum();
+            cell.held = Some(pieces as u64 * PIECE_BYTES);
+        }
         cell.changed |= changed;
     }
 }

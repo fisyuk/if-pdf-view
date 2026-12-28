@@ -82,6 +82,8 @@ struct Stub {
     calls: Mutex<Vec<Call>>,
     /// The calls of the view so far: the ppi, the greatest k, the region.
     views: Mutex<Vec<(u32, u8, Region)>>,
+    /// Of each call as it begins, its ppi and the bytes its store holds.
+    stores: Mutex<Vec<(u32, u64)>>,
     /// The calls of the search that go through; after them one waits for its stop.
     free: AtomicUsize,
     /// The call of the search that fails.
@@ -109,6 +111,7 @@ impl Default for Stub {
             painted: Mutex::default(),
             calls: Mutex::default(),
             views: Mutex::default(),
+            stores: Mutex::default(),
             free: AtomicUsize::new(usize::MAX),
             fails: AtomicUsize::new(usize::MAX),
             running: Mutex::default(),
@@ -209,6 +212,8 @@ impl Render for Stub {
             let live = running.iter().filter(|cancel| !canceled(cancel));
             self.most.fetch_max(live.count(), Ordering::SeqCst);
         }
+        let held = request.kept.as_ref().map_or(0, Kept::held);
+        self.stores.lock().unwrap().push((request.ppi, held));
         let search = request.ppi >= 300;
         let waits = || match search {
             true => self.through() >= self.free.load(Ordering::SeqCst),
@@ -262,7 +267,7 @@ impl Render for Stub {
                     let painted = painted.chain(std::iter::repeat(0));
                     painted.take(region.width as usize).collect::<Vec<u8>>()
                 };
-                rows.flat_map(line).collect()
+                rows.flat_map(line).collect::<Vec<u8>>()
             };
             let plates = painted
                 .iter()

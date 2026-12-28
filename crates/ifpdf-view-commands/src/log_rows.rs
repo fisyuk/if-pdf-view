@@ -309,11 +309,10 @@ impl Row {
             }
             // An end whose `job` line is gone: what the job was asked is not known.
             "plates" | "ground" | "composite" => r.get(&format!("log-row-ended-{kind}"), &[]),
-            "opening" | "reload" | "info" | "host" | "meter" | "original" | "apply" | "around"
-            | "prepare" | "deeper" | "map" | "search" | "coverage" | "codes" | "die"
-            | "geometry" | "letters" | "catch" | "objects" | "thumbnail" | "comments" => {
-                r.get(&format!("log-row-{kind}"), &[])
-            }
+            "opening" | "reload" | "info" | "walk" | "host" | "meter" | "original" | "apply"
+            | "around" | "prepare" | "deeper" | "map" | "search" | "coverage" | "codes" | "die"
+            | "geometry" | "widths" | "letters" | "catch" | "objects" | "thumbnail"
+            | "comments" => r.get(&format!("log-row-{kind}"), &[]),
             // `log-row-frame` is a drawn frame's.
             "frame" => r.get("log-row-barcodes", &[]),
 
@@ -336,6 +335,13 @@ impl Row {
             if let Some(held) = event.int("kept_held") {
                 let mb = r.mb(held);
                 parts.push(r.get("log-part-stores", &[("mb", mb)]));
+            }
+
+            let pictures = ["picture_bytes", "composite_bytes", "window_bytes"];
+            let pictures = pictures.map(|key| event.int(key));
+            if pictures.iter().any(Option::is_some) {
+                let mb = r.mb(pictures.into_iter().flatten().sum());
+                parts.push(r.get("log-part-pictures", &[("mb", mb)]));
             }
             return parts;
         }
@@ -1370,7 +1376,7 @@ mod tests {
     fn every_job_has_its_words() {
         let kinds = (crate::Session::job_kinds().into_iter())
             // The jobs with no window, which the session keeps apart.
-            .chain(["info", "thumbnail", "comments"]);
+            .chain(["info", "walk", "thumbnail", "comments"]);
         let registrar = registrar();
         let texts = registrar.text_tables();
         let words = |events: Vec<Event>, language: &Language| {
@@ -1446,6 +1452,33 @@ mod tests {
             assert!(shown[0].details.contains(modes), "{:?}", shown[0]);
             assert!(shown[1].details.contains(whole), "{:?}", shown[1]);
         }
+    }
+
+
+
+    #[test]
+    fn the_memory_row_sums_the_pictures() {
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        let poll = || {
+            Event::new("poll")
+                .with("kept_held", 1_u64 << 20)
+                .with("resident_mib", 512_u64)
+        };
+        // Powers of two: a part left out or counted twice gives another sum.
+        let now = poll()
+            .with("composite_bytes", 1_u64 << 20)
+            .with("picture_bytes", 2_u64 << 20)
+            .with("window_bytes", 4_u64 << 20);
+        let details = |event: Event| {
+            let mut rows = all();
+            rows.take(0, vec![at(1.0, event)]);
+            let memory = (0..rows.shown_len())
+                .position(|index| rows.shown(index).expect("a row").1.kind() == Kind::Memory);
+            shown_texts(&rows, texts, &Language::ENGLISH).swap_remove(memory.expect("a memory row"))
+        };
+        assert_eq!(details(now).details, "stores 1.0 MB · pictures 7.0 MB");
+        assert_eq!(details(poll()).details, "stores 1.0 MB");
     }
 
 

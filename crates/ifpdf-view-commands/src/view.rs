@@ -487,6 +487,11 @@ impl KeptComposites {
         };
     }
 
+    /// The composites kept, in no order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Arc<Composite>> {
+        self.map.values().map(|(composite, _)| composite)
+    }
+
     /// The bytes kept.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes

@@ -397,7 +397,7 @@ pub fn finer(
                         return cache.peek(&key);
                     };
                     let (tile, _) = store.read(&key, of.scale.raster, 1)?;
-                    bytes = bytes.saturating_add(tile.bytes());
+                    bytes = bytes.saturating_add(tile.full_bytes());
                     most_read = most_read.max(u64::try_from(tile.planes()).unwrap_or(u64::MAX));
                     Some(Arc::new(tile))
                 };
@@ -549,7 +549,7 @@ impl Patch {
     /// the plate, nothing is printed.
     fn reduce(&self, name: &str, samples: &mut [u8], whole: Region) {
         let tiles: Vec<Finest<'_, u8>> = (self.tiles.iter())
-            .filter_map(|tile| Some((tile.region, tile.plate(name)?.samples.as_slice().into())))
+            .filter_map(|tile| Some((tile.region, tile.plate(name)?.samples[..].into())))
             .collect();
         let area = self.area();
         self.sum(&tiles, whole, |at, sum| {
@@ -714,7 +714,7 @@ mod tests {
                     None,
                     (region.y..region.y + region.height)
                         .flat_map(|y| (region.x..region.x + region.width).map(move |x| value(x, y)))
-                        .collect(),
+                        .collect::<Vec<u8>>(),
                 )
             })
             .collect();
@@ -1195,11 +1195,11 @@ mod tests {
 
         let raster = (1024, 1024);
         let old = |column| key(&memory.document, (1, 256), document, (column, 0, 1));
-        let blank: [Painted; 1] = [("0", &|_, _| 0)];
+        let even: [Painted; 1] = [("0", &|_, _| 1)];
         let cache = TileCache::new(2 << 16, None);
         // The stand-in of the first cell reads the older one alone.
-        put(&cache, old(0), raster, &blank);
-        put(&cache, old(2), raster, &blank);
+        put(&cache, old(0), raster, &even);
+        put(&cache, old(2), raster, &even);
         let of = (1, PPI);
         let first = (&order[..1], 32);
         let made = finer(
@@ -1212,7 +1212,7 @@ mod tests {
             first,
         );
         assert_eq!(made.map(|(made, _)| made.len()), Ok(1));
-        put(&cache, old(3), raster, &blank);
+        put(&cache, old(3), raster, &even);
         assert!(
             !cache.contains(&old(0)) && cache.contains(&old(2)),
             "the oldest went"

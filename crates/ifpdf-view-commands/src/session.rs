@@ -14,14 +14,16 @@
 //! renderer's `size` and `raster`, called on the calling thread, run under a panic border: a panic
 //! is a refusal of the page.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use ifpdf_host::Cancel;
-use ifpdf_view_document::{Document, Guard, NotOpened, refused};
+use ifpdf_view_document::{
+    ColorFacts, ColorWalk, Document, Guard, NotOpened, WalkEnd, WalkStop, refused,
+};
 use ifpdf_view_drawing::{
     CUT_PAGE_BYTES, DrawError, FREED_AT_ONCE, FoundBeside, InkKind, KEPT_BYTES, Kept, KeptCounts,
     OVERVIEW, PictureProfile, Render, ShownInks, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage,
@@ -118,6 +120,8 @@ pub(crate) mod key_sets;
 pub(crate) mod letters;
 #[path = "linked.rs"]
 pub(crate) mod linked;
+#[path = "memory.rs"]
+pub(crate) mod memory;
 #[path = "meter.rs"]
 pub(crate) mod meter;
 #[path = "misregistration.rs"]
@@ -320,6 +324,32 @@ struct Open {
     small: thumbnails::Small,
     /// What is known of the embedded profiles of its CMYK objects.
     profiles: object_profiles::Known,
+    /// The walk of its pages for the warnings of its colors, while pages are left to walk.
+    walking: Option<Walking>,
+}
+
+/// The walk of a document's pages.
+struct Walking {
+    document: Document,
+    walk: Arc<ColorWalk>,
+    /// The pages done, however the jobs that walked them ended.
+    done: Arc<BTreeMap<u32, WalkEnd>>,
+}
+
+/// The walk in flight, the session's one.
+struct WalkJob {
+    document: DocumentId,
+    handle: JobHandle,
+    log: JobLog,
+    stop: Arc<WalkStop>,
+    /// No page begins any more: the one begun first may run on, on one core.
+    gave_way: bool,
+}
+
+/// What a walk's job gives: the pages it has walked, and once none is left what they tell.
+struct Walked {
+    pages: Vec<(u32, WalkEnd)>,
+    facts: Option<(ColorFacts, object_profiles::Walked)>,
 }
 
 impl Open {
@@ -331,9 +361,35 @@ impl Open {
         }
     }
 
-    /// Puts View's own warnings by the document's information, `info`, among its remarks. A made PDF
-    /// has none: its colors are its maker's, and no other program will convert it.
-    fn warn_of_colors(&mut self, info: &ifpdf_view_document::FileInfo) {
+    /// Takes the document's information, `info`, with the profiles read by it, and tells whether
+    /// pages are to be walked for the warnings.
+    fn take_info(
+        &mut self,
+        info: &ifpdf_view_document::FileInfo,
+        profiles: Vec<object_profiles::Read>,
+    ) -> bool {
+        self.warn_of_colors(info, None);
+        self.profiles.set_read(profiles);
+        // Made by the job that read the information.
+        let walk = self.document.color_walk(info);
+        self.walking = walk
+            .filter(|walk| !walk.chosen().is_empty())
+            .map(|walk| Walking {
+                document: self.document.clone(),
+                walk,
+                done: Arc::default(),
+            });
+        self.walking.is_some()
+    }
+
+    /// Puts View's own warnings by the document's information, `info`, and by the walk of its pages
+    /// among its remarks. A made PDF has none: its colors are its maker's, and no other program will
+    /// convert it.
+    fn warn_of_colors(
+        &mut self,
+        info: &ifpdf_view_document::FileInfo,
+        walked: Option<&ColorFacts>,
+    ) {
         if self.document.made().is_some() {
             return;
         }
@@ -341,7 +397,7 @@ impl Open {
             PictureProfile::Own { .. } => self.document.intent_profile().and_then(Result::ok),
             PictureProfile::BuiltIn(_) => None,
         };
-        if let Some(colors) = info.print_colors(own.map(|own| &own.sha256)) {
+        if let Some(colors) = info.print_colors(own.map(|own| &own.sha256), walked) {
             let pages = self.document.page_count();
             self.remarks = crate::remarks::of_colors(&colors, &self.picture, pages);
         }
@@ -496,6 +552,9 @@ enum Kind {
     /// The walk of a page's painted geometry for the Size Gauge's catch, under the view's
     /// geometry generation.
     Geometry,
+    /// The walk for the widths of a page's strokes for the Tape Measure, once its geometry is held,
+    /// under the generation of that.
+    Widths,
     /// The reading of a page's live text for the Size Gauge's readout, under the view's letters
     /// generation.
     Letters,
@@ -689,6 +748,10 @@ pub struct Session {
     info_queue: VecDeque<(DocumentId, Document)>,
     /// The one gathering spawned: its document and its job.
     info_job: Option<(DocumentId, JobHandle, JobLog)>,
+    /// The documents with pages left to walk for the warnings of their colors, in the order of their
+    /// information, but for the one being walked ([`Walking`]).
+    walk_queue: VecDeque<DocumentId>,
+    walk_job: Option<WalkJob>,
     /// The comments of each open document and their reading.
     comments: comments::Reading,
     /// The die lines being read.
@@ -731,6 +794,13 @@ pub struct Session {
     rest: Duration,
     /// The most a tool's search keeps of the page's decoded parts, bytes.
     search_store: u64,
+    /// The bytes of the pieces each window holds of its pictures ([`Session::set_window_bytes`]).
+    window_bytes: HashMap<WindowId, u64>,
+    /// The finders' stores let go since the last reclaim, while they are freed.
+    stores_going: Option<barcodes::Going>,
+    /// Each store let go is freed 50 ms late, and counted then: for the tests of this crate.
+    #[cfg(test)]
+    stores_freed: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// The passes of the finders over the pages of the open documents.
     passes: pass::Passes,
     /// The pages whose total coverage is checked at the measurement resolution.
@@ -880,6 +950,8 @@ impl Session {
             shared: Default::default(),
             info_queue: VecDeque::new(),
             info_job: None,
+            walk_queue: VecDeque::new(),
+            walk_job: None,
             comments: comments::Reading::default(),
             die_jobs: Vec::new(),
             overview_jobs: HashMap::new(),
@@ -899,6 +971,10 @@ impl Session {
             stages: PollStages::new(std::time::Instant::now()),
             rest: Duration::ZERO,
             search_store: barcodes::KEPT,
+            window_bytes: HashMap::new(),
+            stores_going: None,
+            #[cfg(test)]
+            stores_freed: None,
             passes: pass::Passes::default(),
             coverage: sums::Coverage::new(),
             around: Around::Off,
@@ -1224,8 +1300,10 @@ impl Session {
         }
     }
 
-    /// Stops the session's map call, its plan dropped; its pins stay.
+    /// Stops the session's map call, its plan dropped; its pins stay. The walk for the
+    /// warnings of colors gives way with it.
     pub(super) fn stop_maps(&mut self) {
+        self.walk_gives_way();
         for window in self.windows.clone() {
             let Some(view) = self.views.get_mut(&window) else {
                 continue;
@@ -1325,6 +1403,10 @@ impl Session {
                     .iter()
                     .any(|window| matches!(self.need(*window), Ok(None)) && self.map_ready(*window))
         });
+        // So does the walk for the warnings of colors.
+        let walk = self
+            .session_rest()
+            .filter(|at| with_map && *at > now && self.walk_due());
         // So does the level; a waiting window's mark shows after its first
         // `PREPARE_MARK`.
         let level = self.session_rest().filter(|at| {
@@ -1354,6 +1436,7 @@ impl Session {
             })
             .chain(ring)
             .chain(map)
+            .chain(walk)
             .chain(level)
             .chain(mark)
             .chain(self.deeper_wakes(now))
@@ -1608,9 +1691,12 @@ impl Session {
     pub fn on_pressure(&mut self, level: Pressure) {
         let rises = level > self.pressure;
         if rises {
-            for open in self.documents.values_mut() {
-                open.codes.drop_kept();
-                open.small.drop_store();
+            let stores: Vec<_> = (self.documents.values_mut())
+                .map(|open| (open.codes.take_store(), open.small.take_store()))
+                .filter(|(codes, small)| codes.is_some() || small.is_some())
+                .collect();
+            if !stores.is_empty() {
+                self.drop_and_reclaim(stores, true);
             }
             // Each in flight holds the store dropped; those in view are asked again without one.
             self.stop_thumbnails(|_, _| true);
@@ -1625,6 +1711,7 @@ impl Session {
         if !rises {
             return;
         }
+        self.stop_walk();
         for window in self.windows.clone() {
             self.release_map(window);
         }
@@ -1695,8 +1782,9 @@ impl Session {
     }
 
     /// While the open documents' kept stores hold more than the limit: lets go of the walks and
-    /// letters nothing reads, then clears background stores, the least recently in front first; then gives the tiles what they leave of
-    /// Unlimited; at every poll.
+    /// letters nothing reads, then clears background stores, the least recently in front first; keeps
+    /// the finders' stores within theirs; then gives the tiles what they all leave of Unlimited;
+    /// at every poll.
     fn keep_within(&mut self) {
         let mut held = self.kept_held();
         if held > self.kept_limit {
@@ -1713,7 +1801,9 @@ impl Session {
                 }
             }
         }
-        self.fit_tile_memory(held);
+        self.keep_finders_within();
+        self.fit_tile_memory(self.engine_held());
+        self.reclaim_stores();
     }
 
     /// Sets how a pass's cells go to engine calls: by each page's mark by default.
@@ -2316,6 +2406,7 @@ impl Session {
         self.forget_catch(id);
         self.pictures.forget(id);
         self.near.remove(&id);
+        self.window_bytes.remove(&id);
         self.rows_near.remove(&id);
         self.colors.remove(&id);
         self.panel_windows.retain(|(window, _)| *window != id);
@@ -2357,7 +2448,7 @@ impl Session {
 
     /// Whether a job of the session runs.
     pub fn busy(&self) -> bool {
-        self.map_runs() || self.busy_but_map()
+        self.map_runs() || self.walk_job.is_some() || self.busy_but_map()
     }
 
     /// Whether the map's job runs.
@@ -2365,15 +2456,15 @@ impl Session {
         self.running.iter().any(|job| job.kind == Kind::Map)
     }
 
-    /// Whether a job of the session runs but the map's: `tile_time` never waits for the map.
-    ///
+    /// Whether a job of the session runs but the map's and the walk's for the warnings of colors:
+    /// `tile_time` never waits for either.
     pub fn busy_but_map(&self) -> bool {
         self.works_but_map() || self.attendance_busy()
     }
 
     /// Whether a job of View's own runs, the map's too.
     fn works(&self) -> bool {
-        self.map_runs() || self.works_but_map()
+        self.map_runs() || self.walk_job.is_some() || self.works_but_map()
     }
 
     fn works_but_map(&self) -> bool {
@@ -3078,6 +3169,7 @@ impl Session {
                 Kind::Codes => self.apply_reading(job.window, result),
                 Kind::Frame => self.apply_frame(job.window, job.generation, result),
                 Kind::Geometry => self.apply_geometry(job.window, job.generation, result),
+                Kind::Widths => self.apply_widths(job.window, job.generation, result),
                 Kind::Letters => self.apply_letters(job.window, job.generation, result),
                 Kind::Objects => self.apply_objects(job.window, job.generation, result),
                 Kind::Catch => {
@@ -3087,6 +3179,7 @@ impl Session {
             };
         }
         changed |= self.apply_info();
+        changed |= self.apply_walk();
         changed |= self.apply_comments();
         // Before the points are read again: they ask whether the page has such a profile.
         self.hear_profiles(false);
@@ -3118,6 +3211,9 @@ impl Session {
         changed |= self.schedule_overviews(jobs);
         changed |= self.schedule_meter(jobs);
         changed |= self.schedule_frames(jobs);
+        if self.walk_waited() {
+            self.walk_gives_way();
+        }
         self.schedule_check(jobs);
         changed |= self.schedule_search(jobs);
         changed |= self.schedule_dies(jobs);
@@ -3131,6 +3227,7 @@ impl Session {
         changed |= notes != self.notes_seen;
         self.notes_seen = notes;
         self.start_info(jobs);
+        self.start_walk(jobs);
         self.start_comments(jobs);
         self.start_host(jobs);
         self.start_look(jobs);
@@ -3172,7 +3269,7 @@ impl Session {
             Kind::Map => view.map.generation,
             Kind::Search => view.search.generation,
             Kind::Frame => view.held_frame.generation,
-            Kind::Geometry => view.geometry.generation,
+            Kind::Geometry | Kind::Widths => view.geometry.generation,
             Kind::Letters => view.letters.generation,
             Kind::Reload => self.files.reload_number(job.window).unwrap_or_default(),
             Kind::Apply | Kind::Coverage | Kind::Codes | Kind::Objects | Kind::Catch => {
@@ -3390,9 +3487,10 @@ impl Session {
             }
             Err(JobError::Failed(error)) => InfoState::Failed(error),
         };
-        if let (InfoState::Ready(info), Some(open)) = (&*state, self.documents.get_mut(&id)) {
-            open.warn_of_colors(info);
-            open.profiles.set_read(profiles);
+        if let (InfoState::Ready(info), Some(open)) = (&*state, self.documents.get_mut(&id))
+            && open.take_info(info, profiles)
+        {
+            self.walk_queue.push_back(id);
         }
         self.hear_profiles(true);
         let windows: Vec<WindowId> = self
@@ -3422,6 +3520,161 @@ impl Session {
             let log = self.job_spawned(None, "info", Vec::new());
             self.info_job = Some((id, handle, log));
         }
+    }
+
+    /// Whether a walk for the warnings of colors is to start: a document has pages left to walk, and
+    /// none runs, a page of a walk that gave way counted.
+    fn walk_due(&self) -> bool {
+        self.walk_job.is_none() && !self.walk_queue.is_empty()
+    }
+
+    /// Whether a walk runs that has not given way.
+    pub(super) fn walk_whole(&self) -> bool {
+        self.walk_job.as_ref().is_some_and(|job| !job.gave_way)
+    }
+
+    /// Whether the map waits for the walk: one is due or runs on all its threads. A page that runs on
+    /// from a walk that gave way holds nothing at rest.
+    pub(super) fn walk_holds_map(&self) -> bool {
+        self.walk_due() || self.walk_whole()
+    }
+
+    /// Whether the level made at rest waits for the walk, as for the map, which comes after it.
+    pub(super) fn walk_goes(&self) -> bool {
+        self.walk_whole() || self.walk_due() && self.walk_may()
+    }
+
+    /// Whether what a person waits for before the walk is due or runs: a check of the total
+    /// coverage, a tool's search, a page in small of the Pages drawer. One only wanted, which has no
+    /// room, holds nothing: it stays wanted for good.
+    fn walk_waited(&self) -> bool {
+        self.thumbnailing.runs()
+            || self.check_waited()
+            || self.search_in_flight()
+            || self.windows.iter().any(|window| self.search_due(*window))
+    }
+
+    /// Whether the walk may start now: after all work at rest but the page map, which has conditions
+    /// of its own ([`Session::map_ready`]) that are false for good once it is done or switched off.
+    fn walk_may(&self) -> bool {
+        self.at_last(|_| true) && !self.walk_waited() && !self.level_comes()
+    }
+
+    /// The walk gives way: no page begins, those in hand stop, but for the one begun first. That one
+    /// runs to its end, or a heavy page would begin anew at each zoom and never end.
+    pub(super) fn walk_gives_way(&mut self) {
+        if let Some(job) = self.walk_job.as_mut().filter(|job| !job.gave_way) {
+            job.stop.give_way();
+            job.gave_way = true;
+        }
+    }
+
+    /// Stops the walk with every page in hand; the pages done are kept.
+    fn stop_walk(&mut self) {
+        if let Some(job) = &mut self.walk_job {
+            job.stop.stop();
+            job.gave_way = true;
+        }
+    }
+
+    /// Starts the walk of the pages left of the first document that has some, where it may.
+    fn start_walk(&mut self, jobs: &Jobs) {
+        if !self.walk_due() || !self.walk_may() {
+            return;
+        }
+        while let Some(id) = self.walk_queue.pop_front() {
+            let open = self.documents.get(&id);
+            let Some(walking) = open.and_then(|open| open.walking.as_ref()) else {
+                continue;
+            };
+            let (walk, done) = (Arc::clone(&walking.walk), Arc::clone(&walking.done));
+            let document = walking.document.clone();
+            let stop = Arc::new(WalkStop::default());
+            let (render, flag) = (Arc::clone(&self.render), Arc::clone(&stop));
+            let handle = jobs.spawn(Job::new(move |ended| {
+                let hook = Arc::clone(&flag);
+                ended.on_stop(move || hook.stop());
+                let (pages, facts) = walked(render.as_ref(), &walk, &done, &flag);
+                // Stopped among the profiles, it goes on with them at the next rest: no page is left.
+                let facts = facts.and_then(|facts| {
+                    let stopped = || flag.is_stopped();
+                    let profiles = object_profiles::walked(&document, &walk, &facts, stopped)?;
+                    Some((facts, profiles))
+                });
+                Ok(Box::new(Walked { pages, facts }))
+            }));
+            let log = self.job_spawned(None, "walk", Vec::new());
+            self.walk_job = Some(WalkJob {
+                document: id,
+                handle,
+                log,
+                stop,
+                gave_way: false,
+            });
+            return;
+        }
+    }
+
+    /// Applies the walk's result when it has arrived: its pages are kept, and with the last of them
+    /// the facts join the warnings. The facts of one that failed are dropped, and it is not begun
+    /// again.
+    fn apply_walk(&mut self) -> bool {
+        let Some(job) = self.walk_job.take() else {
+            return false;
+        };
+        let Some(result) = job.handle.try_result() else {
+            self.walk_job = Some(job);
+            return false;
+        };
+        let result = result.map(|value| value.downcast::<Walked>().ok());
+        let outcome = match &result {
+            Ok(Some(walked)) if walked.facts.is_some() => "finished",
+            Ok(Some(_)) | Err(JobError::Stopped) => "stopped",
+            Ok(None) | Err(_) => "failed",
+        };
+        let call = CallLog::ran(&job.handle, outcome);
+        self.job_ended(
+            None,
+            "walk",
+            &job.log,
+            (outcome, None),
+            call.as_ref(),
+            std::time::Instant::now(),
+        );
+        let id = job.document;
+        let Some(open) = self.documents.get_mut(&id) else {
+            return false;
+        };
+        let Some(walked) = result.ok().flatten().map(|walked| *walked) else {
+            if let Some(walking) = open.walking.take() {
+                walking.walk.release_profiles();
+            }
+            return false;
+        };
+        let Some((facts, profiles)) = walked.facts else {
+            if let Some(walking) = &mut open.walking {
+                Arc::make_mut(&mut walking.done).extend(walked.pages);
+            }
+            self.walk_queue.push_front(id);
+            return false;
+        };
+        open.walking = None;
+        if let Some(InfoState::Ready(info)) = self.info.get(&id) {
+            open.warn_of_colors(info, Some(&facts));
+        }
+        open.profiles.set_walked(profiles);
+        true
+    }
+
+    /// Whether the warnings of the document `window` shows are whole: its pages are walked, or none
+    /// will be.
+    pub(crate) fn walked(&self, window: WindowId) -> bool {
+        let id = self.views.get(&window).and_then(|view| view.document);
+        let Some((id, open)) = id.and_then(|id| Some((id, self.documents.get(&id)?))) else {
+            return false;
+        };
+        let read = !matches!(self.info.get(&id), None | Some(InfoState::Reading));
+        open.document.made().is_some() || read && open.walking.is_none()
     }
 
     /// Makes each window's small picture follow its whole-page one
@@ -3727,6 +3980,7 @@ impl Session {
                 came: std::time::Instant::now(),
                 small: thumbnails::Small::default(),
                 profiles: object_profiles::Known::default(),
+                walking: None,
                 source,
                 anew_of,
                 file,
@@ -3742,9 +3996,9 @@ impl Session {
             Some(Arrived { state, profiles }) => {
                 // Arrived with the version, not by the job of the information: the same warnings.
                 if let (InfoState::Ready(info), Some(open)) = (&state, self.documents.get_mut(&id))
+                    && open.take_info(info, profiles)
                 {
-                    open.warn_of_colors(info);
-                    open.profiles.set_read(profiles);
+                    self.walk_queue.push_back(id);
                 }
                 self.info.insert(id, state);
             }
@@ -4368,6 +4622,10 @@ impl Session {
         self.comments.drop_unused(&shown);
         self.shared.drop_unused(&shown);
         self.info_queue.retain(|(id, _)| shown.contains(id));
+        self.walk_queue.retain(|id| shown.contains(id));
+        if let Some(job) = (self.walk_job.as_ref()).filter(|job| !shown.contains(&job.document)) {
+            job.handle.stop();
+        }
         self.timing.forget_documents(&shown);
         if let Some((id, handle, _)) = &mut self.info_job
             && !shown.contains(id)
@@ -5165,10 +5423,37 @@ fn gathered(
         }
     }
     let profiles = object_profiles::read(document, &info, || stop.is_stopped());
+    // Kept in the document: which pages are to be walked is asked on the interface's thread.
+    let _ = document.color_walk(&info);
     if stop.is_stopped() {
         return Err(JobError::Stopped);
     }
     Ok((Arc::new(info), profiles))
+}
+
+/// The walk of the pages of `walk` that are not among those `done`, until `stop` ends it.
+fn walked(
+    render: &dyn Render,
+    walk: &ColorWalk,
+    done: &BTreeMap<u32, WalkEnd>,
+    stop: &WalkStop,
+) -> (Vec<(u32, WalkEnd)>, Option<ColorFacts>) {
+    let left: Vec<u32> = (walk.chosen().iter().copied())
+        .filter(|page| !done.contains_key(page))
+        .collect();
+    let ended = Mutex::new(Vec::new());
+    render.color_walk(walk, &left, stop, &|page, end| {
+        if !matches!(end, WalkEnd::Stopped) {
+            let mut ended = ended.lock().unwrap_or_else(PoisonError::into_inner);
+            ended.push((page, end));
+        }
+    });
+    let pages = ended.into_inner().unwrap_or_else(PoisonError::into_inner);
+    let facts = (pages.len() == left.len()).then(|| {
+        let new = pages.iter().map(|(page, end)| (*page, end));
+        ColorFacts::of(done.iter().map(|(page, end)| (*page, end)).chain(new))
+    });
+    (pages, facts)
 }
 
 /// What a making gives beside the PDF; nothing for any other document.

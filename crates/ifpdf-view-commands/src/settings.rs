@@ -1079,7 +1079,7 @@ impl Session {
         let (mib, memory) = (self.start.tile_memory_mib, self.machine_memory);
         let bound = memory_bound(mib, memory);
         self.unlimited = (memory_choice(mib, memory) == UNLIMITED).then_some(bound);
-        let bound = self.shared_bound(self.kept_held()).unwrap_or(bound);
+        let bound = self.shared_bound(self.engine_held()).unwrap_or(bound);
         let dropped = self.cache.set_bound_later(bound);
         if !dropped.is_empty() {
             let off = dropped.len() > FREED_AT_ONCE;
@@ -1087,7 +1087,7 @@ impl Session {
         }
     }
 
-    /// Under Unlimited, the tiles' bound beside documents' kept stores holding `held`: they share
+    /// Under Unlimited, the tiles' bound beside the engine's stores holding `held`: they share
     /// the half of the memory, the tiles never under [`TILES_LEAST`].
     fn shared_bound(&self, held: u64) -> Option<u64> {
         let half = self.unlimited?;

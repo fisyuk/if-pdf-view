@@ -199,6 +199,94 @@ pub struct TileKey {
     pub row: u32,
 }
 
+/// The samples of one plane of a tile or of its ring, row by row. An empty plane, all of zeros, holds
+/// its length alone, for a page may have 68 inks and a tile few of them. It reads as a
+/// slice and is never changed in place: whoever changes samples makes them anew from a `Vec`.
+#[derive(Clone)]
+pub struct Samples(Held);
+
+#[derive(Clone)]
+enum Held {
+    Laid(Vec<u8>),
+    /// The length of an empty plane no longer than [`ZEROS`].
+    Empty(usize),
+    /// An empty plane longer than that, its zeros its own.
+    Long(Vec<u8>),
+}
+
+/// What an empty plane reads as: as long as the longest plane of a tile, one with its ring.
+static ZEROS: [u8; ((TILE_SIDE + 2 * RING) * (TILE_SIDE + 2 * RING)) as usize] =
+    [0; ((TILE_SIDE + 2 * RING) * (TILE_SIDE + 2 * RING)) as usize];
+
+impl Samples {
+    /// A plane known to be empty.
+    pub(crate) fn empty(length: usize) -> Samples {
+        Samples(if length <= ZEROS.len() {
+            Held::Empty(length)
+        } else {
+            Held::Long(vec![0; length])
+        })
+    }
+
+    /// Whether a sample is other than 0: as found when they were made, with no look at them.
+    pub fn laid(&self) -> bool {
+        matches!(self.0, Held::Laid(_))
+    }
+
+    /// The bytes they take in memory.
+    fn held(&self) -> usize {
+        match &self.0 {
+            Held::Laid(samples) | Held::Long(samples) => samples.len(),
+            Held::Empty(_) => 0,
+        }
+    }
+}
+
+impl From<Vec<u8>> for Samples {
+    /// Looks at the samples: of an empty plane the buffer is given back at once.
+    fn from(samples: Vec<u8>) -> Samples {
+        if laid(&samples) {
+            Samples(Held::Laid(samples))
+        } else {
+            Samples::empty(samples.len())
+        }
+    }
+}
+
+impl std::ops::Deref for Samples {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            Held::Laid(samples) | Held::Long(samples) => samples,
+            Held::Empty(length) => ZEROS.get(..*length).unwrap_or_default(),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a Samples {
+    type Item = &'a u8;
+    type IntoIter = std::slice::Iter<'a, u8>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl PartialEq for Samples {
+    fn eq(&self, other: &Samples) -> bool {
+        self[..] == other[..]
+    }
+}
+
+impl Eq for Samples {}
+
+impl std::fmt::Debug for Samples {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self[..].fmt(f)
+    }
+}
+
 /// One plate of a tile: its colorant name (the engine's text of the PDF name,
 /// `ifpdf_info::name`), its CMYK equivalent (frac 0…32760, as `ifpdf_render::Plane::equivalent`),
 /// its 8-bit samples, row by row, and the ink's own color ([`Plate::own`]). Made by [`Plate::new`],
@@ -207,27 +295,31 @@ pub struct TileKey {
 pub struct Plate {
     pub name: String,
     pub equivalent: Option<[u16; 4]>,
-    pub samples: Vec<u8>,
+    pub samples: Samples,
     own: Option<OwnColor>,
 }
 
 impl Plate {
     /// A plate of an ink without a color of its own.
-    pub fn new(name: impl Into<String>, equivalent: Option<[u16; 4]>, samples: Vec<u8>) -> Plate {
+    pub fn new(
+        name: impl Into<String>,
+        equivalent: Option<[u16; 4]>,
+        samples: impl Into<Samples>,
+    ) -> Plate {
         Plate {
             name: name.into(),
             equivalent,
-            samples,
+            samples: samples.into(),
             own: None,
         }
     }
 
     /// The plate of the same ink with other samples.
-    pub fn like(&self, samples: Vec<u8>) -> Plate {
+    pub fn like(&self, samples: impl Into<Samples>) -> Plate {
         Plate {
             name: self.name.clone(),
             equivalent: self.equivalent,
-            samples,
+            samples: samples.into(),
             own: self.own.clone(),
         }
     }
@@ -261,7 +353,7 @@ pub struct Ring {
     pub region: Region,
     /// For each plate, in the plates' order, the samples of that region outside the tile, row by
     /// row.
-    pub samples: Vec<Vec<u8>>,
+    pub samples: Vec<Samples>,
 }
 
 impl Ring {
@@ -271,7 +363,7 @@ impl Ring {
         tile: Region,
         raster: (u32, u32),
         plates: usize,
-        mut samples: impl FnMut(usize) -> Option<Vec<u8>>,
+        mut samples: impl FnMut(usize) -> Option<Samples>,
     ) -> Option<Ring> {
         let region = grown(tile, RING, raster);
         let pixels = outside(region, tile).map(|(_, length)| length).sum();
@@ -281,25 +373,30 @@ impl Ring {
         (region != tile).then_some(Ring { region, samples })
     }
 
-    /// The ring of the tile at `tile` of a raster out of the planes of `drawn`, which holds it.
+    /// The ring of the tile at `tile` of a raster out of the planes of `drawn`, which holds it;
+    /// `laid` tells of each whether it has a sample in all of `drawn`.
     pub(crate) fn cut(
         tile: Region,
         raster: (u32, u32),
         drawn: Region,
         planes: &[Plane],
+        laid: &[bool],
     ) -> Option<Ring> {
         let region = grown(tile, RING, raster);
         let (width, stride) = (region.width as usize, drawn.width as usize);
         let first = (region.y - drawn.y) as usize * stride + (region.x - drawn.x) as usize;
-        let mut planes = planes.iter();
+        let mut planes = planes.iter().zip(laid);
         Ring::read(tile, raster, planes.len(), |pixels| {
-            let (_, _, samples) = planes.next()?;
+            let ((_, _, samples), laid) = planes.next()?;
+            if !laid {
+                return Some(Samples::empty(pixels));
+            }
             let mut cut = Vec::with_capacity(pixels);
             for (at, length) in outside(region, tile) {
                 let from = first + at / width * stride + at % width;
                 cut.extend_from_slice(samples.get(from..from + length)?);
             }
-            Some(cut)
+            Some(cut.into())
         })
     }
 }
@@ -337,17 +434,30 @@ pub struct Tile {
 }
 
 impl Tile {
-    /// The bytes of the samples, the lines' and the ring's among them. The own colors of the inks are
+    /// The bytes held: of the samples, the lines' and the ring's among them, and of a plate without
+    /// a sample its record, or a cache full of white tiles would have no bound. The own colors of the inks are
     /// not counted, as their names are not: 1.5 KB each, shared by the tiles of a call.
     pub fn bytes(&self) -> u64 {
-        let plates = self.plates.iter().map(|plate| plate.samples.len());
-        let ring = (self.ring.iter()).flat_map(|ring| ring.samples.iter().map(Vec::len));
+        let plates = self.plates.iter().map(|plate| match plate.samples.held() {
+            0 => size_of::<Plate>() + plate.name.len(),
+            held => held,
+        });
+        let ring = (self.ring.iter()).flat_map(|ring| ring.samples.iter().map(Samples::held));
         let lines = (self.lines.iter()).flat_map(|of| [of.share.len(), of.ground.len()]);
         plates
             .chain(lines)
             .chain(ring)
             .map(|bytes| u64::try_from(bytes).unwrap_or(u64::MAX))
             .fold(0, u64::saturating_add)
+    }
+
+    /// The bytes of the samples as they are read, those of the empty planes too: the work ahead shares
+    /// out the disk by them, as by [`Tile::planes`], and `finer` bounds what it gives to read.
+    pub(crate) fn full_bytes(&self) -> u64 {
+        let plates = self.plates.iter().map(|plate| plate.samples.len());
+        let ring = (self.ring.iter()).flat_map(|ring| ring.samples.iter().map(|of| of.len()));
+        let lines = (self.lines.iter()).flat_map(|of| [of.share.len(), of.ground.len()]);
+        plates.chain(ring).chain(lines).map(|of| of as u64).sum()
     }
 
     /// The ground's sample of the plate `name`; 0 in a tile without lines or without the plate.
@@ -374,11 +484,11 @@ impl Tile {
         let mut plates = Vec::new();
         for (plate, about) in self.plates.iter().zip(&ring.samples) {
             let is_shown = shown.inks.iter().any(|ink| ink.name == plate.name);
-            if !is_shown || !(laid(&plate.samples) || laid(about)) {
+            if !is_shown || !(plate.samples.laid() || about.laid()) {
                 continue;
             }
             let mut samples = vec![0; stride * ring.region.height as usize];
-            let mut rest = about.as_slice();
+            let mut rest = &about[..];
             for (at, length) in outside(ring.region, self.region) {
                 let (run, after) = rest.split_at_checked(length)?;
                 samples.get_mut(at..at + length)?.copy_from_slice(run);
@@ -1437,7 +1547,7 @@ pub fn render_k1(
         .filter(|tile| wanted.contains(&(tile.key.column, tile.key.row)))
         .map(Arc::new)
         .collect();
-    let sizes: Vec<u64> = tiles.iter().map(|tile| tile.bytes()).collect();
+    let sizes: Vec<u64> = tiles.iter().map(|tile| tile.full_bytes()).collect();
     let writing = Instant::now();
     let queued = store.write_waiting(tiles, &notes, 1, &request.cancel);
     done.written = queued.written;
@@ -1615,7 +1725,7 @@ pub fn render_map(
         tiles.push(tile);
     }
     if let Some(store) = store.filter(|_| writes) {
-        let sizes: Vec<u64> = tiles.iter().map(|tile| tile.bytes()).collect();
+        let sizes: Vec<u64> = tiles.iter().map(|tile| tile.full_bytes()).collect();
         let queued = store.write_waiting(tiles, &notes, request.ceiling, &request.cancel);
         done.written = queued.written;
         done.unwritten = queued.unwritten;
@@ -1668,6 +1778,7 @@ pub fn quick_first(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::format::cut_tiles;
     use crate::{Composite, ShownInks};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1812,6 +1923,62 @@ pub(crate) mod tests {
     }
 
     const ONE_TILE: u64 = (TILE_SIDE * TILE_SIDE) as u64;
+
+    /// An empty plane of a tile and of its ring takes no memory and reads as its zeros, and a cache of
+    /// white tiles has its bound.
+    #[test]
+    fn a_plane_without_ink_holds_nothing() {
+        const LAID: usize = 6;
+        let raster = (3 * TILE_SIDE, 3 * TILE_SIDE);
+        let cell = tile_region(1, 1, raster);
+        let drawn = grown(cell, RING, raster);
+        let pixels = (drawn.width * drawn.height) as usize;
+        let key = |column| TileKey {
+            hash: [1; 32],
+            options: 0,
+            page: 1,
+            ppi: 72,
+            k: 2,
+            column,
+            row: 1,
+        };
+        let plane = |value: u8| {
+            let name = format!("Spot {value:02}");
+            (name, None, vec![value; pixels])
+        };
+        let planes: Vec<Plane> = (0..68)
+            .map(|at| plane(if at < LAID { at as u8 + 1 } else { 0 }))
+            .collect();
+        let cut = |planes: &[Plane]| {
+            let mut tiles = cut_tiles(&[(1, 1)], raster, drawn, planes, |column, _| key(column));
+            tiles.pop().expect("a tile")
+        };
+        let tile = cut(&planes);
+        let record = size_of::<Plate>() + "Spot 00".len();
+        // With its ring a tile's plane has the pixels of the region drawn.
+        assert_eq!(tile.bytes(), (LAID * pixels + (68 - LAID) * record) as u64);
+        // Made from samples, as the disk's are, they are the same.
+        let ring = tile.ring.as_ref().expect("a ring");
+        let own = (cell.width * cell.height) as usize;
+        for ((plate, about), (.., of)) in tile.plates.iter().zip(&ring.samples).zip(&planes) {
+            assert_eq!(plate.samples[..], of[..own], "{}", plate.name);
+            assert_eq!(about[..], of[..pixels - own], "about {}", plate.name);
+            for samples in [&plate.samples, about] {
+                assert_eq!(Samples::from(samples.to_vec()).held(), samples.held());
+            }
+        }
+
+        let cache = TileCache::new(1 << 20, None);
+        let white = |column| Tile {
+            key: key(column),
+            ..cut(&planes[LAID..])
+        };
+        let taken = (0..1000).find(|column| {
+            drop(cache.put(white(*column)));
+            cache.stats().tiles <= *column as usize
+        });
+        assert!(taken.is_some(), "a cache of white tiles without a bound");
+    }
 
     /// a key holds the file's hash; the least recently used tile goes first; tiles a
     /// window holds stay, past the bound, until let go.
@@ -1998,7 +2165,7 @@ pub(crate) mod tests {
                 width: 4,
                 height: 4,
             },
-            plates: vec![Plate::new("", None, vec![0; 16])],
+            plates: vec![Plate::new("", None, vec![7; 16])],
             lines: None,
             ring: None,
         }
@@ -2051,7 +2218,7 @@ pub(crate) mod tests {
         let started = Instant::now();
         for column in 65_536..66_536 {
             let mut tile = small(column);
-            tile.plates[0].samples = vec![0; 32];
+            tile.plates[0].samples = vec![7; 32].into();
             cache.put(tile);
         }
         let took = started.elapsed();
