@@ -14,7 +14,7 @@ use ifpdf_geometry::{
     Region, StrokeAs,
 };
 use ifpdf_host::Cancel;
-use ifpdf_model::BoxKind;
+use ifpdf_model::{AnnotationChoice, BoxKind};
 use ifpdf_view_document::Document;
 
 use crate::dashes::{self, Color, Hatch, Pattern, Thing, Track, Wrong};
@@ -306,7 +306,7 @@ impl Painted {
     ) -> Result<(Painted, Option<[f64; 4]>), DrawError> {
         let found = page_of(document, page)?;
         let mut options = Options::default();
-        options.annotations = true;
+        options.annotations = AnnotationChoice::Print;
         options.layers = layers.engine();
         options.cancel = cancel.clone();
         options.marked = marked;

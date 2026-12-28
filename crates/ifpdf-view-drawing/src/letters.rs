@@ -6,7 +6,7 @@
 //! [`DrawError::Canceled`].
 
 use ifpdf_host::Cancel;
-use ifpdf_text::{Glyph, Options, PageText, Run, page_text};
+use ifpdf_text::{AnnotationChoice, Glyph, Options, PageText, Run, page_text};
 use ifpdf_view_document::Document;
 
 use crate::{DrawError, LayerChoice, canceled, engine_of, page_of, refused};
@@ -68,7 +68,7 @@ impl Letters {
     ) -> Result<Letters, DrawError> {
         let found = page_of(document, page)?;
         let mut options = Options::default();
-        options.annotations = true;
+        options.annotations = AnnotationChoice::Print;
         options.layers = layers.engine();
         options.limits.glyphs = LETTER_GLYPHS;
         options.shown = true;

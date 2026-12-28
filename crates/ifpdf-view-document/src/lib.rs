@@ -399,7 +399,7 @@ mod tests {
     use ifpdf_model::{Error, ErrorKind};
 
     use super::{Document, Guard, LONGEST_PDF, UNBOUNDED, length_refused, limits, refused};
-    use crate::testing::{deep_pdf, many_entries_pdf};
+    use crate::testing::{deep_pdf, info_pdf, many_entries_pdf};
 
     /// A small file keeps the engine's defaults but for the two ceilings its shares by the length
     /// stand under; a larger one gets each count the engine's falls short of, by its length, with no
@@ -493,6 +493,15 @@ mod tests {
             assert_eq!(told.why, why, "{kind:?}, {guard:?}");
             assert_eq!((told.code, told.reason), (error.code(), error.to_string()));
         }
+    }
+
+
+
+
+    #[test]
+    fn files_beside_the_document_are_not_read() {
+        let document = Document::open(info_pdf()).expect("the file opens");
+        assert!(document.engine().expect("a PDF").external_files_off());
     }
 
     /// a file is refused by its length where the engine would

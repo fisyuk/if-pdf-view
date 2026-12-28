@@ -7,8 +7,8 @@
 //! never a wrong one.
 
 use ifpdf_content::{
-    Color, ColorSpace, Flow, GState, Interpreter, Omitted, Options, Paint, PaintKind, Scope,
-    Segment, Sink,
+    AnnotationChoice, Color, ColorSpace, Flow, GState, Interpreter, Omitted, Options, Paint,
+    PaintKind, Scope, Segment, Sink,
 };
 use ifpdf_geometry::{Kind, Object};
 use ifpdf_host::Cancel;
@@ -83,7 +83,7 @@ fn strokes(
     let page = page_of(document, page)?;
     let engine = engine_of(document)?;
     let options = Options {
-        annotations: true,
+        annotations: AnnotationChoice::Print,
         ..Options::default()
     };
     let mut interpreter = Interpreter::with_layers(engine, engine.layers_ignored(), options);
