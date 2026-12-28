@@ -1,6 +1,6 @@
 //! The Report window: the report's draft as rows of controls, each
-//! running its command (`report.edit`, `report.picture`, `report.retake`, `report.save`,
-//! `report.send`, `report.stop`). The session's draft is the one truth: the type, the title and
+//! running its command (`report.edit`, `report.picture`, `report.paste`, `report.retake`,
+//! `report.save`, `report.send`, `report.stop`). The session's draft is the one truth: the type, the title and
 //! the description stay the widgets they are typed in, set from the draft when it differs (its
 //! clearing); the rows under them are made again whenever what they show ([`Model`]) changes.
 //! The rows scroll; the terms of sending and the buttons stand under them, always in sight.
@@ -12,8 +12,8 @@ use std::time::Instant;
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::problem::listener::Lines;
 use ifpdf_view_commands::problem::{
-    self, Pdf, REPORT_EDIT, REPORT_PICTURE, REPORT_RETAKE, REPORT_SAVE, REPORT_SEND, REPORT_STOP,
-    ReportFile, ReportKind, limits,
+    self, Pdf, REPORT_EDIT, REPORT_PASTE, REPORT_PICTURE, REPORT_RETAKE, REPORT_SAVE, REPORT_SEND,
+    REPORT_STOP, ReportFile, ReportKind, limits,
 };
 use ifpdf_view_commands::{Error, Invocation, Language, Session, Text, TextKey, Texts, units};
 use masonry::accesskit::{Node, Role};
@@ -127,6 +127,10 @@ pub(crate) struct Model {
     pub(crate) attach: bool,
     /// Each picture's name and size.
     pub(crate) pictures: Vec<(String, u64)>,
+    /// View can take a picture from the clipboard here: not under X11.
+    pub(crate) pastes: bool,
+    /// The last refusal of a picture.
+    pub(crate) refusal: Option<Error>,
     /// A report service: Send shown.
     pub(crate) service: bool,
     /// The upload page.
@@ -711,11 +715,11 @@ pub(crate) fn thumbnail(width: u32, height: u32, rgba: Vec<u8>) -> ImageData {
 
 /// What the window shows now: the draft, the reported window's file (its size read when its
 /// path is not `known`'s), the service, the page (the application's `site` when the session
-/// names none), and `thumbnail`, the snapshot's.
+/// names none), whether View `pastes` pictures here, and `thumbnail`, the snapshot's.
 pub(crate) fn model(
     session: &Session,
     known: &mut Option<(PathBuf, u64)>,
-    site: Option<&'static str>,
+    (site, pastes): (Option<&'static str>, bool),
     thumbnail: Option<&ImageData>,
 ) -> Model {
     let draft = session.report_draft();
@@ -747,6 +751,8 @@ pub(crate) fn model(
         pictures: (draft.pictures.iter())
             .map(|picture| (picture.name.clone(), picture.bytes.len() as u64))
             .collect(),
+        pastes,
+        refusal: draft.refusal.clone(),
         service: session.report_service().is_some(),
         page: session.report_page().or(site).unwrap_or_default(),
         state: draft.state.clone(),
@@ -763,11 +769,11 @@ pub(crate) fn model(
 pub(crate) fn refresh(
     tree: &mut impl Tree,
     state: &mut State,
-    (session, site): (&Session, Option<&'static str>),
+    (session, here): (&Session, (Option<&'static str>, bool)),
     thumbnail: Option<&ImageData>,
     texts: &Texts,
 ) -> Option<Invocation> {
-    let model = model(session, &mut state.file, site, thumbnail);
+    let model = model(session, &mut state.file, here, thumbnail);
     show(tree, state, model, thumbnail, texts)
 }
 
@@ -1070,7 +1076,8 @@ fn lower(
     rows.push(note.erased());
     rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
 
-    // The pictures, each with its remove, and Add Pictures….
+    // The pictures, each with its remove; under them Add Pictures… and Paste Picture, for beside the
+    // list the two leave no room for a name.
     let mut list = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
     if model.pictures.is_empty() {
         list = list.with_fixed(label(say("report-pictures-none", &[]), TEXT_COLOR));
@@ -1090,16 +1097,24 @@ fn lower(
         list = list.with_fixed(NewWidget::new(line));
     }
     let more = open && model.pictures.len() < limits::PICTURES;
-    let pictures = Flex::row()
-        .cross_axis_alignment(CrossAxisAlignment::Start)
-        .with(NewWidget::new(list), 1.0)
-        .with_fixed_spacer(GAP.px());
-    let pictures = add_button(
-        pictures,
+    let mut buttons = add_button(
+        Flex::row(),
         (say("report-add-pictures", &[]), more),
         Bound::Run(bare(REPORT_PICTURE.as_str())),
         bound,
     );
+    if model.pastes {
+        buttons = add_button(
+            buttons.with_fixed_spacer(8.px()),
+            (say("report-paste-picture", &[]), more),
+            Bound::Run(bare(REPORT_PASTE.as_str())),
+            bound,
+        );
+    }
+    let pictures = Flex::column()
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .with_fixed(NewWidget::new(list))
+        .with_fixed(NewWidget::new(buttons));
     let name = label(say("report-pictures", &[]), SECONDARY);
     rows.push(row(name, NewWidget::new(pictures)).erased());
     rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
@@ -1219,17 +1234,20 @@ fn lower(
         }
     }
 
-    // The last save, under the state's line: it says nothing of the sending.
-    match &model.saved {
-        Some(Ok(name)) => {
+    // The last save, under the state's line: it says nothing of the sending. A refusal of a picture
+    // stands in its place, so that the footer grows no higher.
+    match (&model.refusal, &model.saved) {
+        (Some(error), _) | (None, Some(Err(error))) => {
+            lines.push(label(reason(error), TEXT_COLOR).erased());
+        }
+        (None, Some(Ok(name))) => {
             lines.push(label(say("save-done", &[("name", name.clone())]), TEXT_COLOR).erased());
             if let (true, File::Disk { name, .. }) = (model.attach, &model.file) {
                 let line = say("report-saved-pdf", &[("name", name.clone())]);
                 lines.push(label(line, TEXT_COLOR).erased());
             }
         }
-        Some(Err(error)) => lines.push(label(reason(error), TEXT_COLOR).erased()),
-        None => {}
+        (None, None) => {}
     }
 
     // The footer: the state's lines, the terms of sending until the report is sent,
@@ -1484,6 +1502,8 @@ mod tests {
                 ("detail.png".to_string(), 240_000),
                 ("screen.jpg".to_string(), 1_250_000),
             ],
+            pastes: true,
+            refusal: None,
             service: true,
             page: "https://ifpdf.app",
             state: Sending::Idle,
@@ -1804,7 +1824,8 @@ mod tests {
     }
 
     /// the line of a sending that failed and the upload line are in sight whole, in a window
-    /// that saw it fail and in one opened after it; the rows stay where they were.
+    /// that saw it fail and in one opened after it; so is a picture's refusal, in the place of the
+    /// last save's line. The rows stay where they were.
     #[test]
     fn a_failures_line_is_in_sight() {
         let shot = picture();
@@ -1821,10 +1842,20 @@ mod tests {
         let upload = super::say(texts, &Language::ENGLISH, "report-upload", &[]);
         let seen = failed(Language::ENGLISH, &shot, texts);
         let opened = high(fullest(Language::ENGLISH, &shot), Some(&shot), MIN_SIZE);
-        for bench in [seen, opened] {
+        let refusal = Error::new("report.picture").arg("reason", "none");
+        let refused = texts.error(&Language::ENGLISH, &refusal);
+        let model = Model {
+            refusal: Some(refusal),
+            saved: Some(Ok("report.zip".to_string())),
+            ..fullest(Language::ENGLISH, &shot)
+        };
+        let pasted = high(model, Some(&shot), MIN_SIZE);
+        let both = vec![&failure, &upload];
+        let three = vec![&failure, &upload, &refused];
+        for (bench, lines) in [(seen, both.clone()), (opened, both), (pasted, three)] {
             let edge = bench.harness.get_widget(ROOT).ctx().bounding_box().y1;
             let found = labels(&bench);
-            for line in [&failure, &upload] {
+            for line in lines {
                 let found = found.iter().find(|(text, _)| text == line);
                 let place = found.expect("the line").1;
                 assert!(
@@ -1847,7 +1878,7 @@ mod tests {
         listener.before(plain("Before"));
         let wake = std::sync::Arc::new(|| {});
         session.set_report_listener(Some(listener), None, wake);
-        let lines = super::model(&session, &mut None, None, None).lines;
+        let lines = super::model(&session, &mut None, (None, true), None).lines;
         assert_eq!((lines.before, lines.after), (plain("Before"), None));
 
         let shot = picture();
@@ -2220,6 +2251,7 @@ mod tests {
             ),
             ("Retake", "report.retake", json!({})),
             ("Add Pictures…", "report.picture", json!({})),
+            ("Paste Picture", "report.paste", json!({})),
             ("Save Zip…", "report.save", json!({})),
         ];
         for (text, id, settings) in cases {
@@ -2290,6 +2322,14 @@ mod tests {
                 ..KeyboardEvent::default()
             }));
         assert_eq!(acted(&mut bench), Some(Asked::Close));
+        // Where View takes no picture from the clipboard there is no button for it.
+        let without = Model {
+            pastes: false,
+            ..full(Language::ENGLISH, &shot)
+        };
+        let without = sized(without, Some(&shot), 1.0);
+        let pastes = |(_, bound): &(WidgetId, Bound)| matches!(bound, Bound::Run(run) if run.id == "report.paste");
+        assert!(!without.state.bound.iter().any(pastes));
         // While sending: Stop.
         let sending = Model {
             state: Sending::Sending,

@@ -5730,6 +5730,9 @@ pub enum WindowRequest {
     /// Draw the window's own scene again as the report's snapshot, given back by
     /// `Session::set_report_snapshot`; a headless runner drops it.
     Snapshot(WindowId),
+    /// Read the picture on the clipboard for the report of a problem, given back with this number by
+    /// `Session::paste_report_picture`; a headless runner drops it.
+    PastePicture(u64),
     /// Show `panel` in its own window, open already: bring that to the front; or close it.
     /// Dropped for a panel that declares none; a headless runner
     /// drops it too.

@@ -1,13 +1,12 @@
-//! The clipboard where View does it itself, under Wayland: the keys
-//! by which a text field asks for it and what became of a copy, judged by
-//! what the system told since. `platform::wayland` does the work and holds every Wayland object.
-//! Elsewhere the toolkit's own clipboard serves the keys, so outside the tests that part is Linux's
-//! alone. On every system: what the clipboard holds and its text, for the menus of a text field,
-//! since the toolkit keeps its clipboard to itself.
+//! What a paste in the Report window takes of what the clipboard holds, the same on every system,
+//! and the clipboard where View does it itself, under Wayland:
+//! the keys by which a text field asks for it and what became of a
+//! copy, judged by what the system told since. `platform::wayland` does the work and holds every
+//! Wayland object. Elsewhere the toolkit's own clipboard serves the keys. On every system too: what
+//! the clipboard holds and its text, for the menus of a text field, since the toolkit keeps
+//! its clipboard to itself.
 
-#[cfg(any(target_os = "linux", test))]
 use ifpdf_view_commands::{Key, Platform};
-#[cfg(any(target_os = "linux", test))]
 use masonry::core::KeyboardEvent;
 
 /// Whether the clipboard holds a text, by its types alone: what it holds is not read. On Linux it
@@ -48,7 +47,6 @@ pub(crate) fn text() -> Option<String> {
 }
 
 /// What a key asks of the clipboard in a text field.
-#[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
     Copy,
@@ -70,10 +68,9 @@ impl Asked {
     }
 }
 
-/// What a key pressed with Ctrl asks, by [`crate::keys::letter`].
-#[cfg(any(target_os = "linux", test))]
+/// What a key pressed with Ctrl asks, on macOS with ⌘, by [`crate::keys::letter`].
 pub(crate) fn asked(event: &KeyboardEvent) -> Option<Asked> {
-    if !event.modifiers.ctrl() {
+    if !crate::keys::mods(event.modifiers).primary {
         return None;
     }
     match crate::keys::letter(event, Platform::current())? {
@@ -81,6 +78,51 @@ pub(crate) fn asked(event: &KeyboardEvent) -> Option<Asked> {
         Key::X => Some(Asked::Cut),
         Key::V => Some(Asked::Paste),
         _ => None,
+    }
+}
+
+/// What the clipboard holds, by its types alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Holds {
+    pub(crate) text: bool,
+    pub(crate) picture: bool,
+    /// A copied file.
+    pub(crate) file: bool,
+}
+
+/// Who asks for a paste in the Report window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asker {
+    /// The key, and Paste of the Edit menu and of a text field's own.
+    Key,
+    /// The button Paste Picture: the command `report.paste`.
+    Button,
+}
+
+/// What a paste in the Report window takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Takes {
+    /// The text, into the field with the focus.
+    Text,
+    /// The picture, into the report.
+    Picture,
+    /// Nothing, and the person is told of Add Pictures….
+    File,
+    Nothing,
+}
+
+/// What a paste takes of what the clipboard `holds`:
+/// a text goes before a picture beside it, but for the button, which asks for a picture
+/// alone.
+pub(crate) fn takes(holds: Holds, asker: Asker) -> Takes {
+    if holds.text && asker == Asker::Key {
+        Takes::Text
+    } else if holds.picture {
+        Takes::Picture
+    } else if holds.file {
+        Takes::File
+    } else {
+        Takes::Nothing
     }
 }
 
@@ -135,19 +177,24 @@ mod tests {
     use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
-    use super::{Asked, Became, Seen, asked, became};
+    use super::{Asked, Asker, Became, Holds, Seen, Takes, asked, became, takes};
     use crate::widgets::text_edit::TextEdit;
 
     /// Copy, Cut and Paste go by the character, and by the key's place where the character is
-    /// outside ASCII; never without Ctrl, and never by the place of a key that gives an ASCII sign.
+    /// outside ASCII; never without Ctrl, on macOS ⌘, and never by the place of a key that gives an
+    /// ASCII sign.
     #[test]
     fn the_keys_of_the_clipboard() {
+        let primary = match cfg!(target_os = "macos") {
+            true => Modifiers::META,
+            false => Modifiers::CONTROL,
+        };
         for (character, code, modifiers, wanted) in [
-            ("c", Code::KeyC, Modifiers::CONTROL, Some(Asked::Copy)),
-            ("X", Code::KeyX, Modifiers::CONTROL, Some(Asked::Cut)),
-            ("v", Code::KeyV, Modifiers::CONTROL, Some(Asked::Paste)),
-            ("с", Code::KeyC, Modifiers::CONTROL, Some(Asked::Copy)),
-            (".", Code::KeyV, Modifiers::CONTROL, None),
+            ("c", Code::KeyC, primary, Some(Asked::Copy)),
+            ("X", Code::KeyX, primary, Some(Asked::Cut)),
+            ("v", Code::KeyV, primary, Some(Asked::Paste)),
+            ("с", Code::KeyC, primary, Some(Asked::Copy)),
+            (".", Code::KeyV, primary, None),
             ("c", Code::KeyC, Modifiers::empty(), None),
         ] {
             let event = KeyboardEvent {
@@ -158,6 +205,30 @@ mod tests {
                 ..KeyboardEvent::default()
             };
             assert_eq!(asked(&event), wanted, "{character:?} on {code:?}");
+        }
+    }
+
+    /// A text goes before a picture beside it for the key, never for the button; a copied file with
+    /// no picture is told, and with nothing to take the key's paste goes on.
+    #[test]
+    fn what_a_paste_in_the_report_takes() {
+        for (text, picture, file, key, button) in [
+            (true, false, false, Takes::Text, Takes::Nothing),
+            (true, true, false, Takes::Text, Takes::Picture),
+            (true, false, true, Takes::Text, Takes::File),
+            (true, true, true, Takes::Text, Takes::Picture),
+            (false, true, false, Takes::Picture, Takes::Picture),
+            (false, true, true, Takes::Picture, Takes::Picture),
+            (false, false, true, Takes::File, Takes::File),
+            (false, false, false, Takes::Nothing, Takes::Nothing),
+        ] {
+            let holds = Holds {
+                text,
+                picture,
+                file,
+            };
+            assert_eq!(takes(holds, Asker::Key), key, "{holds:?}, the key");
+            assert_eq!(takes(holds, Asker::Button), button, "{holds:?}, the button");
         }
     }
 

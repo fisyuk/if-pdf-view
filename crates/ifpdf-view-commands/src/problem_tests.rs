@@ -366,6 +366,11 @@ fn t7_the_saved_zip() {
             .run("report.picture", serde_json::json!({ "path": path }))
             .expect("report.picture");
     }
+    let log = scratch_file("t7-program.log", b"a line\n");
+    // The older log is there only once the newer has gone over its size.
+    let older = Scratch::new("t7-program.1.log");
+    let logs = vec![older.0.clone(), log.0.clone()];
+    bench.session.set_report_logs(logs);
     let holds_pdf = |bytes: &[u8]| bytes.windows(pdf.len()).any(|w| w == pdf.as_slice());
 
     let save = |bench: &mut Bench, zip: &Scratch| {
@@ -384,6 +389,7 @@ fn t7_the_saved_zip() {
         "about.txt",
         "file-log.jsonl",
         "session-log.jsonl",
+        "program.log",
         "snapshot.png",
         "picture-1.png",
         "picture-2.jpg",
@@ -435,7 +441,7 @@ fn t7_the_saved_zip() {
     let without = Scratch::new("t7-without.zip");
     save(&mut bench, &without);
     let names = system_list(&without.0);
-    assert_eq!(names, [&saved[..4], &saved[5..]].concat());
+    assert_eq!(names, [&saved[..5], &saved[6..]].concat());
     for name in &names {
         assert!(
             !holds_pdf(&system_unzip(&without.0, name)),
@@ -542,6 +548,60 @@ fn the_logs_go_whole() {
         "the saved zip's log"
     );
     assert!(zip.len() > 64_000, "the zip is of {} bytes", zip.len());
+}
+
+/// The program's log in a report: of two files over the bound together their end, from the start of
+/// a line, without the home folder and the user name; with neither file no entry, and the report is
+/// saved all the same.
+#[test]
+fn the_program_log_goes_by_its_end() {
+    use crate::timing::PROGRAM_LOG;
+    let (home, user) = ("/home/anna.berg", "anna.berg");
+    let mut bench = Bench::new();
+    let program_log = |bench: &Bench| {
+        let mut job = bench.session.report_job(None, false).expect("the job");
+        (job.home, job.user) = (home.to_string(), user.to_string());
+        let entries = job.entries().expect("the entries");
+        let entry = entries.into_iter().find(|(name, _)| *name == "program.log");
+        entry.map(|(_, bytes)| String::from_utf8(bytes).expect("UTF-8"))
+    };
+    // Lines of different lengths, so that the bound falls inside one.
+    let lines = |from: usize| -> Vec<String> {
+        (from..from + 9_000)
+            .map(|n| format!("line {n} of {user} in {home}/jobs/{}\n", "x".repeat(n % 37)))
+            .collect()
+    };
+    let (before, now) = (lines(0), lines(9_000));
+    let files = [&before, &now].map(|lines| scratch_file("program.log", lines.concat().as_bytes()));
+    let paths = || files.iter().map(|file| file.0.clone()).collect();
+    bench.session.set_report_logs(paths());
+
+    let whole: Vec<String> = (before.iter().chain(&now))
+        .map(|line| line.replace(home, "~").replace(user, "<user>"))
+        .collect();
+    let text = program_log(&bench).expect("the program's log");
+    let count = text.lines().count();
+    assert!(count > now.len(), "the older file's end is in it: {count}");
+    assert!(
+        text == whole[whole.len() - count..].concat(),
+        "whole lines, to the last"
+    );
+    // The most lines that fit: one more is over the bound.
+    let all: Vec<&String> = before.iter().chain(&now).collect();
+    let read = |count: usize| -> usize { all[all.len() - count..].iter().map(|l| l.len()).sum() };
+    let most = PROGRAM_LOG as usize;
+    assert!(
+        read(count) <= most && read(count + 1) > most,
+        "{count} lines"
+    );
+
+    drop(files);
+    assert_eq!(program_log(&bench), None);
+    let zip = Scratch::new("no-program-log.zip");
+    let path = serde_json::json!({ "path": zip.0.to_str().unwrap() });
+    bench.run("report.save", path).expect("report.save");
+    bench.until(|session| !session.saving());
+    assert!(!system_list(&zip.0).contains(&"program.log".to_string()));
 }
 
 /// `report.json` within its bound: a description of 20,000 four-byte
@@ -664,6 +724,119 @@ fn t10_pictures() {
         bench.session.report_draft().pictures.len(),
         limits::PICTURES
     );
+}
+
+impl Bench {
+    /// `report.paste`: the number of its request, or its refusal.
+    fn ask_paste(&mut self) -> Result<u64, crate::Error> {
+        let mut cx = crate::RunContext::new(&mut self.session, Some(self.window), &self.jobs);
+        let settings = serde_json::json!({});
+        (self.registrar.registry()).run_json(&mut cx, "report.paste", settings)?;
+        match cx.take_requests().as_slice() {
+            [crate::WindowRequest::PastePicture(sends)] => Ok(*sends),
+            other => panic!("one request for the picture: {other:?}"),
+        }
+    }
+
+    /// Pastes `bytes` as the picture on the clipboard.
+    fn paste(&mut self, bytes: Vec<u8>) -> Result<(), crate::Error> {
+        let sends = self.ask_paste()?;
+        self.session.paste_report_picture(sends, Ok(bytes))
+    }
+
+    fn refusal(&self) -> Option<&str> {
+        let refusal = self.session.report_draft().refusal.as_ref();
+        refusal.and_then(|error| error.get("reason"))
+    }
+}
+
+/// A pasted picture takes the least number no picture of the draft has, a file's name and a removed
+/// picture's counted; one over the bytes of a picture and the sixth are refused, and the draft keeps
+/// the refusal.
+#[test]
+fn a_pasted_picture_has_a_name_of_its_own() {
+    use super::limits;
+    let mut bench = Bench::new();
+    let folder = Scratch::new("pasted");
+    std::fs::create_dir(&folder.0).expect("a folder of its own");
+    let file = Scratch(folder.0.join("pasted-1.png"));
+    std::fs::write(&file.0, picture_bytes(true, 1_000)).expect("the picture's file");
+    let path = serde_json::json!({ "path": file.0.to_str().unwrap() });
+    bench.run("report.picture", path).expect("report.picture");
+    let names = |bench: &Bench| -> Vec<String> {
+        let pictures = &bench.session.report_draft().pictures;
+        pictures.iter().map(|it| it.name.clone()).collect()
+    };
+    bench.paste(picture_bytes(true, 1_000)).expect("a PNG");
+    bench.paste(picture_bytes(false, 1_000)).expect("a JPEG");
+    assert_eq!(
+        names(&bench),
+        ["pasted-1.png", "pasted-2.png", "pasted-3.jpg"]
+    );
+    let drop = serde_json::json!({ "drop": 2 });
+    bench.run("report.edit", drop).expect("report.edit");
+    bench.paste(picture_bytes(true, 1_000)).expect("a PNG");
+    assert_eq!(
+        names(&bench),
+        ["pasted-1.png", "pasted-3.jpg", "pasted-2.png"]
+    );
+
+    let big = bench.paste(picture_bytes(true, limits::PICTURE + 1));
+    assert_eq!(big.expect_err("refused").get("reason"), Some("size"));
+    assert_eq!(bench.refusal(), Some("size"));
+    for _ in names(&bench).len()..limits::PICTURES {
+        bench
+            .paste(picture_bytes(true, 1_000))
+            .expect("up to the fifth");
+    }
+    assert_eq!(bench.refusal(), None, "a picture added");
+    let sixth = bench.ask_paste().expect_err("the sixth");
+    assert_eq!(sixth.get("reason"), Some("count"));
+    assert_eq!(bench.refusal(), Some("count"));
+    std::fs::remove_file(&file.0).expect("the picture's file");
+    std::fs::remove_dir(&folder.0).expect("its folder");
+}
+
+/// A picture asked before Send is not added to the report that goes, nor, come after Sent, to the
+/// next one: the draft keeps the refusal through its clearing and the window's own new snapshot,
+/// until the person's next change.
+#[test]
+fn a_picture_later_than_send_is_refused() {
+    for while_it_goes in [true, false] {
+        let gate = std::sync::Arc::<Gate>::default();
+        let held = gate.clone();
+        let stub =
+            Stub::new(move |request| Reply::Held(held.clone(), Box::new(taken_reply(request))));
+        let mut bench = Bench::new();
+        (bench.session).set_reports(Some(stub.service()), None, "ifPDF View");
+        assert!(bench.report_asks(), "the first report");
+        let words = serde_json::json!({ "title": "Hairlines", "description": "Gone." });
+        bench.run("report.edit", words).expect("report.edit");
+        let asked = bench.ask_paste().expect("report.paste");
+        let come = |bench: &mut Bench| {
+            let picture = Ok(picture_bytes(true, 1_000));
+            let late = bench.session.paste_report_picture(asked, picture);
+            assert_eq!(late.expect_err("refused").get("reason"), Some("late"));
+        };
+        (bench.run("report.send", serde_json::json!({}))).expect("report.send");
+        if while_it_goes {
+            assert!(bench.session.report_draft().sending());
+            come(&mut bench);
+        }
+        gate.open();
+        bench.until(|session| !session.report_draft().sending());
+        if !while_it_goes {
+            come(&mut bench);
+        }
+        bench.shoot();
+        let draft = bench.session.report_draft();
+        assert!(matches!(draft.state, super::State::Sent { .. }) && draft.shot.is_some());
+        assert!(draft.title.is_empty() && draft.pictures.is_empty());
+        assert_eq!(bench.refusal(), Some("late"), "going: {while_it_goes}");
+        let words = serde_json::json!({ "title": "The next" });
+        bench.run("report.edit", words).expect("report.edit");
+        assert_eq!(bench.refusal(), None);
+    }
 }
 
 /// A request as the stub read it: its method, its path, its headers (names lowercase) and its

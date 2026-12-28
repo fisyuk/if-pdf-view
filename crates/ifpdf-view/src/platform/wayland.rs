@@ -8,7 +8,8 @@
 //! The clipboard is the same protocol object, and the toolkit has none here that works in the
 //! package: so the worker also gives a copied text to the system
 //! and serves its readers, says when the system did not take it (`clipboard::became`), and reads
-//! the text for a paste. Text only; a text of the clipboard never goes into a log.
+//! the text for a paste. For the Report window it also says that a picture is there, and reads it.
+//! A text and a picture of the clipboard never go into a log.
 //!
 //! It runs on a thread of its own, `wayland drops`, because winit's loop, woken by events it did
 //! not dispatch itself, goes back to waiting without calling the handler, and a
@@ -69,9 +70,10 @@ use wayland_client::{
 };
 
 use ifpdf_view_commands::Layout;
+use ifpdf_view_commands::problem::{NoPicture, limits};
 
 use crate::app::{Signal, send};
-use crate::clipboard::{Became, Seen, became};
+use crate::clipboard::{Asker, Became, Holds, Seen, Takes, became, takes};
 use crate::platform::display::{Entered, Output};
 use crate::platform::layout::Keymap;
 use crate::platform::{uri_list_paths, uri_name};
@@ -92,6 +94,8 @@ const LIMIT: usize = 1 << 20;
 const CHUNK: usize = 16 * 1024;
 /// The clipboard's types View gives and takes, all of them UTF-8 text, the best first.
 const TEXTS: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
+/// The types of a picture View takes for the report, as they are, the best first.
+const PICTURES: [&str; 2] = ["image/png", "image/jpeg"];
 /// The bytes of one `write`: what a pipe ready for writing takes without waiting (`PIPE_BUF`,
 /// <https://man7.org/linux/man-pages/man7/pipe.7.html>).
 const PIECE: usize = 4096;
@@ -99,6 +103,8 @@ const PIECE: usize = 4096;
 const COPIED_IN: Duration = Duration::from_secs(1);
 /// The longest wait for the text of a paste.
 const PASTED_IN: Duration = Duration::from_secs(3);
+/// The longest wait for a picture: its source may encode it only when asked.
+const PICTURE_IN: Duration = Duration::from_secs(10);
 /// The highest `wl_seat` version whose events are known here.
 const SEAT_VERSION: u32 = 5;
 
@@ -119,8 +125,15 @@ fn locked(surfaces: &Surfaces) -> Option<MutexGuard<'_, HashMap<u32, Bound>>> {
 enum Ask {
     /// Put the text on the clipboard; a refusal is told by way of the window.
     Copy(WindowId, String),
-    /// Read the clipboard's text for the field of the window.
-    Paste(WindowId, WidgetId),
+    /// Read the clipboard's text for the field of the window, if one has the focus; `picture`: where
+    /// a picture is there and no text, say so.
+    Paste {
+        window: WindowId,
+        field: Option<WidgetId>,
+        picture: bool,
+    },
+    /// Read the clipboard's picture for the report, asked at this count of its Sends.
+    Picture(u64),
     /// Bring the window to the front by the right the desktop gave with this token.
     Activate(WindowId, String),
     /// Bring the second window to the front, by the person's act in the first.
@@ -186,11 +199,22 @@ impl Drops {
         self.ask(Ask::Copy(window, text))
     }
 
-    /// Reads the clipboard's text for the field `widget` of `window`; `false` when there is no
-    /// worker to do it. The text comes as `Signal::Pasted`, a failure as `Signal::NotPasted`; a
-    /// clipboard without a text brings nothing.
-    pub(crate) fn paste(&self, window: WindowId, widget: WidgetId) -> bool {
-        self.ask(Ask::Paste(window, widget))
+    /// Reads the clipboard's text for `field` of `window`; `false` when there is no worker to do
+    /// it. The text comes as `Signal::Pasted`, a failure as `Signal::NotPasted`. A clipboard without
+    /// a text brings nothing, but with `picture` asked and one there `Signal::PastePicture`.
+    pub(crate) fn paste(&self, window: WindowId, field: Option<WidgetId>, picture: bool) -> bool {
+        self.ask(Ask::Paste {
+            window,
+            field,
+            picture,
+        })
+    }
+
+    /// Reads the clipboard's picture for the report, asked at the count `sends`; `false` when there
+    /// is no worker to do it. What came of it comes as `Signal::Picture`; asked again while one is on
+    /// its way, nothing more is read.
+    pub(crate) fn picture(&self, sends: u64) -> bool {
+        self.ask(Ask::Picture(sends))
     }
 
     /// Brings `window` to the front with the focus by the activation `token` a request came with;
@@ -361,6 +385,14 @@ struct Pasting {
     until: Instant,
 }
 
+/// The clipboard's picture being read for the report.
+struct Taking {
+    pipe: PipeReader,
+    bytes: Vec<u8>,
+    sends: u64,
+    until: Instant,
+}
+
 struct Worker {
     surfaces: Surfaces,
     proxy: EventLoopProxy,
@@ -375,6 +407,8 @@ struct Worker {
     judged: Option<Judged>,
     writes: Vec<Writing>,
     pasting: Option<Pasting>,
+    /// Of its own beside `pasting`: a text pasted meanwhile does not drop the picture.
+    taking: Option<Taking>,
     /// View runs in a Flatpak sandbox.
     sandboxed: bool,
     /// `xdg_activation_v1`, where the compositor has it.
@@ -415,6 +449,7 @@ fn work(
         judged: None,
         writes: Vec::new(),
         pasting: None,
+        taking: None,
         sandboxed: std::path::Path::new(SANDBOX_MARK).exists(),
         activation: ActivationState::bind(&globals, &handle).ok(),
     };
@@ -459,7 +494,12 @@ impl Worker {
             while let Ok(ask) = self.asks.try_recv() {
                 match ask {
                     Ask::Copy(window, text) => self.copy(window, text, &handle),
-                    Ask::Paste(window, widget) => self.paste(connection, window, widget),
+                    Ask::Paste {
+                        window,
+                        field,
+                        picture,
+                    } => self.paste(connection, window, (field, picture)),
+                    Ask::Picture(sends) => self.take(connection, sends),
                     Ask::Activate(window, token) => self.activate(connection, window, token),
                     Ask::Front(from, window) => self.front(connection, (from, window), &handle),
                 }
@@ -478,7 +518,7 @@ impl Worker {
             };
             let flags: Vec<bool> = {
                 let connection_fd = guard.connection_fd();
-                let mut fds = Vec::with_capacity(3 + self.reads.len() + self.writes.len());
+                let mut fds = Vec::with_capacity(4 + self.reads.len() + self.writes.len());
                 fds.push(PollFd::from_borrowed_fd(connection_fd, PollFlags::IN));
                 fds.push(PollFd::new(stop, PollFlags::IN));
                 for reading in &self.reads {
@@ -489,6 +529,9 @@ impl Worker {
                 }
                 if let Some(pasting) = &self.pasting {
                     fds.push(PollFd::new(&pasting.pipe, PollFlags::IN));
+                }
+                if let Some(taking) = &self.taking {
+                    fds.push(PollFd::new(&taking.pipe, PollFlags::IN));
                 }
                 let wait = (self.wait()).and_then(|wait| Timespec::try_from(wait).ok());
                 match poll(&mut fds, wait.as_ref()) {
@@ -533,19 +576,29 @@ impl Worker {
                 };
                 self.writes.extend(writing);
             }
-            if flags.next().unwrap_or(false)
-                && let Some(pasting) = self.pasting.take()
-            {
-                self.pasting = self.read_paste(pasting);
+            if let Some(pasting) = self.pasting.take() {
+                self.pasting = if flags.next().unwrap_or(false) {
+                    self.read_paste(pasting)
+                } else {
+                    Some(pasting)
+                };
+            }
+            if let Some(taking) = self.taking.take() {
+                self.taking = if flags.next().unwrap_or(false) {
+                    self.read_picture(taking)
+                } else {
+                    Some(taking)
+                };
             }
         }
     }
 
-    /// The longest the poll may wait: until the copy is judged or the paste is late.
+    /// The longest the poll may wait: until the copy is judged or the paste or the picture is late.
     fn wait(&self) -> Option<Duration> {
         let judged = self.judged.as_ref().map(|judged| judged.since + COPIED_IN);
         let late = self.pasting.as_ref().map(|pasting| pasting.until);
-        let until = judged.into_iter().chain(late).min()?;
+        let picture = self.taking.as_ref().map(|taking| taking.until);
+        let until = judged.into_iter().chain(late).chain(picture).min()?;
         Some(until.saturating_duration_since(Instant::now()))
     }
 
@@ -680,14 +733,27 @@ impl Worker {
     }
 
     /// Begins to read the clipboard's text for a field; a newer paste drops the older. Nothing on
-    /// the clipboard, or no text: nothing happens.
-    fn paste(&mut self, connection: &Connection, window: WindowId, widget: WidgetId) {
+    /// the clipboard, or no text: nothing happens, but a picture is told where it is asked for.
+    fn paste(
+        &mut self,
+        connection: &Connection,
+        window: WindowId,
+        (field, picture): (Option<WidgetId>, bool),
+    ) {
         self.pasting = None;
         let Some(offer) = self.used().and_then(|seat| seat.selection.clone()) else {
             return;
         };
-        let kind = offer_state(&offer, |state| text_type(&state.types)).flatten();
-        let Some(kind) = kind else {
+        let offered = offer_state(&offer, |state| {
+            (holds(&state.types), text_type(&state.types))
+        });
+        let Some((holds, kind)) = offered else {
+            return;
+        };
+        if picture && takes(holds, Asker::Key) == Takes::Picture {
+            send(&self.proxy, window, Signal::PastePicture);
+        }
+        let (Some(kind), Some(widget)) = (kind, field) else {
             return;
         };
         let (pipe, write) = match std::io::pipe() {
@@ -711,8 +777,81 @@ impl Worker {
         });
     }
 
-    /// Gives up a paste whose text did not come in time.
+    /// Begins to read the clipboard's picture for the report; not while one is on its way.
+    fn take(&mut self, connection: &Connection, sends: u64) {
+        if self.taking.is_some() {
+            return;
+        }
+        let offer = self.used().and_then(|seat| seat.selection.clone());
+        // Only the picture's type is asked for: a text beside it does not matter to the button.
+        let taken = offer.and_then(|offer| {
+            let kind = offer_state(&offer, |state| {
+                let picture = takes(holds(&state.types), Asker::Button) == Takes::Picture;
+                picture_type(&state.types).filter(|_| picture)
+            });
+            Some((offer, kind.flatten()?))
+        });
+        let Some((offer, kind)) = taken else {
+            self.came(sends, Err(NoPicture::None));
+            return;
+        };
+        let (pipe, write) = match std::io::pipe() {
+            Ok(pipe) => pipe,
+            Err(error) => {
+                tracing::warn!(%error, "a picture abandoned: no pipe");
+                self.came(sends, Err(NoPicture::Unread));
+                return;
+            }
+        };
+        offer.receive(kind.to_string(), write.as_fd());
+        flush(connection);
+        // As a drop's.
+        drop(write);
+        self.taking = Some(Taking {
+            pipe,
+            bytes: Vec::new(),
+            sends,
+            until: Instant::now() + PICTURE_IN,
+        });
+    }
+
+    /// Tells what came of a picture asked at the count `sends`; the driver finds a window for it:
+    /// this one is nobody's.
+    fn came(&self, sends: u64, came: Result<Vec<u8>, NoPicture>) {
+        send(&self.proxy, WindowId::next(), Signal::Picture(sends, came));
+    }
+
+    /// One `read` of the picture's ready pipe; `None` once it is told. It stops past the bound of a
+    /// picture, which the session then refuses by the bytes it has.
+    fn read_picture(&self, mut taking: Taking) -> Option<Taking> {
+        let mut chunk = [0_u8; CHUNK];
+        let came = match taking.pipe.read(&mut chunk) {
+            Ok(0) if taking.bytes.is_empty() => Err(NoPicture::Unread),
+            Ok(0) => Ok(taking.bytes),
+            Ok(count) => {
+                taking.bytes.extend(chunk.iter().take(count));
+                if taking.bytes.len() <= limits::PICTURE {
+                    return Some(taking);
+                }
+                Ok(taking.bytes)
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => return Some(taking),
+            Err(error) => {
+                tracing::warn!(%error, "a picture abandoned: its pipe failed");
+                Err(NoPicture::Unread)
+            }
+        };
+        self.came(taking.sends, came);
+        None
+    }
+
+    /// Gives up a paste whose text did not come in time, and a picture that did not.
     fn late(&mut self) {
+        let late = |taking: &mut Taking| taking.until <= Instant::now();
+        if let Some(taking) = self.taking.take_if(late) {
+            tracing::warn!("a picture abandoned: it did not come in time");
+            self.came(taking.sends, Err(NoPicture::Unread));
+        }
         let late = |pasting: &mut Pasting| pasting.until <= Instant::now();
         if let Some(pasting) = self.pasting.take_if(late) {
             tracing::warn!("a paste abandoned: its text did not come in time");
@@ -937,6 +1076,7 @@ impl Worker {
     fn stop(&mut self, connection: &Connection) {
         self.judged = None;
         self.pasting = None;
+        self.taking = None;
         self.writes.clear();
         self.drop_sources(|_| true);
         for seat in take(&mut self.seats) {
@@ -1075,6 +1215,21 @@ fn write(mut writing: Writing) -> Option<Writing> {
 /// The type a paste takes from an offer of `types`: the best of [`TEXTS`] offered.
 fn text_type(types: &[String]) -> Option<&'static str> {
     (TEXTS.into_iter()).find(|kind| types.iter().any(|offered| offered == kind))
+}
+
+/// The type a picture is taken by from an offer of `types`: the best of [`PICTURES`] offered.
+fn picture_type(types: &[String]) -> Option<&'static str> {
+    (PICTURES.into_iter()).find(|kind| types.iter().any(|offered| offered == kind))
+}
+
+/// What an offer of `types` holds for a paste in the Report window. Never a file: a file list and a
+/// web address have one type, `text/uri-list`.
+fn holds(types: &[String]) -> Holds {
+    Holds {
+        text: text_type(types).is_some(),
+        picture: picture_type(types).is_some(),
+        file: false,
+    }
 }
 
 /// The type taken from an offer of `types`: in a sandbox the file transfer portal's key first,
@@ -1478,5 +1633,28 @@ mod tests {
         assert_eq!(taken_type(&both, false), Some(URI_LIST));
         assert_eq!(taken_type(&key, false), None);
         assert_eq!(taken_type(&list, true), Some(URI_LIST));
+    }
+
+    /// What the types of an offer hold for a paste in the Report window: a list of web addresses
+    /// beside a text loses no text, and alone it is no file.
+    #[test]
+    fn what_an_offer_holds() {
+        for (types, text, picture) in [
+            (&[URI_LIST, "text/plain;charset=utf-8"][..], true, false),
+            (&["text/html", "image/jpeg", "image/png"], false, true),
+            (&["image/png", "UTF8_STRING"], true, true),
+            (&[URI_LIST], false, false),
+            (&["image/bmp"], false, false),
+        ] {
+            let types: Vec<String> = types.iter().map(|kind| kind.to_string()).collect();
+            let wanted = Holds {
+                text,
+                picture,
+                file: false,
+            };
+            assert_eq!(holds(&types), wanted, "{types:?}");
+        }
+        let both = PICTURES.map(str::to_string);
+        assert_eq!(picture_type(&both), Some("image/png"), "the best first");
     }
 }

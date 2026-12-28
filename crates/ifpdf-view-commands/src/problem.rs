@@ -37,6 +37,9 @@ pub mod limits {
     pub const PICTURE: usize = 10_000_000;
     /// The pictures of one report.
     pub const PICTURES: usize = 5;
+    /// The pixels of a picture on the clipboard that View has to turn into a PNG, View's own bound:
+    /// checked before a buffer is made of them.
+    pub const PIXELS: usize = 64_000_000;
     /// `report.json`'s `version`, in characters.
     pub const VERSION: usize = 64;
     /// `report.json`'s `system`, in characters.
@@ -56,6 +59,8 @@ pub const REPORT_EDIT: CommandId = CommandId::new("report.edit");
 pub const REPORT_RETAKE: CommandId = CommandId::new("report.retake");
 /// `report.picture`: one of the person's pictures joins the draft.
 pub const REPORT_PICTURE: CommandId = CommandId::new("report.picture");
+/// `report.paste`: the picture on the clipboard joins the draft.
+pub const REPORT_PASTE: CommandId = CommandId::new("report.paste");
 /// `report.save`: the saved zip, the file for the site's upload page.
 pub const REPORT_SAVE: CommandId = CommandId::new("report.save");
 /// `report.send`: sends the report, or resumes the PDF's interrupted upload.
@@ -121,10 +126,23 @@ impl PictureKind {
     }
 }
 
-/// A picture of the person's, as read at `report.picture`.
+/// Why no picture came from the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoPicture {
+    /// The clipboard holds neither a picture nor a file.
+    None,
+    /// It holds a copied file.
+    File,
+    /// It holds a picture that could not be read.
+    Unread,
+    /// The picture has over [`limits::PIXELS`] pixels.
+    Pixels,
+}
+
+/// A picture of the person's, as read at `report.picture` or pasted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picture {
-    /// Its file's name, without its folder.
+    /// Its file's name, without its folder; a pasted one's is made ([`pasted_name`]).
     pub name: String,
     pub kind: PictureKind,
     pub bytes: Arc<Vec<u8>>,
@@ -253,6 +271,11 @@ pub struct Draft {
     /// The last save's outcome, the file's name or the error, until the draft changes or a sending
     /// starts; the report's state is another matter.
     pub saved: Option<Result<String, Error>>,
+    /// The last refusal of a picture, of a file or of a paste, until the person does something with
+    /// the draft: what the program does to it, a snapshot or the clearing after Sent, leaves it.
+    pub refusal: Option<Error>,
+    /// The sendings begun so far: a picture asked of the clipboard before one is not added after it.
+    sends: u64,
     /// The draft's changes so far: a `report.edit`, a picture, a snapshot, another reported window.
     changes: u64,
     /// The key of the last sending and what it was sent for; none before one, and none once the
@@ -283,6 +306,8 @@ impl Default for Draft {
             pdf: Pdf::None,
             late: None,
             saved: None,
+            refusal: None,
+            sends: 0,
             changes: 0,
             keyed: None,
             late_at: 0,
@@ -326,6 +351,39 @@ impl Draft {
     /// since its command.
     pub fn is_saved(&self) -> bool {
         matches!(self.saved, Some(Ok(_))) && self.saved_at == self.changes
+    }
+
+    /// A picture asked of the clipboard at the sending `sends`, now come.
+    fn take_pasted(&mut self, sends: u64, came: Result<Vec<u8>, NoPicture>) -> Result<(), Error> {
+        if sends != self.sends {
+            return Err(refused("", "late"));
+        }
+        let bytes = came.map_err(|why| match why {
+            NoPicture::None => refused("", "none"),
+            NoPicture::File => refused("", "file"),
+            NoPicture::Unread => refused("", "paste"),
+            NoPicture::Pixels => refused("", "pixels"),
+        })?;
+        if self.pictures.len() >= limits::PICTURES {
+            return Err(refused("", "count"));
+        }
+        let kind = PictureKind::of(&bytes).ok_or_else(|| refused("", "paste"))?;
+        let name = pasted_name(&self.pictures, kind);
+        if bytes.len() > limits::PICTURE {
+            return Err(refused(&name, "size"));
+        }
+        self.add(Picture {
+            name,
+            kind,
+            bytes: Arc::new(bytes),
+        });
+        Ok(())
+    }
+
+    fn add(&mut self, picture: Picture) {
+        self.pictures.push(picture);
+        self.changed();
+        self.refusal = None;
     }
 
     /// The draft changed: what was saved is not it any more.
@@ -557,6 +615,8 @@ pub(crate) struct Report {
     page: Option<&'static str>,
     /// The application's name, of the `User-Agent`.
     name: String,
+    /// The files of the program's own log, the older first.
+    logs: Vec<PathBuf>,
     /// Each saved zip's job with its file's name and the draft's changes at the command.
     saves: Vec<(String, u64, JobHandle)>,
     /// The report's sending. A Stop that wins drops it: a result that comes later has no one to
@@ -577,6 +637,11 @@ struct Told {
 }
 
 impl Report {
+    /// The files of the program's own log, the older first.
+    pub(crate) fn program_logs(&self) -> &[PathBuf] {
+        &self.logs
+    }
+
     /// Whether a saved zip is being written.
     pub(crate) fn saving(&self) -> bool {
         !self.saves.is_empty()
@@ -970,6 +1035,7 @@ fn refused(name: &str, reason: &str) -> Error {
             "limit",
             match reason {
                 "count" => limits::PICTURES,
+                "pixels" => limits::PIXELS,
                 _ => limits::PICTURE,
             },
         )
@@ -1000,7 +1066,33 @@ fn read_picture(path: &Path) -> Result<Picture, Error> {
     })
 }
 
+/// The name of a picture pasted into a draft of `pictures`: `pasted-<n>` with its kind's extension,
+/// `n` the least number none of them has.
+fn pasted_name(pictures: &[Picture], kind: PictureKind) -> String {
+    let taken = |stem: &str| {
+        let mut stems = pictures.iter().map(|picture| Path::new(&picture.name));
+        stems.any(|name| (name.file_stem()).is_some_and(|its| its.eq_ignore_ascii_case(stem)))
+    };
+    let stem = (1usize..).map(|n| format!("pasted-{n}"));
+    let stem = stem.into_iter().find(|stem| !taken(stem));
+    format!("{}.{}", stem.unwrap_or_default(), kind.extension())
+}
+
 impl Session {
+    /// The picture asked by [`WindowRequest::PastePicture`] of `sends`, or why there is none: it
+    /// joins the draft under a name of its own within the bounds of a file added. The refusal is the
+    /// draft's too, for the Report window to tell.
+    pub fn paste_report_picture(
+        &mut self,
+        sends: u64,
+        came: Result<Vec<u8>, NoPicture>,
+    ) -> Result<(), Error> {
+        let draft = self.draft_mut();
+        let added = draft.take_pasted(sends, came);
+        draft.refusal = added.clone().err();
+        added
+    }
+
     /// The report's draft.
     pub fn report_draft(&self) -> &Draft {
         self.draft()
@@ -1062,6 +1154,7 @@ impl Session {
 
     /// The saved zip of the draft into `path`, on a job the report holds.
     fn save_report(&mut self, path: PathBuf, jobs: &Jobs) -> Result<(), Error> {
+        self.draft_mut().refusal = None;
         let job = self.report_job(self.draft().reported, false)?;
         let saved = Saved::of(self.draft());
         let name = path
@@ -1196,6 +1289,8 @@ impl Session {
         report.draft.pdf = Pdf::None;
         report.draft.late = None;
         report.draft.saved = None;
+        report.draft.refusal = None;
+        report.draft.sends += 1;
         Ok(())
     }
 
@@ -1205,6 +1300,12 @@ impl Session {
         let facts = &mut self.draft_mut().facts;
         facts.version = version;
         facts.system = system;
+    }
+
+    /// The files of the program's own log, the older first, given by the application at its start:
+    /// their end goes with a report as `program.log`.
+    pub fn set_report_logs(&mut self, logs: Vec<PathBuf>) {
+        self.report_mut().logs = logs;
     }
 
     /// A snapshot of `window` drawn for the report: kept when `window` is still the
@@ -1412,6 +1513,7 @@ impl Command for Edit {
         // The same value set again is no change: a new key would store the report twice.
         if fields(draft) != before {
             draft.changed();
+            draft.refusal = None;
         }
         // A Sent state is shown until the next edit.
         if matches!(draft.state, State::Sent { .. }) {
@@ -1476,6 +1578,10 @@ impl Command for AddPicture {
     }
 
     fn run(&self, cx: &mut RunContext<'_>, settings: PathSettings) -> Result<NoOutput, Error> {
+        let draft = cx.session().draft_mut();
+        if !draft.busy() {
+            draft.refusal = None;
+        }
         let Some(path) = settings.path else {
             let window = dialog_window(cx, REPORT_PICTURE)?;
             cx.request(WindowRequest::OpenFile {
@@ -1491,13 +1597,48 @@ impl Command for AddPicture {
             return Ok(NoOutput {});
         }
         let path = PathBuf::from(path);
-        if draft.pictures.len() >= limits::PICTURES {
+        let picture = if draft.pictures.len() >= limits::PICTURES {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            return Err(refused(&name, "count"));
+            Err(refused(&name, "count"))
+        } else {
+            read_picture(&path)
+        };
+        match picture {
+            Ok(picture) => draft.add(picture),
+            Err(error) => {
+                draft.refusal = Some(error.clone());
+                return Err(error);
+            }
         }
-        let picture = read_picture(&path)?;
-        draft.pictures.push(picture);
-        draft.changed();
+        Ok(NoOutput {})
+    }
+}
+
+/// `report.paste`: closed while the report or its PDF is sending. The Window reads the clipboard and
+/// gives what came to [`Session::paste_report_picture`].
+struct PastePicture;
+
+impl Command for PastePicture {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(REPORT_PASTE).application()
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _settings: NoSettings) -> Result<NoOutput, Error> {
+        let draft = cx.session().draft_mut();
+        if draft.busy() {
+            return Ok(NoOutput {});
+        }
+        draft.refusal = None;
+        if draft.pictures.len() >= limits::PICTURES {
+            let error = refused("", "count");
+            draft.refusal = Some(error.clone());
+            return Err(error);
+        }
+        let sends = draft.sends;
+        cx.request(WindowRequest::PastePicture(sends));
         Ok(NoOutput {})
     }
 }
@@ -1577,6 +1718,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(Edit)?;
     r.command(Retake)?;
     r.command(AddPicture)?;
+    r.command(PastePicture)?;
     r.command(SaveReport)?;
     r.command(SendReport)?;
     r.command(StopReport)

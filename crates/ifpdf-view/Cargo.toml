@@ -41,7 +41,7 @@ ui-events-winit = { workspace = true }
 block2 = { workspace = true }
 dispatch2 = { workspace = true }
 objc2 = { workspace = true }
-objc2-app-kit = { workspace = true, features = ["NSGraphics", "NSTextInputContext", "NSView", "NSWindow"] }
+objc2-app-kit = { workspace = true, features = ["NSGraphics", "NSPasteboard", "NSPasteboardItem", "NSTextInputContext", "NSView", "NSWindow"] }
 objc2-foundation = { workspace = true, features = ["NSData", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "block2"] }
 rustix = { workspace = true, features = ["fs", "process"] }
 

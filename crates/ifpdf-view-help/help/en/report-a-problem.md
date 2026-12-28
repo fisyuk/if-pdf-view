@@ -1,7 +1,7 @@
 ---
 covers: cmd:help.report
 related: settings, installing
-words: report, bug, bug report, feature request, wish, question, feedback, support, contact, send, attach PDF, snapshot, screenshot, pictures, zip, upload, privacy, report number, status
+words: report, bug, bug report, feature request, wish, question, feedback, support, contact, send, attach PDF, snapshot, screenshot, pictures, paste a picture, clipboard, program log, crash, zip, upload, privacy, report number, status
 ---
 # Report a Problem
 
@@ -14,15 +14,24 @@ Send a bug, a wish for a feature or a question from View, with a snapshot of the
 3. Fill in the **Title** and the **Description**.
 4. Look at the **Snapshot of the window**. **Retake** takes it again; clear the box to leave it out.
 5. To send the file of the window too, tick **Include the PDF**.
-6. To add your own pictures, use {cmd:report.picture}. **Remove** takes one away.
-7. Read the terms above the buttons, then press {cmd:report.send}.
-8. Note the number of the report. Follow it by the link under **Its status**, or keep it with **Copy Link**.
+6. To add your own pictures from files, use {cmd:report.picture}. **Remove** takes one away.
+7. To add a picture you have copied, such as a screenshot, press your system's paste keys or use {cmd:report.paste}.
+8. Read the terms above the buttons, then press {cmd:report.send}.
+9. Note the number of the report. Follow it by the link under **Its status**, or keep it with **Copy Link**.
 
 ## Saving a zip instead
 
 1. Press {cmd:report.save} and choose where to save the file.
 2. Upload it on the page that the window then links to.
 3. A zip never holds your PDF. If you ticked **Include the PDF** and may share the file, add it on that page yourself.
+
+## Pictures from the clipboard
+
+- The paste keys take a picture wherever the cursor is in the report window. **Paste** in the right-click menu of a text field does it too, and on macOS **Edit** › **Paste** while the cursor is in a text field.
+- When the clipboard holds a text, the paste keys put it into the field, even if a picture is there as well: {cmd:report.paste} takes the picture.
+- A copied file is not pasted as a picture: add it with {cmd:report.picture}. On macOS and Linux, the paste keys may put the path of the file into the field.
+- When {cmd:report.paste} adds no picture, the window says why at its bottom.
+- On Linux, pictures are pasted in a Wayland session only.
 
 ## The PDF
 
@@ -34,7 +43,7 @@ Send a bug, a wish for a feature or a question from View, with a snapshot of the
 
 ## Good to know
 
-- Every report also holds View's version, your system and the timing log of this session, without folder paths or your user name. The window links to the page **How reports are kept**.
+- Every report also holds View's version, your system, the timing log of this session and the program log, without the path of your home folder or your user name. The program log records View's starts, ends and faults, so it shows what happened before a crash. The window links to the page **How reports are kept**.
 - {cmd:report.send} needs a title, of up to 200 characters, and a description, of up to 20,000.
 - A report takes up to 5 pictures, PNG or JPEG, each up to 10 MB. A saved zip is at most 20 MB: remove a picture or the snapshot if View says it is larger.
 - {cmd:report.stop} stops a sending. When the report has already gone out, View waits for the answer and shows its number.

@@ -63,6 +63,11 @@ pub(crate) fn current() -> Option<&'static ProgramLog> {
     LOG.get().map(|log| &**log)
 }
 
+/// The files of the log in `folder`, the older first.
+pub(crate) fn files(folder: &Path) -> Vec<PathBuf> {
+    [BEFORE, FILE].map(|name| folder.join(name)).to_vec()
+}
+
 /// Sets the process's `tracing` subscriber, the toolkit's own with the log in `folder` over it, the
 /// hand-over of the `log` crate's records and the panic hook. No folder: the subscriber alone.
 pub(crate) fn install(folder: Option<&Path>) {

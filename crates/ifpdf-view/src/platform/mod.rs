@@ -29,6 +29,8 @@ pub(crate) mod system;
 pub(crate) mod wayland;
 #[cfg(target_os = "windows")]
 pub(crate) mod window_dc;
+#[cfg(target_os = "windows")]
+pub(crate) mod windows;
 
 /// The Flatpak sandbox the program runs in, by the file Flatpak writes there; none outside one.
 pub(crate) fn sandbox() -> Option<ifpdf_view_commands::Sandbox> {

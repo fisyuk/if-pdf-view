@@ -3994,13 +3994,51 @@ pub struct ReportJob {
     /// With `attach`: the opened file; `log.report`'s zip alone takes it.
     attach: Option<Attached>,
     /// The home folder and the user name the scrub takes out.
-    home: String,
-    user: String,
+    pub(crate) home: String,
+    pub(crate) user: String,
+    /// The files of the program's own log, the older first.
+    program: Vec<PathBuf>,
+}
+
+/// The most bytes of the program's log a report takes: what one run writes at most.
+pub(crate) const PROGRAM_LOG: u64 = 1 << 20;
+
+/// The last `most` bytes of `files`, one after another, from the start of a line; a file that is
+/// not there or cannot be read is left out. `None`: nothing of them.
+fn last_lines(files: &[PathBuf], most: u64) -> Option<String> {
+    use std::io::{Seek as _, SeekFrom};
+    // A byte over the bound tells whether the cut falls at the start of a line.
+    let mut left = most.saturating_add(1);
+    let mut parts = Vec::new();
+    for path in files.iter().rev() {
+        let read = || -> std::io::Result<Vec<u8>> {
+            let mut file = File::open(path)?;
+            let length = file.metadata()?.len();
+            file.seek(SeekFrom::Start(length.saturating_sub(left)))?;
+            let mut bytes = Vec::new();
+            file.take(length.min(left)).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        };
+        let Ok(bytes) = read() else {
+            continue;
+        };
+        left = left.saturating_sub(bytes.len() as u64);
+        parts.push(bytes);
+    }
+    parts.reverse();
+    let bytes = parts.concat();
+    let from = match left {
+        0 => bytes.iter().position(|byte| *byte == b'\n')? + 1,
+        _ => 0,
+    };
+    let kept = bytes.get(from..).filter(|kept| !kept.is_empty())?;
+    Some(String::from_utf8_lossy(kept).into_owned())
 }
 
 impl ReportJob {
     /// The report's entries, scrubbed, in their order: `about.txt`, with a reported
-    /// window `file-log.jsonl`, then `session-log.jsonl`; never the document.
+    /// window `file-log.jsonl`, then `session-log.jsonl`, then the end of the program's own log as
+    /// `program.log`, where there is one; never the document.
     pub fn entries(&self) -> Result<Vec<(&'static str, Vec<u8>)>, Error> {
         let mut entries = Vec::new();
         fill_report(self, &mut Sink::Entries(&mut entries))?;
@@ -4103,6 +4141,7 @@ impl Session {
             attach,
             home,
             user,
+            program: self.report_ref().program_logs().to_vec(),
         })
     }
 
@@ -4222,7 +4261,8 @@ enum Sink<'a> {
 
 /// Writes a report's entries into `sink`, the logs scrubbed whole, `about.txt` by its
 /// values that are texts: its keys, its codes and our own words stay, whatever the user's name.
-/// `about.txt`, with a reported window `file-log.jsonl`, then `session-log.jsonl`; in `log.report`'s zip, with
+/// `about.txt`, with a reported window `file-log.jsonl`, then `session-log.jsonl`, and as entries
+/// in memory the end of the program's log after them; in `log.report`'s zip, with
 /// `attach`, first of all the opened file by [`attached_name`], streamed: `about.txt` tells
 /// whether it is still the file opened.
 fn fill_report(job: &ReportJob, sink: &mut Sink<'_>) -> Result<(), Error> {
@@ -4291,6 +4331,9 @@ fn fill_report(job: &ReportJob, sink: &mut Sink<'_>) -> Result<(), Error> {
         Sink::Entries(entries) => {
             entries.push(("about.txt", about.into_bytes()));
             entries.append(&mut logs);
+            if let Some(text) = last_lines(&job.program, PROGRAM_LOG) {
+                entries.push(("program.log", scrubbed(&text)));
+            }
             return Ok(());
         }
         Sink::Zip {

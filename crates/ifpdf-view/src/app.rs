@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::display::DisplayColor;
 use ifpdf_view_commands::jobs::Wake;
+use ifpdf_view_commands::problem::{NoPicture, REPORT_PASTE};
 use ifpdf_view_commands::reopen::{Again, Reopen, WindowPlace};
 use ifpdf_view_commands::timing::{Graphics, Parts};
 use ifpdf_view_commands::updates::UpdateState;
@@ -218,6 +219,16 @@ pub(crate) enum Signal {
     /// A window's snapshot made: its PNG, and its thumbnail's width, height and
     /// RGBA.
     Shot(Vec<u8>, (u32, u32, Vec<u8>)),
+    /// What came of a picture asked of the clipboard for the report, with the count of Sends it was
+    /// asked at.
+    Picture(u64, Result<Vec<u8>, NoPicture>),
+    /// The paste key in the Report window, and whether it is held ([`Driver::paste_in_report`]).
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    PasteKey(bool),
+    /// The paste key in the Report window found a picture (`platform::wayland`): the command that
+    /// takes it.
+    #[cfg(target_os = "linux")]
+    PastePicture,
     /// Look at the display of the window after an event of its own.
     ///
     Display(Look),
@@ -479,6 +490,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     if logs.is_none() {
         tracing::info!("no log folder: the timing log is kept in memory only");
     }
+    let program_logs = logs.as_deref().map(crate::program_log::files);
     shell.set_log_folder(logs);
     shell.set_program(crate::platform::system::name(), identity.source.clone());
     // The recent files beside the logs' folder.
@@ -488,6 +500,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     shell.set_reports(identity.reports.clone(), &identity.name, identity.site);
     shell.set_site(identity.site.is_some());
     shell.set_report_facts(version, system);
+    shell.set_report_logs(program_logs.unwrap_or_default());
     shell.set_reduced_motion(crate::platform::motion::asked());
     if let Some(updates) = updates {
         let system = crate::platform::system::name();
@@ -643,7 +656,6 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             },
             #[cfg(target_os = "linux")]
             drops,
-            #[cfg(target_os = "linux")]
             field_took: false,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             menus: crate::menu::layer::NativeMenus::new(),
@@ -998,6 +1010,25 @@ impl Application {
         take(&mut self.driver.field_took)
     }
 
+    /// The paste key in the Report window; `true`: a picture or a file is on the clipboard
+    /// and the key is used up, else the toolkit pastes the text as in any window.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn report_key(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        handle: HandleId,
+        pressed: &masonry::core::KeyboardEvent,
+    ) -> bool {
+        let Some(&id) = self.driver.handles.get(&handle) else {
+            return false;
+        };
+        if crate::clipboard::asked(pressed) != Some(crate::clipboard::Asked::Paste) {
+            return false;
+        }
+        self.signal(event_loop, id, Signal::PasteKey(pressed.repeat));
+        take(&mut self.driver.field_took)
+    }
+
     /// The first frames of the windows made hidden: past the toolkit by `own`, else in the
     /// toolkit's own order, the frame and then the window shown.
     #[cfg(target_os = "windows")]
@@ -1335,8 +1366,17 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             if crate::keys::presses(&pressed) && in_text {
                 self.presses.entry(handle).or_default().over(&pressed);
             }
+            // The Report window takes a picture whatever has the focus, but for a menu open on a text
+            // field, which has every key.
+            let in_report = self.driver.lent.is_none()
+                && (self.driver.handles.get(&handle))
+                    .is_some_and(|id| self.driver.reports.contains_key(id));
             #[cfg(target_os = "linux")]
-            if in_text && self.field_key(event_loop, handle, key, modifiers) {
+            if (in_text || in_report) && self.field_key(event_loop, handle, key, modifiers) {
+                return;
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if in_report && self.report_key(event_loop, handle, &pressed) {
                 return;
             }
             if frame::moves_focus(&pressed)
@@ -1533,7 +1573,8 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                     Some(Signal::NotCopied | Signal::NotPasted | Signal::NotDropped) => {
                         kinds.front()
                     }
-                    Some(Signal::RedrawAll) => kinds.front(),
+                    // The draft is the session's: the Report window may be closed.
+                    Some(Signal::RedrawAll | Signal::Picture(..)) => kinds.front(),
                     // Of every window of the program, and told once.
                     Some(Signal::Colors(_)) => {
                         (kinds.front()).or_else(|| self.driver.handles.values().next().copied())
@@ -1853,8 +1894,7 @@ struct Driver {
     /// The worker of the drops and the clipboard on Wayland.
     #[cfg(target_os = "linux")]
     drops: Option<crate::platform::wayland::Drops>,
-    /// The key of the last `Signal::Field` was a text field's.
-    #[cfg(target_os = "linux")]
+    /// The key of the last `Signal::Field` or `Signal::PasteKey` is used up.
     field_took: bool,
     /// The native menus: the core's trees and the menus made from them.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2052,6 +2092,7 @@ impl Driver {
                     self.shots.push((id, 0));
                 }
             }
+            WindowRequest::PastePicture(sends) => self.paste_picture(sends),
             WindowRequest::Help { window, page } => {
                 let page = page.unwrap_or_else(|| self.help_context(window, ctx));
                 self.show(AppWindow::Help, ctx);
@@ -2132,6 +2173,94 @@ impl Driver {
             .emit_signal(RenderRootSignal::ClipboardStore(text));
     }
 
+    /// Whether View can take a picture from the clipboard: not under X11.
+    fn pastes(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        let pastes = self.drops.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let pastes = true;
+        pastes
+    }
+
+    /// Asks the clipboard for the picture of the report, at the sending `sends`: it comes back as
+    /// [`Signal::Picture`]. Where there is no worker of the clipboard, as under X11, it cannot be read.
+    fn paste_picture(&self, sends: u64) {
+        let proxy = self.proxy.clone();
+        // Told in the front document window: this one is nobody's.
+        let came = move |came| send(&proxy, WindowId::next(), Signal::Picture(sends, came));
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::picture(came);
+        #[cfg(target_os = "windows")]
+        crate::platform::windows::picture(came);
+        #[cfg(target_os = "linux")]
+        if !(self.drops.as_ref()).is_some_and(|drops| drops.picture(sends)) {
+            came(Err(NoPicture::Unread));
+        }
+    }
+
+    /// The command that takes the picture on the clipboard into the report, from the window `id`.
+    fn run_paste(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
+        let command = REPORT_PASTE.as_str();
+        let run = ifpdf_view_commands::Invocation::bare(command);
+        self.run_from(id, command, |shell, window| shell.run(window, run), ctx);
+    }
+
+    /// Asked first on every road a paste comes by: `true` where the window is the Report
+    /// window and the paste is used up there, for a picture or a file on the clipboard ran
+    /// `report.paste`; a `held` key runs it once. `false`: the paste goes on as in any window.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn paste_in_report(&mut self, id: WindowId, held: bool, ctx: &mut DriverCtx<'_>) -> bool {
+        use crate::clipboard::Takes;
+        let used = matches!(self.report_takes(id), Some(Takes::Picture | Takes::File));
+        if used && !held {
+            self.run_paste(id, ctx);
+        }
+        used
+    }
+
+    /// What the paste key takes now in the Report window; none in any other.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn report_takes(&self, id: WindowId) -> Option<crate::clipboard::Takes> {
+        use crate::clipboard::{Asker, takes};
+        if !self.reports.contains_key(&id) {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        let holds = crate::platform::macos::holds();
+        #[cfg(target_os = "windows")]
+        let holds = crate::platform::windows::holds();
+        Some(takes(holds, Asker::Key))
+    }
+
+    /// Whether Paste of a text field's menu is lit: a text is on the clipboard, in the Report window
+    /// anything a paste does something with there. On Linux always ([`crate::clipboard::holds_text`]).
+    fn lights_paste(&self, id: WindowId) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(takes) = self.report_takes(id) {
+            return takes != crate::clipboard::Takes::Nothing;
+        }
+        #[cfg(target_os = "linux")]
+        let _ = id;
+        crate::clipboard::holds_text()
+    }
+
+    /// The same under Wayland, where the worker alone sees what the clipboard holds: it gives the
+    /// text to the field with the focus, or says that a picture is there ([`Signal::PastePicture`]).
+    #[cfg(target_os = "linux")]
+    fn paste_in_report(&mut self, id: WindowId, held: bool, ctx: &mut DriverCtx<'_>) -> bool {
+        let Some(drops) = &self.drops else {
+            return false;
+        };
+        if !self.reports.contains_key(&id) {
+            return false;
+        }
+        let field = crate::keys::focused_text(ctx.render_root(id));
+        if !drops.paste(id, field, !held) {
+            self.refuse(NOT_PASTED);
+        }
+        true
+    }
+
     /// Copy, Cut or Paste in the window's text field with the focus; `false`: no such field. Cut
     /// deletes once the worker has the text, by an empty paste: the toolkit's own way to delete a
     /// selection. A held key copies once, for winit repeats it with no act the system knows of.
@@ -2144,6 +2273,9 @@ impl Driver {
     ) -> bool {
         use crate::clipboard::Asked;
         use crate::widgets::text_edit::TextEdit;
+        if asked == Asked::Paste && self.paste_in_report(id, held, ctx) {
+            return true;
+        }
         let Some(drops) = &self.drops else {
             return false;
         };
@@ -2152,7 +2284,7 @@ impl Driver {
             return false;
         };
         if asked == Asked::Paste {
-            if !drops.paste(id, field) {
+            if !drops.paste(id, Some(field), false) {
                 self.refuse(NOT_PASTED);
             }
             return true;
@@ -2185,6 +2317,10 @@ impl Driver {
         {
             return self.field(id, (asked, false), ctx);
         }
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if edit == Edit::Paste && self.paste_in_report(id, false, ctx) {
+            return true;
+        }
         crate::keys::edit(ctx.render_root(id), edit, crate::clipboard::text)
     }
 
@@ -2200,7 +2336,7 @@ impl Driver {
         match TextMenu::of(&action) {
             None => return Some(action),
             Some(TextMenu::Asked(at)) => {
-                let pastes = crate::clipboard::holds_text();
+                let pastes = self.lights_paste(id);
                 let root = ctx.render_root(id);
                 crate::menu::open_on_text(root, (widget, at), pastes, &self.shell, self.platform);
             }
@@ -2479,6 +2615,7 @@ impl Driver {
     /// the interface's language.
     fn refresh_reports(&mut self, ctx: &mut DriverCtx<'_>) {
         let ids: Vec<WindowId> = self.reports.keys().copied().collect();
+        let here = (self.identity.site, self.pastes());
         for id in ids {
             let thumbnail = self.report_thumbnail().cloned();
             let Some(state) = self.reports.get_mut(&id) else {
@@ -2486,11 +2623,10 @@ impl Driver {
             };
             let root = ctx.render_root(id);
             let (session, texts) = (self.shell.session(), self.shell.texts());
-            let site = self.identity.site;
             let run = crate::report_window::refresh(
                 root,
                 state,
-                (session, site),
+                (session, here),
                 thumbnail.as_ref(),
                 texts,
             );
@@ -3933,8 +4069,9 @@ impl Driver {
             }
             AppWindow::Report => {
                 let thumbnail = self.report_thumbnail();
-                let (session, site) = (self.shell.session(), self.identity.site);
-                let model = crate::report_window::model(session, &mut None, site, thumbnail);
+                let session = self.shell.session();
+                let here = (self.identity.site, self.pastes());
+                let model = crate::report_window::model(session, &mut None, here, thumbnail);
                 let (root, state) = crate::report_window::root(&model, texts, Instant::now());
                 self.reports.insert(id, state);
                 (
@@ -4973,6 +5110,27 @@ impl AppDriver for Driver {
                         let thumbnail = crate::report_window::thumbnail(width, height, rgba);
                         self.thumbnail = Some((id, thumbnail));
                     }
+                }
+                Signal::Picture(sends, came) => {
+                    if let Err(error) = self.shell.paste_report_picture(sends, came)
+                        && let Some(window) = self.kinds.front_session()
+                    {
+                        self.shell.refuse(window, error);
+                    }
+                }
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                Signal::PasteKey(held) => {
+                    self.field_took = self.paste_in_report(id, held, ctx);
+                    if !self.field_took {
+                        return;
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                Signal::PastePicture => {
+                    if !self.reports.contains_key(&id) {
+                        return;
+                    }
+                    self.run_paste(id, ctx);
                 }
                 Signal::NotBrowsed(error) => {
                     if let Some(&window) = self.windows.get(&id) {

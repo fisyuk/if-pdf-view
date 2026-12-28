@@ -28,22 +28,28 @@ use std::ffi::{CStr, c_char};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
+use ifpdf_view_commands::problem::{NoPicture, limits};
 use ifpdf_view_commands::{Chord, Key, Mods, PointerShape, Shortcuts};
 use masonry_winit::app::{EventLoopProxy, WindowId};
 use masonry_winit::winit::platform::scancode::PhysicalKeyExtScancode as _;
 use masonry_winit::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use masonry_winit::winit::window::Window;
-use objc2::rc::Retained;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{ClassType, class, ffi, msg_send, msg_send_id, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDelegate, NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace,
-    NSEventModifierFlags, NSEventType, NSImage,
+    NSApplication, NSApplicationDelegate, NSBitmapImageFileType, NSBitmapImageRep, NSCursor,
+    NSDeviceRGBColorSpace, NSEventModifierFlags, NSEventType, NSImage, NSPasteboard,
+    NSPasteboardItem,
 };
-use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSData, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSURL,
+};
 
 use crate::app::{Signal, send};
+use crate::clipboard::{Asker, Holds, Takes, takes};
 use crate::keys::Edit;
 use crate::menu::layer::Called;
 use crate::shell::OpenFrom;
@@ -594,6 +600,134 @@ pub(crate) fn holds_text() -> bool {
     }
 }
 
+/// The types of the clipboard a paste in the Report window looks for.
+///
+const TEXT: &str = "public.utf8-plain-text";
+const FILE: &str = "public.file-url";
+const TIFF: &str = "public.tiff";
+/// A picture's, the best first: the first two go into the report as they are.
+const PICTURES: [&str; 3] = ["public.png", "public.jpeg", TIFF];
+
+/// The clipboard; none where the system gives none. On the main thread alone: one object serves
+/// the whole process and does not stand two threads.
+fn general() -> Option<Retained<NSPasteboard>> {
+    // SAFETY: on the main thread, where the event loop runs; the result may be nil.
+    unsafe { msg_send_id![class!(NSPasteboard), generalPasteboard] }
+}
+
+/// What the clipboard holds, by its types alone.
+pub(crate) fn holds() -> Holds {
+    general().map_or_else(Holds::default, |board| held(&board))
+}
+
+fn held(board: &NSPasteboard) -> Holds {
+    // SAFETY: the methods are those AppKit documents, on the thread `board` is used on alone.
+    let text =
+        unsafe { board.availableTypeFromArray(&NSArray::from_vec(vec![NSString::from_str(TEXT)])) };
+    Holds {
+        text: text.is_some(),
+        picture: held_picture(board).is_some(),
+        file: items(board).iter().any(|item| has(item, FILE)),
+    }
+}
+
+fn items(board: &NSPasteboard) -> Vec<Retained<NSPasteboardItem>> {
+    // SAFETY: as in `held`; the result may be nil.
+    let items = unsafe { board.pasteboardItems() };
+    items.map_or_else(Vec::new, |items| items.to_vec_retained())
+}
+
+fn has(item: &NSPasteboardItem, kind: &str) -> bool {
+    // SAFETY: as in `held`; the list may be empty.
+    let types = unsafe { item.types() };
+    types.iter().any(|held| held.to_string() == kind)
+}
+
+/// The first item with a picture, and the picture's best type. One beside a file's address does
+/// not count: it may be the file's icon.
+fn held_picture(board: &NSPasteboard) -> Option<(Retained<NSPasteboardItem>, &'static str)> {
+    items(board).into_iter().find_map(|item| {
+        let kind = PICTURES.into_iter().find(|kind| has(&item, kind))?;
+        (!has(&item, FILE)).then_some((item, kind))
+    })
+}
+
+/// A picture as the clipboard gave it.
+enum Given {
+    /// A PNG or a JPEG.
+    Whole(Vec<u8>),
+    /// A TIFF, to be made a PNG.
+    Tiff(Retained<NSData>),
+}
+
+/// The picture on the clipboard for the report, told to `came`. The clipboard is read at once, on
+/// the main thread, for it does not stand a second one: the window waits for a program that only
+/// promised the picture, as it does for a text. A TIFF is made a PNG on a thread of its own.
+pub(crate) fn picture(came: impl FnOnce(Result<Vec<u8>, NoPicture>) + Send + 'static) {
+    let reading = Instant::now();
+    let given = general()
+        .ok_or(NoPicture::None)
+        .and_then(|board| read(&board));
+    let bytes = match &given {
+        Ok(Given::Whole(bytes)) => bytes.len(),
+        Ok(Given::Tiff(tiff)) => tiff.len(),
+        Err(_) => 0,
+    };
+    tracing::info!(
+        read_ms = reading.elapsed().as_secs_f64() * 1000.0,
+        bytes,
+        none = ?given.as_ref().err(),
+        "a picture asked of the clipboard"
+    );
+    match given {
+        Ok(Given::Whole(bytes)) => came(Ok(bytes)),
+        Ok(Given::Tiff(tiff)) => {
+            std::thread::spawn(move || came(png_of(&tiff)));
+        }
+        Err(none) => came(Err(none)),
+    }
+}
+
+/// What the button Paste Picture takes from `board`. A picture's type there with no data is a
+/// picture that cannot be read: the system may have asked the person and been refused.
+fn read(board: &NSPasteboard) -> Result<Given, NoPicture> {
+    match takes(held(board), Asker::Button) {
+        Takes::File => Err(NoPicture::File),
+        Takes::Text | Takes::Nothing => Err(NoPicture::None),
+        Takes::Picture => {
+            let (item, kind) = held_picture(board).ok_or(NoPicture::None)?;
+            // SAFETY: as in `held`; the result may be nil.
+            let data = unsafe { item.dataForType(&NSString::from_str(kind)) };
+            let data = data.ok_or(NoPicture::Unread)?;
+            Ok(match kind {
+                TIFF => Given::Tiff(data),
+                _ => Given::Whole(data.bytes().to_vec()),
+            })
+        }
+    }
+}
+
+/// The PNG of a TIFF, its first picture; its pixels are counted before any are made.
+fn png_of(tiff: &NSData) -> Result<Vec<u8>, NoPicture> {
+    autoreleasepool(|_| {
+        // SAFETY: the representation is made, used and dropped here, on one thread; each result
+        // may be nil.
+        unsafe {
+            let made = NSBitmapImageRep::imageRepWithData(tiff).ok_or(NoPicture::Unread)?;
+            let sides = [made.pixelsWide(), made.pixelsHigh()].map(usize::try_from);
+            let [Ok(wide), Ok(high)] = sides else {
+                return Err(NoPicture::Unread);
+            };
+            if wide.saturating_mul(high) > limits::PIXELS {
+                return Err(NoPicture::Pixels);
+            }
+            let kind = NSBitmapImageFileType::PNG;
+            let png = made.representationUsingType_properties(kind, &NSDictionary::new());
+            Ok(png.ok_or(NoPicture::Unread)?.bytes().to_vec())
+        }
+    })
+}
+
 /// Has the system ask whether each item of the bar's menu at `index` is lit
 /// (`validateMenuItem:`); the menu library sets every item itself and turns the asking off. Keeps
 /// the menu's words for Undo and Redo ([`window_validate`]).
@@ -668,10 +802,18 @@ pub(crate) fn keep_equivalents() {
 mod tests {
     use std::sync::Arc;
 
+    use ifpdf_view_commands::problem::NoPicture;
     use ifpdf_view_commands::{Invocation, KEYS_SET, Layout, Registrar, ViewExtension};
+    use objc2::{ClassType, msg_send};
+    use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace, NSPasteboard, NSPasteboardItem};
+    use objc2_foundation::{NSArray, NSString};
     use serde_json::json;
 
-    use super::{COMMAND, CONTROL, OPTION, SHIFT, actions, edits, keeps, kept, lit};
+    use super::{
+        COMMAND, CONTROL, FILE, Given, OPTION, SHIFT, TIFF, actions, edits, held, keeps, kept, lit,
+        png_of, read,
+    };
+    use crate::clipboard::{Asker, Takes, takes};
     use crate::keys::Edit;
     use crate::shell::Shell;
     use crate::testing::{GERMAN, layout_of};
@@ -772,6 +914,71 @@ mod tests {
         // The key C of a layout that has another Latin letter on it.
         for (characters, code) in [("j", c), ("о", j), ("", v)] {
             assert!(!edits(characters, code, COMMAND), "{characters:?}");
+        }
+    }
+
+    /// A TIFF on a clipboard of the test's own becomes a PNG of the same pixels; the same TIFF beside
+    /// a file's address, where it may be the file's icon, is a file.
+    #[test]
+    fn a_tiff_becomes_a_png_unless_beside_a_file() {
+        let colors: [[u8; 3]; 6] = [
+            [255, 0, 0],
+            [0, 255, 0],
+            [0, 0, 255],
+            [255, 255, 0],
+            [10, 20, 30],
+            [200, 100, 50],
+        ];
+        // SAFETY: a clipboard of a name of its own, used in this thread alone and given up at the
+        // end; the representation has memory of its own of 2 rows of 3 pixels of 3 bytes.
+        unsafe {
+            let bitmap = NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                NSBitmapImageRep::alloc(),
+                std::ptr::null_mut(),
+                3,
+                2,
+                8,
+                3,
+                false,
+                false,
+                NSDeviceRGBColorSpace,
+                9,
+                24,
+            )
+            .expect("a bitmap");
+            std::slice::from_raw_parts_mut(bitmap.bitmapData(), 18)
+                .copy_from_slice(colors.as_flattened());
+            let tiff = bitmap.TIFFRepresentation().expect("a TIFF");
+            let board = NSPasteboard::pasteboardWithUniqueName();
+            for beside in [false, true] {
+                let item = NSPasteboardItem::new();
+                assert!(item.setData_forType(&tiff, &NSString::from_str(TIFF)));
+                if beside {
+                    let address = NSString::from_str("file:///tmp/a.png");
+                    assert!(item.setString_forType(&address, &NSString::from_str(FILE)));
+                }
+                board.clearContents();
+                let given: bool = msg_send![&board, writeObjects: &*NSArray::from_vec(vec![item])];
+                assert!(given, "written");
+                if beside {
+                    assert_eq!(takes(held(&board), Asker::Key), Takes::File);
+                    assert!(matches!(read(&board), Err(NoPicture::File)));
+                    continue;
+                }
+                assert_eq!(takes(held(&board), Asker::Key), Takes::Picture);
+                let Ok(Given::Tiff(read)) = read(&board) else {
+                    panic!("the TIFF is not read");
+                };
+                let png = png_of(&read).expect("a PNG");
+                let decoder = png::Decoder::new(std::io::Cursor::new(png));
+                let mut reader = decoder.read_info().expect("its header");
+                let mut made = vec![0; reader.output_buffer_size().expect("its size")];
+                let frame = reader.next_frame(&mut made).expect("its pixels");
+                assert_eq!((frame.width, frame.height), (3, 2));
+                assert_eq!(frame.color_type, png::ColorType::Rgb);
+                assert_eq!(made, colors.as_flattened());
+            }
+            let _: () = msg_send![&board, releaseGlobally];
         }
     }
 }

@@ -961,6 +961,16 @@ impl Shell {
         self.session.set_report_snapshot(window, png);
     }
 
+    /// What came of a picture asked of the clipboard for the report at the sending `sends`;
+    /// the error is the refusal, which the Report window shows too.
+    pub(crate) fn paste_report_picture(
+        &mut self,
+        sends: u64,
+        came: Result<Vec<u8>, ifpdf_view_commands::problem::NoPicture>,
+    ) -> Result<(), ifpdf_view_commands::Error> {
+        self.session.paste_report_picture(sends, came)
+    }
+
     /// The system's word on motion: whether the frame of a click in Messages blinks.
     pub(crate) fn set_reduced_motion(
         &mut self,
@@ -972,6 +982,11 @@ impl Shell {
     /// What a report says of the program.
     pub(crate) fn set_report_facts(&mut self, version: String, system: String) {
         self.session.set_report_facts(version, system);
+    }
+
+    /// The files of the program's own log, whose end goes with a report.
+    pub(crate) fn set_report_logs(&mut self, logs: Vec<std::path::PathBuf>) {
+        self.session.set_report_logs(logs);
     }
 
     /// Where a document window stands, for the run after an update.

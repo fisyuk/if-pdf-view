@@ -1577,6 +1577,11 @@ error-report-picture = { $reason ->
     [count] No more pictures: a report takes at most { $limit }.
     [size] “{ $name }” is not added: it is over { $limit } bytes.
     [read] “{ $name }” cannot be read.
+    [none] Nothing was pasted: there is no picture on the clipboard.
+    [file] The clipboard holds a file: use Add Pictures… to add it.
+    [paste] The picture on the clipboard cannot be read.
+    [pixels] The picture is not added: it has over { $limit } pixels.
+    [late] The picture is not added: Send was pressed before it came.
    *[kind] “{ $name }” is not added: it is not a PNG or JPEG picture.
 }
 error-report-large = The report is { $size } bytes, over the { $limit } the upload page takes: remove a picture or the snapshot.
@@ -1667,6 +1672,8 @@ command-report-retake = Retake the Snapshot
     .description = Take the snapshot of the reported window again.
 command-report-picture = Add Pictures…
     .description = Add a PNG or JPEG picture of your own to the report.
+command-report-paste = Paste Picture
+    .description = Add the picture on the clipboard to the report.
 command-report-save = Save Zip…
     .description = Save the report as a zip file for the upload page.
 command-report-send = Send
@@ -2331,7 +2338,8 @@ report-pictures-none = None
 report-picture = { $name }, { $size }
 report-remove = Remove
 report-add-pictures = Add Pictures…
-report-note = The report also holds the version, the system and this session's timing log, without folder paths or your user name.
+report-paste-picture = Paste Picture
+report-note = The report also holds the version, the system, this session's timing log and the program log, without the path of your home folder or your user name.
 report-privacy = How reports are kept:
 report-upload = To send it, upload the saved zip at
 report-terms-rights = By sending this, you give us a worldwide, perpetual, irrevocable, royalty-free right to use your report and any idea in it, and to build them into our products. This gives you no rights in our products. The files you attach stay yours: send only what you may share. We use them only to work on your report, and delete them after it is closed.
