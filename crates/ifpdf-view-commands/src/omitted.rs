@@ -613,7 +613,7 @@ impl Repaired {
 }
 
 /// The frame of the object at `place`, on the page `view` shows, in the colors of `level`; `strong`
-/// for the open row's in turn. It goes round the part of it the page shows.
+/// for the open row's in turn and for a place shown. It goes round the part of it the page shows.
 fn frame(view: &View, place: PageRect, strong: bool, level: Level) -> Mark {
     let PageRect {
         page,
@@ -1154,7 +1154,7 @@ impl Session {
         let (row, places) = row
             .and_then(|row| Some((row, self.places(window, page, row)?)))
             .ok_or_else(|| Error::new("omitted.object").arg("page", page).arg("at", at))?;
-        self.show_row(window, page, row, &places, None)
+        self.show_row(window, page, row, &places, None, omitted_run(page, at))
     }
 
     /// `repaired.show`: as `omitted.show`, of the defect `at` (from 1) of a page's list: brings one
@@ -1183,7 +1183,7 @@ impl Session {
                     .arg("page", page)
                     .arg("at", at)
             })?;
-        self.show_row(window, page, row, &places, place)
+        self.show_row(window, page, row, &places, place, repaired_run(page, at))
     }
 
     /// `notes.show`: goes to what the note `at` (from 1) of a page is about, as `omitted.show`: to
@@ -1210,10 +1210,11 @@ impl Session {
         let leads = (self.page_notes(window, page))
             .and_then(|notes| self.note_leads(window, page, &notes, index))
             .ok_or_else(refused)?;
+        let by = note_run(page, at);
         match leads.to {
             To::Nowhere(_) => Err(refused()),
             To::Places(places) => {
-                self.show_row(window, page, Opened::Note(index), &places, None)?;
+                self.show_row(window, page, Opened::Note(index), &places, None, by)?;
                 self.with_view(window, |view| view.omitted.others = true);
                 Ok(())
             }
@@ -1231,7 +1232,7 @@ impl Session {
                 });
                 let &(row, place, _) = next.ok_or_else(refused)?;
                 let places = self.places(window, page, row).ok_or_else(refused)?;
-                self.show_row(window, page, row, &places, Some(place + 1))
+                self.show_row(window, page, row, &places, Some(place + 1), by)
             }
         }
     }
@@ -1317,6 +1318,21 @@ fn run(id: CommandId, settings: serde_json::Value) -> Invocation {
         id: id.as_str().to_string(),
         settings,
     }
+}
+
+/// What the row of the omission `at`, from 1, of `page` runs.
+fn omitted_run(page: usize, at: usize) -> Invocation {
+    run(OMITTED_SHOW, json!({ "page": page, "at": at }))
+}
+
+/// What the row of the defect `at`, from 1, of `page` runs.
+fn repaired_run(page: usize, at: usize) -> Invocation {
+    run(REPAIRED_SHOW, json!({ "page": page, "defect": at }))
+}
+
+/// What the row of the note `at`, from 1, of `page` runs.
+fn note_run(page: usize, at: usize) -> Invocation {
+    run(NOTES_SHOW, json!({ "page": page, "note": at }))
 }
 
 fn row(
@@ -1451,7 +1467,7 @@ fn object_rows(omitted: &Omitted, rows: &[Row<'_>], out: &mut Vec<Content>) {
                 if omission.bounds().is_none() {
                     items.push(Content::Note(key("omitted-no-place")));
                 }
-                let show = run(OMITTED_SHOW, json!({ "page": page, "at": index + 1 }));
+                let show = omitted_run(page, index + 1);
                 let tip = Some(Text::Plain(omission.text().to_string()));
                 let selected = omitted.turn(Opened::Omission(index)).is_some();
                 let dimmed = !omitted.met.contains(&index);
@@ -1556,7 +1572,7 @@ fn repaired_rows(
                 )));
             }
         }
-        let show = run(REPAIRED_SHOW, json!({ "page": page, "defect": at + 1 }));
+        let show = repaired_run(page, at + 1);
         let tip = Some(Text::Plain(first.text().to_string()));
         out.push(row(items, (turn.is_some(), dimmed), tip, show.clone()));
         let ours = repaired_reason(first.reason());
@@ -1612,10 +1628,7 @@ fn note_rows(omitted: &Omitted, notes: &PageNotes, leads: &[Leads], out: &mut Ve
             (None, _, None) => (mark.map(key), None, None),
         };
         let rowless = name.is_none();
-        let show = run(
-            NOTES_SHOW,
-            json!({ "page": omitted.page, "note": index + 1 }),
-        );
+        let show = note_run(omitted.page, index + 1);
         let go = (count > 0).then_some(show);
         if let Some(name) = name {
             items.push(Content::Label(name));

@@ -21,7 +21,7 @@ use serde_json::json;
 use crate::panels::{WRONG_ICON, error_text, unread_words};
 use crate::session::object_profiles::{ObjectProfile, PROFILES_USED};
 use crate::session::omitted::at_least;
-use crate::session::places::{REMARKS_SHOW, turn_note};
+use crate::session::places::{remark_run, turn_note};
 use crate::session::{Session, WindowId, meter};
 use crate::view::apply;
 use crate::{Content, Error, InfoState, Invocation, PageRect, Text, TextKey, units};
@@ -534,10 +534,7 @@ pub(crate) fn messages<'a>(
         button: None,
     }];
     for (index, remark) in remarks {
-        let run = (remark.asks || !remark.places.is_empty()).then(|| Invocation {
-            id: REMARKS_SHOW.as_str().to_string(),
-            settings: json!({ "remark": index + 1 }),
-        });
+        let run = (remark.asks || !remark.places.is_empty()).then(|| remark_run(index + 1));
         let turn = turn.filter(|(open, _)| *open == index);
         let count = remark.places.len();
         let note = match turn {

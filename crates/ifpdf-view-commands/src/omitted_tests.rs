@@ -31,9 +31,9 @@ use crate::remarks::Remark;
 use crate::session::tests::{canceled, to_corner};
 use crate::view::DrawState;
 use crate::{
-    Content, Error, Language, Mark, Mods, Overlay, PanelView, PointerEvent, PointerKind,
-    PointerShape, Registrar, RunContext, Shape, Space, Style, SurfacePoint, Text, TextKey,
-    ViewExtension,
+    Content, Error, Invocation, Language, Mark, Mods, Overlay, PanelView, PointerEvent,
+    PointerKind, PointerShape, Registrar, RunContext, Shape, Space, Style, SurfacePoint, Text,
+    TextKey, ViewExtension,
 };
 
 /// The sides of the stub's pages in points.
@@ -1425,7 +1425,7 @@ fn the_window_tells_what_was_repaired() {
     };
     bench.run("repaired.show", json!({ "page": 2, "defect": 2 }));
     bench.settle();
-    assert_eq!((of_c(&bench, bold), of_c(&bench, thin)), (1, 12));
+    assert_eq!((of_c(&bench, bold), of_c(&bench, thin)), (1, 29));
     assert_eq!(open(&bench), [">~ Text (1 of 30)"]);
     bench.run("omitted.show", json!({ "page": 2, "at": 1 }));
     bench.settle();
@@ -1537,7 +1537,8 @@ fn the_window_tells_what_was_repaired() {
     );
 
     // From page 3 to a defect of page 2: the lists are page 2's by its window alone, and both its
-    // omissions are out of it.
+    // omissions are out of it: near enough, the text shown in the middle.
+    bench.run("view.zoom.set", json!({ "scale": 10.5 }));
     bench.run("repaired.show", json!({ "page": 2, "defect": 2 }));
     bench.settle();
     assert_eq!(open(&bench), [">~ Text (1 of 30)"]);
@@ -1654,6 +1655,7 @@ fn a_remark_shows_its_places_in_turn() {
 ///
 ///
 ///
+///
 #[test]
 fn the_row_clicked_stays_where_it_is() {
     let mut bench = Bench::new(
@@ -1684,6 +1686,11 @@ fn the_row_clicked_stays_where_it_is() {
             })
             .collect::<Vec<bool>>()
     };
+    // From x 14.5 to 52.6 of the page's 100, its top in sight; not drawn yet as the click comes.
+    let scale = 10.5;
+    bench.run("view.zoom.set", json!({ "scale": scale }));
+    to_corner(&mut bench.session, bench.window, [false, false]);
+    bench.session.pan(bench.window, -14.5 * scale, 0.0);
     let stands = line(&bench);
     assert_eq!(dimmed(&bench), [false, false]);
     for turn in 1..=3 {
@@ -1707,6 +1714,25 @@ fn the_row_clicked_stays_where_it_is() {
         let told = status(&bench).expect("the defects in the window");
         assert!(!told.contains("omissions"), "{told}");
     }
+    // The second press of a double click, from the whole page: it brings the object nearer.
+    bench.run("view.zoom.fit", json!({}));
+    bench.settle();
+    let stands = line(&bench);
+    assert_eq!(dimmed(&bench), [false, false]);
+    let row = Invocation {
+        id: "repaired.show".to_string(),
+        settings: json!({ "page": 2, "defect": 2 }),
+    };
+    bench.run(&row.id, row.settings.clone());
+    assert_eq!(line(&bench), stands, "the first press");
+    let scale = |bench: &Bench| bench.session.view(bench.window).unwrap().scale();
+    let whole = scale(&bench);
+    assert!(bench.session.bring_nearer(bench.window, &row));
+    assert!(scale(&bench) > whole, "nearer");
+    assert_eq!(line(&bench), stands, "the second press");
+    bench.settle();
+    assert_eq!(line(&bench), stands, "the second press, at rest");
+    assert_eq!(dimmed(&bench), [true, true]);
     bench.session.pan(bench.window, 5.0, 5.0);
     bench.settle();
     assert_eq!(dimmed(&bench), [false; 0]);
@@ -1718,8 +1744,8 @@ fn the_row_clicked_stays_where_it_is() {
 
 /// the move that brings a place, on a page turned by `/Rotate 90`
 /// with its crop box off the origin, the window mirrored. The page shows 150 by 260 points, and user
-/// `[x, y]` at `[y - 30, x - 20]`. Defects: a zoom at every click, a page shrunk by a long line, a
-/// zoom to the limit at a point, sides compared in the page's own numbers.
+/// `[x, y]` at `[y - 30, x - 20]`. Defects: a zoom at a click, to a small place too, a page
+/// shrunk by a long line, sides compared in the page's own numbers.
 #[test]
 fn a_place_is_brought_by_as_little_as_shows_it() {
     #[derive(Debug)]
@@ -1732,8 +1758,7 @@ fn a_place_is_brought_by_as_little_as_shows_it() {
         /// fills this part of.
         Zooms([f64; 2], f64),
     }
-    let around = [18.0, 18.0];
-    let cases: [(&str, [f64; 4], Option<f64>, Then); 7] = [
+    let cases: [(&str, [f64; 4], Option<f64>, Then); 8] = [
         (
             "whole in sight",
             [120.0, 110.0, 140.0, 130.0],
@@ -1746,11 +1771,12 @@ fn a_place_is_brought_by_as_little_as_shows_it() {
             Some(4.0),
             Then::Moves,
         ),
+        ("small", [100.0, 80.0, 104.0, 84.0], None, Then::Stays),
         (
-            "small",
-            [100.0, 80.0, 104.0, 84.0],
-            None,
-            Then::Zooms(around, 0.5),
+            "small past the edge",
+            [195.0, 105.0, 196.0, 106.0],
+            Some(4.0),
+            Then::Moves,
         ),
         (
             "larger",
@@ -1758,12 +1784,7 @@ fn a_place_is_brought_by_as_little_as_shows_it() {
             Some(4.0),
             Then::Zooms([60.0, 110.0], 0.9),
         ),
-        (
-            "a point",
-            [100.0, 80.0, 100.0, 80.0],
-            None,
-            Then::Zooms(around, 0.5),
-        ),
+        ("a point", [100.0, 80.0, 100.0, 80.0], None, Then::Stays),
         (
             "a point near",
             [100.0, 80.0, 100.0, 80.0],
@@ -1821,6 +1842,71 @@ fn a_place_is_brought_by_as_little_as_shows_it() {
             "{what}: the middle at {middle:?}, the area's at {center:?}"
         );
     }
+}
+
+/// the second press of a double click on a row of any list of Messages brings the
+/// place of the first one nearer, the turn unmoved; one larger than half the window only goes to the
+/// middle. Defects: a second press that goes on to the next object; one that brings the page farther;
+/// a row whose command is not the one its click is known by.
+#[test]
+fn a_second_press_on_a_row_of_messages_brings_its_place_nearer() {
+    let scale = |bench: &Bench| bench.session.view(bench.window).expect("the view").scale();
+    let turn = |bench: &Bench| -> Vec<String> {
+        let lines = bench.messages().into_iter();
+        lines.filter(|line| line.starts_with('>')).collect()
+    };
+    let rows = |bench: &Bench, id: &str| -> Vec<Invocation> {
+        let runs =
+            (bench.content(crate::MESSAGES).into_iter()).filter_map(|content| match content {
+                Content::Row { run, .. } => run.filter(|run| run.id == id),
+                _ => None,
+            });
+        runs.collect()
+    };
+    let presses = |bench: &mut Bench, id: &str, at: usize, nearer: bool| {
+        let row = rows(bench, id).swap_remove(at);
+        let other = Invocation::bare(id);
+        bench.run("view.zoom.fit", json!({}));
+        bench.settle();
+        bench.run(&row.id, row.settings.clone());
+        bench.settle();
+        let (stood, shown) = (scale(bench), turn(bench));
+        assert_eq!(shown.len(), 1, "{id}: {shown:?}");
+        assert!(!bench.session.bring_nearer(bench.window, &other), "{id}");
+        assert!(bench.session.bring_nearer(bench.window, &row), "{id}");
+        let by = scale(bench).partial_cmp(&stood);
+        assert_eq!(by, Some(nearer.cmp(&false)), "{id}: the zoom");
+        bench.settle();
+        assert_eq!(turn(bench), shown, "{id}: the same place");
+    };
+
+    let pages = mended();
+    let mut bench = Bench::new(
+        "nearer",
+        Noted {
+            pages,
+            ..Noted::default()
+        },
+    );
+    drawer(&mut bench, true);
+    bench.go(2);
+    let (small, whole) = ([10.0, 10.0, 14.0, 14.0], [0.0, 0.0, 100.0, 100.0]);
+    let both = [(2, small), (2, small)];
+    let places: [Placed; 2] = [(Level::Error, &both), (Level::Error, &[(2, whole)])];
+    remark(&mut bench, &places);
+    presses(&mut bench, "omitted.show", 0, true);
+    presses(&mut bench, "repaired.show", 1, true);
+    presses(&mut bench, "remarks.show", 0, true);
+    presses(&mut bench, "remarks.show", 1, false);
+
+    let file = ifpdf_view_document::testing::stray_layers_pdf();
+    let mut bench = engine_bench("nearer_note", &file);
+    drawer(&mut bench, true);
+    fold(&mut bench, true);
+    bench.settle();
+    let form = |run: &Invocation| run.settings["note"] == json!(7);
+    let at = rows(&bench, "notes.show").iter().position(form);
+    presses(&mut bench, "notes.show", at.expect("the form's note"), true);
 }
 
 /// the steps of the blinking and the wakes they ask for. Defects:

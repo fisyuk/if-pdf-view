@@ -1524,11 +1524,22 @@ fn mark_frames(
             ((area.y1 - out) * scale).floor() / scale,
         );
         let small = rect.width().max(rect.height()) < FRAME_LEAST;
+        // The bold frame of a level leads the eye to a place shown, which may be a few pixels: the page
+        // does not come nearer to it.
+        let bold = *strong && matches!(mark.style, Style::Sign(_));
+        let least = if bold { BOLD_LEAST } else { FRAME_LEAST };
         let framed = if small || upright(points) {
             let rect = if small {
-                Rect::from_center_size(rect.center(), (FRAME_LEAST, FRAME_LEAST))
+                Rect::from_center_size(rect.center(), (least, least))
             } else {
-                rect.inflate(FRAME_OUT, FRAME_OUT)
+                let out = rect.inflate(FRAME_OUT, FRAME_OUT);
+                match bold {
+                    true => {
+                        let sides = [out.width(), out.height()].map(|side| side.max(least));
+                        Rect::from_center_size(out.center(), (sides[0], sides[1]))
+                    }
+                    false => out,
+                }
             };
             let rect = Rect::new(
                 round(rect.x0),
@@ -1538,10 +1549,10 @@ fn mark_frames(
             );
             Framed::Upright(match within {
                 true => Rect::new(
-                    rect.x0.max(kept.x0).min(kept.x1 - FRAME_LEAST),
-                    rect.y0.max(kept.y0).min(kept.y1 - FRAME_LEAST),
-                    rect.x1.min(kept.x1).max(kept.x0 + FRAME_LEAST),
-                    rect.y1.min(kept.y1).max(kept.y0 + FRAME_LEAST),
+                    rect.x0.max(kept.x0).min(kept.x1 - least),
+                    rect.y0.max(kept.y0).min(kept.y1 - least),
+                    rect.x1.min(kept.x1).max(kept.x0 + least),
+                    rect.y1.min(kept.y1).max(kept.y0 + least),
                 ),
                 false => rect,
             })
@@ -1675,6 +1686,8 @@ fn frame_dashes(corners: [Point; 4], width: f64, area: Rect) -> Vec<(BezPath, St
 /// A frame stands this far outside its thing, and is a square of this side around a small one.
 const FRAME_OUT: f64 = 2.0;
 const FRAME_LEAST: f64 = 8.0;
+/// The least side of the bold frame of a level, about the middle of its thing.
+const BOLD_LEAST: f64 = 28.0;
 
 /// A rectangle's stroke on whole device pixels at display `scale`: the sides rounded
 /// to device pixels, n = max(1, round(scale)) device pixels of stroke laid inside them. Returns
@@ -5970,6 +5983,75 @@ mod tests {
             let larger = Rect::new(-50.0, -50.0, 450.0, 350.0);
             let past = outer(level, larger);
             assert!(past.union(larger) == past, "{past:?} round {larger:?}");
+        }
+    }
+
+    /// the bold frame of a level has a least size on the screen, about the middle
+    /// of its object, each side by itself, on a page as it stands, turned by a quarter and mirrored; at
+    /// the area's edge it is whole in the area. No other frame has it. Defects: a frame of a few pixels
+    /// round a small object; a long low one of no height; one half past the edge.
+    #[test]
+    fn the_bold_frame_of_a_small_object_has_a_least_size() {
+        use super::{BOLD_LEAST, FRAME_OUT, Framed, mark_frames};
+        use ifpdf_view_extension::Level;
+        use masonry::kurbo::{Affine, Point, Size};
+        let area = Rect::new(0.0, 0.0, 400.0, 300.0);
+        // The page of 400 by 300 points as shown, at 1 pixel a point: as it stands, turned, mirrored.
+        let upright = ([1.0, 0.0, 0.0, -1.0, 0.0, 300.0], Affine::IDENTITY);
+        let turned = ([0.0, 1.0, 1.0, 0.0, 0.0, 0.0], Affine::IDENTITY);
+        let mirrored = (upright.0, Affine::new([-1.0, 0.0, 0.0, 1.0, 400.0, 0.0]));
+        let framed = |(device, map): ([f64; 6], Affine), on: Rect, (strong, style)| {
+            let [a, b, c, d, e, f] = device;
+            let back = (map * Affine::new([a, b, c, d, e, f])).inverse();
+            let corner = |x: f64, y: f64| {
+                let at = back * Point::new(x, y);
+                [at.x, at.y]
+            };
+            let corners = [
+                corner(on.x0, on.y1),
+                corner(on.x1, on.y1),
+                corner(on.x1, on.y0),
+                corner(on.x0, on.y0),
+            ];
+            let mark = Mark {
+                space: Space::Page(1),
+                shape: Shape::Frame { corners, strong },
+                style,
+            };
+            let frames = mark_frames(&[mark], 1, Some(device), Some(map), (area, 1.0));
+            let [(Framed::Upright(rect), ..)] = frames[..] else {
+                panic!("one frame: {frames:?}");
+            };
+            rect
+        };
+        let bold = (true, Style::Sign(Level::Warning));
+        let least = |side: f64| (side + 2.0 * FRAME_OUT).max(BOLD_LEAST);
+        for page in [upright, turned, mirrored] {
+            for (width, height) in [
+                (0.0, 0.0),
+                (4.0, 4.0),
+                (100.0, 4.0),
+                (4.0, 100.0),
+                (60.0, 50.0),
+            ] {
+                let size = Size::new(width, height);
+                let on = Rect::from_center_size((120.0, 200.0), size);
+                let rect = framed(page, on, bold);
+                assert_eq!(rect.center(), on.center(), "{size:?}");
+                let sides = Size::new(least(width), least(height));
+                assert_eq!(rect.size(), sides, "{size:?}");
+            }
+            let edge = framed(page, Rect::new(1.0, 295.0, 5.0, 299.0), bold);
+            assert!(area.contains_rect(edge), "{edge:?}");
+            let sides = edge.size();
+            assert!(
+                sides.width >= BOLD_LEAST && sides.height >= BOLD_LEAST,
+                "{edge:?}"
+            );
+            for other in [(false, bold.1), (true, Style::Color([255, 0, 0]))] {
+                let on = Rect::new(118.0, 198.0, 122.0, 202.0);
+                assert!(framed(page, on, other).size().height < BOLD_LEAST);
+            }
         }
     }
 

@@ -2980,8 +2980,8 @@ impl Session {
     }
 
     /// Brings a rectangle of the page shown to the middle of the window, where it fills half the
-    /// document's area; a rectangle of nearly the size it has already only moves there, so that
-    /// equal ones are looked at one after another without a new zoom.
+    /// document's area; a rectangle of nearly that size already, or larger, only moves there: equal
+    /// ones are looked at one after another without a new zoom, and none is brought farther.
     pub(crate) fn bring(&mut self, window: WindowId, rect: crate::PageRect) {
         if self.refused_waiting(window) {
             return;
@@ -3009,7 +3009,7 @@ impl Session {
         );
         let area = view.area();
         let factor = (area.width / sides[0]).min(area.height / sides[1]) / 2.0;
-        if (0.9..=1.1).contains(&factor) {
+        if factor <= 1.1 {
             let center = view.center();
             self.pan(window, center[0] - middle[0], center[1] - middle[1]);
         } else {

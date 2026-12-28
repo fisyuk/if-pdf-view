@@ -1084,6 +1084,65 @@ mod tests {
 
 
 
+    #[test]
+    fn a_button_in_a_panels_own_window_is_no_row() {
+        use crate::testing::acme::{Beside, LIST, Says, registrar_with};
+        use ifpdf_view_extension as wire;
+
+        let run = || wire::Invocation {
+            id: LIST.to_string(),
+            settings: listed(true).settings,
+        };
+        let row = wire::Content::Row {
+            items: vec![wire::Content::Label(wire::Text::Plain("Row".to_string()))],
+            selected: false,
+            dimmed: false,
+            tooltip: None,
+            run: Some(run()),
+            context: None,
+            tree: None,
+            hover: None,
+        };
+        let next = wire::Content::Button {
+            label: wire::Text::Plain("Next".to_string()),
+            run: run(),
+            enabled: true,
+            tip: None,
+        };
+        let beside = Beside::default();
+        *beside.lock().expect("whole") = Some(vec![row, next]);
+        let (registrar, _) = registrar_with(Says::default(), Arc::clone(&beside));
+        let render = Arc::new(crate::view::tests::Stub);
+        let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
+        bench.run(acme::WINDOW, json!({}));
+        bench.ran();
+        for (button, count) in [(false, 1), (true, 1), (true, 2)] {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let (harness, shown) = own.parts();
+            let of = |bound: &Bound| match bound {
+                Bound::Row { .. } => !button,
+                Bound::Run(_) => button,
+                _ => false,
+            };
+            let widget = shown.beside.iter().find(|(_, bound)| of(bound));
+            let (widget, _) = widget.expect("the control");
+            let at = crate::testing::rect_in(harness, *widget).center();
+            harness.mouse_move(at);
+            press_at(harness, at, Button::Primary, false, count);
+            let asked = std::iter::from_fn(|| harness.pop_action_erased())
+                .filter_map(|(action, widget)| super::act(shown, widget, action));
+            let asked = Vec::from_iter(asked);
+            assert!(
+                matches!(asked.as_slice(), [Input::Run(run)] if *run == listed(true)),
+                "button {button}, press {count}: {asked:?}"
+            );
+            // Only a built-in extension's command shows a place: said here for one.
+            shown.second.brought(Some(&listed(true)));
+        }
+    }
+
+
+
 
     #[test]
     fn a_control_made_anew_keeps_the_keys() {

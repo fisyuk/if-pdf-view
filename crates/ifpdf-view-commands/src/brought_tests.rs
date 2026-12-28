@@ -79,6 +79,7 @@ fn in_area(bench: &Bench, place: PageRect) -> [f64; 4] {
 
 
 
+
 #[test]
 fn a_place_is_shown_by_as_little_as_shows_it() {
     let folder = Folder::new("brought-moves");
@@ -88,7 +89,9 @@ fn a_place_is_shown_by_as_little_as_shows_it() {
     for (what, page, scale, rect, zoom) in [
         ("whole", 1, 1.0, [100.0, 600.0, 200.0, 700.0], 0),
         ("past the edge", 1, 1.0, [100.0, 40.0, 200.0, 90.0], 0),
-        ("too small", 1, 1.0, [300.0, 500.0, 304.0, 504.0], 1),
+        ("small", 1, 1.0, [300.0, 500.0, 304.0, 504.0], 0),
+        ("small past the edge", 1, 1.0, [300.0, 40.0, 304.0, 44.0], 0),
+        ("small, another page", 2, 1.0, [300.0, 40.0, 304.0, 44.0], 0),
         ("larger", 1, 4.0, [50.0, 300.0, 550.0, 800.0], -1),
         ("another page", 2, 1.0, [100.0, 40.0, 200.0, 90.0], 0),
     ] {
@@ -111,10 +114,12 @@ fn a_place_is_shown_by_as_little_as_shows_it() {
             "{what}: whole in the window: {:?}",
             [x0, y0, x1, y1]
         );
-        if what == "whole" {
+        if ["whole", "small"].contains(&what) {
             stands(&bench, from, what);
             // A step, had there been one, would go to the place before this move.
             bench.session.pan(w, 0.0, -50.0);
+        } else {
+            assert_ne!(there, from, "{what}: moved");
         }
         bench.run("view.place.previous", json!({}));
         stands(&bench, from, &format!("{what}: back"));

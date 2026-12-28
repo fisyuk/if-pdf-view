@@ -6566,8 +6566,8 @@ pub(crate) mod tests {
     }
 
     /// the engine's note on two empty forms unfolded, the one whose box is a line shown:
-    /// its row selected, and the bold frame flat along the line. Defects: a frame round a line that is
-    /// not seen; the row's words cut.
+    /// its row selected, and the bold frame along the line, at its least height. Defects: a frame
+    /// round a line that is not seen; the row's words cut.
     #[test]
     fn a_note_of_the_engine_shows_an_empty_form_in_the_window() {
         let file = File::new("empty", &ifpdf_view_document::testing::noted_pdf());
@@ -6806,6 +6806,47 @@ pub(crate) mod tests {
         pump(&mut bench);
         let row = controls(&bench)[0];
         assert_eq!(labels_under(&bench, row), ["Error", "1 of 2"]);
+    }
+
+    /// the second press of a double click on a row of Messages brings the place of
+    /// the first one nearer, its turn unmoved; a slow second click goes on to the next, the zoom
+    /// unmoved. Defects: the second press taken for a click; a click that zooms.
+    #[test]
+    fn a_double_click_on_a_row_of_messages_brings_its_place_nearer() {
+        use ifpdf_view_extension::Level;
+
+        for quick in [true, false] {
+            let places = [[10.0, 70.0, 12.0, 72.0], [60.0, 70.0, 62.0, 72.0]];
+            let remarks = vec![placed(Level::Error, "A picture was not found.", &places)];
+            let pdf = ifpdf_view_document::testing::info_pdf();
+            let mut bench = told_of(Arc::new(EngineRender), ((1200, 750), 1.0), pdf, remarks);
+            let messages = json!({ "id": ifpdf_view_commands::MESSAGES, "open": true });
+            run(&mut bench, "window.drawer", messages);
+            pump(&mut bench);
+            let scale =
+                |bench: &Bench| (bench.shell.session().view(bench.window).expect("a view")).scale();
+            let fit = scale(&bench);
+            for (count, turn, nearer) in [
+                (1, "1 of 2", false),
+                match quick {
+                    true => (2, "1 of 2", true),
+                    false => (1, "2 of 2", false),
+                },
+            ] {
+                let of = |(_, id, bound): &(Part, WidgetId, Bound)| {
+                    matches!(bound, Bound::Row { run: Some(run), .. } if run.id == "remarks.show")
+                        .then_some(*id)
+                };
+                let row = bench.state.bound.iter().find_map(of).expect("the row");
+                let at = rect(&bench, row).center();
+                press_counted(&mut bench, at, PointerButton::Primary, false, count);
+                pump(&mut bench);
+                let row = bench.state.bound.iter().find_map(of).expect("the row");
+                assert_eq!(labels_under(&bench, row), ["Error", turn], "quick {quick}");
+                assert_eq!(scale(&bench) > fit, nearer, "quick {quick}");
+                assert!(nearer || scale(&bench) == fit, "quick {quick}");
+            }
+        }
     }
 
     /// with every panel closed, a warning about the file and an object drawn with a repair:
@@ -21891,6 +21932,79 @@ pub(crate) mod tests {
             Some(user_on_window(bench, last?))
         }
 
+        /// `framed` goes round `code`, a rectangle in mm.
+        #[track_caller]
+        fn at_code(bench: &Bench, framed: Rect, code: [f32; 4]) {
+            let (a, b, by) = (framed, on_page(bench, code, 1.0), 3.0);
+            let same = a.inflate(by, by).contains_rect(b) && b.inflate(by, by).contains_rect(a);
+            assert!(same, "{a:?}, not {b:?}");
+        }
+
+        /// quick presses of Next, which runs what the open row does, are each a step
+        /// to the next code, the zoom unmoved: none is the second press of a double click on the row,
+        /// though a click on the row came before them. Defect: the second press brings the code nearer
+        /// and goes nowhere.
+        #[test]
+        fn quick_presses_of_next_are_steps() {
+            let (mut bench, _file, codes, row) = two_equal_codes();
+            let scale =
+                |bench: &Bench| (bench.shell.session().view(bench.window).expect("a view")).scale();
+            let (fit, primary) = (scale(&bench), PointerButton::Primary);
+            let at = row_at(&bench, &row).1;
+            press_at(&mut bench, at, primary, false);
+            pump(&mut bench);
+            super::ran(&mut bench);
+            for (count, code) in [(1, codes[1]), (2, codes[0]), (3, codes[1])] {
+                let next = bench.state.bound.iter().find_map(|(_, id, bound)| {
+                    matches!(bound, Bound::Run(run) if *run == row).then_some(*id)
+                });
+                let at = rect(&bench, next.expect("Next")).center();
+                press_counted(&mut bench, at, primary, false, count);
+                pump(&mut bench);
+                assert_eq!(
+                    super::ran(&mut bench),
+                    std::slice::from_ref(&row),
+                    "press {count}"
+                );
+                assert_eq!(scale(&bench), fit, "press {count}");
+                let framed = own_frame(&bench).expect("a code framed");
+                at_code(&bench, framed, code);
+            }
+        }
+
+        /// a code of 4 mm on a sheet of 300, the whole of it in the window: a click on its row
+        /// leaves the zoom, and the frame round it is large enough to be seen.
+        #[test]
+        fn a_small_code_at_the_whole_page() {
+            use ifpdf_view_commands::BARCODE;
+            use ifpdf_view_document::testing::{CodeDrawn, codes_page_pdf};
+            let code = CodeDrawn::of("ab1", "dm", [200.0, 90.0], (0.4, 0.0), 0.0);
+            let file = File::new(
+                "codes-small",
+                &codes_page_pdf(&[code], [300.0, 300.0], (1.0, "")),
+            );
+            let mut bench = bench(Arc::new(EngineRender), 1200, 750);
+            open(&mut bench, &file);
+            run(&mut bench, "view.smoothing.set", json!({ "mode": "off" }));
+            run(&mut bench, TOOL_PICK.as_str(), json!({ "id": BARCODE }));
+            run(&mut bench, "barcodes.frame", frame_of_the_page());
+            run(&mut bench, "barcodes.clear", json!({}));
+            bench.shell.set_reduced_motion(|| true);
+            bench.harness.mouse_move(DOCUMENT);
+            let rows = (bench.state.bound.iter()).filter(|(_, _, bound)| {
+                matches!(bound, Bound::Row { run: Some(run), .. } if run.id == BARCODES_SHOW.as_str())
+            });
+            assert_eq!(rows.count(), 1, "the code is read");
+            // The frame goes by the clock: shown anew until a round ends with it there.
+            let framed = (0..10).any(|_| {
+                run(&mut bench, BARCODES_SHOW.as_str(), json!({ "row": 1 }));
+                pump(&mut bench);
+                own_frame(&bench).is_some()
+            });
+            assert!(framed, "the code framed");
+            assert_render_snapshot!(bench.harness, "barcodes_small_code");
+        }
+
         /// Tab goes on from a row clicked, though the click made it anew: not from the
         /// window's start.
         #[test]
@@ -21914,11 +22028,6 @@ pub(crate) mod tests {
         /// click does, the zoom unmoved; a press on the page takes the frame away.
         #[test]
         fn a_double_click_on_a_row_brings_its_place_nearer() {
-            let at_code = |bench: &Bench, framed: Rect, code: [f32; 4]| {
-                let (a, b, by) = (framed, on_page(bench, code, 1.0), 3.0);
-                let same = a.inflate(by, by).contains_rect(b) && b.inflate(by, by).contains_rect(a);
-                assert!(same, "{a:?}, not {b:?}");
-            };
             for quick in [true, false] {
                 let (mut bench, _file, codes, row) = two_equal_codes();
                 let scale = |bench: &Bench| {

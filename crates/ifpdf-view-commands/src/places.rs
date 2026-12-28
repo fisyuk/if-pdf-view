@@ -5,8 +5,8 @@
 //! `remarks.show`; what the lists hold is `omitted.rs`'s and `remarks.rs`'s.
 //!
 //! And the place a command of an extension's showed: moved to by the
-//! same rules, a frame of View's own round it that blinks as long and goes ([`Brought`]), and a double
-//! click on the row of that command, which brings it nearer.
+//! same rules, a frame of View's own round it that blinks as long and goes ([`Brought`]). A double
+//! click on the row of either brings its place nearer: nothing else does.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,6 +16,7 @@ use ifpdf_view_drawing::Repair;
 use ifpdf_view_extension::Level;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use super::omitted::{Sight, To, at_least};
 use super::{Session, WindowId, meter, omitted};
@@ -35,11 +36,6 @@ const TIMES: u32 = 3;
 /// which begins with a lit step: the period and the lit step are a third of a second or longer.
 const _: () = assert!(LIT.as_millis() >= 334 && LIT.as_millis() + DARK.as_millis() >= 334);
 
-/// An object of less on its longer side, logical pixels, is too small to be seen where it stands.
-const SMALL: f64 = 24.0;
-/// The least side, in points of the page shown, such an object is counted with, so that it comes
-/// with what is around it.
-const AROUND: f64 = 18.0;
 /// The part of the area an object larger than it is made to fill.
 const FILLED: f64 = 0.9;
 
@@ -73,7 +69,8 @@ pub(crate) fn passing(since: Duration, blinks: bool) -> (bool, Option<Duration>)
     }
 }
 
-/// The place an extension's command showed last in a window ([`Session::show_place`]).
+/// The place an extension's command ([`Session::show_place`]) or a row of Messages
+/// ([`Session::show_row`]) showed last in a window.
 #[derive(Clone, Debug)]
 pub(crate) struct Brought {
     place: PageRect,
@@ -81,7 +78,8 @@ pub(crate) struct Brought {
     by: Invocation,
     at: Instant,
     /// Whether the frame round it blinks, else stands still; `None`: there is none, in a session told
-    /// nothing of motion, whose picture would hold it or not by the time the picture took.
+    /// nothing of motion, whose picture would hold it or not by the time the picture took, and of a
+    /// row of Messages, which has its bold frame.
     blinks: Option<bool>,
     /// When the window's overlay was last asked for with it ([`Session::brought_overlay`]).
     looked: Arc<Mutex<Option<Instant>>>,
@@ -130,6 +128,18 @@ pub(crate) struct Kept {
     /// Indices in the page's defects, each with whether its row had the line that not all the places
     /// are known.
     pub defects: Vec<(usize, bool)>,
+}
+
+impl Kept {
+    /// `rows` ([`Session::rows_listed`]) as they stood before the press that left `view` here.
+    fn at(view: &View, rows: (Vec<usize>, Vec<(usize, bool)>)) -> Arc<Kept> {
+        let (omissions, defects) = rows;
+        Arc::new(Kept {
+            sight: Sight::of(view),
+            omissions,
+            defects,
+        })
+    }
 }
 
 /// The open row of Messages: one of all its lists, so opening one closes another's.
@@ -268,7 +278,8 @@ impl Session {
     /// place in turn and brings it ([`Session::bring_place`]), all one step of the history. In turn
     /// is `place`, from 1, where it is given; else of the row open already the one after the last
     /// shown, round; else the first that meets the part of the page in the window, or the first of
-    /// all. A row with no place goes to `page`, that of the page's lists it is of.
+    /// all. A row with no place goes to `page`, that of the page's lists it is of. `by` is what the
+    /// row runs, for the second press of a double click on it ([`Session::bring_nearer`]).
     pub(crate) fn show_row(
         &mut self,
         window: WindowId,
@@ -276,6 +287,7 @@ impl Session {
         row: Opened,
         places: &Places,
         place: Option<usize>,
+        by: Invocation,
     ) -> Result<(), Error> {
         let Some(view) = self.views.get(&window) else {
             return Ok(());
@@ -316,7 +328,7 @@ impl Session {
         });
         let blinks = self.blinks() == Some(true);
         if let Some(view) = self.views.get_mut(&window) {
-            let sight = Sight::of(view);
+            view.brought = shown.map(|place| Brought::new(place, by, None));
             view.omitted.open = Some(Open {
                 row,
                 options: view.drawn().options(),
@@ -324,23 +336,17 @@ impl Session {
                 at,
                 clicked: Instant::now(),
                 blinks,
-                kept: kept.map(|(omissions, defects)| {
-                    Arc::new(Kept {
-                        sight,
-                        omissions,
-                        defects,
-                    })
-                }),
+                kept: kept.map(|rows| Kept::at(view, rows)),
             });
         }
         self.moved_from(window, from);
         Ok(())
     }
 
-    /// Brings `place`, on the page shown, into the window by as little as shows it: the
-    /// part of it the page shows, as it stands on the screen, stays where it is while it is whole in
-    /// the area and large enough to be seen; else it goes to the middle, the zoom unmoved; one too
-    /// small is brought nearer with what is around it, one larger than the area farther.
+    /// Brings `place`, on the page shown, into the window by as little as shows it, and
+    /// never nearer: the part of it the page shows, as it stands on the
+    /// screen, stays where it is while it is whole in the area, however small; else it goes to the
+    /// middle, the zoom unmoved; one larger than the area is brought farther.
     pub(super) fn bring_place(&mut self, window: WindowId, place: PageRect) {
         let Some(view) = self.views.get(&window) else {
             return;
@@ -359,29 +365,17 @@ impl Session {
         let (area, center) = (view.area(), view.center());
         let sides = [x1 - x0, y1 - y0];
         let middle = [(x0 + x1) / 2.0, (y0 + y1) / 2.0];
-        let seen = sides[0].max(sides[1]) >= SMALL;
         let inside = x0 >= -1.0 && y0 >= -1.0 && x1 <= area.width + 1.0 && y1 <= area.height + 1.0;
-        if seen && inside {
+        if inside {
             return;
         }
-        let fill =
-            |sides: [f64; 2], part: f64| (area.width / sides[0]).min(area.height / sides[1]) * part;
-        let factor = if !seen {
-            let least = AROUND * view.scale();
-            // Not farther: the window may be nearer already.
-            Some(fill(sides.map(|side| side.max(least)), 0.5)).filter(|factor| *factor > 1.0 + 1e-6)
-        } else if sides[0] <= area.width && sides[1] <= area.height {
-            None
+        if sides[0] <= area.width && sides[1] <= area.height {
+            self.pan(window, center[0] - middle[0], center[1] - middle[1]);
         } else {
-            Some(fill(sides, FILLED))
-        };
-        match factor {
-            None => self.pan(window, center[0] - middle[0], center[1] - middle[1]),
-            Some(factor) => {
-                let [x, y] = middle;
-                let [w, h] = [center[0] / factor, center[1] / factor];
-                self.zoom_rect(window, [x - w, y - h, x + w, y + h]);
-            }
+            let factor = (area.width / sides[0]).min(area.height / sides[1]) * FILLED;
+            let [x, y] = middle;
+            let [w, h] = [center[0] / factor, center[1] / factor];
+            self.zoom_rect(window, [x - w, y - h, x + w, y + h]);
         }
     }
 
@@ -442,8 +436,8 @@ impl Session {
         self.reduced_motion.as_ref().map(|reduced| !reduced())
     }
 
-    /// The place an extension's command showed last in `window`. A click, another page, another tool
-    /// and another document take it away.
+    /// The place an extension's command or a row of Messages showed last in `window`. A click,
+    /// another page, another tool and another document take it away.
     fn brought(&self, window: WindowId) -> Option<(&View, &Brought)> {
         let view = self.views.get(&window)?;
         Some((view, view.brought.as_ref()?))
@@ -464,16 +458,36 @@ impl Session {
     }
 
     /// The second press of a double click on a row that runs `by`: where the first one's command
-    /// showed a place, brings it to the middle, half the area large ([`Session::bring`]), a step of
-    /// the history of its own; whether it did. Else the press is one more click on the row.
+    /// showed a place, brings the part of it the page shows to the middle, half the area large, or as
+    /// large as it is where that is more ([`Session::bring`]), a step of the history of its own; whether
+    /// it did. Else the press is one more click on the row. The rows of the page's lists stay as after
+    /// the first press ([`Kept`]), where the place is that of the open one.
     pub fn bring_nearer(&mut self, window: WindowId, by: &Invocation) -> bool {
         let brought = self.brought(window).filter(|(_, of)| of.by == *by);
-        let Some(place) = brought.map(|(_, brought)| brought.place) else {
+        let Some(place) = brought.map(|(view, brought)| part_shown(view, brought.place)) else {
             return false;
         };
+        let kept = (self.keeps(window)).then(|| self.rows_listed(window));
         self.with_view(window, |view| view.history.settle());
         self.bring(window, place);
+        if let (Some(rows), Some(view)) = (kept, self.views.get_mut(&window)) {
+            let kept = Kept::at(view, rows);
+            if let Some(open) = &mut view.omitted.open {
+                open.kept = Some(kept);
+            }
+        }
         true
+    }
+
+    /// Whether the place shown last in `window` is that of the open row of Messages, and its click
+    /// kept the rows of the page's lists.
+    fn keeps(&self, window: WindowId) -> bool {
+        let place_of = |(view, brought): (&View, &Brought)| {
+            let open = (view.omitted.opened(view)).filter(|open| open.kept.is_some())?;
+            let places = self.places(window, open.page, open.row)?;
+            Some(places.list.get(open.at) == Some(&brought.place))
+        };
+        self.brought(window).and_then(place_of) == Some(true)
     }
 
     /// The frame round the place an extension's command showed last, in the look of a warning's bold
@@ -534,11 +548,20 @@ impl Session {
             self.ask_file(window);
             return Ok(());
         }
+        let by = remark_run(at);
         let row = index.map(Opened::Remark);
         let (row, places) = (row.and_then(|row| Some((row, self.places(window, 0, row)?))))
             .filter(|(_, places)| !places.list.is_empty())
             .ok_or_else(|| Error::new("remarks.place").arg("at", at))?;
-        self.show_row(window, 0, row, &places, place)
+        self.show_row(window, 0, row, &places, place, by)
+    }
+}
+
+/// What the row of the remark `at`, from 1, runs.
+pub(crate) fn remark_run(at: usize) -> Invocation {
+    Invocation {
+        id: REMARKS_SHOW.as_str().to_string(),
+        settings: json!({ "remark": at }),
     }
 }
 

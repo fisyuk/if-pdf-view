@@ -11231,7 +11231,14 @@ mod linked {
                 };
                 let row = Row::Remark(0);
                 (pair.bench.session)
-                    .show_row(pair.one, 2, row, &places, None)
+                    .show_row(
+                        pair.one,
+                        2,
+                        row,
+                        &places,
+                        None,
+                        Invocation::bare("view.pan"),
+                    )
                     .expect("a place");
             }),
             ("the place before", |pair| {

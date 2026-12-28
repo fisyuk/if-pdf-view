@@ -2484,13 +2484,13 @@ pub enum Effect {
     Copy { text: String },
     /// Go to page `page` (from 1) and bring `rect` into view (left, bottom, right, top, the page's
     /// default user space), one step of the history. View moves the page as little as shows the
-    /// place: whole in the window and large enough to be seen, it stays where it is; else it goes to
-    /// the middle, the zoom unmoved but for a place too small to be seen or larger than the window. A
-    /// frame of View's own blinks round it and goes; the lasting mark is the extension's. A double
-    /// click on the row that ran the command brings the place nearer, the command not run again. The
-    /// extension's own tool `tool` is picked first where another is in hand, with no reading asked
-    /// by it ([`Request::Shown`] is not sent). A built-in extension's alone; a page the document has
-    /// not, or a tool not its own, stops the guest.
+    /// place, and never nearer: whole in the window, however small, it stays where it is; else it goes
+    /// to the middle, the zoom unmoved but for a place larger than the window, brought farther. A
+    /// frame of View's own, never too small to be seen, blinks round it and goes; the lasting mark is
+    /// the extension's. A double click on the row that ran the command brings the place nearer, the
+    /// command not run again. The extension's own tool `tool` is picked first where another is in hand,
+    /// with no reading asked by it ([`Request::Shown`] is not sent). A built-in extension's alone; a
+    /// page the document has not, or a tool not its own, stops the guest.
     Show {
         page: usize,
         rect: [f64; 4],

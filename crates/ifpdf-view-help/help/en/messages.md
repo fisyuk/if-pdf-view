@@ -1,7 +1,7 @@
 ---
 covers: panel:view.messages
 related: opening-a-file, dxf-unit
-words: messages, not known, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, engine notes, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, transparency group, blending, CMYK in RGB group, gray in RGB group, pure black in four inks, wrong color operator, empty bounding box, BBox
+words: messages, not known, errors, warnings, problems, log, broken file, not drawn, omissions, left out, repaired, repairs, wrench, warning triangle, about this file, find object, zoom, double click, engine notes, locate, highlight, frame, blinking, RGB in CMYK, Lab objects, output intent, color conversion, embedded profile, converted CMYK, transparency group, blending, CMYK in RGB group, gray in RGB group, pure black in four inks, wrong color operator, empty bounding box, BBox
 ---
 # Messages
 
@@ -18,13 +18,14 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 5. Under **Repaired** (3), read what the engine drew with a repair: a row per defect, with the kinds of its objects, their number and why.
 6. Click a row, or the text under it, to go to its object: a frame round it (4) blinks three times and then stays.
 7. Click the same row again to go to the next object; the row says which one is shown, such as "2 of 3".
-8. Open **Engine notes**, the last row of the drawer, to read what the engine said of the page: its own words, unchanged, with their number. It is there only when the engine said something, and is closed at first.
-9. Click a note, or the row over it, to go to what it is about and frame it; click again for the next place.
+8. Double-click a row to bring its object nearer.
+9. Open **Engine notes**, the last row of the drawer, to read what the engine said of the page: its own words, unchanged, with their number. It is there only when the engine said something, and is closed at first.
+10. Click a note, or the row over it, to go to what it is about and frame it; click again for the next place.
 
 ## Good to know
 
 - A broken file or a page View cannot draw gives a message, never a crash.
-- A click does not move the page when the object is already whole in the window and big enough to see; otherwise the object is brought to the middle. The zoom changes only for an object too small to make out or larger than the window.
+- A click never zooms in. It does not move the page when the object is already whole in the window, however small; an object past the window's edge goes to the middle at the same zoom, and one larger than the window is brought farther. The bold frame of the object shown stays large enough to see, even where the object is tiny.
 - The frames are solid red for errors and **Not Drawn**, dashed yellow on dark for warnings and **Repaired**. They are on the page only while the drawer is open.
 - While {cmd:repeat.on} is on, an object is framed in every copy of the page that shows it in the window.
 - In **Engine notes**, a note about a layer, or about a rule over layers, frames one box round what is visible of its content on the page; the row of a layer gives its name, with the object number in the tooltip. A note about a form XObject goes to its places on the page, one a click.
