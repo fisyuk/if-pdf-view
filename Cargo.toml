@@ -11,20 +11,20 @@ license = "AGPL-3.0-only"
 
 # Crates of ifPDF Engine: one `rev` for all.
 [workspace.dependencies]
-ifpdf-conform = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-content = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-geometry = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-host = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-icc = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-image = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-info = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-inks = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-model = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-pdfx = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-preview = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-render = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-text = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
-ifpdf-xmp = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "d8a2ee231acc1cded363af30c3f2a3c9a399fe18" }
+ifpdf-conform = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-content = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-geometry = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-host = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-icc = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-image = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-info = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-inks = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-model = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-pdfx = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-preview = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-render = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-text = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
+ifpdf-xmp = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "0097b7a2f3673897565aa6ff5bad2dc6503c1faa" }
 
 # External dependencies of View: declared once here; a semver series the
 # engine's `Cargo.lock` also holds has exactly the engine's version.

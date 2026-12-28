@@ -1,18 +1,22 @@
 //! The live text of a page for the Size Gauge's readout:
 //! the engine's `ifpdf_text::page_text`, of which View keeps each run's font, its
-//! effective size and its box, and each font's name and whether the file embeds it. The engine's
+//! effective size, its box and the inks it paints in, and each font's name and whether the file
+//! embeds it. The engine's
 //! types stay inside; every point is in the page's default user space, in points. A refusal is
 //! [`DrawError`]'s with the engine's code; a walk stopped by its cancel flag is
 //! [`DrawError::Canceled`].
 
+use std::collections::HashMap;
+
 use ifpdf_host::Cancel;
+use ifpdf_model::{Object, Page};
 use ifpdf_text::{AnnotationChoice, Glyph, Height, HeightFrom, Options, PageText, Run, page_text};
-use ifpdf_view_document::Document;
+use ifpdf_view_document::{Document, PROCESS, info::name as ink_name};
 
 use crate::{DrawError, LayerChoice, canceled, engine_of, page_of, refused};
 
 /// The glyphs a page's list may hold: the engine's note puts its default 2^22 at
-/// 1.3 GB when every show holds one glyph; a quarter of it held 420 MB while the walk ran on a page
+/// 1.5 GB when every show holds one glyph; a quarter of it held 420 MB while the walk ran on a page
 /// made for it; a page over it is refused with
 /// `text.limit`.
 pub const LETTER_GLYPHS: u64 = 1 << 20;
@@ -26,14 +30,24 @@ const SHOWN_OBJECTS: u32 = 1 << 18;
 /// The points of the page's paths, clips and glyph outlines that the same test may store.
 const SHOWN_POINTS: u64 = 1 << 22;
 
+/// The bytes the sets of inks of a page may hold, each name with its places in the list. A page of
+/// real work has a few sets of a few names; a file made on purpose could give each of its shows a
+/// set of its own. The runs past the bound have no set, so the box reads them.
+const INK_SETS: usize = 1 << 22;
+
 /// A side of a glyph's box shorter than this gives no direction.
 const SIDE: f64 = 1e-9;
 
-/// What View keeps of a page's text: its runs in drawing order and their fonts.
+/// What View keeps of a page's text: its runs in drawing order, their fonts and the sets of inks
+/// they paint in.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Letters {
     pub runs: Vec<LetterRun>,
     pub fonts: Vec<LetterFont>,
+    /// The sets of inks the runs paint in, each once: the names as the window's list of inks
+    /// spells them, those of the fill and the stroke together; on a page whose group converts its
+    /// colors ([`converts`]) all four process inks where one is named.
+    pub inks: Vec<Vec<String>>,
 }
 
 /// One text show that paints and has a place, or the stretch of it between two glyphs that are
@@ -50,6 +64,9 @@ pub struct LetterRun {
     pub x_height: Option<f64>,
     pub cap_height: Option<f64>,
     pub corners: [[f64; 2]; 4],
+    /// The inks the run paints in, an index in [`Letters::inks`]; none where the engine does not
+    /// know them all, the run names none or the sets are past their bound.
+    pub inks: Option<u32>,
 }
 
 /// A font of the runs: its name as the file gives it, without a subset prefix (empty when the file
@@ -86,21 +103,37 @@ impl Letters {
                 refused(error.code(), error)
             }
         })?;
-        Ok(Letters::of(&text))
+        Ok(Letters::of(&text, converts(&found)))
     }
 
-    /// The bytes the list holds: its runs and the names of its fonts.
+    /// The bytes the list holds: its runs, the names of its fonts and its sets of inks.
     pub fn bytes(&self) -> u64 {
         let names: usize = self.fonts.iter().map(|font| font.name.len()).sum();
-        (std::mem::size_of_val(self.runs.as_slice()) + names) as u64
+        let sets: usize = (self.inks.iter())
+            .map(|set| {
+                let names: usize = set.iter().map(String::len).sum();
+                std::mem::size_of_val(set) + std::mem::size_of_val(set.as_slice()) + names
+            })
+            .sum();
+        (std::mem::size_of_val(self.runs.as_slice()) + names + sets) as u64
     }
 
     /// the runs kept, in the engine's order, and every font with its index.
-    fn of(text: &PageText) -> Letters {
+    /// `converted`: the page's group converts its colors ([`converts`]).
+    fn of(text: &PageText, converted: bool) -> Letters {
+        let mut sets = InkSets {
+            converted,
+            ..InkSets::default()
+        };
         let runs = (text.runs.iter())
             .flat_map(|run| {
                 let font = text.fonts.get(run.font);
-                kept(run, font.is_some_and(|font| font.substitute.is_none()))
+                let inks = sets.of(run);
+                kept(
+                    run,
+                    font.is_some_and(|font| font.substitute.is_none()),
+                    inks,
+                )
             })
             .collect();
         let fonts = (text.fonts.iter())
@@ -109,7 +142,80 @@ impl Letters {
                 embedded: font.embedded,
             })
             .collect();
-        Letters { runs, fonts }
+        Letters {
+            runs,
+            fonts,
+            inks: sets.sets,
+        }
+    }
+}
+
+/// Whether the group of `page` names a space other than DeviceCMYK, the plates' own: what the page
+/// paints in one process ink is converted and may lie on every process plate (ISO 32000-2, 11.4.7
+/// and Table 145, `CS`). The rule of the color walk's choice of pages. A group of a form inside the
+/// page is not asked.
+fn converts(page: &Page<'_>) -> bool {
+    let Ok(group) = page.group() else {
+        return false;
+    };
+    let space =
+        (group.value).and_then(|group| group.key(b"CS").or_else(|| group.key(b"ColorSpace")));
+    space.is_some_and(|space| {
+        !matches!(space.object(), Some(Object::Name(name)) if name.as_bytes() == b"DeviceCMYK")
+    })
+}
+
+/// The sets of inks of a page's runs while its list is made: each set once, by the engine's names.
+#[derive(Default)]
+struct InkSets<'a> {
+    sets: Vec<Vec<String>>,
+    found: HashMap<Vec<&'a [u8]>, u32>,
+    /// The names of the run at hand, kept for its room.
+    names: Vec<&'a [u8]>,
+    /// The page's group converts its colors ([`converts`]).
+    converted: bool,
+    /// The bytes held, against [`INK_SETS`].
+    bytes: usize,
+}
+
+impl<'a> InkSets<'a> {
+    /// The index in `sets` of the inks of `run`'s fill and stroke, each paint's by the rule of the
+    /// edges (`counts_by` in `geometry.rs`): those at a tint above 0 or varying, and all of them
+    /// where it reaches none, as white does. None where the engine does not know them all, where
+    /// they are none, and past [`INK_SETS`].
+    fn of(&mut self, run: &'a Run) -> Option<u32> {
+        if !run.paints_known || self.bytes > INK_SETS {
+            return None;
+        }
+        self.names.clear();
+        for paint in [&run.fill, &run.stroke].into_iter().flatten() {
+            let from = self.names.len();
+            let reached = (paint.inks.iter()).filter(|ink| ink.tint.is_none_or(|tint| tint > 0.0));
+            self.names.extend(reached.map(|ink| &*ink.name));
+            if self.names.len() == from {
+                self.names.extend(paint.inks.iter().map(|ink| &*ink.name));
+            }
+        }
+        if self.names.is_empty() {
+            return None;
+        }
+        let process = |name: &&[u8]| PROCESS.iter().any(|ink| ink.as_bytes() == *name);
+        if self.converted && self.names.iter().any(process) {
+            self.names.extend(PROCESS.iter().map(|ink| ink.as_bytes()));
+        }
+        self.names.sort_unstable();
+        self.names.dedup();
+        if let Some(&index) = self.found.get(&self.names) {
+            return Some(index);
+        }
+        let index = u32::try_from(self.sets.len()).ok()?;
+        let set: Vec<String> = self.names.iter().map(|name| ink_name(name)).collect();
+        let places = std::mem::size_of::<String>() + std::mem::size_of::<&[u8]>();
+        let names: usize = set.iter().map(|name| places + name.len()).sum();
+        self.bytes += names + 2 * std::mem::size_of::<Vec<String>>();
+        self.sets.push(set);
+        self.found.insert(self.names.clone(), index);
+        Some(index)
     }
 }
 
@@ -117,7 +223,8 @@ impl Letters {
 /// that paints nothing (mode 3), one of a tiling pattern (its place repeats over an area the list
 /// does not give), one whose size is not finite and a stretch with no glyph box that gives
 /// directions (Type 3, `Tz 0`, `Tf 0`, a space). `own`: the engine draws with the run's own font.
-fn kept(run: &Run, own: bool) -> impl Iterator<Item = LetterRun> + '_ {
+/// `inks`: the run's set, the same for every stretch.
+fn kept(run: &Run, own: bool, inks: Option<u32>) -> impl Iterator<Item = LetterRun> + '_ {
     let [x_height, cap_height] = [run.x_height, run.cap_height].map(|height: Option<Height>| {
         height
             .filter(|height| own && matches!(height.from, HeightFrom::Outline(_)))
@@ -137,6 +244,7 @@ fn kept(run: &Run, own: bool) -> impl Iterator<Item = LetterRun> + '_ {
             x_height,
             cap_height,
             corners: boxed(&quads)?,
+            inks,
         })
     })
 }
@@ -194,7 +302,7 @@ fn boxed(quads: &[[[f64; 2]; 4]]) -> Option<[[f64; 2]; 4]> {
 #[cfg(test)]
 mod tests {
     use ifpdf_view_document::testing::{
-        HIDDEN_LETTERS_BOX, LETTERS_SLANT, heights_pdf, hidden_letters_pdf, letters_pdf,
+        HIDDEN_LETTERS_BOX, LETTERS_SLANT, heights_pdf, hidden_letters_pdf, letters_pdf, page_pdf,
     };
 
     use super::*;
@@ -269,7 +377,8 @@ mod tests {
         let document = Document::open(hidden_letters_pdf()).expect("hidden_letters_pdf opens");
         let page = page_of(&document, 1).expect("the page");
         let engine = document.engine().expect("a PDF");
-        let all = Letters::of(&page_text(engine, &page, &Options::default()).expect("a list"));
+        let text = page_text(engine, &page, &Options::default()).expect("a list");
+        let all = Letters::of(&text, false);
         let sizes = |letters: &Letters| -> Vec<f64> {
             letters.runs.iter().map(|run| run.size.round()).collect()
         };
@@ -292,6 +401,51 @@ mod tests {
             "{right:?}"
         );
         assert_eq!(shown.runs[3], all.runs[3], "half covered, whole");
+        // Every show of the page is black text: one set, kept once.
+        assert_eq!(shown.inks, [["Black"]]);
+    }
+
+    /// the sets of inks of a page made on purpose, every show with a set of its own, stay
+    /// within [`INK_SETS`] and one set over it; the runs past it have none and are kept.
+    #[test]
+    fn sets_of_inks_are_bounded() {
+        let (shows, inks) = (8000_usize, 13_usize);
+        // One DeviceN of long names; a show paints in those of them its number has bits for.
+        let names: String = (0..inks)
+            .map(|ink| format!("/{}{ink} ", "n".repeat(110)))
+            .collect();
+        let resources = format!(
+            "/Resources << /Font << /F1 5 0 R >> /ColorSpace << /N [/DeviceN [{names}] \
+             /DeviceCMYK 6 0 R] >> >>"
+        );
+        let function = format!(
+            "/FunctionType 4 /Domain [{}] /Range [0 1 0 1 0 1 0 1]",
+            "0 1 ".repeat(inks)
+        );
+        let program = format!("{{ {}0 0 0 1 }}", "pop ".repeat(inks));
+        let content: String = (1..=shows)
+            .map(|show| {
+                let tints: String = (0..inks)
+                    .map(|ink| if show >> ink & 1 == 1 { "1 " } else { "0 " })
+                    .collect();
+                format!("/N cs {tints}scn BT /F1 10 Tf 5 50 Td (a) Tj ET\n")
+            })
+            .collect();
+        let font = "/Type /Font /Subtype /Type1 /BaseFont /Helvetica";
+        let objects = [(font, None), (function.as_str(), Some(program.as_bytes()))];
+        let document = Document::open(page_pdf("", &resources, &content, &objects));
+        let document = document.expect("the page opens");
+        let page = page_of(&document, 1).expect("the page");
+        let engine = document.engine().expect("a PDF");
+        let text = page_text(engine, &page, &Options::default()).expect("a list");
+        let letters = Letters::of(&text, false);
+        assert_eq!(letters.runs.len(), shows, "every show is kept");
+        let with = letters.runs.iter().filter(|run| run.inks.is_some()).count();
+        assert_eq!(with, letters.inks.len(), "a set of its own each");
+        assert!((1000..shows).contains(&with), "{with} sets");
+        assert!(letters.runs[with..].iter().all(|run| run.inks.is_none()));
+        let held = letters.bytes() as usize - std::mem::size_of_val(letters.runs.as_slice());
+        assert!(held < INK_SETS + (1 << 16), "{held} bytes");
     }
 
 

@@ -12,6 +12,7 @@ use ifpdf_view_drawing::{DrawError, LayerChoice, LetterFont, LetterRun, Letters}
 
 use super::{Kind, Running, Session, WindowId, draw_error, guarded};
 use crate::gauge::CLICK;
+use crate::inks::Inks;
 use crate::jobs::{Job, JobError, JobResult, Jobs};
 use crate::view::{DrawState, View, apply, invert};
 
@@ -209,7 +210,8 @@ impl Session {
     /// The run under the shown point `at`, its font, and its box on the surface where
     /// the copy `at` lies in shows it (left, top, right, bottom, logical pixels); `None` off the
     /// stage, under a staggered cut, with no list of the view's key held, a refusal, or no run
-    /// within reach.
+    /// within reach. A run whose inks are all switched off in the window is passed over before the
+    /// choice ([`reads`]).
     pub fn gauge_letter(
         &self,
         window: WindowId,
@@ -234,7 +236,11 @@ impl Session {
         let scale = (device[0] * device[3] - device[1] * device[2]).abs().sqrt();
         // A logical pixel in shown points, then in user units.
         let reach = CLICK * 72.0 * view.area.scale / f64::from(view.ppi()) / scale;
-        let found = under(&held.runs, apply(invert(device)?, home), reach)?;
+        let shown = |run: &LetterRun| {
+            let set = run.inks.and_then(|index| held.inks.get(index as usize));
+            set.is_none_or(|set| reads(set, &view.inks))
+        };
+        let found = under(&held.runs, apply(invert(device)?, home), reach, shown)?;
         let run = *held.runs.get(found)?;
         let font = held.fonts.get(run.font)?.clone();
         let [dx, dy] = [at[0] - home[0], at[1] - home[1]];
@@ -258,17 +264,40 @@ impl Session {
     }
 }
 
-/// the run of `runs` under `at` (default user space): of the boxes holding it, by
-/// either winding, the last in drawing order; else the nearest within `reach`, the last at equal
-/// distance; else none.
-pub(crate) fn under(runs: &[LetterRun], at: [f64; 2], reach: f64) -> Option<usize> {
+/// Whether the type-size box reads a run that paints in the inks of `set`, in a window showing
+/// `inks`: one of them is shown. An ink the window's list does not hold counts as shown; `All`
+/// prints on every plate, so it counts while any listed ink is shown.
+fn reads(set: &[String], inks: &Inks) -> bool {
+    let list = inks.list();
+    set.iter().any(|name| {
+        if name == "All" {
+            list.is_empty() || list.iter().any(|ink| inks.is_shown(&ink.name))
+        } else {
+            list.iter().all(|ink| ink.name != *name) || inks.is_shown(name)
+        }
+    })
+}
+
+/// the run of `runs` under `at` (default user space) of those `shown` lets through:
+/// of the boxes holding it, by either winding, the last in drawing order; else the nearest within
+/// `reach`, the last at equal distance; else none.
+pub(crate) fn under(
+    runs: &[LetterRun],
+    at: [f64; 2],
+    reach: f64,
+    shown: impl Fn(&LetterRun) -> bool,
+) -> Option<usize> {
     let mut inside = None;
     let mut nearest: Option<(usize, f64)> = None;
     for (index, run) in runs.iter().enumerate() {
         let far = distance(&run.corners, at);
+        // `shown` is asked of a run within reach alone.
+        if far > reach || !shown(run) {
+            continue;
+        }
         if far == 0.0 {
             inside = Some(index);
-        } else if far <= reach && nearest.is_none_or(|(_, best)| far <= best) {
+        } else if nearest.is_none_or(|(_, best)| far <= best) {
             nearest = Some((index, far));
         }
     }
@@ -313,6 +342,7 @@ mod tests {
             x_height: None,
             cap_height: None,
             corners,
+            inks: None,
         }
     }
 
@@ -321,23 +351,27 @@ mod tests {
         run([[x0, y0], [x1, y0], [x1, y1], [x0, y1]])
     }
 
+    fn every(_: &LetterRun) -> bool {
+        true
+    }
+
     /// the run under a point, by boxes made here, a reach of 3.
     #[test]
     fn the_run_under() {
         let reach = 3.0;
         // Inside two boxes that overlap: the later, drawn on top.
         let two = [level([0.0, 0.0, 10.0, 10.0]), level([5.0, 0.0, 15.0, 10.0])];
-        assert_eq!(under(&two, [7.0, 5.0], reach), Some(1));
+        assert_eq!(under(&two, [7.0, 5.0], reach, every), Some(1));
         // 2 outside one box: it; 4 outside: none.
         let one = [level([0.0, 0.0, 10.0, 10.0])];
-        assert_eq!(under(&one, [12.0, 5.0], reach), Some(0));
-        assert_eq!(under(&one, [14.0, 5.0], reach), None);
+        assert_eq!(under(&one, [12.0, 5.0], reach, every), Some(0));
+        assert_eq!(under(&one, [14.0, 5.0], reach, every), None);
         // Between two boxes 1 apart, at equal distance: the later.
         let apart = [
             level([0.0, 0.0, 10.0, 10.0]),
             level([11.0, 0.0, 21.0, 10.0]),
         ];
-        assert_eq!(under(&apart, [10.5, 5.0], reach), Some(1));
+        assert_eq!(under(&apart, [10.5, 5.0], reach, every), Some(1));
         // A box at 30°: a point inside its level bounds but 5 from the box itself, none.
         let (sin, cos) = 30f64.to_radians().sin_cos();
         let at = |s: f64, t: f64| [s * cos - t * sin, s * sin + t * cos];
@@ -353,14 +387,14 @@ mod tests {
         );
         let off = at(30.0, 15.0);
         assert!((low[0]..=high[0]).contains(&off[0]) && (low[1]..=high[1]).contains(&off[1]));
-        assert_eq!(under(&[turned], off, reach), None);
+        assert_eq!(under(&[turned], off, reach, every), None);
         // Its corners reversed, as a mirrored run winds: hit alike, inside (5 from its long sides,
         // past the reach) and 2 outside.
         let mut mirrored = turned;
         mirrored.corners.reverse();
         for (box_, point) in [(turned, at(20.0, 5.0)), (turned, at(20.0, 12.0))] {
-            assert_eq!(under(&[box_], point, reach), Some(0));
-            assert_eq!(under(&[mirrored], point, reach), Some(0));
+            assert_eq!(under(&[box_], point, reach, every), Some(0));
+            assert_eq!(under(&[mirrored], point, reach, every), Some(0));
         }
     }
 }

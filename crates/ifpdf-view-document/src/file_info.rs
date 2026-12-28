@@ -364,8 +364,8 @@ impl Document {
         // what is painted under each layer, page by page; of the same run.
         request.layer_inks = true;
         // the inks by the values of the paintings, for the plates View draws.
-        // The guide allows `white` for the default color options alone, and View compensates the
-        // black point: measured, no white differs by it.
+        // The engine promises `white` with black point compensation on, as View draws, as well as
+        // off; the other color options must be the default.
         request.ink_values = info::InkValues::Colors;
         request.output_profile = output_profile;
         request.extent = Some(ifpdf_inks::extent);

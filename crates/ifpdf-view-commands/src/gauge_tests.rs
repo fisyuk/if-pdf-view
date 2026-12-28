@@ -6,7 +6,7 @@ use std::sync::Arc;
 use ifpdf_host::Cancel;
 use ifpdf_view_document::testing::{
     EDGES_PAGE, EDGES_PANEL, EDGES_TURNED, EDGES_X, HEIGHTS_BOTH, HEIGHTS_X, edges_pdf, edges_turn,
-    heights_pdf, inks_pdf, letters_pdf,
+    heights_pdf, inks_pdf, letters_pdf, page_pdf, separation,
 };
 use ifpdf_view_drawing::{EngineRender, LayerChoice, LetterRun, Letters};
 use serde_json::{Value, json};
@@ -2960,4 +2960,125 @@ fn gauge_settings_from_before() {
     assert_eq!(saved["extension_settings"][GAUGE], entry);
     let entries = saved["extension_settings"].as_object().unwrap();
     assert!(entries.keys().all(|id| id == GAUGE), "{entries:?}");
+}
+
+/// A page of shows that differ by their inks, each of its own size in Helvetica, default user
+/// space: 10 pt in the spot Red at (5, 85); 11 pt filled Red and stroked Green at (5, 70); 12 pt in
+/// `All` at (5, 55); 13 pt stroked Red and filled by an uncolored pattern with no color of its
+/// own, whose inks the engine does not know, at (5, 40); 9 pt in Green at (5, 20) under 8 pt in
+/// Red.
+fn letter_inks_pdf() -> Vec<u8> {
+    let spaces = [("R", "Red"), ("G", "Green"), ("A", "All")]
+        .map(|(key, name)| format!("/{key} {}", separation(name, [0.0, 1.0, 1.0, 0.0])))
+        .join(" ");
+    let resources = format!(
+        "/Resources << /Font << /F1 5 0 R >> /ColorSpace << {spaces} >> /Pattern << /U 6 0 R >> >>"
+    );
+    let content = "/R cs 1 scn BT /F1 10 Tf 5 85 Td (first) Tj ET\n\
+        /G CS 1 SCN BT 2 Tr /F1 11 Tf 5 70 Td (both) Tj ET\n\
+        /A cs 1 scn BT 0 Tr /F1 12 Tf 5 55 Td (all) Tj ET\n\
+        /R CS 1 SCN /Pattern cs /U scn BT 2 Tr /F1 13 Tf 5 40 Td (unknown) Tj ET\n\
+        /G cs 1 scn BT 0 Tr /F1 9 Tf 5 20 Td (under) Tj ET\n\
+        /R cs 1 scn BT /F1 8 Tf 5 20 Td (over) Tj ET\n";
+    let font = "/Type /Font /Subtype /Type1 /BaseFont /Helvetica";
+    let pattern = "/PatternType 1 /PaintType 2 /TilingType 1 /BBox [0 0 2 2] /XStep 2 /YStep 2 \
+        /Resources << >>";
+    page_pdf(
+        "",
+        &resources,
+        content,
+        &[(font, None), (pattern, Some(b"0 0 1 1 re f"))],
+    )
+}
+
+impl Hand {
+    /// The size the type-size box reads over the show of [`letter_inks_pdf`] on the baseline `y`.
+    fn size_read(&self, y: f64) -> Option<f64> {
+        let at = (self.bench.view().shown_point(7.0, y + 2.0)).expect("the boxes");
+        let found = self.bench.session.gauge_letter(self.bench.window, at);
+        found.map(|(run, ..)| run.size.round())
+    }
+
+    fn eye(&mut self, ink: &str, on: bool) {
+        self.bench
+            .run("ink.visible", json!({ "ink": ink, "on": on }));
+    }
+}
+
+/// the type-size box passes over a show whose inks are all switched off in the window.
+#[test]
+fn type_size_follows_the_inks_shown() {
+    let bytes = letter_inks_pdf();
+    let mut h = Hand::engine_on("gauge-letter-inks", 1.0, ("letter-inks.pdf", &bytes));
+    h.bench.run("tool.pick", json!({ "id": GAUGE }));
+    h.bench.drain(&h.stub);
+    let [first, both, all, unknown, under] = [85.0, 70.0, 55.0, 40.0, 20.0];
+
+    // One spot ink: passed over while it is off, found once on again.
+    assert_eq!(h.size_read(first), Some(10.0));
+    assert_eq!(h.size_read(under), Some(8.0), "the later of the two");
+    h.eye("Red", false);
+    assert_eq!(h.size_read(first), None, "its ink off");
+    assert_eq!(
+        h.size_read(under),
+        Some(9.0),
+        "the shown one under the hidden"
+    );
+    assert_eq!(h.size_read(both), Some(11.0), "the stroke's ink shown");
+    assert_eq!(h.size_read(all), Some(12.0));
+    h.eye("Red", true);
+    assert_eq!(h.size_read(first), Some(10.0), "shown again");
+
+    // One ink alone by a right click.
+    h.bench.run("ink.alone", json!({ "ink": "Green" }));
+    assert_eq!(h.size_read(first), None, "Green alone");
+    assert_eq!(h.size_read(both), Some(11.0));
+    assert_eq!(h.size_read(all), Some(12.0));
+    h.bench.run("ink.all", json!({}));
+
+    // Every ink off: `All` has no plate left; a show whose inks are not all known is read.
+    let names: Vec<String> = (h.bench.view().inks.list().iter())
+        .map(|ink| ink.name.clone())
+        .collect();
+    assert!(names.len() > 2, "{names:?}");
+    for name in &names {
+        h.eye(name, false);
+    }
+    assert_eq!(h.size_read(all), None, "`All` with every ink off");
+    assert_eq!(h.size_read(both), None, "both its inks off");
+    assert_eq!(h.size_read(unknown), Some(13.0), "inks not known");
+
+    // DeviceCMYK: black text counts by Black alone, its plates at 0 % not; white by all four.
+    let bytes = page_pdf(
+        "",
+        "/Resources << /Font << /F1 5 0 R >> >>",
+        "0 0 0 1 k BT /F1 10 Tf 5 85 Td (black) Tj ET\n\
+         0 0 0 0 k BT /F1 11 Tf 5 70 Td (white) Tj ET\n",
+        &[("/Type /Font /Subtype /Type1 /BaseFont /Helvetica", None)],
+    );
+    let mut h = Hand::engine_on("gauge-letter-black", 1.0, ("letter-black.pdf", &bytes));
+    h.bench.run("tool.pick", json!({ "id": GAUGE }));
+    h.bench.drain(&h.stub);
+    assert_eq!(h.size_read(first), Some(10.0));
+    h.eye("Black", false);
+    assert_eq!(h.size_read(first), None, "black text, Black off");
+    assert_eq!(h.size_read(both), Some(11.0), "white text");
+
+    // Gray under an RGB page group is converted to the four process inks: read with Black off,
+    // passed over with all four off.
+    let bytes = page_pdf(
+        "",
+        "/Group << /S /Transparency /CS /DeviceRGB >> /Resources << /Font << /F1 5 0 R >> >>",
+        "0 g BT /F1 10 Tf 5 85 Td (gray) Tj ET\n",
+        &[("/Type /Font /Subtype /Type1 /BaseFont /Helvetica", None)],
+    );
+    let mut h = Hand::engine_on("gauge-letter-group", 1.0, ("letter-group.pdf", &bytes));
+    h.bench.run("tool.pick", json!({ "id": GAUGE }));
+    h.bench.drain(&h.stub);
+    h.eye("Black", false);
+    assert_eq!(h.size_read(first), Some(10.0), "on the other plates");
+    for name in ["Cyan", "Magenta", "Yellow"] {
+        h.eye(name, false);
+    }
+    assert_eq!(h.size_read(first), None, "all four off");
 }
