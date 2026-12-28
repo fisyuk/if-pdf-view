@@ -17,6 +17,10 @@ use crate::Region;
 /// could leave a row held by no copy.
 const HALF_PIXEL: f64 = 1e-6;
 
+/// From how far past each other two edges are taken as crossing, in the view's points: less is the
+/// rounding of edges that meet.
+const CROSSED: f64 = 1e-6;
+
 /// How far from a pixel the nearest one wholly inside the cut is looked for: the 5 × 5 around it.
 pub const CUT_NEAR: u32 = 2;
 
@@ -78,8 +82,9 @@ impl Cut {
     /// The cut of `faces`; `None` with no edge left.
     pub fn new(faces: &[CutFace]) -> Option<Cut> {
         let mut hasher = DefaultHasher::new();
-        let mut area = 0.0;
-        let mut counted: HashMap<[u64; 4], (CutEdge, u32)> = HashMap::new();
+        // By its two points: an edge, how often it occurs, and by how many outlines more it is run
+        // from the first of the points to the second than back, each outline taken one way round.
+        let mut counted: HashMap<[u64; 4], (CutEdge, u32, i32)> = HashMap::new();
         let mut order: Vec<[u64; 4]> = Vec::new();
         let mut ring = |points: &[[f64; 2]], outline: bool| {
             points.len().hash(&mut hasher);
@@ -87,9 +92,11 @@ impl Cut {
                 point[0].to_bits().hash(&mut hasher);
                 point[1].to_bits().hash(&mut hasher);
             }
-            if outline {
-                area += signed_area(points).abs();
-            }
+            let way = match outline {
+                true if signed_area(points) < 0.0 => -1,
+                true => 1,
+                false => 0,
+            };
             for (index, &a) in points.iter().enumerate() {
                 let Some(&b) = points.get((index + 1) % points.len()) else {
                     continue;
@@ -105,9 +112,10 @@ impl Cut {
                 let key = [low[0], low[1], high[0], high[1]].map(f64::to_bits);
                 let entry = counted.entry(key).or_insert_with(|| {
                     order.push(key);
-                    (CutEdge { a, b, outline }, 0)
+                    (CutEdge { a, b, outline }, 0, 0)
                 });
                 entry.1 += 1;
+                entry.2 += if a == low { way } else { -way };
             }
         };
         for face in faces {
@@ -118,12 +126,20 @@ impl Cut {
         }
         let mut edges: Vec<CutEdge> = (order.iter())
             .filter_map(|key| counted.get(key))
-            .filter(|(_, count)| count % 2 == 1)
-            .map(|(edge, _)| *edge)
+            .filter(|(_, count, _)| count % 2 == 1)
+            .map(|(edge, ..)| *edge)
             .collect();
         if edges.is_empty() {
             return None;
         }
+        let runs = (order.iter()).filter_map(|key| Some((*key, counted.get(key)?.2)));
+        let area = covered(
+            runs.map(|([x0, y0, x1, y1], times)| {
+                let ends = [[x0, y0], [x1, y1]].map(|end| end.map(f64::from_bits));
+                (ends, times)
+            })
+            .collect(),
+        );
         edges.sort_by(|p, q| p.a[1].min(p.b[1]).total_cmp(&q.a[1].min(q.b[1])));
         let tallest = (edges.iter())
             .map(|edge| (edge.a[1] - edge.b[1]).abs())
@@ -163,7 +179,8 @@ impl Cut {
         self.bounds
     }
 
-    /// The faces' outlines' area, holes not taken off, square points.
+    /// The area the faces' outlines cover, each place once however many of them it lies in, holes
+    /// not taken off, square points.
     pub fn area(&self) -> f64 {
         self.area
     }
@@ -332,6 +349,76 @@ fn signed_area(points: &[[f64; 2]]) -> f64 {
     twice / 2.0
 }
 
+/// The area within the rings whose edges these are, a place in several of them counted once: each
+/// edge with how many rings more run it from its first point to its second than back, all the rings
+/// one way round. Between two neighboring heights at which an edge ends or two cross, what a level
+/// line has within the rings grows evenly: its length in the middle by the height is the area.
+fn covered(edges: Vec<([[f64; 2]; 2], i32)>) -> f64 {
+    // From the top down; a level edge bounds no height, and one run as often back is inside.
+    let mut edges: Vec<([[f64; 2]; 2], i32)> = (edges.into_iter())
+        .filter(|([a, b], times)| a[1] != b[1] && *times != 0)
+        .map(|([a, b], times)| match a[1] < b[1] {
+            true => ([a, b], times),
+            false => ([b, a], -times),
+        })
+        .collect();
+    edges.sort_by(|([a, _], _), ([b, _], _)| a[1].total_cmp(&b[1]));
+    let mut heights: Vec<f64> = (edges.iter())
+        .flat_map(|(ends, _)| ends.map(|end| end[1]))
+        .collect();
+    heights.sort_by(f64::total_cmp);
+    heights.dedup();
+    let x_at = |([a, b], _): &([[f64; 2]; 2], i32), y: f64| {
+        a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0])
+    };
+    let mut area = 0.0;
+    let mut coming = edges.into_iter().peekable();
+    let mut here: Vec<([[f64; 2]; 2], i32)> = Vec::new();
+    for &[from, to] in heights.array_windows::<2>() {
+        here.retain(|([_, end], _)| end[1] > from);
+        while let Some(edge) = coming.next_if(|([start, _], _)| start[1] <= from) {
+            here.push(edge);
+        }
+        // Where two edges cross: those whose order at the bottom is not that at the top.
+        let mut parts = vec![from, to];
+        let mut ends: Vec<[f64; 2]> = (here.iter())
+            .map(|edge| [x_at(edge, from), x_at(edge, to)])
+            .collect();
+        ends.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+        let mut ordered: Vec<[f64; 2]> = Vec::with_capacity(ends.len());
+        for own in ends {
+            let mut at = ordered.len();
+            let past = |other: &&[f64; 2]| other[1] > own[1] + CROSSED;
+            for other in ordered.iter().rev().take_while(past) {
+                let (top, bottom) = (own[0] - other[0], other[1] - own[1]);
+                parts.push(from + top / (top + bottom) * (to - from));
+                at -= 1;
+            }
+            ordered.insert(at, own);
+        }
+        parts.sort_by(f64::total_cmp);
+        for &[from, to] in parts.array_windows::<2>() {
+            let middle = (from + to) / 2.0;
+            let mut line: Vec<(f64, i32)> = (here.iter())
+                .map(|edge| (x_at(edge, middle), edge.1))
+                .collect();
+            line.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let (mut round, mut since, mut length) = (0, 0.0, 0.0);
+            for (x, times) in line {
+                let was = round;
+                round += times;
+                match (was, round) {
+                    (0, 1..) | (0, ..=-1) => since = x,
+                    (_, 0) => length += x - since,
+                    _ => {}
+                }
+            }
+            area += length * (to - from);
+        }
+    }
+    area
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -494,6 +581,58 @@ mod tests {
             let rings: Vec<Vec<[f64; 2]>> = vec![points(&DIE, shift), points(&WINDOW, shift)];
             check(&ring(shift), &rings, ppi, [dx, dy]);
             check(&faces(shift), &rings, ppi, [dx, dy]);
+        }
+    }
+
+    /// A place in several outlines is counted once: an outline inside another, itself with a hole,
+    /// adds nothing, two that overlap are the whole less what they share, two side by side with an
+    /// edge of theirs in common or none are their sum. Whichever way round each is drawn, turned
+    /// too, where no edge is level.
+    #[test]
+    fn a_place_in_several_outlines_is_counted_once() {
+        let square = |[x, y]: [f64; 2], side: f64| {
+            vec![[x, y], [x + side, y], [x + side, y + side], [x, y + side]]
+        };
+        let rows = [
+            ("inside", square([2.0, 3.0], 4.0), 100.0),
+            ("on an edge inside", square([0.0, 3.0], 4.0), 100.0),
+            ("the same", square([0.0, 0.0], 10.0), 100.0),
+            // They share 4 by 7.
+            ("over a corner", square([6.0, 3.0], 10.0), 200.0 - 28.0),
+            ("side by side", square([10.0, 0.0], 10.0), 200.0),
+            ("apart", square([30.0, 3.0], 5.0), 125.0),
+        ];
+        for (what, other, area) in rows {
+            for (back, turn) in [(false, 0.0), (true, 0.0), (false, 0.3), (true, 1.0)] {
+                let (sin, cos) = f64::sin_cos(turn);
+                let turned = |ring: Vec<[f64; 2]>| -> Vec<[f64; 2]> {
+                    ring.iter()
+                        .map(|[x, y]| [x * cos - y * sin, x * sin + y * cos])
+                        .collect()
+                };
+                let mut other = other.clone();
+                if back {
+                    other.reverse();
+                }
+                let hole = square([3.0, 4.0], 1.0);
+                let faces = [
+                    CutFace {
+                        outline: turned(square([0.0, 0.0], 10.0)),
+                        holes: vec![turned(hole)],
+                    },
+                    CutFace {
+                        outline: turned(other),
+                        holes: Vec::new(),
+                    },
+                ];
+                // Two outlines that are one leave the hole's edges alone.
+                let cut = Cut::new(&faces).expect("edges");
+                let found = cut.area();
+                assert!(
+                    (found - area).abs() < 1e-9,
+                    "{what}, {back} {turn}: {found}"
+                );
+            }
         }
     }
 }

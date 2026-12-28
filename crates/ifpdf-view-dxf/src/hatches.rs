@@ -661,7 +661,8 @@ pub(crate) struct Most {
     /// The lines and dashes of one hatch, and of all.
     pub(crate) own: usize,
     pub(crate) all: usize,
-    /// A chord against a family or a point, a crossing, two loops of a solid.
+    /// A chord against a family or a point, a crossing, two loops of a solid that the reader or the
+    /// drawer compares.
     pub(crate) work: usize,
 }
 
@@ -979,6 +980,63 @@ fn first_middle(path: &Path) -> Option<Point> {
     })
 }
 
+/// How many pairs so many loops make.
+fn pairs(count: usize) -> usize {
+    count.saturating_mul(count.saturating_sub(1)) / 2
+}
+
+/// By how much one side of a solid has to be the longer here for the drawer to find it so too, points:
+/// the engine joins the rings of a fill to within 0.01, and a number of the page has four decimals.
+const LONGER: f64 = 0.1;
+
+/// How many times the drawer of a page of lines asks whether one loop of a solid lies in another
+/// (`rounds` in `crates/ifpdf-view-drawing/src/fills.rs`): along the longer side of all it asks each of
+/// those that begin no later and end no sooner than it begins. Loops one in the other make
+/// [`pairs`], loops side by side next to none. Its boxes hold the control points of the curves or a
+/// part of them, so it may take either side where the box round the curves, `boxes`, and the one round
+/// their control points do not both say which is longer: the greater number counts then.
+fn asked_by_the_drawer(loops: &[Path], boxes: &[Bbox]) -> usize {
+    let held: Vec<Bbox> = (loops.iter())
+        .map(|path| {
+            let mut points = Vec::with_capacity(path.0.len());
+            for segment in &path.0 {
+                match *segment {
+                    Segment::MoveTo(p) | Segment::LineTo(p) => points.push(p),
+                    Segment::CurveTo(p1, p2, p3) => points.extend([p1, p2, p3]),
+                    Segment::Close => {}
+                }
+            }
+            Bbox::of_points(&points)
+        })
+        .collect();
+    let sides = |boxes: &[Bbox]| {
+        let corners = |b: &Bbox| [Point { x: b.x0, y: b.y0 }, Point { x: b.x1, y: b.y1 }];
+        let whole = Bbox::of_points(&boxes.iter().flat_map(corners).collect::<Vec<_>>());
+        [whole.x1 - whole.x0, whole.y1 - whole.y0]
+    };
+    let ([least_x, least_y], [most_x, most_y]) = (sides(boxes), sides(&held));
+    let along = |sides: fn(&Bbox) -> (f64, f64)| -> usize {
+        let (mut from, mut to): (Vec<f64>, Vec<f64>) = held.iter().map(sides).unzip();
+        from.sort_by(f64::total_cmp);
+        to.sort_by(f64::total_cmp);
+        (from.iter())
+            .map(|at| {
+                let begun = from.partition_point(|other| other <= at);
+                let ended = to.partition_point(|other| other < at);
+                begun.saturating_sub(ended + 1)
+            })
+            .sum()
+    };
+    let (x, y) = (|| along(|b| (b.x0, b.x1)), || along(|b| (b.y0, b.y1)));
+    if least_x > most_y + LONGER {
+        x()
+    } else if least_y > most_x + LONGER {
+        y()
+    } else {
+        x().max(y())
+    }
+}
+
 impl Making<'_> {
     fn going(&self) -> Result<(), Cut> {
         match self.passes.go_on() {
@@ -989,30 +1047,26 @@ impl Making<'_> {
 
     /// The path of a solid: of its loops those the style lets bound it, by how many lie round each.
     fn solid(&mut self, style: Style, loops: &[Path]) -> Result<Vec<Part>, Cut> {
-        let count = loops.len();
-        // For every style: the drawer compares each loop with the others.
-        self.work
-            .take(count.saturating_mul(count.saturating_sub(1)) / 2)?;
-        let most_round = match style {
-            Style::Odd => usize::MAX,
-            Style::Outermost => 1,
-            Style::All => 0,
+        let boxes: Vec<Bbox> = (loops.iter())
+            .map(|path| {
+                let mut around = Bbox::of_points([]);
+                widen(&mut around, path);
+                around
+            })
+            .collect();
+        // Of the odd style no loop is compared here, but the drawer looks how many are round each.
+        let all = (pairs(loops.len()), boxes.as_slice());
+        let (most_round, (work, compared)) = match style {
+            Style::Odd => (usize::MAX, (asked_by_the_drawer(loops, &boxes), &[][..])),
+            Style::Outermost => (1, all),
+            Style::All => (0, all),
         };
-        let boxes: Vec<Bbox> = match style {
-            Style::Odd => Vec::new(),
-            Style::Outermost | Style::All => (loops.iter())
-                .map(|path| {
-                    let mut around = Bbox::of_points([]);
-                    widen(&mut around, path);
-                    around
-                })
-                .collect(),
-        };
+        self.work.take(work)?;
         let mut out = Vec::new();
         for (i, own) in loops.iter().enumerate() {
             let mut round = 0;
             let middle = first_middle(own).unwrap_or(Point { x: 0.0, y: 0.0 });
-            for (j, (path, b)) in loops.iter().zip(&boxes).enumerate() {
+            for (j, (path, b)) in loops.iter().zip(compared).enumerate() {
                 self.going()?;
                 let near =
                     b.x0 <= middle.x && middle.x <= b.x1 && b.y0 <= middle.y && middle.y <= b.y1;

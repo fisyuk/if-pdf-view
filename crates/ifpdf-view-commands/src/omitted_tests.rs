@@ -1065,6 +1065,39 @@ fn the_frames_of_a_turned_page_go_with_its_copies() {
     for [x, y] in copies {
         assert_eq!([x % 100.0, y % 200.0], [0.0; 2], "{x}, {y}");
     }
+
+    // the place an extension shows is framed as the bold frame of the object there is.
+    bench.run("omitted.show", json!({ "page": 1, "at": 1 }));
+    bench.session.set_reduced_motion(|| true);
+    let [left, bottom, right, top] = object;
+    let place = crate::PageRect {
+        page: 1,
+        left,
+        bottom,
+        right,
+        top,
+    };
+    let by = crate::Invocation {
+        id: "acme.show".to_string(),
+        settings: json!({}),
+    };
+    let w = bench.window;
+    bench.session.show_place(w, None, place, by);
+    // Both bring their place near; the whole stage has its copies.
+    bench.run("view.zoom.fit", json!({}));
+    let mut brought = crate::Overlay::default();
+    bench.session.brought_overlay(w, &mut brought);
+    let bold = |marks: &[Mark]| -> Vec<[[f64; 2]; 4]> {
+        (marks.iter())
+            .filter_map(|mark| match mark.shape {
+                Shape::Frame { corners, strong } => strong.then_some(corners),
+                _ => None,
+            })
+            .collect()
+    };
+    let expected = bold(&bench.overlay());
+    assert!(expected.len() >= 2, "{expected:?}");
+    assert_eq!(bold(&brought.marks), expected);
 }
 
 /// The copies in which the object whose corners in user space are `bounds` is framed in the window,

@@ -112,10 +112,16 @@ fn ours(level: &Marked) -> bool {
     level.tag.as_deref() == Some(LINES_TAG.as_bytes())
 }
 
-/// The ground of the page: its first object where that is a filled path in no level of ours. A page
-/// with no ground may begin with a solid of the drawing. On a page
-/// with levels [`told`] asks more of it.
+/// What may be the ground of the page: its first object where that is a visible filled path in no level
+/// of ours. A page with no ground may begin with a solid of the drawing:
+/// on a page with levels [`told`] asks more of it, and of every
+/// page [`crate::geometry::Painted`] asks once a walk that it is one rectangle.
 pub(crate) fn ground(geometry: &PageGeometry) -> Option<&Object> {
+    first_fill(geometry).filter(|first| first.visible)
+}
+
+/// The first object of the page where that is a filled path in no level of ours.
+fn first_fill(geometry: &PageGeometry) -> Option<&Object> {
     let first = geometry.objects().first()?;
     let level = first
         .marked
@@ -177,7 +183,7 @@ pub(crate) fn told(geometry: &PageGeometry, crop: Option<[f64; 4]>) -> Result<Op
     let mut colors = Vec::new();
     let mut objects = HashMap::new();
     let mut fills = false;
-    let ground = ground(geometry).map(|ground| ground.index);
+    let ground = first_fill(geometry).map(|ground| ground.index);
     for object in geometry.objects() {
         if object.fill.is_none() && object.stroke.is_none() {
             continue;

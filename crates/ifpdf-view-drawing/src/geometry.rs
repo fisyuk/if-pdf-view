@@ -38,6 +38,11 @@ pub struct Painted {
     hatches: HashMap<u32, Hatch>,
     /// What the page tells of its lines, for the walk of [`Painted::of_lines`] alone.
     told: Option<Lines>,
+    /// The inks of the page's ground, for the walk of [`Painted::of_lines`] alone.
+    ground: Vec<(String, u8)>,
+    /// How many times the page was asked whether its ground is a rectangle.
+    #[cfg(test)]
+    asked: std::sync::atomic::AtomicUsize,
     /// The page breaks a rule of a page of lines: View draws none of its lines.
     left_to_engine: bool,
 }
@@ -174,23 +179,33 @@ impl Painted {
     }
 
     /// What the walked page tells of its lines; none where it has no level of them. A refusal is with
-    /// the object that breaks a rule, if one does.
+    /// the object that breaks a rule, if one does. The ground is found on the way, and kept.
     fn lines_told(
-        &self,
+        &mut self,
         document: &Document,
         crop: Option<[f64; 4]>,
         cancel: &Cancel,
     ) -> Result<Option<Lines>, (Option<u32>, DrawError)> {
         let refusal = |error: DrawError| (None, error);
-        let told = match dashes::told(&self.geometry, crop) {
-            Ok(Some(told)) if self.ground_is_a_rectangle(cancel).map_err(refusal)? => told,
-            Ok(None) => return Ok(None),
-            wrong => {
-                let wrong = wrong.err().unwrap_or(NO_RECTANGLE);
-                let error = refused("draw.lines", wrong.reason);
-                return Err((Some(wrong.object), error));
+        let broken = |wrong: Wrong| (Some(wrong.object), refused("draw.lines", wrong.reason));
+        let told = dashes::told(&self.geometry, crop).map_err(broken)?;
+        let rectangle = match self.ground_is_a_rectangle(cancel) {
+            // A page with no level has no ground then, and its lines are drawn all the same.
+            Err(error) if told.is_some() || error == DrawError::Canceled => {
+                return Err(refusal(error));
             }
+            found => found.unwrap_or(false),
         };
+        if rectangle {
+            let fill = dashes::ground(&self.geometry).and_then(|object| object.fill.as_ref());
+            self.ground = fill.map(dashes::inks_of).unwrap_or_default();
+        }
+        let Some(told) = told else {
+            return Ok(None);
+        };
+        if !rectangle {
+            return Err(broken(NO_RECTANGLE));
+        }
         let mut dashed: HashMap<u32, (Arc<Pattern>, Vec<Track>)> = HashMap::new();
         let mut fills = Vec::new();
         let mut stopped = None;
@@ -275,6 +290,8 @@ impl Painted {
     /// The ground of the page is one rectangle, or the page has none. The first hit of the query is
     /// its fill, and ends it.
     fn ground_is_a_rectangle(&self, cancel: &Cancel) -> Result<bool, DrawError> {
+        #[cfg(test)]
+        (self.asked).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(ground) = dashes::ground(&self.geometry) else {
             return Ok(true);
         };
@@ -331,6 +348,9 @@ impl Painted {
             crosses_refused,
             layers,
             told: None,
+            ground: Vec::new(),
+            #[cfg(test)]
+            asked: Default::default(),
             left_to_engine: false,
         };
         Ok((painted, crop))
@@ -387,11 +407,10 @@ impl Painted {
         self.told.as_ref().map_or(&[], |told| told.fills.as_slice())
     }
 
-    /// The inks of the page's ground, 0 to 255 by their names in View: those of [`dashes::ground`];
-    /// none, and so no ink of the ground, else.
-    pub(crate) fn ground(&self) -> Vec<(String, u8)> {
-        let fill = dashes::ground(&self.geometry).and_then(|object| object.fill.as_ref());
-        fill.map(dashes::inks_of).unwrap_or_default()
+    /// The inks of the page's ground, 0 to 255 by their names in View: those of [`dashes::ground`]
+    /// where that is one rectangle; none, and so no ink of the ground, else.
+    pub(crate) fn ground(&self) -> &[(String, u8)] {
+        &self.ground
     }
 
     /// The paths of the visible strokes within `area` (default user space, half-open as the
@@ -1237,5 +1256,26 @@ mod tests {
                     .all(|(a, b)| (a - b).abs() < 1e-6);
             assert!(near, "{found:?} for {expected:?}");
         }
+    }
+
+    /// Whether the ground is one rectangle is asked in the walk, where a stop ends it, and never by the
+    /// tiles.
+    #[test]
+    fn the_ground_is_asked_once_and_stops() {
+        let content = "0 0 0 1 k 0 0 96 96 re f 0 0 0 1 K 1 w 10 80 m 86 80 l S";
+        let document =
+            Document::open(crate::dashes::pdf([96; 2], "", content)).expect("the page opens");
+        let layers = LayerChoice::Document;
+        let walk = Painted::of_lines(&document, 1, &layers, &Cancel::new());
+        let mut painted = walk.expect("the walk");
+        for _ in 0..3 {
+            let black = (String::from("Black"), 255);
+            assert!(painted.ground().contains(&black), "{:?}", painted.ground());
+        }
+        assert_eq!(*painted.asked.get_mut(), 1);
+        let stop = Cancel::new();
+        stop.cancel();
+        let told = painted.lines_told(&document, None, &stop);
+        assert!(matches!(told, Err((None, DrawError::Canceled))), "{told:?}");
     }
 }

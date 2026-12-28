@@ -34,6 +34,9 @@ const PART: usize = 16 << 20;
 /// one for each entity, and View shows [`ifpdf_view_extension::REMARKS_MAX`] remarks in all. Each kind
 /// has its own, so types passed over leave the blocks that are missing their place.
 const NAMED_MAX: usize = 1_000;
+/// The most line types named one by one as not read: the rest are counted in one row, which View
+/// drops with the other notes past its own bound.
+const UNREAD_MAX: usize = 20;
 
 /// The built-in extension `view.dxf`.
 pub fn guest() -> Box<dyn Guest> {
@@ -459,7 +462,11 @@ fn remarks(
         Thing::Line(path) => Some(path),
         _ => None,
     });
+    let passes = Passes::new(stopped);
     for path in drawing.drawn().chain(beside) {
+        if !passes.go_on() {
+            return None;
+        }
         match path.dashed.by {
             By::Solid => {}
             By::Type(at) => symbols |= drawing.line_types.get(at).is_some_and(|t| t.symbols),
@@ -470,8 +477,19 @@ fn remarks(
             }
         }
     }
-    for (name, _) in drawing.unread.iter().zip(unread).filter(|(_, told)| *told) {
-        out.push(remark(Level::Note, "type-unread", &[named(name)]));
+    let mut more = 0;
+    let unread = drawing.unread.iter().zip(unread);
+    for (at, (name, _)) in unread.filter(|(_, told)| *told).enumerate() {
+        if !passes.go_on() {
+            return None;
+        }
+        match at < UNREAD_MAX {
+            true => out.push(remark(Level::Note, "type-unread", &[named(name)])),
+            false => more += 1,
+        }
+    }
+    if more > 0 {
+        out.push(remark(Level::Note, "type-unread-more", &[count(&more)]));
     }
     if symbols {
         out.push(remark(Level::Note, "type-symbols", &[]));
@@ -846,6 +864,32 @@ mod tests {
             let loops: Vec<_> = (0..count).map(|x| [f64::from(x) * 2.0, 0.0, 1.0]).collect();
             squares(&format!("8 0,10 0,20 0,70 {solid}"), &loops, "75 0,76 1")
         };
+        // Each round all those after it.
+        let nest = |count: u8| {
+            let loops: Vec<_> = (0..count)
+                .map(|x| [f64::from(x), f64::from(x), f64::from(count - x) * 2.0])
+                .collect();
+            squares("8 0,10 0,20 0,70 1", &loops, "75 0,76 1")
+        };
+        // 40 stripes one over the other, 10.55 high. The end of the first is an arc of one cubic that
+        // comes to 10.47, its control points to 10.63: round those the drawer finds the stack wider than
+        // high.
+        let stripes = || {
+            let rows: String = (0..39)
+                .map(|row| {
+                    let low = 2.77 + f64::from(row) * 0.2;
+                    let high = low + 0.18;
+                    format!(
+                        "92 2,72 0,73 1,93 4,10 0,20 {low},10 10,20 {low},10 10,20 {high},10 0,20 {high},97 0,"
+                    )
+                })
+                .collect();
+            format!(
+                "0 HATCH,8 0,10 0,20 0,70 1,91 40,92 2,72 1,73 1,93 4,10 0,20 0,42 0,\
+                 10 10,20 0,42 0.365,10 10,20 2.577,42 0,10 0,20 2.577,42 0,97 0,\
+                 {rows}75 0,76 1,98 0,"
+            )
+        };
         let none = usize::MAX;
         let wide = Most {
             pieces: none,
@@ -894,13 +938,29 @@ mod tests {
                 0,
                 2,
             ),
-            // 40 loops are 780 pairs.
+            // 40 loops one in the other are 780 pairs, and side by side none.
             (
                 "work",
                 "",
-                [five(), many(1, 40), five(), many(1, 1)].concat(),
+                [five(), many(1, 40), nest(40), five(), many(1, 1)].concat(),
                 small(none, Most { work: 700, ..wide }),
-                vec![Is::Lines(5), Is::Outline, Is::Outline, Is::Outline],
+                vec![
+                    Is::Lines(5),
+                    Is::Solid,
+                    Is::Outline,
+                    Is::Outline,
+                    Is::Outline,
+                ],
+                0,
+                2,
+            ),
+            // Along the height none of them is asked, along the width every pair.
+            (
+                "work, a stack near a square",
+                "",
+                stripes(),
+                small(none, Most { work: 700, ..wide }),
+                vec![Is::Outline],
                 0,
                 2,
             ),
@@ -1194,6 +1254,35 @@ mod tests {
             told("Dashed", "0 LINE,8 A,10 1,20 1,11 1,21 1", false),
             none
         );
+    }
+
+    /// Of line types without number that cannot be read the first are named and the last row counts
+    /// the rest, and the pass over the lines, the only long one here, looks at the stop.
+    #[test]
+    fn unread_line_types_are_bounded() {
+        let drawing = |types: usize| {
+            let line = |i| format!("0 LINE,8 0,6 T{},10 0,20 0,11 9,21 0,", i % types);
+            let lines: String = (0..3_000).map(line).collect();
+            drawn(&format!("0 SECTION,2 ENTITIES,{lines}0 ENDSEC,0 EOF"))
+        };
+        let rows = |types: usize| -> Vec<(String, String)> {
+            (told(&drawing(types), false).into_iter())
+                .filter_map(|remark| match remark.text {
+                    Text::Message { key, mut args } if key.contains("type-unread") => {
+                        Some((key.replace("remark-dxf-", ""), args.pop()?.1))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+        let named = |i| ("type-unread".to_string(), format!("T{i}"));
+        let mut expected: Vec<_> = (0..UNREAD_MAX).map(named).collect();
+        assert_eq!(rows(UNREAD_MAX), expected);
+        expected.push(("type-unread-more".to_string(), 2_000.to_string()));
+        assert_eq!(rows(UNREAD_MAX + 2_000), expected);
+
+        let stopped = remarks(&drawing(1), None, false, &stop(1).0);
+        assert_eq!(stopped, None);
     }
 
     /// The note on names stands where a name of a layer, a block or a line type was read byte by

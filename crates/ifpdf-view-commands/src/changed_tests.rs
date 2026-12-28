@@ -19,7 +19,7 @@ use super::{A4, Bench, Folder, Stub};
 use crate::jobs::Job;
 use crate::session::settings::FileChanged;
 use crate::view::Coming;
-use crate::{DocumentId, View, WindowId, Zoom};
+use crate::{DocumentId, RunContext, View, WindowId, WindowRequest, Zoom};
 
 /// A PDF of `pages` A4 pages, each with a square in each of the `inks` and one in each of the
 /// `layers`, whose objects begin after `shift` empty ones. `length` bytes more make another length.
@@ -381,6 +381,77 @@ fn set_there(bench: &Bench) -> Vec<String> {
                 .map(|check| check.spec().id)
         ),
     ]
+}
+
+/// between the question where to save a report and its answer the window's file changes: read
+/// anew it is still the file asked about, and goes as it is now; another file in its window
+/// and a window gone refuse the report, and nothing is written.
+#[test]
+fn a_report_takes_the_file_it_was_asked_about() {
+    let (first, second, third) = (Version::new(0), Version::new(40), Version::new(80));
+    let mut file = File::new("changed-report", &first.bytes());
+    let other = file.folder.file("other.pdf", &third.bytes());
+    let (mut bench, _) = bench_of(&file);
+    let target = file.folder.0.join("report.zip");
+    // The invocation the dialog runs once it is answered.
+    let asked = |bench: &mut Bench| {
+        let mut cx = RunContext::new(&mut bench.session, Some(bench.window), &bench.jobs);
+        let settings = json!({ "attach": true });
+        (bench
+            .registrar
+            .registry()
+            .run_json(&mut cx, "log.report", settings))
+        .expect("it asks");
+        let requests = cx.take_requests();
+        let [
+            WindowRequest::SaveFile {
+                invocation, key, ..
+            },
+        ] = requests.as_slice()
+        else {
+            panic!("a save dialog alone: {requests:?}");
+        };
+        let mut settings = invocation.settings.clone();
+        settings[*key] = target.to_str().unwrap().into();
+        settings
+    };
+    // A save is no job that `Bench::poll_until` counts.
+    let saved = |bench: &mut Bench| {
+        let start = crate::hang_tests::start();
+        while bench.session.saving() {
+            start.check("the report is saved");
+            std::thread::sleep(Duration::from_millis(1));
+            bench.session.poll(&bench.jobs);
+        }
+    };
+    let holds = |zip: &[u8], version: &Version| {
+        let bytes = version.bytes();
+        zip.windows(bytes.len()).any(|part| part == bytes)
+    };
+
+    let answer = asked(&mut bench);
+    file.save(&second.bytes());
+    notice(&mut bench, &file);
+    bench.run("file.reload", json!({}));
+    bench.session.settle(&bench.jobs);
+    bench.run("log.report", answer);
+    saved(&mut bench);
+    let zip = std::fs::read(&target).expect("the report is written");
+    assert!(holds(&zip, &second) && !holds(&zip, &first), "read anew");
+    std::fs::remove_file(&target).expect("the report");
+
+    let changed = Err(crate::Error::new("report.attach").arg("reason", "changed"));
+    let answer = asked(&mut bench);
+    bench.open(&other);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(bench.try_run("log.report", answer).map(drop), changed);
+    assert_eq!(bench.message(), Some("report.attach"));
+
+    let answer = asked(&mut bench);
+    bench.session.close_window(bench.window);
+    assert_eq!(bench.try_run("log.report", answer).map(drop), changed);
+    saved(&mut bench);
+    assert!(!target.exists(), "nothing is written");
 }
 
 /// Test 6.

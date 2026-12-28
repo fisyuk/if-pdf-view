@@ -478,8 +478,8 @@ impl Session {
 
     /// The frame round the place an extension's command showed last, in the look of a warning's bold
     /// one of Messages, which is told from a page, light or dark, and from the frames of the
-    /// extensions; pushed last, over theirs, and not there in a dark step nor past the end
-    /// ([`passing`]).
+    /// extensions, and like it in every copy in sight ([`omitted::frames`]); pushed last, over
+    /// theirs, and not there in a dark step nor past the end ([`passing`]).
     pub fn brought_overlay(&self, window: WindowId, overlay: &mut Overlay) {
         let Some((view, brought)) = self.brought(window) else {
             return;
@@ -490,7 +490,9 @@ impl Session {
         let now = Instant::now();
         *brought.looked() = Some(now);
         if passing(now.saturating_duration_since(brought.at), blinks).0 {
-            overlay.push(omitted::frame(view, brought.place, true, Level::Warning));
+            let copies =
+                omitted::frames(view, &Sight::of(view), brought.place, true, Level::Warning);
+            copies.into_iter().for_each(|mark| overlay.push(mark));
         }
     }
 

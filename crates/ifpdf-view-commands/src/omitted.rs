@@ -614,7 +614,7 @@ impl Repaired {
 
 /// The frame of the object at `place`, on the page `view` shows, in the colors of `level`; `strong`
 /// for the open row's in turn. It goes round the part of it the page shows.
-pub(super) fn frame(view: &View, place: PageRect, strong: bool, level: Level) -> Mark {
+fn frame(view: &View, place: PageRect, strong: bool, level: Level) -> Mark {
     let PageRect {
         page,
         left,
@@ -635,7 +635,13 @@ pub(super) fn frame(view: &View, place: PageRect, strong: bool, level: Level) ->
 /// [`frame`] in every copy of the page in which `sight` has the object, as the sign
 /// counts them. The part the page shows is cut at home, once; then the frame moves by the copy's
 /// offset, in shown points: a place moved before the cut would be cut by the page's own edge.
-fn frames(view: &View, sight: &Sight, place: PageRect, strong: bool, level: Level) -> Vec<Mark> {
+pub(super) fn frames(
+    view: &View,
+    sight: &Sight,
+    place: PageRect,
+    strong: bool,
+    level: Level,
+) -> Vec<Mark> {
     let home = frame(view, place, strong, level);
     let bounds = [place.left, place.bottom, place.right, place.top];
     let moved = |[dx, dy]: [f64; 2]| {

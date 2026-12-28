@@ -58,4 +58,5 @@ Shows the page among copies of itself, edge to edge, as it prints round a cylind
 - **Plate trim** is not there with a frame of your own or with **By ink…**. With **Shape** there is neither **Overhang** nor **Staggered cut**.
 - **Layout faults** shows only while **Overhang** or **Staggered cut** is on, or with **Shape** chosen. It is apart from the seam lines and takes their color from the same swatch.
 - Where the ink has no closed shape on the page, the page repeats by the ink's box, and a line says so.
+- A click on a comment in {panel:view.comments}, or on a code in the list of {check:view.barcodes}, frames its place for a moment in every copy that shows it in the window.
 - {tool:view.tape}, {tool:view.meter} and {panel:view.navigator} work across the seam.

@@ -90,16 +90,20 @@ pub const METER_BYTES: u64 = 256 << 20;
 /// [8192, 16384) pt, less below) moves the shown edge off the exact one.
 pub const SHOWN_EPSILON: f64 = 5e-4;
 
+/// How far past its raster a page may reach, pixels: the raster has a whole number of them, the
+/// nearest to the page's side.
+const ROUNDED: f64 = 0.5;
+
 /// The raster pixel of a shown coordinate `s` (points) on a side of `side` pixels at `ppi`:
-/// ⌊s · ppi / 72⌋, the last pixel for a point on the far edge, pixel 0 for one up to
-/// [`SHOWN_EPSILON`] before 0, `None` before that or past the far edge.
+/// ⌊s · ppi / 72⌋, pixel 0 for one up to [`SHOWN_EPSILON`] before 0, the last pixel for one up to
+/// [`ROUNDED`] past the raster, `None` farther out.
 fn pixel_of(s: f64, ppi: u32, side: u32) -> Option<u32> {
     if !s.is_finite() || s < -SHOWN_EPSILON || side == 0 {
         return None;
     }
     let s = s.max(0.0);
     let at = s * f64::from(ppi) / 72.0;
-    if at > f64::from(side) {
+    if at > f64::from(side) + ROUNDED {
         return None;
     }
     Some((at.floor() as u32).min(side - 1))

@@ -1056,6 +1056,26 @@ mod tests {
         );
     }
 
+    /// The ground of a page of lines with no level is its first fill where that is shown and one
+    /// rectangle, as on a page with levels: else its ink would be taken off every pixel of the lines.
+    #[test]
+    fn the_ground_of_a_page_with_no_level() {
+        let layers = "<< /Type /Catalog /Pages 2 0 R \
+             /OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >> >>";
+        let ground = |first: &str| {
+            let content = format!("0 0 0 1 k {first} 0 0 0 1 K 1 w 10 80 m 86 80 l S");
+            let off = "<< /Type /OCG /Name (Off) >>";
+            let pdf = updated(page(&content), [(1, layers), (5, off)]);
+            let (tile, _) = drawn(pdf);
+            assert!(tile.lines.is_some(), "{first}: a page of lines");
+            tile.ground("Black")
+        };
+        assert_eq!(ground("0 0 96 96 re f"), 255);
+        assert_eq!(ground("/OC /L0 BDC 0 0 96 96 re f EMC"), 0, "off");
+        assert_eq!(ground("0 0 m 96 0 l 0 96 l h f"), 0, "three corners");
+        assert_eq!(ground("0 0 96 96 re 30 30 20 20 re f*"), 0, "a hole");
+    }
+
     /// The tint transform of a made-up ink.
     const INK: &str = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >>";
 

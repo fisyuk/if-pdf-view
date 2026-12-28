@@ -1525,7 +1525,10 @@ error-report-write = { $reason ->
     [TooLarge] The report is not saved: the file is too large to go into a zip. Save the report without the file.
    *[other] The report is not saved: { $reason }
 }
-error-report-attach = This file cannot be attached: it was not opened from a disk.
+error-report-attach = { $reason ->
+    [changed] The report is not saved: the file it was to go with is no longer open in this window.
+   *[disk] This file cannot be attached: it was not opened from a disk.
+}
 error-report-picture = { $reason ->
     [count] No more pictures: a report takes at most { $limit }.
     [size] “{ $name }” is not added: it is over { $limit } bytes.
@@ -2132,6 +2135,7 @@ remark-dxf-missing = The block “{ $name }” is not in the file and is not sho
 remark-dxf-cycle = The block “{ $name }” is inserted into itself or too deep and is not shown whole.
 remark-dxf-names = Some names could not be read in the code page of the file and may look garbled.
 remark-dxf-type-unread = The line type “{ $name }” is not in the file or cannot be read: its lines are drawn solid.
+remark-dxf-type-unread-more = More line types that are not in the file or cannot be read: { $count }. Their lines are drawn solid.
 remark-dxf-type-symbols = Letters and symbols inside line types are not shown.
 remark-dxf-types-large = The line types of this drawing are too large to show: all its lines are drawn solid.
 remark-dxf-paper = Objects of the paper layout, such as a border or a title block, are not shown: { $count }.

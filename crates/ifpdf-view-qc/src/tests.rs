@@ -173,8 +173,8 @@ fn readings_over_tiles() {
     assert_eq!(pixel(at), Some((want[0], want[1])));
     let far = [f64::from(RASTER.0) / scale, f64::from(RASTER.1) / scale];
     assert_eq!(pixel(far), Some((RASTER.0 - 1, RASTER.1 - 1)));
-    assert_eq!(pixel([far[0] + 0.1, 1.0]), None);
-    assert_eq!(pixel([1.0, far[1] + 0.1]), None);
+    assert_eq!(pixel([far[0] + 0.51 / scale, 1.0]), None);
+    assert_eq!(pixel([1.0, far[1] + 0.51 / scale]), None);
     assert_eq!(pixel([-0.1, 1.0]), None);
     assert_eq!(pixel([-1e-4, 1.0]).map(|p| p.0), Some(0));
 
@@ -215,6 +215,28 @@ fn readings_over_tiles() {
         read(1, PPI, &tiles, region, &inks, &canceled),
         Err(Canceled)
     );
+}
+
+/// The raster of a page is the nearest whole number of pixels to a side, so the page may reach half
+/// a pixel past it: there, on each edge and in the corner, the last pixel is read, and not farther.
+#[test]
+fn the_last_pixel_is_read_to_the_edge_of_the_page() {
+    let page = [595.0, 842.0];
+    for ppi in [300, 1200] {
+        let scale = f64::from(ppi) / 72.0;
+        let raster = page.map(|side| (side * scale).round() as u32);
+        let pixel = |at| pixel_region(at, ppi, (raster[0], raster[1])).map(|one| [one.x, one.y]);
+        let last = raster.map(|side| side - 1);
+        assert_eq!(pixel([page[0], 0.0]), Some([last[0], 0]), "right at {ppi}");
+        assert_eq!(pixel([0.0, page[1]]), Some([0, last[1]]), "bottom at {ppi}");
+        assert_eq!(pixel(page), Some(last), "the corner at {ppi}");
+        let to = |past: f64| raster.map(|side| (f64::from(side) + past) / scale);
+        assert_eq!(pixel(to(0.49)), Some(last), "half a pixel past at {ppi}");
+        let [x, y] = to(0.51);
+        for beyond in [[x, 0.0], [0.0, y], [x, y]] {
+            assert_eq!(pixel(beyond), None, "{beyond:?} at {ppi}");
+        }
+    }
 }
 
 /// An A4 page's raster at a ppi, as the engine counts it (⌈side · ppi / 72⌉).

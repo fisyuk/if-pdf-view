@@ -3885,7 +3885,7 @@ impl Command for ShowLog {
 }
 
 /// The settings of `log.report`: the zip's path, or none (the Window asks by the save
-/// dialog); whether the window's file goes in.
+/// dialog); whether the window's file goes in, and which file the dialog was about.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReportSettings {
@@ -3894,6 +3894,10 @@ pub struct ReportSettings {
     pub path: Option<String>,
     #[serde(default)]
     pub attach: bool,
+    /// With `attach`: the mark View gave the window's file when it asked for `path`. The window
+    /// showing another file by then refuses the report; left out, the window's file goes.
+    #[serde(default)]
+    pub file: Option<String>,
 }
 
 /// `log.report`: no MCP tool, `attach` copies the person's file; Help's two items are
@@ -3913,11 +3917,18 @@ impl Command for Report {
             .window()
             .ok_or_else(|| Error::new("command.window").arg("id", LOG_REPORT.as_str()))?;
         let (session, jobs) = cx.session_and_jobs();
-        let begun = match &settings.path {
-            Some(path) => session.report(window, PathBuf::from(path), settings.attach, jobs),
-            // A file that cannot go in is refused before the dialog.
-            None if settings.attach => session.attach_path(window).map(drop),
-            None => Ok(()),
+        let mut file = None;
+        let begun = match (&settings.path, &settings.file) {
+            (Some(_), Some(file)) if settings.attach && !session.still_shows(window, file) => {
+                Err(Error::new("report.attach").arg("reason", "changed"))
+            }
+            (Some(path), _) => session.report(window, PathBuf::from(path), settings.attach, jobs),
+            // A file that cannot go in is refused before the dialog, and the dialog is about the
+            // one that can.
+            (None, _) if settings.attach => session.attach_path(window).map(|path| {
+                file = Some(file_mark(&path));
+            }),
+            (None, _) => Ok(()),
         };
         // It comes before any job, and is a save's end all the same.
         if let Err(error) = begun {
@@ -3925,11 +3936,16 @@ impl Command for Report {
             return Err(error);
         }
         if settings.path.is_none() {
+            let attach = settings.attach;
+            let asked = match file {
+                Some(file) => serde_json::json!({ "attach": attach, "file": file }),
+                None => serde_json::json!({ "attach": attach }),
+            };
             cx.request(WindowRequest::SaveFile {
                 window,
                 invocation: Invocation {
                     id: LOG_REPORT.as_str().to_string(),
-                    settings: serde_json::json!({ "attach": settings.attach }),
+                    settings: asked,
                 },
                 key: "path",
                 name: format!("ifpdf-view-report-{}.zip", stamp(SystemTime::now())),
@@ -3937,6 +3953,14 @@ impl Command for Report {
         }
         Ok(NoOutput {})
     }
+}
+
+/// The mark by which `log.report` knows the file at `path` again within this run of View: of the
+/// path, so that a version read anew is the same file, and no name of it, for settings are kept.
+fn file_mark(path: &Path) -> String {
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hash::hash(path, &mut hasher);
+    format!("{:016x}", std::hash::Hasher::finish(&hasher))
 }
 
 /// A report's job waits at most this long for the writer's copy of the file log.
@@ -4002,6 +4026,11 @@ impl Session {
             .and_then(|id| self.documents.get(&id))
             .and_then(|open| open.path().map(Path::to_path_buf))
             .ok_or_else(|| Error::new("report.attach"))
+    }
+
+    /// Whether `window` shows the file of the mark `file` ([`file_mark`]).
+    fn still_shows(&self, window: WindowId, file: &str) -> bool {
+        (self.attach_path(window)).is_ok_and(|path| file_mark(&path) == file)
     }
 
     /// `log.report` to `path` on a job the log holds, as a save: its end is the
