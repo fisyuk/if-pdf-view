@@ -7,6 +7,10 @@ words: flexo, flexography, dot gain, tone value increase, TVI, minimum dot, high
 
 Shows roughly how the highlights will come out on a flexo press: tints below the minimum dot drop out, the minimum dot prints larger, and the dot gain (TVI) falls away up to a tone value you set.
 
+The light end of two vignettes, on the left as in the file, on the right with a **Minimum dot** of 5 % that **Prints at** 12 %:
+
+{scene:flexo-off-and-on}
+
 {scene:simulate-flexo}
 
 ## How to use

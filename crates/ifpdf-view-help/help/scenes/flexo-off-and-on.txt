@@ -1,0 +1,13 @@
+# The light end of the vignettes without Simulate Flexo and with it, at a minimum dot of 5 % that
+# prints at 12 %.
+sample flexo
+window 640 400
+run check.dot {"percent":5}
+run flexo.prints {"percent":12}
+run view.zoom.rect {"left":5,"top":76,"right":181,"bottom":228}
+crop document
+state
+run check.pick {"id":"view.flexo","on":true}
+state
+alt en The light ends of two vignettes twice: as in the file, fading out step by step, and with Simulate Flexo on, broken off at a hard edge.
+alt ru Светлые концы двух градиентов дважды: как в файле, где они плавно сходят на нет, и с имитацией флексопечати, где обрываются резким краем.

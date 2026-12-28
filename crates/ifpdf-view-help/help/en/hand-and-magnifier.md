@@ -17,6 +17,10 @@ words: hand, pan, scroll, grab, zoom tool, loupe, magnify, marquee zoom, mouse w
 4. Pick {tool:view.magnifier} (2) and drag around an area: the area fills the window.
 5. With {tool:view.magnifier}, click to zoom in and right-click to zoom out; on macOS, a click with Control held is a right click.
 
+A sheet of codes whole, and after a drag around one of its barcodes with {tool:view.magnifier}:
+
+{scene:zoom-to-area}
+
 ## Good to know
 
 - What the wheel does alone, with Shift and with Cmd or Ctrl is set by the three **Wheel** rows in the **Mouse** part of the **Controls** tab of **Settings** ({menu:app.settings}): **Up and Down**, **Left and Right**, **Zoom** or **Pages**. With Shift and with Cmd or Ctrl the choice can also be **Off**: the wheel then does nothing while that key is held. At first it zooms, alone and with Cmd or Ctrl, and turns pages with Shift.

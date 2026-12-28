@@ -1,0 +1,9 @@
+# A sheet of codes whole, and one of its codes filling the window.
+sample barcodes
+window 640 400
+crop document
+state
+run view.zoom.rect {"left":80,"top":37,"right":144,"bottom":98}
+state
+alt en A sheet of codes twice: whole in the window, and zoomed in so that one barcode fills the width of the window.
+alt ru Лист со штрихкодами дважды: целиком в окне и увеличенный так, что один штрихкод занимает всю ширину окна.
