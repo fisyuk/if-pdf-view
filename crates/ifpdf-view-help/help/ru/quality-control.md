@@ -5,6 +5,8 @@ words: контроль качества, проверки, префлайт, п
 
 В разделе {panel:view.quality} боковой панели собраны проверки. Одни отмечают места, которые могут плохо напечататься, другие имитируют печать.
 
+{scene:quality-control}
+
 ## Как пользоваться
 
 1. Щёлкните значок проверки в разделе {panel:view.quality}, чтобы включить её. Второй щелчок выключает проверку. Проверки есть и в меню «Инструменты».
@@ -13,8 +15,10 @@ words: контроль качества, проверки, префлайт, п
 
 ## Проверки
 
-- Поиск: {page:total-ink-coverage}, {page:highlight-break}, {page:highlight-overprints}, {page:barcodes}.
-- Имитация: {page:simulate-flexo}, {page:simulate-misregistration}, {page:simulate-seamless-print}.
+Номера те же, что у значков на рисунке.
+
+- Поиск: {page:total-ink-coverage} (1), {page:highlight-break} (2), {page:barcodes} (3), {page:highlight-overprints} (4).
+- Имитация: {page:simulate-flexo} (5), {page:simulate-misregistration} (6), {page:simulate-seamless-print} (7).
 
 ## Полезно знать
 

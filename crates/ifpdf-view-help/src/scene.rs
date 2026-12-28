@@ -4,9 +4,16 @@
 use serde_json::Value;
 
 use crate::page::{ParseError, is_code_id, lines};
+use crate::{SAMPLES, sample};
 
-/// The samples a scene may open.
-pub const SAMPLE_NAMES: [&str; 5] = ["label", "carton", "barcodes", "seamless", "flexo"];
+/// How a text of a `run`'s settings begins that stands for the path of the sample file it names.
+pub const SAMPLE_PATH: &str = "sample:";
+/// The command that opens the Settings window, whose tab `crop settings` shows.
+const SETTINGS: &str = "app.settings";
+/// Its tab whose numbers are this computer's: no picture.
+const NO_PICTURE: &str = "memory";
+/// The least and the most pictures of a scene with a `state`.
+const STATES: (usize, usize) = (2, 4);
 /// The least and the most inner width of a scene's window, logical pixels.
 pub const WIDTHS: (u32, u32) = (640, 1600);
 /// The least and the most inner height.
@@ -21,6 +28,17 @@ pub enum Crop {
     Options,
     Section(String),
     Drawer(String),
+    /// The Settings window, whole.
+    Settings,
+    /// The window that asks about the opened file, whole.
+    Question,
+}
+
+impl Crop {
+    /// A window of its own beside the document's: no callout and no state goes with it.
+    pub fn own_window(&self) -> bool {
+        matches!(self, Crop::Settings | Crop::Question)
+    }
 }
 
 /// The place a callout points at.
@@ -34,6 +52,8 @@ pub enum Anchor {
     Drawer(String),
     /// A check's icon in the Quality Control section, or a switch's beside them, by its command.
     Check(String),
+    /// The first control in the crop that runs the command.
+    Control(String),
     /// The tool options bar.
     Options,
     /// The status line.
@@ -80,11 +100,14 @@ pub struct Callout {
 /// A scene as written.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Scene {
+    /// The file of `samples/` it opens.
     pub sample: String,
     /// The inner size in logical pixels.
     pub window: (u32, u32),
     /// The commands in order, with their settings (an empty object when none is written).
     pub runs: Vec<(String, Value)>,
+    /// For each `state` the number of runs before it; empty for a scene of one picture.
+    pub states: Vec<usize>,
     pub crop: Crop,
     /// The callouts, numbered from 1 in this order.
     pub callouts: Vec<Callout>,
@@ -96,11 +119,14 @@ pub struct Scene {
 /// Parses a scene file.
 pub fn parse_scene(text: &str) -> Result<Scene, ParseError> {
     let fail = |line: usize, text: String| ParseError { line, text };
-    let mut sample = None;
+    let mut opened = None;
     let mut window = None;
     let mut runs = Vec::new();
     let mut crop = None;
     let mut callouts = Vec::new();
+    let mut states = Vec::new();
+    // The lines of the last run, the last state, the last callout and the crop.
+    let (mut run_at, mut state_at, mut callout_at, mut crop_at) = (0, 0, 0, 0);
     let (mut alt_en, mut alt_ru) = (None, None);
     for (i, line) in lines(text)?.into_iter().enumerate() {
         let number = i + 1;
@@ -108,22 +134,24 @@ pub fn parse_scene(text: &str) -> Result<Scene, ParseError> {
             continue;
         }
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
-        if sample.is_none() && word != "sample" {
+        if opened.is_none() && word != "sample" {
             return Err(fail(number, "`sample <name>` comes first".into()));
         }
         if word != "alt" && (alt_en.is_some() || alt_ru.is_some()) {
             return Err(fail(number, "the `alt` lines come last".into()));
         }
         match word {
-            "sample" if sample.is_some() => {
+            "sample" if opened.is_some() => {
                 return Err(fail(number, "`sample` twice".into()));
             }
-            "sample" if SAMPLE_NAMES.contains(&rest) => sample = Some(rest.to_string()),
             "sample" => {
-                return Err(fail(
-                    number,
-                    format!("no sample `{rest}`: {}", SAMPLE_NAMES.join(", ")),
-                ));
+                let file = if rest.contains('.') {
+                    rest.to_string()
+                } else {
+                    format!("{rest}.pdf")
+                };
+                known_sample(&file).map_err(|text| fail(number, text))?;
+                opened = Some(file);
             }
             "window" if window.is_some() => return Err(fail(number, "`window` twice".into())),
             "window" => {
@@ -165,23 +193,40 @@ pub fn parse_scene(text: &str) -> Result<Scene, ParseError> {
                         }
                     }
                 };
+                for text in settings
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|map| map.values())
+                {
+                    if let Some(file) = text.as_str().and_then(|t| t.strip_prefix(SAMPLE_PATH)) {
+                        known_sample(file).map_err(|text| fail(number, text))?;
+                    }
+                }
+                run_at = number;
                 runs.push((id.to_string(), settings));
+            }
+            "state" if rest.is_empty() => {
+                state_at = number;
+                states.push(runs.len());
             }
             "crop" if crop.is_some() => return Err(fail(number, "one `crop`".into())),
             "crop" => {
                 let (kind, id) = rest.split_once(' ').unwrap_or((rest, ""));
+                crop_at = number;
                 crop = Some(match (kind, is_code_id(id)) {
                     ("window", _) if id.is_empty() => Crop::Window,
                     ("document", _) if id.is_empty() => Crop::Document,
                     ("toolbar", _) if id.is_empty() => Crop::Toolbar,
                     ("options", _) if id.is_empty() => Crop::Options,
+                    ("settings", _) if id.is_empty() => Crop::Settings,
+                    ("question", _) if id.is_empty() => Crop::Question,
                     ("section", true) => Crop::Section(id.to_string()),
                     ("drawer", true) => Crop::Drawer(id.to_string()),
                     _ => {
                         return Err(fail(
                             number,
                             "`crop` is `window`, `document`, `toolbar`, `options`, \
-                             `section <panel id>` or `drawer <panel id>`"
+                             `section <panel id>`, `drawer <panel id>`, `settings` or `question`"
                                 .into(),
                         ));
                     }
@@ -195,12 +240,13 @@ pub fn parse_scene(text: &str) -> Result<Scene, ParseError> {
                         format!("callout {}: numbered from 1 in order", callouts.len() + 1),
                     ));
                 }
+                callout_at = number;
                 callouts.push(callout_of(anchor).ok_or_else(|| {
                     fail(
                         number,
                         "an anchor is `button <id>`, `section <panel id>`, `drawer <panel id>`, \
-                         `check <check or command id>`, `options`, `status` or `page <x> <y>`; \
-                         after it at most a side, `above`, `below`, `left` or `right`"
+                         `check <check or command id>`, `control <command id>`, `options`, \
+                         `status` or `page <x> <y>`; after it at most a side, `above`, `below`, `left` or `right`"
                             .into(),
                     )
                 })?);
@@ -212,23 +258,71 @@ pub fn parse_scene(text: &str) -> Result<Scene, ParseError> {
                 return Err(fail(
                     number,
                     format!(
-                        "unknown statement `{word}`: `sample`, `window`, `run`, `crop`, \
-                         `callout`, `alt`"
+                        "unknown statement `{line}`: `sample`, `window`, `run`, `state`, \
+                         `crop`, `callout`, `alt`"
                     ),
                 ));
             }
         }
     }
     let last = text.lines().count().max(1);
+    let crop = crop.ok_or_else(|| fail(last, "no `crop`".into()))?;
+    if !states.is_empty() && !(STATES.0..=STATES.1).contains(&states.len()) {
+        return Err(fail(
+            state_at,
+            format!("{} to {} `state`, or none", STATES.0, STATES.1),
+        ));
+    }
+    if states.last().is_some_and(|before| *before < runs.len()) {
+        return Err(fail(run_at, "no `run` after the last `state`".into()));
+    }
+    if !states.is_empty() && crop.own_window() {
+        return Err(fail(state_at, format!("no `state` with {OWN_WINDOWS}")));
+    }
+    if !callouts.is_empty() && (crop.own_window() || !states.is_empty()) {
+        return Err(fail(
+            callout_at,
+            format!("no callout with a `state`, {OWN_WINDOWS}"),
+        ));
+    }
+    if crop == Crop::Settings {
+        let tabs = || {
+            runs.iter()
+                .filter(|(id, _)| id == SETTINGS)
+                .map(|(_, settings)| &settings["tab"])
+        };
+        if !tabs().any(Value::is_string) || tabs().any(|tab| tab == NO_PICTURE) {
+            return Err(fail(
+                crop_at,
+                format!(
+                    "`crop settings` needs `run {SETTINGS} {{\"tab\":\"<id>\"}}`, not the tab \
+                     `{NO_PICTURE}`"
+                ),
+            ));
+        }
+    }
     Ok(Scene {
-        sample: sample.ok_or_else(|| fail(1, "no `sample <name>`".into()))?,
+        sample: opened.ok_or_else(|| fail(1, "no `sample <name>`".into()))?,
         window: window.ok_or_else(|| fail(last, "no `window <width> <height>`".into()))?,
         runs,
-        crop: crop.ok_or_else(|| fail(last, "no `crop`".into()))?,
+        states,
+        crop,
         callouts,
         alt_en,
         alt_ru,
     })
+}
+
+/// The crops of a window of its own, as an error names them.
+const OWN_WINDOWS: &str = "`crop settings` or `crop question`";
+
+/// Refuses a file that is not one of `samples/`.
+fn known_sample(file: &str) -> Result<(), String> {
+    if sample(file).is_some() {
+        return Ok(());
+    }
+    let files: Vec<&str> = SAMPLES.iter().map(|(file, _)| *file).collect();
+    Err(format!("no sample `{file}`: {}", files.join(", ")))
 }
 
 /// Takes what follows the word of an `alt` statement; else what is wrong with it.
@@ -290,6 +384,7 @@ fn anchor_of(text: &str) -> Option<Anchor> {
         "section" => id().map(Anchor::Section),
         "drawer" => id().map(Anchor::Drawer),
         "check" => id().map(Anchor::Check),
+        "control" => id().map(Anchor::Control),
         "options" if rest.is_empty() => Some(Anchor::Options),
         "status" if rest.is_empty() => Some(Anchor::Status),
         "page" => {

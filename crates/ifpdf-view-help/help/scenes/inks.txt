@@ -1,0 +1,10 @@
+# One ink hidden.
+sample label
+window 800 760
+run ink.visible {"ink":"Label Green","on":false}
+crop window
+callout 1 control ink.visible left
+callout 2 control ink.all left
+callout 3 control ink.black below
+alt en The Inks section: an eye at each ink shown (1), All inks above them (2), Show one ink in black below (3); the hidden Label Green is not on the page.
+alt ru Раздел «Краски»: у видимых красок значок глаза (1), над ними «Все краски» (2), ниже «Одну краску показывать чёрным» (3); Label Green скрыта.

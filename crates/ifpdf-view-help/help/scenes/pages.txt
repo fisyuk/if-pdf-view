@@ -1,0 +1,12 @@
+# The Pages drawer with the page boxes drawn over the page, and the four small pages.
+sample leaflet
+window 800 780
+run window.side {"shown":false}
+run window.drawer {"id":"view.pages","open":true}
+run view.boxes {"shown":true}
+crop window
+callout 1 drawer view.pages
+callout 2 control view.boxes right
+callout 3 page 25.5 300
+alt en The Pages drawer (1) with Show boxes on the page on (2) and four small pages; on the page the Media, Bleed and Trim boxes are drawn in color (3).
+alt ru Панель «Страницы» (1): включён показ рамок на странице (2), ниже четыре миниатюры; на странице цветом показаны MediaBox, BleedBox и TrimBox (3).

@@ -1,6 +1,6 @@
 //! The sample documents of the help's pictures:
 //! each built here, compared byte for byte with the committed
-//! `samples/<name>.pdf`, and opened through `ifpdf-view-document` to find its inks: a seam check
+//! `samples/<file>`, a PDF also opened through `ifpdf-view-document` to find its inks: a seam check
 //! of our generator. `IFPDF_HELP_SAMPLES=write` writes the files instead. Our own content and ink
 //! names only.
 
@@ -9,7 +9,9 @@ use std::path::Path;
 use ifpdf_host::Cancel;
 use ifpdf_view_barcodes::Type;
 use ifpdf_view_barcodes::testing::{Modules, codes};
-use ifpdf_view_document::testing::{boxed_pages_pdf, mm, separation};
+use ifpdf_view_document::testing::{
+    boxed_pages_pdf, cmyk_profile, icc_stream, made_acv, mm, separation,
+};
 use ifpdf_view_document::{Document, inks};
 
 /// The graphics state that overprints (`/OP`, `/op`, `/OPM 1`; ISO 32000-2:2020, 8.6.7).
@@ -249,33 +251,509 @@ fn flexo() -> Vec<u8> {
     boxed_pages_pdf(&[(page, resources, c.into_bytes())])
 }
 
-/// the generator is deterministic and the committed samples are its output; each opens
-/// and holds the inks named.
+/// A PDF of `objects` numbered from 1, the first its catalog (ISO 32000-2:2020, 7.5): header, body,
+/// cross-reference table and trailer.
+fn assembled(objects: &[Vec<u8>]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut table = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for (index, body) in objects.iter().enumerate() {
+        table.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let trailer = format!(
+        "{table}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        objects.len() + 1,
+        pdf.len()
+    );
+    pdf.extend_from_slice(trailer.as_bytes());
+    pdf
+}
+
+/// A stream object: the dictionary's entries `dict` with its `/Length`, then the bytes.
+fn stream(dict: &str, bytes: &[u8]) -> Vec<u8> {
+    let head = format!("<< {dict} /Length {} >>\nstream\n", bytes.len());
+    [head.as_bytes(), bytes, b"\nendstream"].concat()
+}
+
+/// Lines of text as bars, `tall` mm each at a step of twice that: the first at `top`, down from
+/// it, each as wide as `widths` says.
+fn lines(c: &mut String, paint: &str, [x, top]: [f32; 2], tall: f32, widths: &[f32]) {
+    for (i, width) in widths.iter().enumerate() {
+        let y = top - tall - 2.0 * tall * i as f32;
+        c.push_str(&format!("{paint} {} f\n", re([x, y, *width, tall])));
+    }
+}
+
+/// A leaflet of 4 pages, 105 × 148 mm with 3 mm bleed, that differ at a thumbnail's size. Page 1
+/// holds the layers: Artwork; English and Deutsch under the heading Languages, one hiding the other;
+/// Die Line, a processing step (ISO 19593-1) that is shown and not printed; Varnish. Another layer
+/// configuration, "German Edition", shows Deutsch. Page 2 has a field in a CMYK space with an
+/// embedded profile of its own; there is no output intent.
+fn leaflet() -> Vec<u8> {
+    let at = 9.0;
+    let size = [105.0, 148.0];
+    let r = |x: f32, y: f32, w: f32, h: f32| re([at + x, at + y, w, h]);
+    let whole = r(-3.0, -3.0, size[0] + 6.0, size[1] + 6.0);
+    let mut cover = format!("/OC /Artwork BDC\n0.75 0.25 0 0 k {whole} f\n");
+    cover.push_str(&format!(
+        "0.1 0 0.05 0 k {} f\n",
+        r(-3.0, -3.0, 111.0, 63.0)
+    ));
+    cover.push_str(&format!("0 0.55 0.9 0 k {} f\n", r(20.0, 45.0, 65.0, 65.0)));
+    cover.push_str(&format!("0 0.1 0.7 0 k {} f\n", r(32.0, 57.0, 41.0, 41.0)));
+    cover.push_str("EMC\n/OC /English BDC\n");
+    lines(
+        &mut cover,
+        "0 0 0 0 k",
+        [at + 15.0, at + 136.0],
+        5.0,
+        &[75.0, 48.0],
+    );
+    lines(
+        &mut cover,
+        "0 0 0 1 k",
+        [at + 15.0, at + 34.0],
+        2.0,
+        &[70.0, 75.0, 62.0, 30.0],
+    );
+    cover.push_str("EMC\n/OC /Deutsch BDC\n");
+    lines(
+        &mut cover,
+        "0 0 0 0 k",
+        [at + 15.0, at + 136.0],
+        5.0,
+        &[52.0, 70.0],
+    );
+    lines(
+        &mut cover,
+        "0 0 0 1 k",
+        [at + 15.0, at + 34.0],
+        2.0,
+        &[75.0, 58.0, 75.0, 73.0, 44.0],
+    );
+    cover.push_str("EMC\n/OC /Varnish BDC\n");
+    cover.push_str(&format!("/V cs 1 scn {} f\n", r(20.0, 45.0, 65.0, 65.0)));
+    cover.push_str("EMC\n/OC /DieLine BDC\n/OP1 gs /D CS 1 SCN 1 w\n");
+    cover.push_str(&format!("{} S\n", r(0.0, 0.0, size[0], size[1])));
+    cover.push_str(&format!("{} S\nEMC\n", r(42.5, 141.0, 20.0, 3.0)));
+
+    let mut profiled = format!("0.05 0 0.1 0 k {whole} f\n");
+    profiled.push_str(&format!(
+        "/P cs 0.1 0.6 0.8 0.05 scn {} f\n",
+        r(-3.0, 74.0, 111.0, 77.0)
+    ));
+    profiled.push_str(&format!("0 0 0 0 k {} f\n", r(15.0, 90.0, 28.0, 45.0)));
+    lines(
+        &mut profiled,
+        "0 0 0 1 k",
+        [at + 15.0, at + 62.0],
+        4.0,
+        &[55.0],
+    );
+    let text = [75.0, 70.0, 75.0, 66.0, 75.0, 72.0, 40.0];
+    lines(
+        &mut profiled,
+        "0 0 0 1 k",
+        [at + 15.0, at + 48.0],
+        2.0,
+        &text,
+    );
+
+    let mut table = format!("0 0 0.05 0 k {whole} f\n");
+    lines(
+        &mut table,
+        "0.8 0 0.6 0.1 k",
+        [at + 15.0, at + 136.0],
+        4.0,
+        &[60.0],
+    );
+    for row in 0..6 {
+        let y = 102.0 - 17.0 * row as f32;
+        let paint = if row % 2 == 0 {
+            "0.35 0 0.3 0 k"
+        } else {
+            "0.12 0 0.1 0 k"
+        };
+        table.push_str(&format!("{paint} {} f\n", r(15.0, y, 75.0, 15.0)));
+        lines(
+            &mut table,
+            "0 0 0 0.9 k",
+            [at + 19.0, at + y + 9.0],
+            3.0,
+            &[22.0],
+        );
+        let right = 50.0 - 6.0 * (row % 3) as f32;
+        lines(
+            &mut table,
+            "0 0 0 0.9 k",
+            [at + right, at + y + 9.0],
+            3.0,
+            &[84.0 - right],
+        );
+    }
+
+    let mut back = format!("0.9 0.7 0.1 0.3 k {whole} f\n");
+    back.push_str(&format!(
+        "0 0.55 0.9 0 k {} f\n",
+        r(-3.0, -3.0, 111.0, 23.0)
+    ));
+    back.push_str(&format!("0 0 0 0 k {} f\n", r(32.0, 62.0, 41.0, 41.0)));
+    back.push_str(&format!("0 0.1 0.7 0 k {} f\n", r(40.0, 70.0, 25.0, 25.0)));
+    lines(
+        &mut back,
+        "0 0 0 0 k",
+        [at + 30.0, at + 50.0],
+        2.0,
+        &[45.0, 45.0, 45.0],
+    );
+
+    // Objects 3 to 6 are the pages, 7 to 10 their contents, 11 to 15 the layers, 16 the profile.
+    let [artwork, english, deutsch, die_line, varnish] =
+        [11, 12, 13, 14, 15].map(|n| format!("{n} 0 R"));
+    let layers = format!("{artwork} {english} {deutsch} {die_line} {varnish}");
+    let configuration = |name: &str, off: &str| {
+        format!(
+            "<< /Name ({name}) /Order [{artwork} [(Languages) {english} {deutsch}] {die_line} \
+             {varnish}] /OFF [{off}] /RBGroups [[{english} {deutsch}]] \
+             /AS [<< /Event /Print /Category [/Print] /OCGs [{die_line}] >>] >>"
+        )
+    };
+    let resources = format!(
+        "<< /ColorSpace << /D {} /V {} /P [/ICCBased 16 0 R] >> /ExtGState << {OVERPRINT} >> \
+         /Properties << /Artwork {artwork} /English {english} /Deutsch {deutsch} \
+         /DieLine {die_line} /Varnish {varnish} >> >>",
+        separation("Die#20Cut", [0.0, 1.0, 0.0, 0.0]),
+        separation("Varnish", [0.0, 0.0, 0.15, 0.0]),
+    );
+    let mut objects = vec![
+        format!(
+            "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{layers}] /D {} \
+             /Configs [{}] >> >>",
+            configuration("English Edition", &deutsch),
+            configuration("German Edition", &english)
+        )
+        .into_bytes(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R 6 0 R] /Count 4 >>".to_vec(),
+    ];
+    for page in 0..4 {
+        let boxes = boxes(size, 3.0, 6.0);
+        let content = 7 + page;
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R {boxes} /Resources {resources} \
+                 /Contents {content} 0 R >>"
+            )
+            .into_bytes(),
+        );
+    }
+    objects.extend([cover, profiled, table, back].map(|page| stream("", page.as_bytes())));
+    for (name, more) in [
+        ("Artwork", ""),
+        ("English", ""),
+        ("Deutsch", ""),
+        (
+            "Die Line",
+            " /Usage << /Print << /PrintState /OFF >> >> /GTS_Metadata << /GTS_ProcStepsGroup \
+             /Structural /GTS_ProcStepsType /Cutting >>",
+        ),
+        ("Varnish", ""),
+    ] {
+        objects.push(format!("<< /Type /OCG /Name ({name}){more} >>").into_bytes());
+    }
+    objects.push(icc_stream(&cmyk_profile("Leaflet Matte Paper")));
+    assembled(&objects)
+}
+
+/// A laid sheet of 320 × 230 mm, all of it form XObjects: a form that places one label of 58 × 44 mm
+/// in 3 columns and 4 rows, a form with two other labels in it, and a control bar placed alone.
+fn sheet() -> Vec<u8> {
+    let form = |[width, height]: [f32; 2], resources: &str, content: &str| {
+        let dict = format!(
+            "/Type /XObject /Subtype /Form /BBox [0 0 {} {}] /Resources << {resources} >>",
+            mm(width),
+            mm(height)
+        );
+        stream(&dict, content.as_bytes())
+    };
+    let put =
+        |name: &str, x: f32, y: f32| format!("q 1 0 0 1 {} {} cm /{name} Do Q\n", mm(x), mm(y));
+    // A label: its field, a badge on it and lines of text.
+    let label = |[width, height]: [f32; 2], field: &str, badge: &str| {
+        let mut c = format!("{field} {} f\n", re([0.0, 0.0, width, height]));
+        let side = height * 0.45;
+        c.push_str(&format!(
+            "{badge} {} f\n",
+            re([5.0, height - side - 5.0, side, side])
+        ));
+        let text = [width - 10.0, width * 0.6];
+        lines(&mut c, "0 0 0 1 k", [5.0, height * 0.33], 2.5, &text);
+        c
+    };
+    let grid: String = (0..12)
+        .map(|n| put("Label", 62.0 * (n % 3) as f32, 48.0 * (n / 3) as f32))
+        .collect();
+    let bar: String = (0..30)
+        .map(|n| {
+            let paint = [
+                "1 0 0 0 k",
+                "0 1 0 0 k",
+                "0 0 1 0 k",
+                "0 0 0 1 k",
+                "0 0 0 0.5 k",
+            ][n % 5];
+            format!("{paint} {} f\n", re([10.0 * n as f32, 0.0, 10.0, 6.0]))
+        })
+        .collect();
+    let page = [
+        put("Bar", 10.0, 8.0),
+        put("Grid", 10.0, 26.0),
+        put("Pair", 210.0, 26.0),
+    ]
+    .concat();
+    let media = [320.0, 230.0].map(mm);
+    let sizes = [[58.0, 44.0], [100.0, 92.0]];
+    assembled(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {} {}] /Resources << /XObject << \
+             /Grid 5 0 R /Pair 6 0 R /Bar 7 0 R >> >> /Contents 4 0 R >>",
+            media[0], media[1]
+        )
+        .into_bytes(),
+        stream("", page.as_bytes()),
+        form([182.0, 188.0], "/XObject << /Label 8 0 R >>", &grid),
+        form(
+            [100.0, 188.0],
+            "/XObject << /Upper 9 0 R /Lower 10 0 R >>",
+            &[put("Upper", 0.0, 96.0), put("Lower", 0.0, 0.0)].concat(),
+        ),
+        form([300.0, 6.0], "", &bar),
+        form(
+            sizes[0],
+            "",
+            &label(sizes[0], "0.3 0 0.5 0 k", "0 0.55 0.9 0 k"),
+        ),
+        form(
+            sizes[1],
+            "",
+            &label(sizes[1], "0 0.2 0.6 0 k", "0.8 0.3 0 0 k"),
+        ),
+        form(
+            sizes[1],
+            "",
+            &label(sizes[1], "0.35 0.05 0 0 k", "0 0.8 0.3 0 k"),
+        ),
+    ])
+}
+
+/// A label of 100 × 70 mm with three defects apart from each other on it: at the left an image whose
+/// `/DCTDecode` data is no JPEG, which is not drawn; in the middle a field whose width is written
+/// with an exponent (ISO 32000-2:2020, 7.3.3: a real has none), which is repaired; at the right a
+/// field in RGB beside CMYK and the spot "Label Orange", of which View warns.
+fn defects() -> Vec<u8> {
+    let at = 9.0;
+    let r = |x: f32, y: f32, w: f32, h: f32| re([at + x, at + y, w, h]);
+    let mut c = format!("0.15 0.02 0 0 k {} f\n", r(-3.0, -3.0, 106.0, 76.0));
+    c.push_str(&format!("/O cs 1 scn {} f\n", r(-3.0, 50.0, 106.0, 23.0)));
+    lines(
+        &mut c,
+        "0 0 0 1 k",
+        [at + 6.0, at + 11.0],
+        2.0,
+        &[88.0, 60.0],
+    );
+    c.push_str(&format!("0 0 0 0 k {} f\n", r(6.0, 16.0, 26.0, 28.0)));
+    c.push_str(&format!(
+        "q {side} 0 0 {tall} {x} {y} cm /Im Do Q\n",
+        side = mm(26.0),
+        tall = mm(28.0),
+        x = mm(at + 6.0),
+        y = mm(at + 16.0)
+    ));
+    // 26 mm are 73.7 points.
+    let [x, y, tall] = [at + 37.0, at + 16.0, 28.0].map(mm);
+    c.push_str(&format!("0.8 0 0.9 0.1 k {x} {y} .737e2 {tall} re f\n"));
+    c.push_str(&format!(
+        "0.85 0.1 0.3 rg {} f\n",
+        r(68.0, 16.0, 26.0, 28.0)
+    ));
+    let page = boxes([100.0, 70.0], 3.0, 6.0);
+    let orange = separation("Label#20Orange", [0.0, 0.6, 1.0, 0.0]);
+    assembled(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R {page} /Resources << /ColorSpace << /O {orange} >> \
+             /XObject << /Im 5 0 R >> >> /Contents 4 0 R >>"
+        )
+        .into_bytes(),
+        stream("", c.as_bytes()),
+        stream(
+            "/Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceCMYK \
+             /BitsPerComponent 8 /Filter /DCTDecode",
+            b"\xFF\xD8\xFF\xD9",
+        ),
+    ])
+}
+
+/// The flat blank of a tuck-end box, 300 × 200, its cut lines on the layer CUT and its crease lines
+/// on CREASE: a glue flap of 14, then two fronts of 110 and two sides of 33 in turn, 110 high; lids of
+/// 33 with their tucks of 12 above the first front and below the second. A DXF of release 12 whose
+/// header names no unit (`$INSUNITS`).
+fn drawing() -> Vec<u8> {
+    let cut: &[&[[i32; 2]]] = &[&[
+        [14, 45],
+        [0, 51],
+        [0, 149],
+        [14, 155],
+        [14, 188],
+        [20, 200],
+        [118, 200],
+        [124, 188],
+        [124, 155],
+        [127, 180],
+        [152, 180],
+        [157, 155],
+        [267, 155],
+        [270, 180],
+        [295, 180],
+        [300, 155],
+        [300, 45],
+        [295, 20],
+        [270, 20],
+        [267, 45],
+        [267, 12],
+        [261, 0],
+        [163, 0],
+        [157, 12],
+        [157, 45],
+        [152, 20],
+        [127, 20],
+        [124, 45],
+        [14, 45],
+    ]];
+    let crease: &[&[[i32; 2]]] = &[
+        &[[14, 45], [14, 155]],
+        &[[124, 45], [124, 155]],
+        &[[157, 45], [157, 155]],
+        &[[267, 45], [267, 155]],
+        &[[14, 155], [157, 155]],
+        &[[267, 155], [300, 155]],
+        &[[124, 45], [300, 45]],
+        &[[14, 188], [124, 188]],
+        &[[157, 12], [267, 12]],
+    ];
+    let mut out = String::new();
+    let mut pair = |code: u32, value: &str| out.push_str(&format!("{code}\n{value}\n"));
+    let section = |pair: &mut dyn FnMut(u32, &str), name: &str| {
+        pair(0, "SECTION");
+        pair(2, name);
+    };
+    section(&mut pair, "HEADER");
+    pair(9, "$ACADVER");
+    pair(1, "AC1009");
+    pair(0, "ENDSEC");
+    section(&mut pair, "TABLES");
+    pair(0, "TABLE");
+    pair(2, "LAYER");
+    pair(70, "2");
+    // Red and green of the color index.
+    for (name, color) in [("CUT", "1"), ("CREASE", "3")] {
+        pair(0, "LAYER");
+        pair(2, name);
+        pair(70, "0");
+        pair(62, color);
+        pair(6, "CONTINUOUS");
+    }
+    pair(0, "ENDTAB");
+    pair(0, "ENDSEC");
+    section(&mut pair, "ENTITIES");
+    for (layer, paths) in [("CUT", cut), ("CREASE", crease)] {
+        for line in paths.iter().flat_map(|path| path.windows(2)) {
+            pair(0, "LINE");
+            pair(8, layer);
+            for (end, [x, y]) in line.iter().enumerate() {
+                pair(10 + end as u32, &format!("{x}.0"));
+                pair(20 + end as u32, &format!("{y}.0"));
+            }
+        }
+    }
+    pair(0, "ENDSEC");
+    pair(0, "EOF");
+    out.into_bytes()
+}
+
+/// the generator is deterministic, the committed samples are its output and every file of
+/// `samples/`; each PDF opens with its pages and holds the inks named. The other formats are opened
+/// by the scenes of `ifpdf-view`'s own tests.
 #[test]
 fn samples() {
-    let samples: [(&str, Vec<u8>, &[&str]); 5] = [
+    // The pages and the inks of a PDF.
+    type Holds = Option<(usize, &'static [&'static str])>;
+    let samples: [(&str, Vec<u8>, Holds); 10] = [
         (
-            "label",
+            "label.pdf",
             label(),
-            &[
-                "Label Orange",
-                "Label Green",
-                "White",
-                "Varnish",
-                "Cyan",
-                "Black",
-            ],
+            Some((
+                1,
+                &[
+                    "Label Orange",
+                    "Label Green",
+                    "White",
+                    "Varnish",
+                    "Cyan",
+                    "Black",
+                ],
+            )),
         ),
-        ("carton", carton(), &["Die Cut", "Cyan", "Black"]),
-        ("barcodes", barcodes(), &["Black"]),
-        ("seamless", seamless(), &["Cyan", "Magenta", "Black"]),
-        ("flexo", flexo(), &["Flexo Blue", "Black"]),
+        (
+            "carton.pdf",
+            carton(),
+            Some((1, &["Die Cut", "Cyan", "Black"])),
+        ),
+        ("barcodes.pdf", barcodes(), Some((1, &["Black"]))),
+        (
+            "seamless.pdf",
+            seamless(),
+            Some((1, &["Cyan", "Magenta", "Black"])),
+        ),
+        ("flexo.pdf", flexo(), Some((1, &["Flexo Blue", "Black"]))),
+        (
+            "leaflet.pdf",
+            leaflet(),
+            Some((4, &["Die Cut", "Varnish", "Cyan", "Black"])),
+        ),
+        (
+            "sheet.pdf",
+            sheet(),
+            Some((1, &["Cyan", "Magenta", "Yellow", "Black"])),
+        ),
+        (
+            "defects.pdf",
+            defects(),
+            Some((1, &["Label Orange", "Cyan", "Black"])),
+        ),
+        ("drawing.dxf", drawing(), None),
+        ("plate.acv", made_acv(4), None),
     ];
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
     let write = std::env::var("IFPDF_HELP_SAMPLES").as_deref() == Ok("write");
-    for (name, bytes, named) in samples {
-        let path = dir.join(format!("{name}.pdf"));
-        assert!(bytes.len() < 200 * 1024, "{name}: {} bytes", bytes.len());
+    let sorted = |mut names: Vec<String>| {
+        names.sort();
+        names
+    };
+    let made = sorted(
+        samples
+            .iter()
+            .map(|(file, _, _)| file.to_string())
+            .collect(),
+    );
+    for (file, bytes, holds) in samples {
+        let path = dir.join(file);
+        assert!(bytes.len() < 200 * 1024, "{file}: {} bytes", bytes.len());
         if write {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(&path, &bytes).unwrap();
@@ -283,20 +761,33 @@ fn samples() {
             let stored = std::fs::read(&path).unwrap_or_default();
             assert!(
                 stored == bytes,
-                "{name}: the generator's output is not {}",
+                "{file}: the generator's output is not {}",
                 path.display()
             );
-            assert_eq!(
-                ifpdf_view_help::sample(name),
-                Some(&stored[..]),
-                "{name} compiled in"
+            assert!(
+                ifpdf_view_help::sample(file) == Some(&stored[..]),
+                "{file} compiled in"
             );
         }
-        let info = Document::open(bytes).unwrap().info(&Cancel::new());
+        let Some((pages, named)) = holds else {
+            continue;
+        };
+        let document = Document::open(bytes).unwrap();
+        assert_eq!(document.page_count(), pages, "{file}: its pages");
+        let info = document.info(&Cancel::new());
         let listed = inks(info.inks().unwrap());
         let names: Vec<&str> = listed.iter().map(|ink| ink.name.as_str()).collect();
         for ink in named {
-            assert!(names.contains(ink), "{name}: no ink {ink} in {names:?}");
+            assert!(names.contains(ink), "{file}: no ink {ink} in {names:?}");
         }
+    }
+    let there = std::fs::read_dir(&dir).unwrap();
+    let there = there.map(|file| file.unwrap().file_name().into_string().unwrap());
+    assert_eq!(sorted(there.collect()), made, "the files of `samples/`");
+    let table = ifpdf_view_help::SAMPLES
+        .iter()
+        .map(|(file, _)| file.to_string());
+    if !write {
+        assert_eq!(sorted(table.collect()), made, "`SAMPLES`");
     }
 }

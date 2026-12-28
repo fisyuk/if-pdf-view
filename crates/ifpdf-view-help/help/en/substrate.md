@@ -7,6 +7,10 @@ words: substrate, paper, board, kraft, film, clear film, transparent, metallized
 
 Show the inks on the material they print on: paper or board, clear film or metallized film, in a color you choose.
 
+{scene:substrate}
+
+The same label, from left to right: on paper, on clear film and on metallized film. The light and dark squares stand for the clear film.
+
 ## How to use
 
 1. In the {panel:view.inks} section, click the **Substrate** row at the top of the list.

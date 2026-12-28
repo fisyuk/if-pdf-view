@@ -2653,6 +2653,46 @@ pub(crate) fn spot_rect(
     }
 }
 
+/// The rectangles in the window of the widgets shown that run `command` by a click, a right click,
+/// typing or a drag, each with its part.
+pub(crate) fn controls(
+    root: &masonry::app::RenderRoot,
+    state: &FrameState,
+    command: &str,
+) -> Vec<(Part, Rect)> {
+    let runs = |bound: &Bound| {
+        let right = match bound {
+            Bound::Row { context, .. } => context.as_ref(),
+            _ => None,
+        };
+        let own = bound.runs().into_iter().map(|(run, _)| run);
+        own.chain(right).any(|run| run.id == command)
+    };
+    (state.bound.iter())
+        .filter(|(_, _, bound)| runs(bound))
+        .filter_map(|(part, widget, _)| {
+            let widget = root.get_widget(*widget)?;
+            let ctx = widget.ctx();
+            let rect = ctx.window_transform().transform_rect_bbox(ctx.border_box());
+            (!ctx.is_stashed() && rect.area() > 0.0).then_some((*part, rect))
+        })
+        .collect()
+}
+
+/// The part of `rect`, a rectangle in the window of something of `part`, that is in sight in the box
+/// the part scrolls in, all of it in a part that does not scroll; `None` where nothing is left.
+pub(crate) fn in_sight(root: &masonry::app::RenderRoot, part: Part, rect: Rect) -> Option<Rect> {
+    let scroll = match part {
+        Part::Sections => SIDE_SCROLL,
+        Part::Drawer => DRAWER_SCROLL,
+        _ => return Some(rect),
+    };
+    let scroll = root.get_widget_with_tag(scroll)?;
+    let ctx = scroll.ctx();
+    let sight = ctx.window_transform().transform_rect_bbox(ctx.border_box());
+    Some(rect.intersect(sight)).filter(|left| left.area() > 0.0)
+}
+
 /// Puts a text on the bench's clipboard; the application's way is `Driver::copy`.
 #[cfg(any(test, feature = "testing"))]
 #[allow(clippy::disallowed_methods)]

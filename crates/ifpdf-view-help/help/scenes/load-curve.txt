@@ -1,0 +1,9 @@
+# Simulate Flexo with a curve for each ink from a file. Navigator is folded for a low window.
+sample flexo
+window 640 660
+run window.section.fold {"id":"view.navigator","folded":true}
+run check.pick {"id":"view.flexo","on":true}
+run flexo.curve {"path":"sample:plate.acv"}
+crop section view.quality
+alt en Simulate Flexo with a curve file loaded: the graph has a line each for Cyan, Magenta, Yellow, Black and Common, and Flexo Blue prints by Common.
+alt ru «Имитация флексопечати» с файлом кривых: на графике линии Cyan, Magenta, Yellow, Black и «Общая», для краски Flexo Blue выбрана «Общая».

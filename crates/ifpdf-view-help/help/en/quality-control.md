@@ -7,6 +7,8 @@ words: quality control, QC, preflight, checks, inspection, proofing tools
 
 The {panel:view.quality} section of the side panel holds the checks: tools that mark the places of a page that will print badly, or show the page as the press will print it.
 
+{scene:quality-control}
+
 ## How to use
 
 1. In the {panel:view.quality} section, click a check's icon to turn it on; click it again to turn it off. The checks are also in the **Tools** menu; turned on from there, a check opens the side panel on {panel:view.quality}.
@@ -15,8 +17,10 @@ The {panel:view.quality} section of the side panel holds the checks: tools that 
 
 ## The checks
 
-- Find: {page:total-ink-coverage}, {page:highlight-break}, {page:highlight-overprints}, {page:barcodes}.
-- Simulate: {page:simulate-flexo}, {page:simulate-misregistration}, {page:simulate-seamless-print}.
+The numbers are those of the icons in the picture.
+
+- Find: {page:total-ink-coverage} (1), {page:highlight-break} (2), {page:barcodes} (3), {page:highlight-overprints} (4).
+- Simulate: {page:simulate-flexo} (5), {page:simulate-misregistration} (6), {page:simulate-seamless-print} (7).
 
 ## Good to know
 

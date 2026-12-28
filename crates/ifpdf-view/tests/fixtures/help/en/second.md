@@ -6,3 +6,5 @@ covers: tool:view.magnifier
 A page under the first.
 
 {diagram:gap}
+
+{scene:settings}

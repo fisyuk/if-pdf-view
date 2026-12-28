@@ -7,6 +7,8 @@ words: keyboard shortcuts, hot keys, hotkeys, key bindings, custom shortcuts, re
 
 The Settings window holds the application's settings in tabs: View, Color, Controls, Log, Updates (where View checks for updates itself), Memory, Printing Methods and Extensions. The settings of an extension open from its row on the Extensions tab.
 
+{scene:settings-view}
+
 ## How to use
 
 1. Choose {menu:app.settings} to open the window.
@@ -75,6 +77,8 @@ The Printing Methods tab lists View's methods — Offset, Gravure, Flexo, Letter
 ## Controls
 
 The **Controls** tab holds what you control the program with, in two parts: **Keyboard**, your own hot keys for commands and tools, and **Mouse**, the three **Wheel** rows described above. The switch at the top of the tab chooses the part and stays in place while the list of keys scrolls. The tab opens with **Keyboard**, and the part you choose is kept until you quit View.
+
+{scene:settings-controls}
 
 The list in the **Keyboard** part holds everything a key can run, in groups, the tools first. A row has a name, a cell with its keys, or Set… where it has none, and ↺ where the keys differ from those of the Standard set.
 

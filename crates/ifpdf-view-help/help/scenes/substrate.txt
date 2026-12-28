@@ -1,0 +1,11 @@
+# The label on paper, on clear film and on metallized film.
+sample label
+window 640 400
+crop document
+state
+run substrate.kind {"kind":"clear"}
+state
+run substrate.kind {"kind":"metallized"}
+state
+alt en The same label three times: on white paper, on clear film, shown as light and dark squares, and on gray metallized film.
+alt ru Одна этикетка трижды: на белой бумаге, на прозрачной плёнке, показанной светлыми и тёмными клетками, и на серой металлизированной плёнке.

@@ -7,6 +7,8 @@ words: DXF unit, DXF units, drawing unit, no unit, unitless drawing, wrong size,
 
 For a DXF drawing that names no unit, View asks which unit and scale its sizes are in.
 
+{scene:dxf-unit}
+
 ## How to use
 
 1. Choose {menu:file.open} and pick the drawing. A small window named after the file stands over the top right corner of the document window and asks **What unit is this drawing in?**

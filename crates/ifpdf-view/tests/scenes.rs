@@ -3,7 +3,8 @@
 //! the fixture scenes and the shipped scenes no page shows at scale 1, in English by the engine and
 //! in Russian by the frame tests' drawing stub (the language moves the layout, not the document's
 //! raster); a pass passes when its scene is drawn once settled and every callout lies inside the
-//! crop. With `IFPDF_HELP_SCENES=<id,…>` `scenes` draws those alone, and `exported` does nothing.
+//! crop. With `IFPDF_HELP_SCENES=<id,…>` `scenes` draws those alone, by the engine in both languages,
+//! and `exported` does nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -113,7 +114,8 @@ fn scenes() {
             }
         };
         for language in ["en", "ru"] {
-            let render: Arc<dyn Render> = if language == "en" || RASTER.contains(&id.as_str()) {
+            let engine = language == "en" || only.is_some() || RASTER.contains(&id.as_str());
+            let render: Arc<dyn Render> = if engine {
                 Arc::new(EngineRender)
             } else {
                 Arc::new(Plates)

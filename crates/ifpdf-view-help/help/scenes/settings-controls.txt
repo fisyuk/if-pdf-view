@@ -1,0 +1,7 @@
+# The Settings window on the tab Controls: the Set list, Import… and Export…
+sample label
+window 640 400
+run app.settings {"tab":"controls"}
+crop settings
+alt en The Controls tab of the Settings window: the Set list, the buttons under it with Import… and Export… at the right, and a list of tools with their keys.
+alt ru Вкладка «Управление» в окне «Настройки»: список «Набор», под ним кнопки, справа «Импорт…» и «Экспорт…», ниже список инструментов с их клавишами.

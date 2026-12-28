@@ -14,10 +14,12 @@ Shows roughly how the highlights will come out on a flexo press: tints below the
 1. In the {panel:view.quality} section, click {check:view.flexo} (1).
 2. Type the **Minimum dot**, what it **Prints at** and **Gain up to**. The highlights of the page change at once (2), and the graph shows the ink on the print by the ink in the file.
 3. Or drag the handles on the graph. Switch the graph between 0–20 % and 0–100 %, or fold it.
-4. To print by your press's own curve, click **Load Curve…** and choose its file. The loaded curve shows on the same graph.
+4. To print by your press's own curve, click **Load Curve…** and choose its file. The loaded curve shows on the same graph. In the picture below the file has a common curve and one for each process ink.
 5. With an .acv or .amp file, choose a curve for each spot ink in the list by its name under the graph.
 6. With such a file, point at a curve's name under the graph to see its line over the others.
 7. Pick {tool:view.meter} and click a place: it shows each ink in the file and on the print.
+
+{scene:load-curve}
 
 {diagram:flexo-numbers}
 

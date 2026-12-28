@@ -1,0 +1,8 @@
+# Page 2: the Document drawer with the profile under Profiles of objects.
+sample leaflet
+window 800 720
+run view.page.go {"page":2}
+run window.drawer {"id":"view.document","open":true}
+crop drawer view.document
+alt en The Document drawer: the file, its Simulation profile and color spaces; under Profiles of objects a ticked checkbox and one profile, marked Converted.
+alt ru Панель «Документ»: сведения о файле, профиль печати, цветовые пространства; в «Профилях объектов» включён флажок, у профиля стоит «Пересчитано».

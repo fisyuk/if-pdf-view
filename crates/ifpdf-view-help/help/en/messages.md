@@ -7,14 +7,16 @@ words: messages, not known, errors, warnings, problems, log, broken file, not dr
 
 The {panel:view.messages} drawer shows the window's last message: why a file did not open, why a page could not be drawn or why a command was refused.
 
+{scene:messages}
+
 ## How to use
 
-1. Open {panel:view.messages} from the left edge when something did not happen as expected.
+1. Open {panel:view.messages} (1) from the left edge when something did not happen as expected.
 2. Read the message. With none, the drawer says "No messages".
 3. Under "About This File", read the errors and warnings about the file, and its notes.
-4. Under "Not Drawn", read what the engine left out of the part of the page the window shows: a row per object, and why.
-5. Under "Repaired", read what the engine drew with a repair: a row per defect, with the kinds of its objects, their number and why.
-6. Click a row, or the text under it, to go to its object: a frame round it blinks three times and then stays.
+4. Under "Not Drawn" (2), read what the engine left out of the part of the page the window shows: a row per object, and why.
+5. Under "Repaired" (3), read what the engine drew with a repair: a row per defect, with the kinds of its objects, their number and why.
+6. Click a row, or the text under it, to go to its object: a frame round it (4) blinks three times and then stays.
 7. Click the same row again to go to the next object; the row says which one is shown, such as "2 of 3".
 8. Open **Engine notes**, the last row of the drawer, to read what the engine said of the page: its own words, unchanged, with their number. It is there only when the engine said something, and is closed at first.
 9. Click a note, or the row over it, to go to what it is about and frame it; click again for the next place.

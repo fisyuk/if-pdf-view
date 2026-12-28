@@ -1,0 +1,13 @@
+# The section Layers with its Configuration list. The sections above it are folded for a low
+# window: its height is the room the page keeps until the picture is drawn.
+sample leaflet
+window 640 520
+run window.section.fold {"id":"view.navigator","folded":true}
+run window.section.fold {"id":"view.quality","folded":true}
+run window.section.fold {"id":"view.inks","folded":true}
+crop section view.layers
+callout 1 control layer.visible
+callout 2 control layer.printed below
+callout 3 control layer.all
+alt en The Layers section: a tree of layers with an eye at each shown one (1), the row As printed above it (2) and Show all layers under it (3).
+alt ru Раздел «Слои»: дерево слоёв, у видимых — значок глаза (1), над деревом строка «Слои как в печати» (2), под ним — «Показать все слои» (3).

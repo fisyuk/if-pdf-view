@@ -14,9 +14,9 @@ use ifpdf_view_commands::{
 use ifpdf_view_extension as wire;
 use ifpdf_view_help::site::{self, Drawn, Pictures, Stamp};
 use ifpdf_view_help::{
-    ALL_COMMANDS, Added, Block, Context, EntryFile, Head, Help, Index, Inline, KEYBOARD_SHORTCUTS,
-    Reference, Source, Span, WHATS_NEW, count_since, functions, menu_path, opened, parse_page,
-    spans_text,
+    ALL_COMMANDS, Added, Anchor, Block, Context, Crop, EntryFile, Head, Help, Index, Inline,
+    KEYBOARD_SHORTCUTS, Reference, Source, Span, WHATS_NEW, count_since, functions, menu_path,
+    opened, parse_page, parse_scene, spans_text,
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
@@ -1707,5 +1707,84 @@ fn site_addresses_are_the_exports() {
                 address
             );
         }
+    }
+}
+
+/// The rules of a scene file that say what goes with what: each row is refused at
+/// its line.
+#[test]
+fn scene_rules() {
+    let scene = |body: &str| format!("sample label\nwindow 800 500\n{body}");
+    let taken = parse_scene(
+        "sample label.pdf\nwindow 800 500\nstate\nrun flexo.curve {\"path\":\"sample:label.pdf\"}\n\
+         state\ncrop document\n",
+    )
+    .expect("a file's name, a second file, two states");
+    assert_eq!(
+        (taken.sample.as_str(), &taken.states[..]),
+        ("label.pdf", &[0, 1][..])
+    );
+    let taken = scene("crop window\ncallout 1 control view.mirror left\n");
+    let taken = parse_scene(&taken).expect("a control");
+    assert_eq!(taken.sample, "label.pdf", "a name without a dot");
+    assert_eq!(
+        taken.callouts[0].anchor,
+        Anchor::Control("view.mirror".to_string())
+    );
+    let taken = scene("run app.settings {\"tab\":\"view\"}\ncrop settings\n");
+    assert_eq!(
+        parse_scene(&taken).expect("a tab").crop,
+        Crop::Settings,
+        "the Settings window"
+    );
+    let rows = [
+        ("sample poster.dxf\n", 1, "no sample `poster.dxf`"),
+        (
+            &scene("run flexo.curve {\"path\":\"sample:poster.acv\"}\ncrop window\n"),
+            3,
+            "no sample `poster.acv`",
+        ),
+        (&scene("crop settings\n"), 3, "needs `run app.settings"),
+        (
+            &scene("run app.settings\ncrop settings\n"),
+            4,
+            "needs `run app.settings",
+        ),
+        (
+            &scene("run app.settings {\"tab\":\"memory\"}\ncrop settings\n"),
+            4,
+            "not the tab `memory`",
+        ),
+        (&scene("state\ncrop window\n"), 3, "2 to 4 `state`"),
+        (
+            &scene("state\nstate\nstate\nstate\nstate\ncrop window\n"),
+            7,
+            "2 to 4 `state`",
+        ),
+        (
+            &scene("state\nstate\nrun view.mirror\ncrop window\n"),
+            5,
+            "after the last `state`",
+        ),
+        (
+            &scene("run app.settings {\"tab\":\"view\"}\nstate\nstate\ncrop settings\n"),
+            5,
+            "no `state` with",
+        ),
+        (
+            &scene("state\nstate\ncrop window\ncallout 1 status\n"),
+            6,
+            "no callout with",
+        ),
+        (
+            &scene("crop question\ncallout 1 status\n"),
+            4,
+            "no callout with",
+        ),
+    ];
+    for (text, line, needle) in rows {
+        let error = parse_scene(text).expect_err(text);
+        assert_eq!(error.line, line, "{text}: {}", error.text);
+        assert!(error.text.contains(needle), "{text}: {}", error.text);
     }
 }

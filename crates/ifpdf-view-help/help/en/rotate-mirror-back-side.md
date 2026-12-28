@@ -7,6 +7,10 @@ words: rotate, turn, flip, mirror, reverse printing, back side, reverse side, tr
 
 Turn the view of the page, see it as a mirror image, or look at the print from its back as through a clear film. The document does not change.
 
+{scene:rotate-mirror-back-side}
+
+The same label, from left to right: from the front, mirrored and from the back. On this label the ink White is **Opaque** (see {page:inks}): it hides the black on the front, and the orange and the green on the back.
+
 ## How to use
 
 1. {cmd:view.turn.clockwise} and {cmd:view.turn.counterclockwise} turn the view a quarter turn about the window's center.

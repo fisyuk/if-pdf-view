@@ -1,0 +1,7 @@
+# The Settings window on the tab View.
+sample label
+window 640 400
+run app.settings {"tab":"view"}
+crop settings
+alt en The View tab of the Settings window: a setting in each row with its choices beside it and, after most of them, a round “i” icon that explains it.
+alt ru Вкладка «Вид» в окне «Настройки»: в каждой строке настройка и варианты выбора, почти у всех — круглый значок «i» с пояснением.

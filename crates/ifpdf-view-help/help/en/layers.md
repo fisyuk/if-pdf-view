@@ -7,14 +7,16 @@ words: layers, optional content, OCG, layer configuration, configurations, show 
 
 The {panel:view.layers} section shows the document's layers as a tree, each with a box for the screen, with an eye in it while the layer is shown, and a printer for print, and lets you show or hide them.
 
+{scene:layers}
+
 ## How to use
 
-1. Click a layer's eye to hide it on the screen, and the empty frame in its place to show it again.
+1. Click a layer's eye (1) to hide it on the screen, and the empty frame in its place to show it again.
 2. Right-click a layer to show it alone, with the group it is in and the layers inside it; right-click it again to bring back the layers shown before.
 3. Fold or unfold a group of layers by its arrow or by a double click on its name.
 4. In a file with several layer configurations, pick one in the **Configuration** list above **As printed** to show the layers as it prints them.
-5. Click **As printed** to bring back the layers as the configuration shown prints them.
-6. Turn on {cmd:layer.all} to draw every layer's content, as if the document had no layers.
+5. Click **As printed** (2) to bring back the layers as the configuration shown prints them.
+6. Turn on {cmd:layer.all} (3) to draw every layer's content, as if the document had no layers.
 
 ## Good to know
 

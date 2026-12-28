@@ -160,7 +160,8 @@ pub(crate) struct Open(pub String);
 /// A picture as the page shows it.
 #[derive(Clone)]
 pub(crate) enum Shown {
-    /// Drawing: a placeholder of the size of the scene's window or of the diagram, logical pixels.
+    /// Drawing: a placeholder of the scene's room ([`crate::scene::room`]) or of the diagram's size,
+    /// logical pixels.
     Drawing(Size),
     /// Drawn: the image, its size in logical pixels, what its callouts point at in those pixels.
     Drawn {
@@ -1932,12 +1933,14 @@ fn ask_pictures(state: &mut State, registrar: &Registrar) {
         let (scene, scale, size) = match block {
             Block::Picture(scene) => {
                 let parsed = (state.help.scene(scene)).map(ifpdf_view_help::parse_scene);
-                let size = parsed.and_then(Result::ok).map(|parsed| parsed.window);
+                let size = parsed.and_then(Result::ok);
+                let size = size.map(|parsed| crate::scene::room(&parsed));
                 (scene, scale, size)
             }
             Block::Diagram(id) => {
                 let drawing = (state.help.diagram(id)).map(|diagram| diagram.drawing(language));
-                let size = drawing.map(|drawing| (drawing.width, drawing.height));
+                let size =
+                    drawing.map(|drawing| (f64::from(drawing.width), f64::from(drawing.height)));
                 (id, diagram_scale(state.scale), size)
             }
             _ => continue,
@@ -1951,7 +1954,7 @@ fn ask_pictures(state: &mut State, registrar: &Registrar) {
             Shown::drawn(&picture, want.scale)
         } else if let Some((width, height)) = size {
             asked.push(want);
-            Shown::Drawing(Size::new(f64::from(width), f64::from(height)))
+            Shown::Drawing(Size::new(width, height))
         } else {
             Shown::Unavailable
         };
@@ -2376,7 +2379,7 @@ mod tests {
 
     /// The fixture tree of `tests/fixtures/help`: a page of every block kind and a page under it.
     fn fixture() -> &'static Help {
-        let files: [(&str, &[u8]); 7] = [
+        let files: [(&str, &[u8]); 8] = [
             (
                 "contents.txt",
                 include_bytes!("../tests/fixtures/help/contents.txt"),
@@ -2392,6 +2395,10 @@ mod tests {
             (
                 "scenes/two-callouts.txt",
                 include_bytes!("../tests/fixtures/help/scenes/two-callouts.txt"),
+            ),
+            (
+                "scenes/settings.txt",
+                include_bytes!("../tests/fixtures/help/scenes/settings.txt"),
             ),
             (
                 "diagrams/gap.en.webp",
@@ -3047,7 +3054,8 @@ mod tests {
     }
 
     /// A diagram stands in the page at one size on any display, its room kept from its header while
-    /// it is decoded; the display's scale chooses the pixels alone.
+    /// it is decoded; the display's scale chooses the pixels alone. So does a scene of the Settings
+    /// window, whose room is that window's, not the scene's.
     #[test]
     fn a_diagram_keeps_its_room() {
         let shell = shell();
@@ -3055,7 +3063,16 @@ mod tests {
         for (scale, pixels) in [(1.25, 120), (3.0, 240)] {
             let (mut harness, mut state) = window(&shell, fixture(), (900, 600));
             state.runner = Runner::new(Box::new(|asked, cancel| {
-                crate::app::help_picture(fixture(), asked, cancel)
+                let Some(text) = fixture().scene(&asked.scene) else {
+                    return crate::app::help_picture(fixture(), asked, cancel);
+                };
+                let scene = ifpdf_view_help::parse_scene(text).expect("the scene parses");
+                let look = crate::scene::Look {
+                    language: ifpdf_view_commands::Language::new(&asked.language),
+                    scale: f64::from(asked.scale) / 100.0,
+                };
+                crate::scene::draw_scene(&scene, &[], Arc::new(Stub), &look, cancel)
+                    .map_err(|error| error.to_string())
             }));
             go(
                 &mut harness,
@@ -3066,12 +3083,13 @@ mod tests {
                 "second",
                 scale,
             );
-            let Shown::Drawing(room) = state.pictures["gap"] else {
-                panic!("it is not decoded yet");
-            };
+            let [room, kept] = ["gap", "settings"].map(|id| match state.pictures[id] {
+                Shown::Drawing(room) => room,
+                _ => panic!("{id} is not drawn yet"),
+            });
             let start = crate::hang_tests::start();
             while state.waiting > 0 {
-                start.check("the diagram comes");
+                start.check("the pictures come");
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 let now = Instant::now();
                 refresh(&mut harness, &mut state, session, registrar, texts, now);
@@ -3081,6 +3099,13 @@ mod tests {
             };
             assert_eq!((room, *size), (Size::new(120.0, 80.0), room), "at {scale}");
             assert_eq!(image.image.width, pixels, "at {scale}");
+            let Shown::Drawn { size, .. } = &state.pictures["settings"] else {
+                panic!("the settings are not drawn at {scale}");
+            };
+            let off = (size.width - kept.width)
+                .abs()
+                .max((size.height - kept.height).abs());
+            assert!(off <= 1.0 / scale, "{kept} kept, {size} drawn at {scale}");
         }
     }
 

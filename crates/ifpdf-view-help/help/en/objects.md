@@ -7,18 +7,20 @@ words: objects, forms, form XObject, step and repeat, layout, sheet layout, gang
 
 The {panel:view.objects} drawer lists the page's Form XObjects (parts kept in the file as one thing and placed once or many times, such as the labels on a sheet) as a tree, so you can see how a sheet is built and find any of these objects on the page.
 
+{scene:objects}
+
 ## How to use
 
-1. Open {panel:view.objects} from the left edge. The first line tells the page; the tree appears once the objects are read.
+1. Open {panel:view.objects} (1) from the left edge. The first line tells the page; the tree appears once the objects are read.
 2. Move the pointer over a row: the box of its object is outlined on the page.
-3. Click a row to select it. Its box stays outlined while {panel:view.objects} is open and the pointer is on no other row, and its properties show under the tree.
+3. Click a row to select it. Its box (2) stays outlined while {panel:view.objects} is open and the pointer is on no other row, and its properties show under the tree. In the picture the copy **10 of 12** is selected.
 4. Fold or unfold an object's row by its arrow or by a double click on the row. A group opens at first, unless it is a grid of copies; every other object with objects inside starts folded.
-5. Under the properties, click {cmd:objects.show}: the box of the selected object fills the window.
+5. Under the properties, click {cmd:objects.show} (3): the box of the selected object fills the window.
 6. When a list is longer than 50 rows, click **… and N more** to show it whole.
 
 ## Good to know
 
-- Each row has the object's name and, at the right, its size on the page in the units of the units button. A grid of copies reads **4 × 7, 28 copies** and unfolds to its copies, each marked **3 of 28**.
+- Each row has the object's name and, at the right, its size on the page in the units of the units button. A grid of copies, such as the one in the picture, reads **3 × 4, 12 copies** and unfolds to its copies, each marked like **10 of 12**.
 - An object with no layout data is a **Form** with its size. When a layout program has written its data into an object, a group takes its **Object name**, else its name, alias or content name, and any other object its name, alias or content name; without a name the row says **Group**, **Item** or **Form**.
 - The properties show only what the object has: **Name**, **Alias**, **Content name**, **Position**, **Size**, **Rotation**, **Trim size**, **Bleed**, **Die shape**, **Margins**, **Page**, **Time stamp** and **Source file**. **Position** is measured as {tool:view.tape} measures, from the top left of the page shown, downward. **Rotation** is 0° to 360°, **mirrored** when the object is flipped.
 - A value that is read as the file writes it, its meaning not checked yet, shows **not checked** after it.

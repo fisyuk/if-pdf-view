@@ -1,0 +1,7 @@
+# The Settings window, whose room in the page is its own size.
+sample label
+window 800 500
+run app.settings {"tab":"view"}
+crop settings
+alt en The Settings window on the View tab.
+alt ru Окно «Настройки» на вкладке «Вид».

@@ -507,6 +507,45 @@ impl Bound {
         }
     }
 
+    /// What a widget runs by its own click, typing or drag, each with the key what is typed or
+    /// dragged goes in at.
+    pub(crate) fn runs(&self) -> Vec<(&Invocation, Option<&str>)> {
+        match self {
+            Bound::Run(run)
+            | Bound::Twice { run, .. }
+            | Bound::Swatch(run)
+            | Bound::Split(run)
+            | Bound::Row { run: Some(run), .. } => vec![(run, None)],
+            Bound::Field { run, key }
+            | Bound::Amount { run, key, .. }
+            | Bound::Count { run, key, .. }
+            | Bound::Entry { run, key, .. }
+            | Bound::Slide(run, key, _)
+            | Bound::Rail(run, key, _) => vec![(run, Some(key))],
+            // Of a page's cell its number is what goes in.
+            Bound::Thumbnails(run) => vec![(run, Some("page"))],
+            Bound::Graph(marks) => marks.iter().map(|(run, key)| (run, Some(&**key))).collect(),
+            Bound::Row { run: None, .. }
+            | Bound::ToolMenu(_)
+            | Bound::CloseNotice
+            | Bound::Width(_)
+            | Bound::Menu
+            | Bound::Picker
+            | Bound::Sortable(_)
+            | Bound::Meter
+            | Bound::Cells
+            | Bound::Note
+            | Bound::Tip
+            | Bound::Explain
+            | Bound::Navigate
+            | Bound::Rows
+            | Bound::Picture { .. }
+            | Bound::Stepped(..)
+            | Bound::Pick
+            | Bound::Choice => Vec::new(),
+        }
+    }
+
     /// Its texts are set in place.
     pub(crate) fn in_place(&self) -> bool {
         matches!(

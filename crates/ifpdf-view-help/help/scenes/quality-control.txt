@@ -1,0 +1,13 @@
+# The checks, in the order of the page.
+sample label
+window 640 500
+crop window
+callout 1 check view.coverage left
+callout 2 check view.break above
+callout 3 check view.barcodes above
+callout 4 check view.overlap right
+callout 5 check view.flexo left
+callout 6 check view.misregistration below
+callout 7 check repeat.on right
+alt en Icons in Quality Control: Total Ink Coverage (1), Highlight Break (2), Barcodes (3), Highlight Overprints (4) and three simulations (5, 6 and 7).
+alt ru Значки в «Контроле качества»: «Сумма красок» (1), «Обрыв в светах» (2), «Штрихкоды» (3), «Оверпринт» (4) и три имитации (5, 6 и 7).

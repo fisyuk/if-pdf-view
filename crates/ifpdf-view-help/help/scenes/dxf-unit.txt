@@ -1,0 +1,6 @@
+# The question about the unit of a drawing that names none.
+sample drawing.dxf
+window 640 400
+crop question
+alt en A small window asks the unit of the drawing: five units, the size of the drawing beside each, Millimeters chosen, and the Scale field under them.
+alt ru Окошко с вопросом о единице чертежа: пять единиц, справа от каждой — размер чертежа, выбраны «Миллиметры», ниже поле «Масштаб».

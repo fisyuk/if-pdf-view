@@ -1,0 +1,13 @@
+# The Messages drawer: what is not drawn, what is repaired, what is said of the file; a row clicked.
+sample defects
+window 800 600
+run window.side {"shown":false}
+run window.drawer {"id":"view.messages","open":true}
+run omitted.show {"at":1}
+crop window
+callout 1 drawer view.messages
+callout 2 control omitted.show
+callout 3 control repaired.show
+callout 4 page 79 152 above
+alt en The Messages drawer (1) with a row under Not Drawn (2) and one under Repaired (3); on the page the image that is not drawn has a red frame (4).
+alt ru Панель «Сообщения» (1): по строке в разделах «Не показано» (2) и «Исправлено при показе» (3); непоказанное изображение обведено красным (4).

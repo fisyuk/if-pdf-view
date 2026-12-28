@@ -7,12 +7,14 @@ words: process inks, CMYK, not on page, missing ink, separations, plates, spot c
 
 The {panel:view.inks} section lists the document's inks in print order and sets how each one shows on the screen.
 
+{scene:inks}
+
 ## How to use
 
-1. Click an ink's eye to hide it, and the empty frame in its place to show it again.
+1. Click an ink's eye (1) to hide it, and the empty frame in its place to show it again. In the picture Label Green is hidden.
 2. Right-click an ink to show it alone; right-click it again to bring back the inks shown before.
-3. To show one ink alone, press the digit of its place in the list, {key:Digit1} to {key:Digit9} unless you changed those keys; {cmd:ink.all} brings all inks back, {cmd:ink.alone.next} and {cmd:ink.alone.previous} go one by one.
-4. Turn on **Show one ink in black** to see the one ink shown in grays, darker where there is more of it.
+3. To show one ink alone, press the digit of its place in the list, {key:Digit1} to {key:Digit9} unless you changed those keys; {cmd:ink.all} (2) brings all inks back, {cmd:ink.alone.next} and {cmd:ink.alone.previous} go one by one.
+4. Turn on **Show one ink in black** (3) to see the one ink shown in grays, darker where there is more of it.
 5. Click an ink's swatch to open its picker: a display color in RGB or Lab, its kind, its opacity, its printing method and its place in the print order.
 6. Drag an ink up or down to change the print order; held near the upper or lower edge of the panel, it scrolls a long list. **Reset print order** brings back the document's order.
 

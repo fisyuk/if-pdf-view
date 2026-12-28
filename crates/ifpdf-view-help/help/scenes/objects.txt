@@ -1,0 +1,13 @@
+# The Objects drawer: the grid open, a copy selected, its box on the page.
+sample sheet
+window 800 800
+run window.side {"shown":false}
+run window.drawer {"id":"view.objects","open":true}
+run objects.fold {"form":[5,0],"placement":0,"folded":false}
+run objects.select {"form":[8,0],"placement":0}
+crop window
+callout 1 drawer view.objects
+callout 2 page 110 73.7 below
+callout 3 control objects.show
+alt en The Objects drawer (1): a grid of 12 copies is open and one is selected, its box outlined on the sheet (2), Show on Page under its properties (3).
+alt ru Панель «Объекты» (1): раскладка из 12 копий развёрнута, одна выбрана и обведена на листе (2), под её свойствами кнопка «Показать на странице» (3).

@@ -46,42 +46,42 @@ pub use diagram::{Diagram, Drawing};
 pub use news::{Entry, Kind, count_since, opened, parse_entry};
 pub use page::{Block, Head, Inline, ParseError, Reference, Source, parse_page};
 pub use render::menu_path;
-pub use scene::{Anchor, Callout, Crop, Scene, Side, parse_scene};
+pub use scene::{Anchor, Callout, Crop, SAMPLE_PATH, Scene, Side, parse_scene};
 pub use search::{Hit, Index};
 
 mod files {
     include!(concat!(env!("OUT_DIR"), "/files.rs"));
 }
 
-/// The sample documents of the scenes, by name, compiled in.
-pub const SAMPLES: [(&str, &[u8]); 5] = [
-    (
-        "label",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/samples/label.pdf")),
-    ),
-    (
-        "carton",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/samples/carton.pdf")),
-    ),
-    (
-        "barcodes",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/samples/barcodes.pdf")),
-    ),
-    (
-        "seamless",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/samples/seamless.pdf")),
-    ),
-    (
-        "flexo",
-        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/samples/flexo.pdf")),
-    ),
+/// The files of `samples/`, by name, compiled in.
+macro_rules! samples {
+    ($($file:literal),* $(,)?) => {
+        &[$((
+            $file,
+            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/samples/", $file)),
+        )),*]
+    };
+}
+
+/// The sample files of the scenes, by file name, compiled in.
+pub const SAMPLES: &[(&str, &[u8])] = samples![
+    "label.pdf",
+    "carton.pdf",
+    "barcodes.pdf",
+    "seamless.pdf",
+    "flexo.pdf",
+    "leaflet.pdf",
+    "sheet.pdf",
+    "defects.pdf",
+    "drawing.dxf",
+    "plate.acv",
 ];
 
-/// The bytes of the sample `name`.
-pub fn sample(name: &str) -> Option<&'static [u8]> {
+/// The bytes of the sample `file`, a file name.
+pub fn sample(file: &str) -> Option<&'static [u8]> {
     SAMPLES
         .iter()
-        .find(|(each, _)| *each == name)
+        .find(|(each, _)| *each == file)
         .map(|(_, bytes)| *bytes)
 }
 

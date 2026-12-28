@@ -1201,7 +1201,7 @@ fn found<'a, R: Widget>(
         let same = |(run, key): (&Invocation, Option<&str>)| {
             run.id == id && without(&run.settings, key) == without(settings, key)
         };
-        runs(bound).into_iter().any(same)
+        bound.runs().into_iter().any(same)
     };
     if let Some(row) = in_open_list(harness, id, settings) {
         return vec![row];
@@ -1261,7 +1261,7 @@ fn named<'a, R: Widget>(
     if let Bound::Picture { panel, id } = bound {
         return Some(format!("the picture `{id}` of `{panel}`"));
     }
-    let own = runs(bound).into_iter().next().map(|(run, _)| run);
+    let own = bound.runs().into_iter().next().map(|(run, _)| run);
     let run = own.or_else(|| hovers(bound))?;
     Some(format!(
         "the widget that runs `{}` with {}",
@@ -1284,45 +1284,6 @@ fn acting<R: Widget>(harness: &TestHarness<R>, widget: WidgetId, bound: &Bound) 
         _ => None,
     };
     area.unwrap_or(widget)
-}
-
-/// What a widget runs by its own click, typing or drag, each with the key what is typed or
-/// dragged goes in at.
-fn runs(bound: &Bound) -> Vec<(&Invocation, Option<&str>)> {
-    match bound {
-        Bound::Run(run)
-        | Bound::Twice { run, .. }
-        | Bound::Swatch(run)
-        | Bound::Split(run)
-        | Bound::Row { run: Some(run), .. } => vec![(run, None)],
-        Bound::Field { run, key }
-        | Bound::Amount { run, key, .. }
-        | Bound::Count { run, key, .. }
-        | Bound::Entry { run, key, .. }
-        | Bound::Slide(run, key, _)
-        | Bound::Rail(run, key, _) => vec![(run, Some(key))],
-        // Of a page's cell its number is what goes in.
-        Bound::Thumbnails(run) => vec![(run, Some("page"))],
-        Bound::Graph(marks) => marks.iter().map(|(run, key)| (run, Some(&**key))).collect(),
-        Bound::Row { run: None, .. }
-        | Bound::ToolMenu(_)
-        | Bound::CloseNotice
-        | Bound::Width(_)
-        | Bound::Menu
-        | Bound::Picker
-        | Bound::Sortable(_)
-        | Bound::Meter
-        | Bound::Cells
-        | Bound::Note
-        | Bound::Tip
-        | Bound::Explain
-        | Bound::Navigate
-        | Bound::Rows
-        | Bound::Picture { .. }
-        | Bound::Stepped(..)
-        | Bound::Pick
-        | Bound::Choice => Vec::new(),
-    }
 }
 
 /// What a widget runs as the pointer comes onto it.

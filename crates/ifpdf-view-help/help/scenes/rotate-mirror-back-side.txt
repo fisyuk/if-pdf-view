@@ -1,0 +1,13 @@
+# The front, the mirror image and the back; White is opaque, so the back differs from the mirror image.
+sample label
+window 640 400
+run ink.kind {"ink":"White","kind":"opaque"}
+crop document
+state
+run view.mirror {}
+state
+run view.mirror {}
+run view.back {}
+state
+alt en A label three times: the front with orange and green over white, its mirror image, and the back, where the white hides them and the black shows.
+alt ru Этикетка трижды: лицевая сторона с оранжевым и зелёным поверх белил, её отражение и оборотная сторона, где белила их закрывают и виден чёрный.

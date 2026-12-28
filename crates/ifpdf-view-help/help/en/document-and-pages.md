@@ -7,16 +7,20 @@ words: pages not read, not everything was read, PDF version, PDF/X, output inten
 
 The {panel:view.document} drawer tells about the file; the {panel:view.pages} drawer tells about the page and its boxes and shows every page in small.
 
+{scene:pages}
+
 ## How to use
 
 1. Open {panel:view.document} from the left edge: the file's name and size, its PDF version, its PDF/X claim, its output intents with their conditions and profiles, its Simulation profile, its color spaces and the profiles of its objects.
 2. A long list ends with "… and more". {cmd:view.info.whole} shows it whole while this document stays.
-3. Open {panel:view.pages}: the page's size, rotation and user unit, its Media, Crop, Bleed, Trim and Art boxes with their sizes, and the bleed margins.
-4. Turn on Show boxes on the page to draw the boxes over the page, each in its color: {cmd:view.boxes}.
-5. Point at a line of any box to read the sizes of the boxes on the page itself.
+3. Open {panel:view.pages} (1): the page's size, rotation and user unit, its Media, Crop, Bleed, Trim and Art boxes with their sizes, and the bleed margins.
+4. Turn on Show boxes on the page (2) to draw the boxes over the page, each in its color: {cmd:view.boxes}.
+5. Point at a line of any box (3) to read the sizes of the boxes on the page itself.
 6. Under All pages, click a page's picture to go to it.
 7. Drag the slider beside All pages, {cmd:view.thumbnails.size}, to make the pictures smaller or larger; a row holds as many as fit.
-8. To take the ink values of CMYK objects as the file has them, turn off the checkbox Use embedded profiles of CMYK objects under Profiles of objects in {panel:view.document}, or use {menu:profiles.used}.
+8. To take the ink values of CMYK objects as the file has them, turn off the checkbox **Use embedded profiles of CMYK objects** under **Profiles of objects** in {panel:view.document}, or use {menu:profiles.used}. In the picture below the checkbox is on, and the profile under it is marked **Converted**.
+
+{scene:document}
 
 ## Settings
 
