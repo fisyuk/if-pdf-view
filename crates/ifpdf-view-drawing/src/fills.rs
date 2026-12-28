@@ -624,7 +624,7 @@ mod tests {
         // Four corners of 8 bytes at the least, beside what the object itself counts.
         let content = in_level(0, &(subpath(&sides) + "f "));
         let (_, kept) = drawn(page(&content));
-        assert!(kept.held() - kept.store_held() >= crate::OBJECT_BYTES + 4 * 8);
+        assert!(kept.held() - kept.store_held() >= crate::geometry::OBJECT_BYTES + 4 * 8);
     }
 
     /// The page as the window's drawer has it, a page of lines, in one tile.
@@ -945,10 +945,15 @@ mod tests {
             let mut content = RULED.map(str::to_owned);
             content[at] = instead;
             let pdf = ruled(&content.concat());
-            let (tile, _) = drawn(pdf.clone());
-            let (plain, _) = tile_of(&Document::open(pdf).expect("the page opens"));
+            let (tile, kept) = drawn(pdf.clone());
+            let document = Document::open(pdf).expect("the page opens");
+            let (plain, _) = tile_of(&document);
             assert!(tile.lines.is_none(), "{what}: no lines of View's");
             assert_eq!(tile.plates, plain.plates, "{what}");
+            // The tools read the walk the tiles asked for.
+            let walk = kept.walk(&document, 1, &LayerChoice::Document, &Cancel::new());
+            assert!(walk.is_ok(), "{what}: {walk:?}");
+            assert_eq!(kept.walks_started(), 1, "{what}");
         }
     }
 

@@ -1042,7 +1042,7 @@ impl Session {
         let Some(open) = self.documents.get(&key.document) else {
             return false;
         };
-        let Some(engine) = open.document.engine().cloned() else {
+        if open.document.engine().is_none() {
             // A file that is not a PDF has no die line: no job.
             let read = DieRead::Read {
                 bounds: None,
@@ -1050,6 +1050,10 @@ impl Session {
             };
             let call = CallLog::default();
             return self.keep_die(DieDone { key, read, call });
+        }
+        let (document, kept) = (open.document.clone(), open.kept.clone());
+        let Some(layers) = self.views.get(&window).map(|view| view.drawn().layers) else {
+            return false;
         };
         let asked = key.clone();
         let handle = jobs.spawn(Job::new(move |stop| {
@@ -1057,7 +1061,12 @@ impl Session {
             let cancel = Cancel::new();
             let flag = cancel.clone();
             stop.on_stop(move || flag.cancel());
-            let read = match die_cut(&engine, asked.page, &asked.ink, asked.shape, &cancel) {
+            // Any walk of the page tells the die; one started for it is the window's to find.
+            let walk = kept.walk_of_any_layers(&document, asked.page, &layers, &cancel);
+            let die = walk
+                .map_err(|error| DieError::of_walk(error, asked.page))
+                .and_then(|painted| die_cut(&painted, &asked.ink, asked.shape, &cancel));
+            let read = match die {
                 Ok(die) => DieRead::Read {
                     bounds: die.bounds.map(|bounds| box_of(bounds, device)),
                     cut: cut_of(&die, device).map(Arc::new),

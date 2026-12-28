@@ -311,7 +311,7 @@ impl Row {
             "plates" | "ground" | "composite" => r.get(&format!("log-row-ended-{kind}"), &[]),
             "opening" | "reload" | "info" | "host" | "meter" | "original" | "apply" | "around"
             | "prepare" | "deeper" | "map" | "search" | "coverage" | "codes" | "die"
-            | "geometry" | "letters" | "objects" | "thumbnail" | "comments" => {
+            | "geometry" | "letters" | "catch" | "objects" | "thumbnail" | "comments" => {
                 r.get(&format!("log-row-{kind}"), &[])
             }
             // `log-row-frame` is a drawn frame's.

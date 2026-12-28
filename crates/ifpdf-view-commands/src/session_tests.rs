@@ -5067,6 +5067,128 @@ fn the_kept_stores() {
     }
 }
 
+/// a walk and the letters that nothing reads go under memory
+/// pressure and over the stores' limit, before any store; what a tool, a mode or the engine's notes
+/// read stays. Defects: a walk that starts again at every poll; the wrong one dropped; memory freed
+/// after the last reclaim.
+#[test]
+fn the_unread_walk_goes_first() {
+    use ifpdf_view_document::testing::{edges_pdf, stray_layers_pdf};
+    use ifpdf_view_drawing::Painted;
+    const MB: u64 = 1_000_000;
+    let folder = Folder::new("unread-walk");
+    let shown = |file: &[u8]| {
+        let mut bench = Bench::new(Arc::new(EngineRender), 2);
+        inks::points(&mut bench);
+        (bench.session).set_area(bench.window, 400.0, 300.0, 1.0);
+        bench.open(&folder.file("page.pdf", file));
+        breaks::settle(&mut bench);
+        bench
+    };
+    // The bytes of the window's walk and of its letters; 0 for one not held.
+    let parts = |bench: &Bench| {
+        let walk = bench.session.walk_held(bench.view());
+        let walk = walk.and_then(|walk| walk.as_ref().ok());
+        let walked = walk.map_or(0, |walk| walk.bytes());
+        [walked, bench.view().letters.bytes()]
+    };
+    let stores = |bench: &Bench| -> u64 {
+        let open = bench.session.documents.values();
+        open.map(|open| open.kept.store_held()).sum()
+    };
+    let gauge = json!({ "id": crate::gauge::GAUGE });
+    // The gauge used and put away, and what each later reclaim finds of the walk: whether it is dead.
+    let unread = |bench: &mut Bench| {
+        bench.run("tool.pick", gauge.clone());
+        breaks::settle(bench);
+        bench.run("tool.pick", json!({ "id": crate::HAND }));
+        breaks::settle(bench);
+        let held = parts(bench);
+        assert!(
+            held.iter().all(|bytes| *bytes > 0),
+            "held at Normal: {held:?}"
+        );
+        let sum: u64 = held.iter().sum();
+        assert_eq!(bench.session.kept_held(), stores(bench) + sum, "counted");
+        let walk = bench.session.walk_held(bench.view()).expect("the walk");
+        let weak: std::sync::Weak<Painted> = Arc::downgrade(walk.as_ref().unwrap().painted());
+        let (sender, found) = std::sync::mpsc::channel();
+        let sender = Mutex::new(sender);
+        bench.session.set_reclaim(Some(Arc::new(move || {
+            let _ = sender.lock().unwrap().send(weak.strong_count() == 0);
+        })));
+        found
+    };
+    let gone = |bench: &mut Bench, found: &std::sync::mpsc::Receiver<bool>, at: &str| {
+        while found.try_recv().is_ok() {}
+        bench.session.poll(&bench.jobs);
+        assert_eq!(parts(bench), [0, 0], "{at}");
+        assert_eq!(bench.session.kept_held(), stores(bench), "{at}: the count");
+        let dead = found.recv_timeout(Duration::from_secs(20));
+        assert_eq!(
+            dead,
+            Ok(true),
+            "{at}: the reclaim comes after the walk's end"
+        );
+    };
+
+    let mut bench = shown(&edges_pdf());
+    let found = unread(&mut bench);
+    bench.session.on_pressure(crate::Pressure::Warning);
+    gone(&mut bench, &found, "warning");
+
+    // Read by a tool, by a mode, by the engine's notes.
+    type Reader<'a> = (&'a str, Vec<u8>, &'a dyn Fn(&mut Bench));
+    let readers: [Reader; 3] = [
+        ("a tool", edges_pdf(), &|bench| {
+            bench.run("tool.pick", json!({ "id": crate::gauge::GAUGE }));
+        }),
+        ("a mode", edges_pdf(), &|bench| {
+            bench.run("view.wireframe", json!({}));
+        }),
+        ("the notes", stray_layers_pdf(), &|bench| {
+            let drawer = json!({ "id": crate::MESSAGES, "open": true });
+            bench.run("window.drawer", drawer);
+            bench.run("omitted.others", json!({ "shown": true }));
+        }),
+    ];
+    for (what, file, read) in readers {
+        let mut bench = shown(&file);
+        read(&mut bench);
+        breaks::settle(&mut bench);
+        let started = bench.session.kept_walks_started();
+        let held = parts(&bench);
+        assert!(
+            started == 1 && held[0] > 0,
+            "{what}: the walk is in: {started} {held:?}"
+        );
+        bench.session.on_pressure(crate::Pressure::Critical);
+        for _ in 0..3 {
+            bench.session.poll(&bench.jobs);
+        }
+        assert_eq!(parts(&bench), held, "{what}: it stays");
+        assert_eq!(bench.session.kept_walks_started(), started, "{what}");
+        assert!(bench.session.kept_held() >= held.iter().sum(), "{what}");
+    }
+
+    // Over the limit at Normal, the store of a background document beside.
+    let mut bench = shown(&edges_pdf());
+    let (front, back) = (bench.window, bench.session.open_window());
+    let path = folder.file("back.pdf", &pdf(&[[595, 842]]));
+    let open = json!({ "path": path.to_str().unwrap() });
+    bench.run_in(back, "file.open", open);
+    breaks::settle(&mut bench);
+    bench.session.set_front(front);
+    let found = unread(&mut bench);
+    let id = bench.session.views[&back].document.unwrap();
+    let kept = bench.session.documents[&id].kept.clone();
+    ifpdf_view_drawing::testing::fill_kept(&kept, 40 * MB);
+    let limit = bench.session.kept_held() - 1;
+    bench.session.set_kept_limit(limit);
+    gone(&mut bench, &found, "over the limit");
+    assert!(kept.held() >= 40 * MB, "the store stays");
+}
+
 /// The cells of a window's held need's tiles at `ppi`.
 fn held_cells(bench: &Bench, ppi: u32) -> HashSet<(u32, u32)> {
     bench

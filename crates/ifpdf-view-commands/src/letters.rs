@@ -44,6 +44,20 @@ impl HeldLetters {
             ..HeldLetters::default()
         }
     }
+
+    /// The bytes of the list held.
+    pub(super) fn bytes(&self) -> u64 {
+        match &self.held {
+            Some(Ok(letters)) => letters.bytes(),
+            _ => 0,
+        }
+    }
+
+    /// Forgets the list, its job's answer with it; what was held is given back.
+    fn reset(&mut self) -> HeldLetters {
+        let next = HeldLetters::after(self);
+        std::mem::replace(self, next)
+    }
 }
 
 impl Session {
@@ -64,6 +78,25 @@ impl Session {
                 && job.kind == Kind::Letters
                 && job.generation == view.letters.generation
         })
+    }
+
+    /// Whether anything reads the runs of the page `window` shows: the gauge in hand, whatever its
+    /// snap switch. A document that is not a PDF has none.
+    fn letters_wanted(&self, window: WindowId, view: &View) -> bool {
+        !view.means && self.reads_in_hand(window, crate::extension::ToolRead::Letters)
+    }
+
+    /// Takes the list of the page `window` shows out of its view where nothing reads it, its job
+    /// stopped, and gives it back, for its memory to
+    /// be freed elsewhere.
+    pub(super) fn take_unread_letters(&mut self, window: WindowId) -> Option<Arc<Letters>> {
+        let view = self.views.get(&window)?;
+        if view.letters.key.is_none() || self.letters_wanted(window, view) {
+            return None;
+        }
+        self.stop_jobs(window, Some(Kind::Letters));
+        let held = self.views.get_mut(&window)?.letters.reset().held?;
+        held.ok()
     }
 
     /// The user's stop holds the job in flight; with none in flight it holds nothing.
@@ -87,20 +120,14 @@ impl Session {
             if view.letters.key.is_some() && view.letters.key != now {
                 self.stop_jobs(window, Some(Kind::Letters));
                 if let Some(view) = self.views.get_mut(&window) {
-                    let generation = view.letters.generation + 1;
-                    view.letters = HeldLetters {
-                        generation,
-                        ..HeldLetters::default()
-                    };
+                    view.letters.reset();
                 }
             }
             let (Some(view), Some(key)) = (self.views.get(&window), now) else {
                 continue;
             };
             let reads = self.reads(window, view);
-            let gauge = self.reads_in_hand(window, crate::extension::ToolRead::Letters);
-            // A document that is not a PDF has none.
-            let wanted = gauge && !view.means;
+            let wanted = self.letters_wanted(window, view);
             let waits = view.letters.stopped && matches!(view.state, DrawState::Stopped);
             if wanted && !view.stands_still() && view.letters.held.is_none() && !reads && !waits {
                 self.start_letters(window, key, jobs);

@@ -2375,7 +2375,8 @@ pub enum Query {
     /// [`Answer::Reading`]. An area is read in a job of View's, its end told by [`Request::Read`].
     Reading { window: u64, at: ReadAt },
     /// The painted edge across a line at `along` degrees through `at` (shown points); answered by
-    /// [`Answer::Edge`]. Asks [`Read::Geometry`].
+    /// [`Answer::Edge`]. Asks [`Read::Geometry`]. In a move the answer may be none or the last
+    /// place, and the same move then comes once more.
     Edge {
         window: u64,
         at: [f64; 2],
@@ -2389,7 +2390,8 @@ pub enum Query {
     /// that many degrees alone, as [`Query::Edge`]'s. Answered by [`Answer::Snap`]. The artwork's
     /// lines ask [`Read::Geometry`]; without it the page's edge and boxes answer alone.
     /// The answer is in the shown points of `at`; `None` says that nothing is near to snap to, and
-    /// is no refusal.
+    /// is no refusal. In a move the answer may be none or the last place, and the same move then
+    /// comes once more.
     Snap {
         window: u64,
         at: [f64; 2],

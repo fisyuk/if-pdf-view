@@ -1032,6 +1032,8 @@ impl TileStore {
             swept: AtomicBool::new(false),
             over: AtomicBool::new(false),
             age: beside::OTHERS_AGE,
+            #[cfg(unix)]
+            rights: Mutex::new(None),
         });
         #[cfg(test)]
         if let Some(set) = self.0.set {
@@ -1693,19 +1695,25 @@ fn store(
 
 /// Writes `bytes` to a new `<name>.<number>.tmp` beside `path`, then renames it over that; whether the
 /// rename went. The number is drawn at random and nothing of that name may be there: two computers
-/// may have one process id, and a name that can be guessed may be a stranger's link.
+/// may have one process id, and a name that can be guessed may be a stranger's link. Next to a file
+/// it takes its name with the rights of the PDF ([`Beside::give_rights`]).
 fn replace(shared: &Shared, path: &Path, bytes: &[u8]) -> io::Result<bool> {
     let number = RandomState::new().hash_one(path);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{number}.tmp"));
     let tmp = path.with_file_name(name);
-    let mut file = fs::File::create_new(&tmp)?;
-    let written = file.write_all(bytes);
+    let mut new = fs::OpenOptions::new();
+    new.write(true).create_new(true);
+    // Next to a file it is closed to others until it has its rights.
     #[cfg(unix)]
     if shared.beside.is_some() {
-        use std::os::unix::fs::PermissionsExt as _;
-        // The folders guard it.
-        file.set_permissions(fs::Permissions::from_mode(0o644)).ok();
+        std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+    }
+    let mut file = new.open(&tmp)?;
+    let written = file.write_all(bytes);
+    #[cfg(unix)]
+    if let Some(beside) = &shared.beside {
+        beside.give_rights(&file, shared.asks.load(Ordering::SeqCst));
     }
     #[cfg(not(unix))]
     let _ = shared;

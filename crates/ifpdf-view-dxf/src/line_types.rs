@@ -8,8 +8,9 @@ use ifpdf_view_extension::{LINES_COLOR, LINES_CORNERS, LINES_DASH, Stopped};
 use ifpdf_view_shapes::model::POINTS_PER_MM;
 
 use crate::aside::Item;
-use crate::page::{Background, PATHS_A_LOOK, Unpaged, color_on, numbers, stroke};
-use crate::{By, DxfDrawing, DxfUnit};
+use crate::hatches::{Hatched, Part};
+use crate::page::{Background, PATHS_A_LOOK, Unpaged, color_of_solid, color_on, numbers, stroke};
+use crate::{By, DxfDrawing, DxfUnit, Shown};
 
 /// The most numbers of one pattern, and of all the lists of a page together, 8 counted for each
 /// list beside its pattern: the engine keeps 4,096 nodes of a list and 2^20 of a page, and cuts
@@ -65,18 +66,20 @@ pub(crate) enum Lists {
     Of {
         /// The dictionary of each list: the color of its lines and, where they are dashed, how.
         lists: Vec<String>,
-        /// The list of each path of [`DxfDrawing::paths`], in its order.
+        /// The list of each thing on the page in the order of painting: the parts of the hatches, the
+        /// paths of [`DxfDrawing::paths`], the items.
         of: Vec<usize>,
     },
 }
 
 /// The lists of `drawing` on `background`, its paths made in `unit` at `scale`: one for lines alike,
-/// in the order of first use, no more than `most` ([`LISTS`]). `items` stand after the paths: with any
-/// of them everything on the page has a list, by which alone the drawer shows a fill.
-/// Without `dashes` the lists have the colors alone.
+/// in the order of first use, no more than `most` ([`LISTS`]). `hatches` stand before the paths and
+/// `items` after them: with any of them everything on the page has a list, by which alone the drawer
+/// shows a fill. Without `dashes` the lists have the
+/// colors alone.
 pub(crate) fn lists(
     drawing: &DxfDrawing,
-    items: &[Item],
+    (hatches, items): (&[Hatched], &[Item]),
     (unit, scale): (DxfUnit, f64),
     background: Background,
     (most, dashes): ([usize; 2], bool),
@@ -93,9 +96,17 @@ pub(crate) fn lists(
     let mut list: HashMap<Alike, usize> = HashMap::new();
     let (mut lists, mut of) = (Vec::new(), Vec::new());
     let mut count = 0usize;
-    let drawn = drawing.drawn().map(|path| (path.shown, Some(path.dashed)));
-    let beside = items.iter().map(|item| (item.shown, item.drawn.dashed()));
-    for (i, (shown, dashed)) in drawn.chain(beside).enumerate() {
+    let lines_alone = hatches.is_empty() && items.is_empty();
+    let on = |shown: Shown| color_on(background, shown.color);
+    let parts =
+        (hatches.iter()).flat_map(|hatch| hatch.parts.iter().map(|part| (hatch.shown, part)));
+    let under = parts.map(|(shown, part)| match part {
+        Part::Solid(_) => (color_of_solid(background, shown.color), None),
+        Part::Outline(_) | Part::Lines(..) => (on(shown), None),
+    });
+    let drawn = (drawing.drawn()).map(|path| (on(path.shown), Some(path.dashed)));
+    let beside = (items.iter()).map(|item| (on(item.shown), item.drawn.dashed()));
+    for (i, (color, dashed)) in under.chain(drawn).chain(beside).enumerate() {
         if i % PATHS_A_LOOK == 0 && stopped.is_set() {
             return Err(Unpaged::Stopped);
         }
@@ -124,7 +135,6 @@ pub(crate) fn lists(
                 }
             },
         };
-        let color = color_on(background, shown.color);
         let key = (color, pattern.map(|pattern| (pattern, corners)));
         let at = match list.get(&key) {
             Some(&at) => at,
@@ -134,7 +144,7 @@ pub(crate) fn lists(
                     .map_or(&[][..], |p| p);
                 count = count.saturating_add(8 + pattern.len());
                 // With no dashed line yet there may be nothing to tell.
-                if count > all && !(patterns.is_empty() && items.is_empty()) {
+                if count > all && !(patterns.is_empty() && lines_alone) {
                     return Ok(Lists::TooLarge);
                 }
                 lists.push(entry(color, pattern, corners));
@@ -144,7 +154,7 @@ pub(crate) fn lists(
         };
         of.push(at);
     }
-    Ok(match patterns.is_empty() && items.is_empty() {
+    Ok(match patterns.is_empty() && lines_alone {
         true => Lists::None,
         false => Lists::Of { lists, of },
     })

@@ -20,8 +20,8 @@
 
 use std::fmt;
 
-use ifpdf_geometry::{Options, PageGeometry, Ring};
 use ifpdf_host::Cancel;
+use ifpdf_view_drawing::{DrawError, Painted};
 use ifpdf_view_shapes::geom::{Bbox, UnionFind, point_in_ring, signed_area};
 use ifpdf_view_shapes::{Graph, Path, Point, Polygon, Segment, ShapeError, Side};
 
@@ -77,53 +77,57 @@ impl fmt::Display for DieError {
 
 impl std::error::Error for DieError {}
 
-/// The engine's refusal: the cancel flag set gives [`DieError::Canceled`], for that is the only
-/// way the engine stops for it.
-fn refused(error: ifpdf_geometry::Error, cancel: &Cancel) -> DieError {
-    if crate::stopped(cancel) {
-        return DieError::Canceled;
-    }
-    DieError::Engine {
-        code: error.code(),
-        text: error.to_string(),
+impl DieError {
+    /// The refusal of the walk of `page`.
+    pub fn of_walk(error: DrawError, page: usize) -> DieError {
+        match error {
+            DrawError::Refused {
+                code: "draw.page", ..
+            } => DieError::Page(page),
+            error => error.into(),
+        }
     }
 }
 
-/// The die line of `ink` (the View's name of an ink, `#xx` escapes read back to bytes) on `page`
-/// (from 1): every path painted in it, its optional content off included, its text, images and
-/// shadings skipped. With `shape` false its box alone: no graph is built, and no face comes.
+impl From<DrawError> for DieError {
+    fn from(error: DrawError) -> DieError {
+        match error {
+            DrawError::Canceled => DieError::Canceled,
+            DrawError::Refused { code, message } => DieError::Engine {
+                code,
+                text: message,
+            },
+            // A walk is of a PDF: no other reader answers it.
+            error => DieError::Engine {
+                code: "draw.page",
+                text: error.to_string(),
+            },
+        }
+    }
+}
+
+/// The die line of `ink` (the View's name of an ink, `#xx` escapes read back to bytes) on the walked
+/// page `painted`: every path painted in it, its optional content off included, so the layers of the
+/// walk are any; its text, images and shadings skipped. With `shape` false its box alone: no graph
+/// is built, and no face comes.
 pub fn die_cut(
-    document: &ifpdf_model::Document,
-    page: usize,
+    painted: &Painted,
     ink: &str,
     shape: bool,
     cancel: &Cancel,
 ) -> Result<DieCut, DieError> {
     let bytes = ifpdf_info::name_bytes(ink).map_err(DieError::Name)?;
-    let found = match document.page(page) {
-        None => return Err(DieError::Page(page)),
-        Some(found) => found.map_err(|error| refused(ifpdf_geometry::Error::Pdf(error), cancel))?,
-    };
-    let mut options = Options::default();
-    options.cancel = cancel.clone();
-    let geometry =
-        PageGeometry::new(document, &found, &options).map_err(|error| refused(error, cancel))?;
-    let paths = (geometry.ink(&bytes, DIE_TOLERANCE, cancel)).map_err(|e| refused(e, cancel))?;
-    let rings = (paths.paths.iter()).flat_map(|path| {
-        let areas = path.area.iter();
-        let areas = areas.flat_map(|area| std::iter::once(&area.outer).chain(&area.holes));
-        areas.chain(&path.lines)
-    });
+    let rings = painted.ink_rings(&bytes, DIE_TOLERANCE, cancel)?;
     let mut bounds: Option<[f64; 4]> = None;
     let mut lines = Vec::new();
-    for ring in rings {
-        for &[x, y] in &ring.points {
+    for (points, closed) in &rings {
+        for &[x, y] in points {
             bounds = Some(bounds.map_or([x, y, x, y], |[l, b, r, t]| {
                 [l.min(x), b.min(y), r.max(x), t.max(y)]
             }));
         }
         if shape {
-            lines.push(path_of(ring));
+            lines.push(path_of(points, *closed));
         }
     }
     if crate::stopped(cancel) {
@@ -145,10 +149,10 @@ pub fn die_cut(
     })
 }
 
-/// A ring of the engine as a path.
-fn path_of(ring: &Ring) -> Path {
-    let mut segments = Vec::with_capacity(ring.points.len() + 1);
-    for (index, &[x, y]) in ring.points.iter().enumerate() {
+/// A ring as a path.
+fn path_of(points: &[[f64; 2]], closed: bool) -> Path {
+    let mut segments = Vec::with_capacity(points.len() + 1);
+    for (index, &[x, y]) in points.iter().enumerate() {
         let point = Point { x, y };
         segments.push(if index == 0 {
             Segment::MoveTo(point)
@@ -156,7 +160,7 @@ fn path_of(ring: &Ring) -> Path {
             Segment::LineTo(point)
         });
     }
-    if ring.closed {
+    if closed {
         segments.push(Segment::Close);
     }
     Path(segments)
@@ -274,17 +278,18 @@ mod tests {
     use ifpdf_view_document::testing::{
         STAGGERED_DIE, STAGGERED_PAGE, STAGGERED_TRIM, STAGGERED_WINDOW, staggered_pdf,
     };
+    use ifpdf_view_drawing::LayerChoice;
     use ifpdf_view_shapes::model::pt;
 
     fn read(page: usize, ink: &str) -> Result<DieCut, DieError> {
+        let painted = walked(page).map_err(|error| DieError::of_walk(error, page))?;
+        die_cut(&painted, ink, true, &Cancel::new())
+    }
+
+    /// The walk of the sample's `page` under the file's own layers.
+    fn walked(page: usize) -> Result<Painted, DrawError> {
         let document = Document::open(staggered_pdf()).expect("the sample opens");
-        die_cut(
-            document.engine().expect("a PDF"),
-            page,
-            ink,
-            true,
-            &Cancel::new(),
-        )
+        Painted::new(&document, page, &LayerChoice::Document, &Cancel::new())
     }
 
     /// Page 1's die outline's box, (12, 12, 72, 60.65) mm from the page's top left, in default
@@ -304,14 +309,8 @@ mod tests {
     /// the stroke's width not in it, y up.
     #[test]
     fn the_box_alone_builds_no_graph() {
-        let document = Document::open(staggered_pdf()).expect("the sample opens");
-        let cut = die_cut(
-            document.engine().expect("a PDF"),
-            1,
-            "Die cut",
-            false,
-            &Cancel::new(),
-        );
+        let painted = walked(1).expect("page 1");
+        let cut = die_cut(&painted, "Die cut", false, &Cancel::new());
         let cut = cut.expect("page 1 reads");
         assert!(cut.faces.is_empty(), "{cut:?}");
         assert!(near(cut.bounds, die_box()), "{:?}", cut.bounds);
@@ -529,17 +528,11 @@ mod tests {
             bounds: None,
         };
         assert_eq!(read(1, "Yellow"), Ok(none));
-        let document = Document::open(staggered_pdf()).expect("the sample opens");
+        let painted = walked(1).expect("page 1");
         let cancel = Cancel::new();
         cancel.cancel();
         assert_eq!(
-            die_cut(
-                document.engine().expect("a PDF"),
-                1,
-                "Die cut",
-                true,
-                &cancel
-            ),
+            die_cut(&painted, "Die cut", true, &cancel),
             Err(DieError::Canceled)
         );
         assert_eq!(read(4, "Die cut"), Err(DieError::Page(4)));

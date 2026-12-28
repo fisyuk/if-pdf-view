@@ -1,7 +1,8 @@
 //! The page's painted geometry for the Size Gauge's catch
 //! and for the places an end of a measure snaps to:
-//! walked once a window in a job of its own kind, started at a
-//! poll where a tool that reads it is in hand, held for its key (the document's bytes, the page, the
+//! walked once for all who read it,
+//! taken by each window in a job of its own kind,
+//! started at a poll where a tool that reads it is in hand, held for its key (the document's bytes, the page, the
 //! layers drawn), read by the engine's notes on layers too,
 //! and asked by [`Session::gauge_edge`] and [`Session::snap_place`] at the tool's
 //! pointer events alone. Both gather their lines by one function. The box asked goes to the engine through the inverse of the page's device matrix, the edges come back through
@@ -9,13 +10,14 @@
 //! that reaches the strip, none under a staggered cut.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use ifpdf_host::Cancel;
-use ifpdf_view_drawing::{DrawError, LayerChoice, PageNote, Painted, Strokes, wire_mask};
+use ifpdf_view_drawing::{DrawError, LayerChoice, PageNote, PageWalk, Painted, Strokes, wire_mask};
 use ifpdf_view_qc::snap::{FINE, Near, Of, Spot, middle_box, side_box, snapped};
-use ifpdf_view_qc::{BUDGET, Strip, TOLERANCE, caught, strip_box};
+use ifpdf_view_qc::{Strip, TOLERANCE, caught, strip_box};
 
+use super::catch::{Ask, Found};
 use super::meter::{meter_inks, shift_unknown, shown_shift};
 use super::modes::Mode;
 use super::{Kind, Running, Session, WindowId, draw_error, guarded};
@@ -37,8 +39,9 @@ pub(crate) struct GeometryKey {
 pub(crate) struct Geometry {
     pub(crate) generation: u64,
     key: Option<GeometryKey>,
-    /// The walk of `key`: the page's geometry, or the code of its refusal; `None` in flight.
-    held: Option<Result<Arc<Painted>, &'static str>>,
+    /// The walk of `key`, held with its geometry so that every other taker of the page finds it, or
+    /// the code of its refusal; `None` in flight.
+    held: Option<Result<PageWalk, &'static str>>,
     /// The user stopped the walk: none starts while the view stands stopped
     /// ([`Session::hold_geometry`]).
     pub(crate) stopped: bool,
@@ -51,6 +54,12 @@ impl Geometry {
             generation: old.generation + 1,
             ..Geometry::default()
         }
+    }
+
+    /// Forgets the walk, its job's answer with it; what was held is given back.
+    fn reset(&mut self) -> Geometry {
+        let next = Geometry::after(self);
+        std::mem::replace(self, next)
     }
 }
 
@@ -69,7 +78,7 @@ impl Session {
     pub(super) fn walk_held<'a>(
         &self,
         view: &'a View,
-    ) -> Option<&'a Result<Arc<Painted>, &'static str>> {
+    ) -> Option<&'a Result<PageWalk, &'static str>> {
         let key = self.geometry_key(view)?;
         (view.geometry.held.as_ref()).filter(|_| view.geometry.key == Some(key))
     }
@@ -96,6 +105,29 @@ impl Session {
         })
     }
 
+    /// Whether anything reads the walk of the page `window` shows: a tool in hand that asks for the
+    /// geometry with its switch on, a mode or the engine's notes
+    /// ([`Session::notes_read_walk`]). A document that is not a PDF has none.
+    fn geometry_wanted(&self, window: WindowId, view: &View) -> bool {
+        !view.means
+            && (self.reads_in_hand(window, crate::extension::ToolRead::Geometry)
+                || view.mode != Mode::Preview
+                || self.notes_read_walk(window))
+    }
+
+    /// Takes the walk of the page `window` shows out of its view where nothing reads it, its job
+    /// stopped. What was walked is given back, for
+    /// its memory to be freed elsewhere.
+    pub(super) fn take_unread_geometry(&mut self, window: WindowId) -> Option<Arc<Painted>> {
+        let view = self.views.get(&window)?;
+        if view.geometry.key.is_none() || self.geometry_wanted(window, view) {
+            return None;
+        }
+        self.stop_jobs(window, Some(Kind::Geometry));
+        let held = self.views.get_mut(&window)?.geometry.reset().held?;
+        held.ok().map(PageWalk::into_painted)
+    }
+
     /// The user's stop holds the walk in flight; with none in flight it holds nothing.
     pub(super) fn hold_geometry(&mut self, window: WindowId) {
         let walks = (self.views.get(&window)).is_some_and(|view| self.walks(window, view));
@@ -103,7 +135,6 @@ impl Session {
             view.geometry.stopped = true;
         }
     }
-
 
 
 
@@ -120,23 +151,17 @@ impl Session {
             if view.geometry.key.is_some() && view.geometry.key != now {
                 self.stop_jobs(window, Some(Kind::Geometry));
                 if let Some(view) = self.views.get_mut(&window) {
-                    let generation = view.geometry.generation + 1;
-                    view.geometry = Geometry {
-                        generation,
-                        ..Geometry::default()
-                    };
+                    view.geometry.reset();
                 }
             }
             let (Some(view), Some(key)) = (self.views.get(&window), now) else {
                 continue;
             };
             let walks = self.walks(window, view);
-            let gauge = self.reads_in_hand(window, crate::extension::ToolRead::Geometry);
-            // a window in a mode walks its page too.
-            // A document that is not a PDF has none.
-            let notes = self.notes_read_walk(window);
-            let wanted = !view.means && (gauge || view.mode != Mode::Preview || notes);
-            let waits = view.geometry.stopped && matches!(view.state, DrawState::Stopped) && !notes;
+            let wanted = self.geometry_wanted(window, view);
+            let waits = view.geometry.stopped
+                && matches!(view.state, DrawState::Stopped)
+                && !self.notes_read_walk(window);
             if wanted && !view.stands_still() && view.geometry.held.is_none() && !walks && !waits {
                 self.start_geometry(window, key, jobs);
             } else if !wanted && let Some(view) = self.views.get_mut(&window) {
@@ -145,7 +170,8 @@ impl Session {
         }
     }
 
-    /// The walk of the page of `key` in the window's view.
+    /// The walk of the page of `key` in the window's view, taken from the document's holder: the job
+    /// waits for one that another started. A stop lets go of it alone.
     fn start_geometry(&mut self, window: WindowId, key: GeometryKey, jobs: &Jobs) {
         let Some(view) = self.views.get(&window) else {
             return;
@@ -153,14 +179,14 @@ impl Session {
         let Some(open) = view.document.and_then(|id| self.documents.get(&id)) else {
             return;
         };
-        let document = open.document.clone();
+        let (document, kept) = (open.document.clone(), open.kept.clone());
         let (page, layers) = (key.page, key.layers.clone());
         let generation = view.geometry.generation;
         let handle = jobs.spawn(Job::new(move |stop| {
             let cancel = Cancel::new();
             let flag = cancel.clone();
             stop.on_stop(move || flag.cancel());
-            match guarded(|| Painted::new(&document, page, &layers, &cancel)) {
+            match guarded(|| kept.walk(&document, page, &layers, &cancel)) {
                 Ok(painted) => Ok(Box::new(painted)),
                 Err(DrawError::Canceled) => Err(JobError::Stopped),
                 Err(error) => Err(JobError::Failed(draw_error(&error))),
@@ -199,8 +225,8 @@ impl Session {
         }
         match result {
             Ok(value) => {
-                if let Ok(painted) = value.downcast::<Painted>() {
-                    view.geometry.held = Some(Ok(Arc::from(painted)));
+                if let Ok(walk) = value.downcast::<PageWalk>() {
+                    view.geometry.held = Some(Ok(*walk));
                 }
             }
             Err(JobError::Stopped) => return false,
@@ -234,7 +260,7 @@ impl Session {
         // A refused walk keeps the fading without geometry, told on every return
         // to a mode, the refusal held from Preview too.
         let (painted, refused) = match view.geometry.held.as_ref()? {
-            Ok(painted) => (Some(Arc::clone(painted)), None),
+            Ok(painted) => (Some(painted.clone()), None),
             Err(code) => (None, Some(*code)),
         };
         let boxes = match view.boxes.as_ref()? {
@@ -262,32 +288,150 @@ impl Session {
 
     /// The caught place across a line at `angle` (on the shown page) through `at` (shown
     /// points), as `gauge::along` measures it; `None` with no catch, no geometry of the view's
-    /// key, a refusal, a give-up, the shift not known, or a staggered cut.
+    /// key, a refusal, the shift not known, or a staggered cut. In a move the
+    /// answer may be none or the last place, and come with the move given once more ([`super::catch`]).
     pub fn gauge_edge(&self, window: WindowId, at: [f64; 2], angle: f64) -> Option<f64> {
-        let mut left = BUDGET;
-        self.edge_within(window, at, angle, &mut left)
+        match self.catch_asks(window, Ask::Edge { at, angle })? {
+            Found::Edge(place) => Some(place),
+            Found::Place(_) => None,
+        }
     }
 
-    /// [`Session::gauge_edge`] with the strip's work bounded by `budget`, the work left (the
-    /// engine's work, shared by the copies), lessened by the strip's queries: a query that reaches
-    /// it gives up, and the line goes freely for that move; nothing is held, so the next move asks
-    /// again.
-    pub(crate) fn edge_within(
+    /// The place an end of a measure snaps to near `at` (shown points), with `along` on the line
+    /// through `at` at that many degrees alone; `None` where nothing is near.
+    /// The page's own edge, while the window shows the
+    /// page alone, and its declared boxes, while they are shown, need no geometry; the painted
+    /// lines join where they are known. In a move as [`Session::gauge_edge`].
+    pub fn snap_place(
+        &self,
+        window: WindowId,
+        at: [f64; 2],
+        along: Option<f64>,
+    ) -> Option<[f64; 2]> {
+        match self.catch_asks(window, Ask::Snap { at, along })? {
+            Found::Place(place) => Some(place),
+            Found::Edge(_) => None,
+        }
+    }
+
+    /// [`Session::gauge_edge`] with the work left in `budget`, lessened by the strip's queries, and no
+    /// move in hand: the tests read a strip's work by it.
+    pub fn edge_within(
         &self,
         window: WindowId,
         at: [f64; 2],
         angle: f64,
         budget: &mut u64,
     ) -> Option<f64> {
+        let mut work = Work {
+            budget,
+            cancel: None,
+            gave_up: false,
+        };
         let view = self.views.get(&window)?;
+        self.basis(view).edge(at, angle, &mut work)
+    }
+
+    /// All that a question reads of `view`, as it is now.
+    pub(super) fn basis(&self, view: &View) -> Basis {
+        let geometry = &view.geometry;
+        let repeat = view.repetition();
+        // With a staggered cut the die, not the frame, decides which copy a place shows:
+        // nothing painted is caught, as while the shift is not known; the frame's grid would
+        // catch an edge the die hides and miss the one it shows.
+        let cut = repeat.as_ref().is_some_and(|repeat| repeat.cut.is_some());
+        let known = geometry.key.is_some()
+            && geometry.key == self.geometry_key(view)
+            && !shift_unknown(view)
+            && !cut;
+        let walk = geometry.held.as_ref().filter(|_| known);
+        let painted = walk.and_then(|walk| walk.as_ref().ok());
+        let shown = view.shown_inks().inks;
+        let inks: Vec<String> = shown.iter().map(|ink| ink.name.clone()).collect();
+        let boxes = view.boxes.as_ref().and_then(|boxes| boxes.as_ref().ok());
+        let boxes = boxes.map_or_else(Vec::new, |boxes| {
+            let alone = repeat.is_none().then_some(boxes.crop.rect);
+            let declared = boxes.declared().filter(|_| view.boxes_shown());
+            (alone.into_iter())
+                .chain(declared.map(|(_, rect)| rect))
+                .map(|rect| [rect.left, rect.top, rect.right, rect.bottom])
+                .collect()
+        });
+        Basis {
+            painted: painted.map(|walk| Arc::downgrade(walk.painted())),
+            device: view.device(),
+            pixel: pixel(view),
+            shifts: shifts(view, &inks),
+            inks,
+            repeat: repeat.map(|repeat| (repeat.span(), repeat.offsets())),
+            stage: view.stage(),
+            boxes,
+        }
+    }
+}
+
+/// All that a question at a place reads of the view, for the interface thread and the job alike:
+/// an answer is of the view it is equal to.
+#[derive(Clone, Debug)]
+pub(super) struct Basis {
+    /// The walk held, by a weak hold, so that no question kept holds a page left behind; none with no
+    /// geometry of the view's key, a refused walk, the shift not known or a staggered cut.
+    painted: Option<Weak<Painted>>,
+    device: Option<[f64; 6]>,
+    /// A logical pixel in shown points.
+    pub pixel: f64,
+    /// The inks shown, and where the plate of each stands.
+    inks: Vec<String>,
+    shifts: Vec<[f64; 2]>,
+    /// The span of a copy and the copies' offsets, where the window repeats its page.
+    repeat: Option<([f64; 4], Vec<[f64; 2]>)>,
+    stage: Option<[f64; 4]>,
+    /// The page's own edge, while the window shows the page alone, and its declared boxes shown.
+    boxes: Vec<[f64; 4]>,
+}
+
+impl PartialEq for Basis {
+    /// The walk itself by its pointer.
+    fn eq(&self, other: &Basis) -> bool {
+        let walk = match (&self.painted, &other.painted) {
+            (Some(one), Some(other)) => one.ptr_eq(other),
+            (None, None) => true,
+            _ => false,
+        };
+        walk && self.device == other.device
+            && self.pixel == other.pixel
+            && self.inks == other.inks
+            && self.shifts == other.shifts
+            && self.repeat == other.repeat
+            && self.stage == other.stage
+            && self.boxes == other.boxes
+    }
+}
+
+/// The work a question may take: what is left (the engine's work, shared by its queries), the flag
+/// that ends it, and whether it gave up at its budget.
+pub(super) struct Work<'a> {
+    pub budget: &'a mut u64,
+    pub cancel: Option<&'a Cancel>,
+    pub gave_up: bool,
+}
+
+impl Basis {
+    /// The walk, for a job that is to hold it while it asks.
+    pub(super) fn walked(&self) -> Option<Arc<Painted>> {
+        self.painted.as_ref()?.upgrade()
+    }
+
+    /// The answer of [`Session::gauge_edge`].
+    pub(super) fn edge(&self, at: [f64; 2], angle: f64, work: &mut Work<'_>) -> Option<f64> {
         let strip = Strip {
             foot: at,
             angle,
-            pixel: pixel(view),
+            pixel: self.pixel,
         };
         let tolerance = TOLERANCE * strip.pixel;
         let asked = (strip_box(&strip), tolerance, Strokes::Outline);
-        let lines: Vec<_> = (self.painted_lines(view, asked, budget)?)
+        let lines: Vec<_> = (self.painted_lines(asked, work)?)
             .into_iter()
             .map(|line| line.points)
             .collect();
@@ -295,34 +439,28 @@ impl Session {
         Some(along(at, angle) + u)
     }
 
-    /// The place an end of a measure snaps to near `at` (shown points), with `along` on the line
-    /// through `at` at that many degrees alone; `None` where nothing is near.
-    /// The page's own edge, while the window shows the
-    /// page alone, and its declared boxes, while they are shown, need no geometry; the painted
-    /// lines join where they are known.
-    pub fn snap_place(
+    /// The answer of [`Session::snap_place`]; a give-up ends the painted lines alone.
+    pub(super) fn snap(
         &self,
-        window: WindowId,
         at: [f64; 2],
         along: Option<f64>,
+        work: &mut Work<'_>,
     ) -> Option<[f64; 2]> {
-        let view = self.views.get(&window)?;
-        let stage = view.stage()?;
+        let stage = self.stage?;
         let spot = Spot {
             at,
             along,
-            pixel: pixel(view),
+            pixel: self.pixel,
         };
         let mut lines: Vec<Near> = Vec::new();
         // A stroke's number: one for each object, copy and shift.
         let mut numbers: BTreeMap<(u32, usize, usize), usize> = BTreeMap::new();
-        let mut budget = BUDGET;
         for (area, strokes) in [
             (middle_box(&spot), Strokes::Middle),
             (side_box(&spot), Strokes::Outline),
         ] {
             let asked = (area, FINE * spot.pixel, strokes);
-            let Some(found) = self.painted_lines(view, asked, &mut budget) else {
+            let Some(found) = self.painted_lines(asked, work) else {
                 break;
             };
             for line in found {
@@ -342,50 +480,43 @@ impl Session {
                 });
             }
         }
-        if let Some(Ok(boxes)) = view.boxes.as_ref() {
-            let alone = view.repetition().is_none().then_some(boxes.crop.rect);
-            let declared = boxes.declared().filter(|_| view.boxes_shown());
-            for rect in alone.into_iter().chain(declared.map(|(_, rect)| rect)) {
-                let (l, t, r, b) = (rect.left, rect.top, rect.right, rect.bottom);
-                lines.push(Near {
-                    points: vec![[l, t], [r, t], [r, b], [l, b], [l, t]],
-                    of: Of::Edge,
-                    asked: None,
-                });
-            }
-        }
+        lines.extend(self.boxes.iter().map(|[l, t, r, b]| Near {
+            points: vec![[*l, *t], [*r, *t], [*r, *b], [*l, *b], [*l, *t]],
+            of: Of::Edge,
+            asked: None,
+        }));
         snapped(&lines, &spot, stage)
     }
 
     /// The painted lines within `area` (shown points) of the parts that count for the inks shown,
     /// within `tolerance` points, the strokes as asked: each in shown points where its ink's plate
-    /// stands and in each copy of a repeat that reaches the area. `budget` is the work left,
-    /// lessened by the queries. `None` with no geometry of the view's key, a refused walk, the shift
-    /// not known, a staggered cut, or a query that gave up at its budget.
+    /// stands and in each copy of a repeat that reaches the area. `None` with no walk held, or where a
+    /// query gave up at its budget, which `work` tells: the engine is not asked with none left.
     fn painted_lines(
         &self,
-        view: &View,
         (area, tolerance, strokes): ([f64; 4], f64, Strokes),
-        budget: &mut u64,
+        work: &mut Work<'_>,
     ) -> Option<Vec<Line>> {
-        let geometry = &view.geometry;
-        if geometry.key.is_none() || geometry.key != self.geometry_key(view) || shift_unknown(view)
-        {
-            return None;
-        }
-        let painted = geometry.held.as_ref()?.as_ref().ok()?;
-        let device = view.device()?;
+        let painted = self.walked()?;
+        let device = self.device?;
         let back = invert(device)?;
-        let shown = view.shown_inks().inks;
-        let names: Vec<&str> = shown.iter().map(|ink| ink.name.as_str()).collect();
-        let shifts = shifts(view, &names);
+        let names: Vec<&str> = self.inks.iter().map(String::as_str).collect();
+        let shifts = &self.shifts;
         let reach = (shifts.iter()).fold(0.0_f64, |most, [x, y]| most.max(x.abs()).max(y.abs()));
         let [left, top, right, bottom] = area;
         let grown = [left - reach, top - reach, right + reach, bottom + reach];
         let mut lines = Vec::new();
-        for (copy, [dx, dy], area) in copies(view, grown)? {
+        for (copy, [dx, dy], area) in self.copies(grown)? {
             let user = user_box(back, area);
-            let edges = (painted.edges(user, tolerance, strokes, &names, budget)).ok()??;
+            if *work.budget == 0 {
+                work.gave_up = true;
+                return None;
+            }
+            let edges = painted.edges(user, tolerance, strokes, &names, work.budget, work.cancel);
+            let Some(edges) = edges.ok()? else {
+                work.gave_up = true;
+                return None;
+            };
             for edge in edges {
                 let mut placed: Vec<[f64; 2]> = Vec::new();
                 for ink in edge.inks {
@@ -412,6 +543,26 @@ impl Session {
         }
         Some(lines)
     }
+
+    /// each copy of the lattice (`Repeat::offsets`) whose span (`Repeat::span`, the
+    /// frame) meets `grown` (shown points), as its place in the lattice, its offset and the area of
+    /// the home page asked for it: that span met with `grown` and with the stage, both less the
+    /// offset, so the engine makes the frame's cut. Without the repeat the page is the one copy, uncut.
+    fn copies(&self, grown: [f64; 4]) -> Option<Vec<PageCopy>> {
+        let Some((span, offsets)) = &self.repeat else {
+            return Some(vec![(0, [0.0, 0.0], grown)]);
+        };
+        let stage = self.stage?;
+        let mut out = Vec::new();
+        for (copy, [dx, dy]) in offsets.iter().copied().enumerate() {
+            let less = |[x0, y0, x1, y1]: [f64; 4]| [x0 - dx, y0 - dy, x1 - dx, y1 - dy];
+            let area = meet(meet(*span, less(grown)), less(stage));
+            if area[0] < area[2] && area[1] < area[3] {
+                out.push((copy, [dx, dy], area));
+            }
+        }
+        Some(out)
+    }
 }
 
 /// A painted line near what is asked, in shown points.
@@ -434,7 +585,7 @@ fn pixel(view: &View) -> f64 {
 /// the page's geometry, the inks shown, the page's device matrix (points at 72 ppi,
 /// exact) and shown height, the line's width in device pixels, and the look.
 pub(crate) struct Wire {
-    painted: Option<Arc<Painted>>,
+    painted: Option<PageWalk>,
     inks: Vec<String>,
     device: [f64; 6],
     height: f64,
@@ -478,7 +629,7 @@ impl Wire {
         let area = [x0 - grow, y0 - grow, x1 + grow, y1 + grow];
         let inks: Vec<&str> = self.inks.iter().map(String::as_str).collect();
         let tolerance = 36.0 / f64::from(ppi);
-        let Some(painted) = self.painted.as_deref() else {
+        let Some(painted) = &self.painted else {
             return Ok(vec![0; size[0] * size[1]]);
         };
         let lines = painted.outlines(area, tolerance, &inks, self.images, cancel)?;
@@ -489,7 +640,7 @@ impl Wire {
 /// where each of `names` stands in the picture shown, shown points: its plate's offset
 /// under Simulate Misregistration at the picture's ppi, a Technical ink not moved (as `origins`
 /// has it); none without a shift.
-fn shifts(view: &View, names: &[&str]) -> Vec<[f64; 2]> {
+fn shifts(view: &View, names: &[String]) -> Vec<[f64; 2]> {
     let Some((apart, ppi)) = shown_shift(view) else {
         return vec![[0.0, 0.0]; names.len()];
     };
@@ -507,35 +658,8 @@ fn shifts(view: &View, names: &[&str]) -> Vec<[f64; 2]> {
         .collect()
 }
 
-/// A copy of the lattice, by [`copies`]: its place there, its offset, the area asked of the page.
+/// A copy of the lattice, by [`Basis::copies`]: its place there, its offset, the area asked of the page.
 type PageCopy = (usize, [f64; 2], [f64; 4]);
-
-/// each copy of the lattice (`Repeat::offsets`) whose span (`Repeat::span`, the
-/// frame) meets `grown` (shown points), as its place in the lattice, its offset and the area of
-/// the home page asked for it: that span met with `grown` and with the stage, both less the
-/// offset, so the engine makes the frame's cut.
-/// Without the repeat the page is the one copy, uncut. With a staggered cut the die, not the frame,
-/// decides which copy a place shows: none, so nothing is caught, as while the shift
-/// is not known; the frame's grid would catch an edge the die hides and miss the one it shows.
-fn copies(view: &View, grown: [f64; 4]) -> Option<Vec<PageCopy>> {
-    let Some(repeat) = view.repetition() else {
-        return Some(vec![(0, [0.0, 0.0], grown)]);
-    };
-    if repeat.cut.is_some() {
-        return None;
-    }
-    let stage = view.stage()?;
-    let span = repeat.span();
-    let mut out = Vec::new();
-    for (copy, [dx, dy]) in repeat.offsets().into_iter().enumerate() {
-        let less = |[x0, y0, x1, y1]: [f64; 4]| [x0 - dx, y0 - dy, x1 - dx, y1 - dy];
-        let area = meet(meet(span, less(grown)), less(stage));
-        if area[0] < area[2] && area[1] < area[3] {
-            out.push((copy, [dx, dy], area));
-        }
-    }
-    Some(out)
-}
 
 /// Two boxes `[left, top, right, bottom]` met.
 fn meet(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {

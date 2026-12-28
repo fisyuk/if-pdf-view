@@ -10,6 +10,7 @@ use super::{
     Passes, Shown, Spline, Step,
 };
 use crate::aside::{Aside, BOUNDS, Bounds, Thing};
+use crate::hatches::{self, Definition, Hatch};
 use crate::line_types::{LineType, pattern};
 use crate::names::{self, Key, Page, Text, code_page, folded, key, readable};
 use crate::pairs::{Pair, Pairs};
@@ -32,7 +33,7 @@ const MAX_NAME: usize = 255;
 const MIN_BULGE: f64 = 1.0e-6;
 /// A reduced ellipse sweep below this, of a raw sweep over π, is a whole turn whose 2π was written
 /// rounded upward (ours).
-const ROUNDED_TURN: f64 = 1.0e-4;
+pub(crate) const ROUNDED_TURN: f64 = 1.0e-4;
 
 /// A name within [`MAX_NAME`], an escape counted as the character it stands for.
 pub(crate) fn bounded(name: String) -> Result<String, DxfError> {
@@ -81,6 +82,8 @@ enum Ent {
     Solid(Common, String, Option<Solid>),
     /// A text likewise.
     Text(Common, String, Box<Told>),
+    /// A hatch likewise, by its place in [`Reader::hatches`].
+    Hatch(Common, String, Option<usize>),
     /// An entity of paper space (group code 67 = 1: a border, a title block), not of the drawing.
     Paper,
 }
@@ -151,7 +154,7 @@ impl Map {
         }
     }
 
-    fn vec(&self, v: Point) -> Point {
+    pub(crate) fn vec(&self, v: Point) -> Point {
         Point {
             x: self.a * v.x + self.c * v.y,
             y: self.b * v.x + self.d * v.y,
@@ -244,6 +247,9 @@ struct Reader {
     read_types: usize,
     /// BLOCK entries read, bounded as entities are.
     read_blocks: usize,
+    /// The hatches read, and the numbers the later ones may keep; none: a bound of theirs was reached.
+    hatches: Vec<Definition>,
+    hatch_numbers: Option<usize>,
 }
 
 const DEFAULT_EXT: [f64; 3] = [0.0, 0.0, 1.0];
@@ -262,6 +268,16 @@ pub(super) fn read_within(
     bytes: &[u8],
     stopped: &Stopped,
     bounds: Bounds,
+) -> Result<DxfDrawing, DxfError> {
+    read_hatched(bytes, stopped, bounds, hatches::NUMBERS)
+}
+
+/// [`read_within`], `numbers` the most that are kept of the hatches.
+pub(super) fn read_hatched(
+    bytes: &[u8],
+    stopped: &Stopped,
+    bounds: Bounds,
+    numbers: usize,
 ) -> Result<DxfDrawing, DxfError> {
     let passes = Passes::new(stopped);
     let mut pairs = Pairs::new(bytes, &passes);
@@ -296,6 +312,8 @@ pub(super) fn read_within(
         read_layers: 0,
         read_types: 0,
         read_blocks: 0,
+        hatches: Vec::new(),
+        hatch_numbers: Some(numbers),
     };
     loop {
         let p = pairs.must()?;
@@ -663,6 +681,8 @@ impl Reader {
         let mut picture = None;
         let kind = Kind::of(ty);
         let mut groups = Groups::default();
+        let hatch = (ty == "HATCH").then_some(self.hatch_numbers).flatten();
+        let mut hatch = hatch.map(hatches::Reading::new);
         loop {
             let q = pairs.must()?;
             let code = q.code;
@@ -691,6 +711,9 @@ impl Reader {
             }
             if let Some(kind) = kind {
                 groups.take(kind, &q, self.page);
+            }
+            if let Some(hatch) = &mut hatch {
+                hatch.take(&q);
             }
             match (ty, code) {
                 ("LINE" | "CIRCLE" | "ARC" | "ELLIPSE", 10) => v[0] = q.num()?,
@@ -833,6 +856,15 @@ impl Reader {
                 let found = found.map(|corners| Solid { corners, ext });
                 Ent::Solid(c, written.to_string(), found)
             }
+            "HATCH" => {
+                let read = hatch.map(|hatch| hatch.end(ext));
+                self.hatch_numbers = read.as_ref().and_then(|read| read.left);
+                let found = read.and_then(|read| read.definition).map(|definition| {
+                    self.hatches.push(definition);
+                    self.hatches.len() - 1
+                });
+                Ent::Hatch(c, written.to_string(), found)
+            }
             _ => match kind {
                 Some(kind) => {
                     let text = Box::new(groups.text(kind, ext, self.page));
@@ -930,7 +962,7 @@ fn count(n: i64) -> usize {
 }
 
 /// A spline that holds together, else why not.
-fn spline(
+pub(crate) fn spline(
     degree: i64,
     knots: Vec<f64>,
     ctrl: Vec<Point>,
@@ -1010,7 +1042,7 @@ struct Walk<'r> {
 }
 
 /// A line with no dashes.
-const SOLID: Dashed = Dashed {
+pub(crate) const SOLID: Dashed = Dashed {
     by: By::Solid,
     scale: 1.0,
     corners: false,
@@ -1039,6 +1071,8 @@ struct Taken {
     missing: usize,
     /// The forms of attributes outside of a block.
     forms: usize,
+    /// The hatches of the drawing, whichever walk met them.
+    hatches: Vec<Hatch>,
     /// A bound was reached: nothing more is taken.
     over: bool,
 }
@@ -1251,8 +1285,11 @@ impl Reader {
             let place = w.table_of.get(path.shown.layer).copied().flatten();
             path.shown.layer = place.unwrap_or_default();
         }
-        let aside = w.aside(layers.len());
+        let mut aside = w.aside(layers.len());
         let notes = w.notes();
+        let (unread, paths) = (w.unread, w.paths);
+        let unread = unread.iter().map(|name| name.0.to_string()).collect();
+        aside.definitions = self.hatches;
         Ok(DxfDrawing {
             version: self.version.clone(),
             code_page: self.code_page.clone(),
@@ -1261,9 +1298,9 @@ impl Reader {
             groups,
             layers,
             notes,
-            unread: w.unread.iter().map(|name| name.0.to_string()).collect(),
+            unread,
             type_scale: self.type_scale,
-            paths: w.paths,
+            paths,
             aside,
             line_types: self.line_types,
         })
@@ -1297,9 +1334,40 @@ fn degrees(a: f64) -> f64 {
 }
 
 /// A sweep brought into (0, full]: never by a loop.
-fn sweep(from: f64, to: f64, full: f64) -> f64 {
+pub(crate) fn sweep(from: f64, to: f64, full: f64) -> f64 {
     let s = (to - from).rem_euclid(full);
     if s > 0.0 && s < full { s } else { full }
+}
+
+/// A side of a polyline from `a` to `b` by its bulge; none where they are one point.
+pub(crate) fn bulged(a: Point, b: Point, bulge: f64) -> Option<Step> {
+    if a == b {
+        return None;
+    }
+    if bulge.abs() < MIN_BULGE {
+        return Some(Step::Line(b));
+    }
+    // A bulge is the tangent of a quarter of the arc's angle, negative clockwise.
+    let d = sub(b, a);
+    let k = (1.0 - bulge * bulge) / (4.0 * bulge);
+    let center = Point {
+        x: (a.x + b.x) / 2.0 + perp(d).x * k,
+        y: (a.y + b.y) / 2.0 + perp(d).y * k,
+    };
+    let u = sub(a, center);
+    let v = if bulge > 0.0 {
+        perp(u)
+    } else {
+        Point { x: u.y, y: -u.x }
+    };
+    Some(Step::Arc(Arc {
+        c: center,
+        u,
+        v,
+        t0: 0.0,
+        sweep: 4.0 * bulge.abs().atan(),
+        end: b,
+    }))
 }
 
 impl<'r> Walk<'r> {
@@ -1446,7 +1514,8 @@ impl<'r> Walk<'r> {
                 | Ent::Skip(c, _)
                 | Ent::Dimension(c, ..)
                 | Ent::Solid(c, ..)
-                | Ent::Text(c, ..) => *c,
+                | Ent::Text(c, ..)
+                | Ent::Hatch(c, ..) => *c,
                 Ent::Paper => {
                     self.count(0)?;
                     self.paper += 1;
@@ -1491,6 +1560,17 @@ impl<'r> Walk<'r> {
                     }
                     Beside::Things(_) => self.text(&c, text, ctx)?,
                 },
+                Ent::Hatch(_, ty, hatch) => {
+                    self.count(0)?;
+                    match &mut self.beside {
+                        // By bounds of its own: neither those of the texts nor the drawing's end it.
+                        Beside::Lines(walk) => {
+                            walk.hatch(&c, *hatch, ctx, false);
+                            self.skip(ty);
+                        }
+                        Beside::Things(_) => self.hatch(&c, *hatch, ctx, true),
+                    }
+                }
                 Ent::Line(_, a, b) => {
                     self.count(1)?;
                     let g = self.group(&c, ctx);
@@ -1692,6 +1772,7 @@ impl<'r> Walk<'r> {
                 taken.left_out += 1;
                 let kept = taken.things.partition_point(|(of, _)| *of < met);
                 taken.things.truncate(kept);
+                taken.hatches.retain(|hatch| hatch.of != Some(met));
                 Ok(())
             }
             (result, _) => result,
@@ -1851,6 +1932,28 @@ impl<'r> Walk<'r> {
         Ok(())
     }
 
+    /// Of the walk beside the lines: a hatch, `within` a dimension or of the drawing itself.
+    fn hatch(&mut self, c: &Common, definition: Option<usize>, ctx: &Ctx<'r>, within: bool) {
+        let found = definition.and_then(|at| Some((at, self.r.hatches.get(at)?)));
+        let Some((at, definition)) = found else {
+            self.leave_out();
+            return;
+        };
+        let Some(own) = ocs(definition.ext) else {
+            self.off_plane += 1;
+            return;
+        };
+        let shown = self.shown(c, ctx);
+        if let Some(taken) = self.taken() {
+            taken.hatches.push(Hatch {
+                of: within.then_some(taken.met),
+                shown,
+                map: ctx.map.after(&own),
+                definition: at,
+            });
+        }
+    }
+
     fn leave_out(&mut self) {
         if let Some(taken) = self.taken() {
             taken.left_out += 1;
@@ -1957,8 +2060,9 @@ impl<'r> Walk<'r> {
             return Aside::default();
         };
         let mut things = std::mem::take(&mut taken.things);
-        for (_, thing) in &mut things {
-            let shown = thing.shown_mut();
+        let mut hatches = std::mem::take(&mut taken.hatches);
+        let shown = things.iter_mut().map(|(_, thing)| thing.shown_mut());
+        for shown in shown.chain(hatches.iter_mut().map(|hatch| &mut hatch.shown)) {
             let place = self.table_of.get(shown.layer).copied().flatten();
             shown.layer = place.unwrap_or_default();
         }
@@ -1971,6 +2075,9 @@ impl<'r> Walk<'r> {
             fonts: std::mem::take(&mut taken.fonts.names),
             notes,
             layers,
+            hatches,
+            definitions: Vec::new(),
+            hollow: self.r.hollow,
         }
     }
 
@@ -2020,39 +2127,18 @@ impl<'r> Walk<'r> {
             let (Some(&(a, bulge)), Some(&(b, _))) = (verts.get(i), verts.get((i + 1) % n)) else {
                 continue;
             };
-            if a == b {
+            let Some(step) = bulged(a, b, bulge) else {
                 self.zero += 1;
                 continue;
-            }
-            if bulge.abs() < MIN_BULGE {
-                let (pa, pb) = (m.apply(a), m.apply(b));
-                length += ifpdf_view_shapes::geom::dist(pa, pb);
-                steps.push(Step::Line(pb));
-                continue;
-            }
-            // A bulge is the tangent of a quarter of the arc's angle, negative clockwise.
-            let d = sub(b, a);
-            let k = (1.0 - bulge * bulge) / (4.0 * bulge);
-            let center = Point {
-                x: (a.x + b.x) / 2.0 + perp(d).x * k,
-                y: (a.y + b.y) / 2.0 + perp(d).y * k,
             };
-            let u = sub(a, center);
-            let v = if bulge > 0.0 {
-                perp(u)
-            } else {
-                Point { x: u.y, y: -u.x }
+            let step = step.mapped(m);
+            length += match &step {
+                Step::Arc(arc) => arc.length(),
+                Step::Line(_) | Step::Spline(_) => {
+                    ifpdf_view_shapes::geom::dist(m.apply(a), m.apply(b))
+                }
             };
-            let arc = Arc {
-                c: m.apply(center),
-                u: m.vec(u),
-                v: m.vec(v),
-                t0: 0.0,
-                sweep: 4.0 * bulge.abs().atan(),
-                end: m.apply(b),
-            };
-            length += arc.length();
-            steps.push(Step::Arc(arc));
+            steps.push(step);
         }
         let first = verts.first().map(|v| m.apply(v.0));
         self.tally(g, length);

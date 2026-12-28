@@ -43,7 +43,8 @@ mod sums;
 pub use curve::{CURVE_BYTES, Curve, Of, Refused};
 pub use die::{DIE_TOLERANCE, DieCut, DieError, DieFace, die_cut};
 pub use edge::{
-    ALONG, BUDGET, HALF, LEAST, REACH, SAME, Strip, TOLERANCE, caught, normal, strip_box,
+    ALONG, BUDGET, HALF, LATE_BUDGET, LEAST, MOVE_BUDGET, REACH, SAME, Strip, TOLERANCE, caught,
+    normal, strip_box,
 };
 pub use flexo::{Curved, Flexo, Numbers, PRINTS, RANGE};
 pub use misregistration::{APART, Apart};

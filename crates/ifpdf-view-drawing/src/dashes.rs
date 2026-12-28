@@ -43,6 +43,19 @@ const COVERS: f64 = 0.01;
 /// The engine keeps a bounded number of a page's lists, and cuts an object it cannot read.
 const CUT: &str = "the list of its level could not be read whole";
 
+/// The level round that of a line of a pattern of a hatch: View's
+/// own, written by `ifpdf-view-dxf` alone (`page.rs` there).
+const HATCH_TAG: &str = "IFPDFHatch";
+
+/// What that level tells of the lines of a pattern.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Hatch {
+    /// The widest line, points, at which they are drawn; none: they always are.
+    pub(crate) widest: Option<f64>,
+    /// They are the dashes and dots of their lines.
+    pub(crate) dashes: bool,
+}
+
 /// What the level of a line or a fill tells.
 #[derive(Default)]
 struct Level {
@@ -224,6 +237,44 @@ pub(crate) fn told(geometry: &PageGeometry, crop: Option<[f64; 4]>) -> Result<Op
         objects,
         fills,
     }))
+}
+
+/// The lines of the patterns of hatches, by their objects: those whose level of ours stands right in
+/// one of [`HATCH_TAG`]. A list that does not read has neither key.
+pub(crate) fn hatches(geometry: &PageGeometry) -> HashMap<u32, Hatch> {
+    let levels = geometry.marked();
+    let level = |at: u32| levels.get(at as usize);
+    let of = |object: &Object| {
+        let own = level(object.marked?).filter(|own| ours(own))?;
+        let round = level(own.below?)?;
+        (round.tag.as_deref() == Some(HATCH_TAG.as_bytes())).then(|| hatch(&round.properties))
+    };
+    (geometry.objects().iter())
+        .filter_map(|object| Some((object.index, of(object)?)))
+        .collect()
+}
+
+fn hatch(properties: &Properties) -> Hatch {
+    let list = match properties {
+        Properties::Inline(list) => list,
+        Properties::Named {
+            entry: Some(list), ..
+        } => list,
+        _ => return Hatch::default(),
+    };
+    let Node::Dict(entries) = &**list else {
+        return Hatch::default();
+    };
+    let mut out = Hatch::default();
+    for (key, value) in entries {
+        match (&**key, value) {
+            (b"Widest", Node::Int(value)) => out.widest = Some(*value as f64),
+            (b"Widest", Node::Real(value)) => out.widest = Some(*value),
+            (b"Dashes", Node::Bool(value)) => out.dashes = *value,
+            _ => {}
+        }
+    }
+    out
 }
 
 /// What the property list of a level of ours tells, or the rule it breaks.
@@ -543,6 +594,21 @@ pub(crate) fn lay(
     }
 }
 
+/// The dash `points` drawn in by `into`, as [`lay`] draws those of a line in.
+pub(crate) fn shorter(points: Vec<[f64; 2]>, into: f64) -> Vec<[f64; 2]> {
+    let line = Line::through(points);
+    line.cut(between([0.0, line.length()], into))
+}
+
+/// The dash `from`–`to` drawn in by `into` at both ends, a shorter one to the point in its middle.
+fn between([from, to]: [f64; 2], into: f64) -> [f64; 2] {
+    if to - from > 2.0 * into {
+        [from + into, to - into]
+    } else {
+        [(from + to) / 2.0; 2]
+    }
+}
+
 /// A polyline with the length up to each of its points.
 struct Line {
     points: Vec<[f64; 2]>,
@@ -557,6 +623,10 @@ impl Line {
             crate::geometry::flatten([from, one, two, to], tolerance, &mut points);
             from = to;
         }
+        Line::through(points)
+    }
+
+    fn through(points: Vec<[f64; 2]>) -> Line {
         let mut length = 0.0;
         let mut lengths = vec![0.0];
         for [p, q] in points.array_windows() {
@@ -703,8 +773,7 @@ impl Gaps {
             (true, true) => [from, to],
             (true, false) => [from, (to - into).max(from)],
             (false, true) => [(from + into).min(to), to],
-            (false, false) if to - from > 2.0 * into => [from + into, to - into],
-            (false, false) => [(from + to) / 2.0; 2],
+            (false, false) => between([from, to], into),
         }
     }
 

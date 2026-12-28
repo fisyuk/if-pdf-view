@@ -2,7 +2,13 @@
 
 Every update of this repository, the newest first; the time is UTC. По-русски: [CHANGELOG.ru.md](CHANGELOG.ru.md).
 
-## 2026-12-28 04:34 · the newest update
+## 2026-12-28 04:58 · the newest update
+
+**Improved: Snap to Edges.** With Tape Measure or Size Gauge, the pointer no longer waits over dense artwork while an edge is searched for: where the search takes longer, the snap follows a moment later.
+
+**Improved: DXF Drawings.** A drawing now shows its hatches, under all else. Zoomed out, a dense one is drawn with a part of its lines and stays light. A gradient, a hatch whose pattern is not in the file or one with too many lines shows its outline alone, and Messages says so. The Tape Measure and the Size Gauge snap to the boundary of a hatch, not to its pattern.
+
+## 2026-12-28 04:34 · [`7e60a2f5faac`](https://github.com/fisyuk/if-pdf-view/commit/7e60a2f5faac3e17074a8cb5c628f3321154ee1e)
 
 **New: Linked Windows.** Window › Link With links document windows: they move, zoom, turn and change pages together, so you can compare files by eye. Click the chain at the upper left corner of the page to move one window alone, and click it again to link it as the pages stand then.
 
@@ -70,11 +76,11 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-27 15:09 · [`076f5f104db9`](https://github.com/fisyuk/if-pdf-view/commit/076f5f104db9f0d000657d6d9df2a528d7163b4c)
 
+**Improved: Controls.** The Controls tab of the Settings window now has two parts, Keyboard and Mouse, with a switch at the top. Each has the whole tab to itself: the wheel rows no longer take height from the list of keyboard shortcuts.
+
 **Improved: Inkspector.** For points and areas, the box lists every ink above zero, not only the first 12. If the box is too tall for the window, a line "+ n more" stands in place of the last inks, and the totals stay whole.
 
 **Improved: Engine Notes.** In Messages, a click on an engine note about a color set by the wrong operator, or about a form XObject with an empty box, frames its objects, one after another; a note that stands for many cases leads to them too. More JPEG 2000 images are drawn, such as ones with transparency or very large ones, and some change in color.
-
-**Improved: Controls.** The Controls tab of the Settings window now has two parts, Keyboard and Mouse, with a switch at the top. Each has the whole tab to itself: the wheel rows no longer take height from the list of keyboard shortcuts.
 
 **Fixed: Report a Problem.** In Help › Report a Problem, a sent report's link that is too long for its line ends in “…”, and Copy Link stays in view. If the browser does not open, the message no longer shows the report's address: it asks you to copy the link and open it yourself.
 
@@ -100,9 +106,9 @@ Under the hood only: nothing changes for the user.
 
 **New: Arrange Windows.** On macOS and Windows, Window › Arrange puts the document windows Side by Side or Stacked on one display, and the window you are in stays in front. A document window can also be made smaller than before.
 
-**Improved: Processing step.** Ink Details and a layer's tooltip in Layers name the file's processing step, such as Structural, Cutting. Layers dims a layer with nothing on the page or hidden with the layer above it. The page shows the ink kind picked in Inks before OK, and an ink dragged to the panel's edge scrolls a long list. The Inkspector says when layers are not as printed. Messages follows the layers shown.
-
 **Improved: Barcodes.** Where a frame of the Barcode tool finds no code, its pop-up, or the list with Pop-ups off, now says how many layers are off in the window. A pop-up stays while Barcodes works in another window, and an open row left with fewer codes by other layers shows its first.
+
+**Improved: Processing step.** Ink Details and a layer's tooltip in Layers name the file's processing step, such as Structural, Cutting. Layers dims a layer with nothing on the page or hidden with the layer above it. The page shows the ink kind picked in Inks before OK, and an ink dragged to the panel's edge scrolls a long list. The Inkspector says when layers are not as printed. Messages follows the layers shown.
 
 **Fixed: Startup Error Message.** When ifPDF View cannot start, for example without a graphics driver, a message now says why and where the details are. On Windows, OK now comes before Cancel, and file dialogs stay over their window. On macOS, a Display Size set by ruler survives a change of system language. On GNOME, the window you pick in the Window menu comes to the front.
 
@@ -130,13 +136,13 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-27 04:13 · [`8c961781f66d`](https://github.com/fisyuk/if-pdf-view/commit/8c961781f66d64f238e2e1b4d9257e426970151d)
 
-**Improved: Report a Problem.** Before you send, Help › Report a Problem now states above its buttons what rights you give by sending a report, that your attached files stay yours and what not to send. These terms, Send and Save Zip stay in sight while the fields above them scroll.
-
 **Improved: Keys and Mouse.** Keys pressed while a menu is open no longer act on the page behind it, and a held hot key repeats only page, view, zoom and ink steps. Most hot keys with Cmd or Ctrl also work from text fields. On macOS, Control-click is a right click; mouse side buttons run Previous View and Next View; on Linux, Alt with a menu's first letter opens it; a Magnifier click that slips up to 10 pixels stays a click.
 
-**Fixed: Edge Smoothing.** With View › Edge Smoothing at 2 × 2 or 4 × 4, straight horizontal and vertical lines of zero width, and other such lines where the PDF asks for them to be adjusted to the pixels, are drawn on whole pixels. Fit to Window no longer stretches the page's picture slightly: text and edges are sharper there, and no gray strip is left beside these lines.
+**Improved: Report a Problem.** Before you send, Help › Report a Problem now states above its buttons what rights you give by sending a report, that your attached files stay yours and what not to send. These terms, Send and Save Zip stay in sight while the fields above them scroll.
 
 **Fixed: Hand.** On a heavy page, moving the page after a zoom now shows a coarse picture, not white, until the sharp one arrives. "Drawing" leaves the status line once the window is sharp, and Stop Drawing keeps the sharp parts already drawn.
+
+**Fixed: Edge Smoothing.** With View › Edge Smoothing at 2 × 2 or 4 × 4, straight horizontal and vertical lines of zero width, and other such lines where the PDF asks for them to be adjusted to the pixels, are drawn on whole pixels. Fit to Window no longer stretches the page's picture slightly: text and edges are sharper there, and no gray strip is left beside these lines.
 
 ## 2026-12-27 01:05 · [`e5b1ea071f3a`](https://github.com/fisyuk/if-pdf-view/commit/e5b1ea071f3afd42110a0768605f177fb73c3314)
 
@@ -144,9 +150,9 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-27 00:08 · [`6724476e8ce5`](https://github.com/fisyuk/if-pdf-view/commit/6724476e8ce5cf395b8f5547e3e57da573615686)
 
-**Improved: Engine Notes.** In Messages, a click on an engine note about a layer, a form XObject or an object listed under Not Drawn or Repaired frames it on the page. A note about a layer names the layer. Where there is no place to show, the row says why, such as “Hidden” or “Place unknown”.
-
 **Improved: Settings.** What a setting does now shows under a round “i” icon after it, on every tab of the Settings window: point at the icon or click it. The rows stand closer together, so more settings are in view at once.
+
+**Improved: Engine Notes.** In Messages, a click on an engine note about a layer, a form XObject or an object listed under Not Drawn or Repaired frames it on the page. A note about a layer names the layer. Where there is no place to show, the row says why, such as “Hidden” or “Place unknown”.
 
 ## 2026-12-26 22:44 · [`fb607f264f65`](https://github.com/fisyuk/if-pdf-view/commit/fb607f264f65866a94ef7fb3d39d77d77b7ccf34)
 

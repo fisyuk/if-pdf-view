@@ -268,7 +268,7 @@ impl Voice {
 
 /// What the store's machine has beside its own where it writes next to a file.
 pub(super) struct Beside {
-    /// The PDF, whose rights the folders get.
+    /// The PDF, whose rights the folders and the files get.
     pub file: PathBuf,
     /// `<PDF>.ifpdf-cache`.
     pub folder: PathBuf,
@@ -286,6 +286,37 @@ pub(super) struct Beside {
     pub over: AtomicBool,
     /// [`OTHERS_AGE`] (the tests: none).
     pub age: Duration,
+    /// The PDF's mode and group, once read, with the number [`Shared::asks`] had then: they are
+    /// kept while nothing new is asked of the place, for the PDF may be on a slow drive.
+    #[cfg(unix)]
+    pub rights: Mutex<Option<(u64, u32, u32)>>,
+}
+
+#[cfg(unix)]
+impl Beside {
+    /// Gives `file`, a new one of the cache, the PDF's group where that can be given, then its mode
+    /// ([`file_mode`]). A folder View did not make may be open to all, so the file guards itself by
+    /// these; an access list that folder hands down stays, for `std` has no call for it. Where the
+    /// PDF's rights cannot be read, it is the owner's alone. `asks` is [`Shared::asks`] now: a file
+    /// saved anew or opened again is asked anew.
+    pub(super) fn give_rights(&self, file: &fs::File, asks: u64) {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, fchown};
+        let rights = || self.rights.lock().unwrap_or_else(PoisonError::into_inner);
+        let kept = rights().filter(|kept| kept.0 == asks);
+        // Not under the lock: the drive may hang.
+        let pdf = kept.or_else(|| {
+            let pdf = fs::metadata(&self.file).ok()?;
+            let pdf = (asks, pdf.mode(), pdf.gid());
+            *rights() = Some(pdf);
+            Some(pdf)
+        });
+        let mode = pdf.map_or(0o600, |(_, mode, group)| {
+            fchown(file, None, Some(group)).ok();
+            let same = file.metadata().is_ok_and(|file| file.gid() == group);
+            file_mode(mode, same)
+        });
+        file.set_permissions(fs::Permissions::from_mode(mode)).ok();
+    }
 }
 
 impl Shared {
@@ -482,6 +513,14 @@ fn folder_mode(file: u32, same: bool) -> u32 {
     let (group, others) = ((file >> 3) & 7, file & 7);
     let group = if same { group } else { group & others };
     0o700 | (class(group) << 3) | class(others)
+}
+
+/// The rights of a file of the cache next to a PDF of the rights `pdf`: who reads the PDF reads it,
+/// the owner alone writes it, for a file is replaced, never written over. `same` as for
+/// [`folder_mode`].
+#[cfg(unix)]
+fn file_mode(pdf: u32, same: bool) -> u32 {
+    folder_mode(pdf, same) & 0o644
 }
 
 /// What a place next to a file gave.
@@ -1327,6 +1366,33 @@ mod tests {
             assert_eq!(mode(path), 0o775, "{}", path.display());
         }
         assert_eq!(mode(&document.join(tile_name(&tile.key))), 0o644);
+        fs::remove_dir_all(&folder).ok();
+
+        for (file, same, want) in [
+            (0o600, true, 0o600),
+            (0o640, true, 0o640),
+            (0o660, true, 0o640),
+            (0o640, false, 0o600),
+            (0o644, true, 0o644),
+            (0o664, true, 0o644),
+        ] {
+            let mode = file_mode(0o100_000 | file, same);
+            assert_eq!(mode, want, "{file:o} {same}: {mode:o}");
+        }
+        // A folder made before, open to all: the files guard themselves.
+        let (folder, pdf) = job("rights-open");
+        fs::set_permissions(&pdf, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::create_dir(folder_of(&pdf)).unwrap();
+        fs::set_permissions(folder_of(&pdf), fs::Permissions::from_mode(0o777)).unwrap();
+        let store = plain(&folder.join("system"));
+        opened(&store, &pdf, 1, DiskPlace::Beside);
+        store.write(tile, Arc::default(), 4);
+        store.settle();
+        let files = names(&next_to(&pdf, 1));
+        assert_eq!(files.len(), 2, "the tile and the record: {files:?}");
+        for path in &files {
+            assert_eq!(mode(path), 0o600, "{}", path.display());
+        }
         fs::remove_dir_all(&folder).ok();
     }
 }

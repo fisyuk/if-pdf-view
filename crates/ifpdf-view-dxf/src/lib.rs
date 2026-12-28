@@ -20,6 +20,7 @@
 mod aside;
 mod dos;
 mod guest;
+mod hatches;
 mod letters;
 mod line_types;
 mod names;
@@ -390,6 +391,30 @@ pub(crate) struct Spline {
     pub(crate) ctrl: Vec<[f64; 3]>,
 }
 
+impl Step {
+    /// The step on the other side of `map`.
+    pub(crate) fn mapped(&self, map: &read::Map) -> Step {
+        match self {
+            Step::Line(p) => Step::Line(map.apply(*p)),
+            Step::Arc(arc) => Step::Arc(Arc {
+                c: map.apply(arc.c),
+                u: map.vec(arc.u),
+                v: map.vec(arc.v),
+                end: map.apply(arc.end),
+                ..*arc
+            }),
+            Step::Spline(spline) => {
+                let mut spline = spline.clone();
+                for [x, y, _] in &mut spline.ctrl {
+                    let p = map.apply(Point { x: *x, y: *y });
+                    (*x, *y) = (p.x, p.y);
+                }
+                Step::Spline(spline)
+            }
+        }
+    }
+}
+
 impl Arc {
     pub(crate) fn at(&self, t: f64) -> Point {
         let (s, c) = t.sin_cos();
@@ -489,6 +514,11 @@ impl Spline {
     pub(crate) fn first(&self) -> Option<Point> {
         let (k, a, _) = self.spans().next()?;
         Some(self.at(k, a))
+    }
+
+    pub(crate) fn last(&self) -> Option<Point> {
+        let (k, _, b) = self.spans().last()?;
+        Some(self.at(k, b))
     }
 
     /// The polyline of the curve within `tol` (the units of `map`'s output), its first point

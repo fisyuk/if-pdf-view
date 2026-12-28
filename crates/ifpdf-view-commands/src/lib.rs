@@ -148,6 +148,7 @@ pub use session::barcodes::{
     BARCODES, BARCODES_COPY, BARCODES_LIST, BARCODES_POPUPS, BARCODES_ROWS, BARCODES_SHOW,
 };
 pub use session::breaks::{BREAK, BREAK_COLOR};
+pub use session::catch::{CatchCounts, CatchWork};
 pub use session::changed::{FileStatus, Hands, Strip};
 pub use session::comments::CommentsState;
 pub use session::curve::{

@@ -1,9 +1,11 @@
-//! The walk that gives the exact paths of a page of lines alone, made once for the calls that draw
-//! it: on a thread of its own, held by its document's
-//! store and by each call from its start to its end, and stopped once nobody holds it.
+//! The walks of a document's pages, each made once for all who read it:
+//! the windows, the staggered cut, and the tiles of
+//! a page of lines alone. A walk goes on a thread of its
+//! own, is found by its page and layers while anybody holds it, and stops once nobody does. The
+//! holder itself keeps the last one that the tiles asked for; every other is its takers' alone.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use ifpdf_host::Cancel;
@@ -16,11 +18,19 @@ const LOOK: Duration = Duration::from_millis(5);
 /// What a walk is of: the page, from 1, and its layers.
 pub(crate) type Key = (usize, LayerChoice);
 
-/// The holder of a document's last walk.
-pub(crate) struct Walks<T>(Mutex<Option<(Key, Arc<Walk<T>>)>>);
+/// The one place where the walks of a document's pages start.
+pub(crate) struct Walks<T>(Mutex<Held<T>>);
 
-/// A walk as the holder and the calls hold it; its thread does not. The last of them to let go
-/// stops it.
+struct Held<T> {
+    /// Every walk somebody holds; a dead one falls out at the next look.
+    listed: Vec<(Key, Weak<Walk<T>>)>,
+    /// The last walk the tiles asked for, which nobody else may hold between two calls.
+    kept: Option<Arc<Walk<T>>>,
+    /// The walks started here.
+    started: u64,
+}
+
+/// A walk as its takers hold it; its thread does not. The last of them to let go stops it.
 pub(crate) struct Walk<T>(Arc<Shared<T>>);
 
 struct Shared<T> {
@@ -32,7 +42,7 @@ struct Shared<T> {
 enum State<T> {
     Walking,
     Walked(Arc<T>),
-    Refused,
+    Refused(DrawError),
     /// Stopped by its own flag, which nobody waits to see.
     Stopped,
     Panicked(String),
@@ -64,12 +74,12 @@ impl<T: Send + Sync + 'static> Walk<T> {
             ended: Condvar::new(),
         });
         let of = Arc::clone(&shared);
-        let thread = std::thread::Builder::new().name("lines walked".to_string());
+        let thread = std::thread::Builder::new().name("page walked".to_string());
         let started = thread.spawn(move || {
             of.end(match catch_unwind(AssertUnwindSafe(|| walk(&of.stop))) {
                 Ok(Ok(walked)) => State::Walked(Arc::new(walked)),
                 Ok(Err(DrawError::Canceled)) => State::Stopped,
-                Ok(Err(_)) => State::Refused,
+                Ok(Err(error)) => State::Refused(error),
                 Err(payload) => {
                     let text = (payload.downcast_ref::<&str>().map(|text| text.to_string()))
                         .or_else(|| payload.downcast_ref::<String>().cloned());
@@ -83,15 +93,15 @@ impl<T: Send + Sync + 'static> Walk<T> {
         Walk(shared)
     }
 
-    /// What was walked, once it is; `None` where it was refused. A call whose own flag `cancel` is
-    /// set ends as canceled, the walk going on for whoever holds it. A panic of the walk goes on in
-    /// the calling thread.
-    pub(crate) fn wait(&self, cancel: &Cancel) -> Result<Option<Arc<T>>, DrawError> {
+    /// What was walked, once it is, or its refusal. A call whose own flag `cancel` is set ends as
+    /// canceled, the walk going on for whoever holds it. A panic of the walk goes on in the calling
+    /// thread.
+    pub(crate) fn wait(&self, cancel: &Cancel) -> Result<Arc<T>, DrawError> {
         let mut state = self.0.lock();
         loop {
             match &*state {
-                State::Walked(walked) => return Ok(Some(Arc::clone(walked))),
-                State::Refused => return Ok(None),
+                State::Walked(walked) => return Ok(Arc::clone(walked)),
+                State::Refused(error) => return Err(error.clone()),
                 State::Stopped => return Err(DrawError::Canceled),
                 State::Panicked(text) => {
                     let text = text.clone();
@@ -111,51 +121,95 @@ impl<T: Send + Sync + 'static> Walk<T> {
     }
 }
 
-impl<T: Send + Sync + 'static> Walks<T> {
-    pub(crate) fn new() -> Walks<T> {
-        Walks(Mutex::new(None))
+impl<T: Send + Sync + 'static> Held<T> {
+    /// A walk whose key `of` takes, one that panicked aside; the dead ones fall out.
+    fn find(&mut self, of: impl Fn(&Key) -> bool) -> Option<Arc<Walk<T>>> {
+        self.listed.retain(|(_, walk)| walk.strong_count() > 0);
+        (self.listed.iter())
+            .filter(|(key, _)| of(key))
+            .filter_map(|(_, walk)| walk.upgrade())
+            .find(|walk| !walk.panicked())
     }
 
-    fn lock(&self) -> MutexGuard<'_, Option<(Key, Arc<Walk<T>>)>> {
+    fn start(&mut self, key: Key, walk: Walk<T>) -> Arc<Walk<T>> {
+        let started = Arc::new(walk);
+        self.listed.push((key, Arc::downgrade(&started)));
+        self.started += 1;
+        started
+    }
+}
+
+impl<T: Send + Sync + 'static> Walks<T> {
+    pub(crate) fn new() -> Walks<T> {
+        Walks(Mutex::new(Held {
+            listed: Vec::new(),
+            kept: None,
+            started: 0,
+        }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Held<T>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The walk of `key`: the one held, else `walk` started and held in its place. One that
-    /// panicked is held no more.
+    /// The walk of `key` for a taker that holds it itself: one that anybody holds, walking or
+    /// walked, else `walk` started. With `any_layers` a walk of the same page under other layers does
+    /// too, where there is none of `key`.
+    pub(crate) fn join(
+        &self,
+        key: Key,
+        any_layers: bool,
+        walk: impl FnOnce(&Cancel) -> Result<T, DrawError> + Send + 'static,
+    ) -> Arc<Walk<T>> {
+        let mut held = self.lock();
+        let mut found = held.find(|of| *of == key);
+        if found.is_none() && any_layers {
+            found = held.find(|(page, _)| *page == key.0);
+        }
+        found.unwrap_or_else(|| held.start(key, Walk::start(walk)))
+    }
+
+    /// [`Walks::join`] for the tiles: the walk is kept here too, in place of the last one kept.
     pub(crate) fn take(
         &self,
         key: Key,
         walk: impl FnOnce(&Cancel) -> Result<T, DrawError> + Send + 'static,
     ) -> Arc<Walk<T>> {
         let mut held = self.lock();
-        if let Some((of, walk)) = &*held
-            && *of == key
-            && !walk.panicked()
-        {
-            return Arc::clone(walk);
-        }
-        let started = Arc::new(Walk::start(walk));
-        let before = held.replace((key, Arc::clone(&started)));
+        let found = held.find(|of| *of == key);
+        let taken = found.unwrap_or_else(|| held.start(key, Walk::start(walk)));
+        let before = held.kept.replace(Arc::clone(&taken));
         drop(held);
         drop(before);
-        started
+        taken
     }
 
-    /// Takes the walk out: a call that holds it still gets it.
+    /// Lets go of the walk kept for the tiles: one that somebody else holds stays found and counted.
     pub(crate) fn clear(&self) {
-        let before = self.lock().take();
+        let before = self.lock().kept.take();
         drop(before);
     }
 
-    /// `of` what the walk held gave; 0 while there is none.
+    /// The sum of `of` over what the walks gave, each once however many hold it; one still walking
+    /// counts nothing.
     pub(crate) fn held(&self, of: impl Fn(&T) -> u64) -> u64 {
-        match self.lock().as_ref().map(|(_, walk)| walk.0.lock()) {
-            Some(state) => match &*state {
+        // Upgraded under the lock and let go after it: the last hold of a walk frees its page.
+        let alive: Vec<_> = {
+            let held = self.lock();
+            let walks = held.listed.iter();
+            walks.filter_map(|(_, walk)| walk.upgrade()).collect()
+        };
+        (alive.iter())
+            .map(|walk| match &*walk.0.lock() {
                 State::Walked(walked) => of(walked),
                 _ => 0,
-            },
-            None => 0,
-        }
+            })
+            .sum()
+    }
+
+    /// The walks started here since the document was opened.
+    pub(crate) fn started(&self) -> u64 {
+        self.lock().started
     }
 }
 
@@ -190,15 +244,34 @@ mod tests {
         word: AtomicBool,
     }
 
-    /// The walk of `layers`; its closure fails as one more than the `most` of a row.
+    /// The walk of `layers` for the tiles; its closure fails as one more than the `most` of a row.
     fn take(
         walks: &Walks<LayerChoice>,
         told: &Arc<Told>,
         most: usize,
         layers: &LayerChoice,
     ) -> Arc<Walk<LayerChoice>> {
+        walks.take((1, layers.clone()), walk(told, most, layers))
+    }
+
+    /// [`take`] for a taker that holds the walk itself.
+    fn join(
+        walks: &Walks<LayerChoice>,
+        told: &Arc<Told>,
+        most: usize,
+        layers: &LayerChoice,
+        any_layers: bool,
+    ) -> Arc<Walk<LayerChoice>> {
+        walks.join((1, layers.clone()), any_layers, walk(told, most, layers))
+    }
+
+    fn walk(
+        told: &Arc<Told>,
+        most: usize,
+        layers: &LayerChoice,
+    ) -> impl FnOnce(&Cancel) -> Result<LayerChoice, DrawError> + Send + 'static {
         let (told, of) = (Arc::clone(told), layers.clone());
-        walks.take((1, layers.clone()), move |flag| {
+        move |flag| {
             let count = told.started.fetch_add(1, Ordering::SeqCst) + 1;
             assert!(count <= most, "{count} walks");
             let started = Instant::now();
@@ -211,8 +284,10 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             Ok(of)
-        })
+        }
     }
+
+
 
 
 
@@ -221,9 +296,7 @@ mod tests {
     fn a_walk_is_shared() {
         let new = || (Walks::new(), Arc::new(Told::default()));
         let count = |of: &AtomicUsize| of.load(Ordering::SeqCst);
-        let got = |of: Result<Option<Arc<LayerChoice>>, DrawError>| {
-            of.expect("the walk").as_deref().cloned()
-        };
+        let got = |of: Result<Arc<LayerChoice>, DrawError>| Some((*of.expect("the walk")).clone());
 
         // Two calls for one key, the first canceled before the word.
         let (walks, told) = new();
@@ -248,15 +321,14 @@ mod tests {
         });
         assert_eq!(count(&told.started), 1);
 
-        // The holder emptied under a waiting call.
+        // The holder emptied under a waiting call: the next call finds the walk it waits for.
         let (walks, told) = new();
-        let one = take(&walks, &told, 2, &ONE);
+        let one = take(&walks, &told, 1, &ONE);
         std::thread::scope(|scope| {
             let first = scope.spawn(move || one.wait(&Cancel::new()));
             until("the first walk's start", || count(&told.started) == 1);
             walks.clear();
-            let next = take(&walks, &told, 2, &ONE);
-            until("the next call's walk", || count(&told.started) == 2);
+            let next = take(&walks, &told, 1, &ONE);
             told.word.store(true, Ordering::SeqCst);
             assert_eq!(got(first.join().unwrap()), Some(ONE));
             assert_eq!(got(next.wait(&Cancel::new())), Some(ONE));
@@ -284,5 +356,37 @@ mod tests {
         until("the first walk's stop", || count(&told.stopped) == 1);
         told.word.store(true, Ordering::SeqCst);
         assert_eq!(got(other.wait(&Cancel::new())), Some(OTHER));
+
+        // A walk that only its first taker holds: found by its key and by the page alone.
+        let (walks, told) = new();
+        let first = join(&walks, &told, 2, &ONE, false);
+        let again = join(&walks, &told, 2, &ONE, false);
+        let by_page = join(&walks, &told, 2, &OTHER, true);
+        assert!(
+            [&again, &by_page]
+                .iter()
+                .all(|walk| Arc::ptr_eq(walk, &first))
+        );
+        assert_eq!(walks.held(|_| 1), 0, "still walking");
+        told.word.store(true, Ordering::SeqCst);
+        assert_eq!(got(first.wait(&Cancel::new())), Some(ONE));
+        // The store emptied, the tiles' own place with it: the walk stays, counted once.
+        drop(take(&walks, &told, 2, &ONE));
+        walks.clear();
+        assert_eq!(walks.held(|_| 1), 1, "three hold one walk");
+        assert_eq!(walks.started(), 1);
+        drop((first, again, by_page));
+        assert_eq!(walks.held(|_| 1), 0, "nobody holds it");
+
+        // The last hold let go stops it, and the next taker starts another.
+        let (walks, told) = new();
+        let first = join(&walks, &told, 2, &ONE, false);
+        until("the first walk's start", || count(&told.started) == 1);
+        drop(first);
+        until("the first walk's stop", || count(&told.stopped) == 1);
+        told.word.store(true, Ordering::SeqCst);
+        let next = join(&walks, &told, 2, &ONE, true);
+        assert_eq!(got(next.wait(&Cancel::new())), Some(ONE));
+        assert_eq!(walks.started(), 2, "one that is stopped is not found");
     }
 }

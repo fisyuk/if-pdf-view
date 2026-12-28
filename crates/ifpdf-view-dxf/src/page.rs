@@ -1,6 +1,6 @@
 //! The page of a drawing: one PDF page of the drawing's real
-//! size with a margin round it, its lines in their colors on the background, each layer an optional
-//! content group. Equal input gives equal bytes: no date, no `/ID`, no compression.
+//! size with a margin round it, its hatches under its lines, all in their colors on the background, each
+//! layer an optional content group. Equal input gives equal bytes: no date, no `/ID`, no compression.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
@@ -11,7 +11,8 @@ use ifpdf_view_shapes::{Path, Point, Segment};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::aside::{Drawn, Item};
+use crate::aside::{Beside, Drawn, Item};
+use crate::hatches::{Hatched, Hollow, Part, Rank};
 use crate::line_types::{Lists, lists};
 use crate::names::readable;
 use crate::read::Map;
@@ -73,6 +74,11 @@ pub(crate) struct Paged {
     /// [`DxfDrawing::beside`] left out, what lies too far away, and all where the lists of their colors
     /// would be too large.
     pub(crate) left_out: BTreeSet<usize>,
+    /// How many hatches are not, not even by their outline.
+    pub(crate) hatches_left_out: usize,
+    /// How many are on it by their outline alone: for what the file does not hold, and past a bound.
+    pub(crate) untold: usize,
+    pub(crate) many: usize,
     /// There are letters on it.
     pub(crate) letters: bool,
 }
@@ -82,6 +88,29 @@ enum What<'a> {
     Stroke(&'a Path),
     Fill(&'a Path),
     Words(&'a Words, Map),
+    /// A solid hatch.
+    Solid(&'a Path),
+    /// Lines of the pattern of a hatch, with the place of the list that tells their rank.
+    Lines(usize, &'a Path),
+}
+
+/// What the color of a thing is set for.
+#[derive(Clone, Copy, PartialEq)]
+enum Paint {
+    Stroke,
+    Fill,
+    /// A solid hatch, whose color is the file's ([`color_of_solid`]).
+    Solid,
+}
+
+impl What<'_> {
+    fn paint(&self) -> Paint {
+        match self {
+            What::Stroke(_) | What::Lines(..) => Paint::Stroke,
+            What::Fill(_) | What::Words(..) => Paint::Fill,
+            What::Solid(_) => Paint::Solid,
+        }
+    }
 }
 
 /// The fonts of the page and the codes of their characters: codes from [`FIRST`] on in the order the
@@ -211,32 +240,46 @@ fn fine(out: &mut String, value: f64) {
 }
 
 /// The PDF of `paths`, made by [`DxfDrawing::paths`] of this `drawing` in `size`, its unit and scale, on
-/// `background`, and over them of what [`DxfDrawing::beside`] made in the same; `most` bounds
-/// the lists that tell how the lines are dashed.
+/// `background`, over them and, of hatches, under them of what [`DxfDrawing::beside`] made in the same;
+/// `most` bounds the lists that tell how the lines are dashed.
 pub(crate) fn page(
     drawing: &DxfDrawing,
     paths: &[Path],
-    (mut items, mut left_out): (Vec<Item<'_>>, BTreeSet<usize>),
+    beside: Beside<'_>,
     size: (DxfUnit, f64),
     background: Background,
     most: [usize; 2],
     stopped: &Stopped,
 ) -> Result<Paged, Unpaged> {
+    let Beside {
+        mut items,
+        mut left_out,
+        mut hatches,
+        mut hatches_left_out,
+    } = beside;
     let own = extent(paths, stopped)?;
     if own.as_ref().is_some_and(|b| !fits(b)) {
         return Err(Unpaged::Far);
     }
-    let lists_of = |items: &[Item], dashes: bool| {
-        lists(drawing, items, size, background, (most, dashes), stopped)
+    let lists_of = |hatches: &[Hatched], items: &[Item], dashes: bool| {
+        lists(
+            drawing,
+            (hatches, items),
+            size,
+            background,
+            (most, dashes),
+            stopped,
+        )
     };
-    let mut lists = lists_of(&items, true)?;
+    let mut lists = lists_of(&hatches, &items, true)?;
     let mut undashed = lists == Lists::TooLarge;
-    if undashed && !items.is_empty() {
+    if undashed && !(hatches.is_empty() && items.is_empty()) {
         // With no list the drawer would show no fill: the colors alone, else the lines alone.
-        lists = lists_of(&items, false)?;
+        lists = lists_of(&hatches, &items, false)?;
         if lists == Lists::TooLarge {
             left_out.extend(items.drain(..).map(|item| item.of));
-            lists = lists_of(&[], true)?;
+            hatches_left_out += hatches.drain(..).count();
+            lists = lists_of(&[], &[], true)?;
             undashed = lists == Lists::TooLarge;
         }
     }
@@ -256,6 +299,30 @@ pub(crate) fn page(
         .collect();
     let off = items.iter().zip(&on).filter(|(_, on)| !**on);
     left_out.extend(off.map(|(item, _)| item.of));
+    let own = own.or((whole.x0 <= whole.x1).then_some(whole));
+    // A hatch by the box of its loops, once all else has its place.
+    let hatches: Vec<(Hatched, bool)> = (hatches.into_iter())
+        .map(|hatch| {
+            let b = hatch.around;
+            let wider = Bbox {
+                x0: whole.x0.min(b.x0),
+                y0: whole.y0.min(b.y0),
+                x1: whole.x1.max(b.x1),
+                y1: whole.y1.max(b.y1),
+            };
+            let fit = fits(&wider);
+            if fit {
+                whole = wider;
+            }
+            (hatch, fit)
+        })
+        .collect();
+    hatches_left_out += hatches.iter().filter(|(_, on)| !on).count();
+    let hollow = |why: Hollow| {
+        let on = hatches.iter().filter(|(_, on)| *on);
+        on.filter(|(hatch, _)| hatch.hollow == Some(why)).count()
+    };
+    let [untold, many] = [Hollow::Untold, Hollow::Many].map(hollow);
     if whole.x0 > whole.x1 {
         return Err(Unpaged::Empty);
     }
@@ -268,8 +335,30 @@ pub(crate) fn page(
         x: m - b.x0,
         y: m - b.y0,
     };
-    let things = (drawing.drawn().zip(paths))
-        .map(|(drawn, path)| (drawn.shown, What::Stroke(path), true))
+    // The lists that tell the drawer which lines of the patterns to show, one for those alike.
+    let mut ranks: Vec<Rank> = Vec::new();
+    let mut rank_at: HashMap<Rank, usize> = HashMap::new();
+    let mut parts = Vec::new();
+    for (hatch, on) in &hatches {
+        parts.extend(hatch.parts.iter().map(|part| {
+            let what = match part {
+                Part::Outline(path) => What::Stroke(path),
+                Part::Solid(path) => What::Solid(path),
+                Part::Lines(rank, path) => {
+                    let at = *rank_at.entry(*rank).or_insert_with(|| {
+                        ranks.push(*rank);
+                        ranks.len() - 1
+                    });
+                    What::Lines(at, path)
+                }
+            };
+            (hatch.shown, what, *on)
+        }));
+    }
+    let things = (parts.into_iter())
+        .chain(
+            (drawing.drawn().zip(paths)).map(|(line, path)| (line.shown, What::Stroke(path), true)),
+        )
         .chain((items.iter().zip(on)).map(|(item, on)| {
             let what = match &item.drawn {
                 Drawn::Line(_, path) => What::Stroke(path),
@@ -313,6 +402,18 @@ pub(crate) fn page(
         for (i, list) in lists.iter().enumerate() {
             let _ = write!(names, "/D{i} {list} ");
         }
+    }
+    for (i, rank) in ranks.iter().enumerate() {
+        let _ = write!(names, "/H{i} << ");
+        if let Some(widest) = rank.widest {
+            names.push_str("/Widest ");
+            numbers(&mut names, &[f64::from(widest) / 1.0e4]);
+        }
+        names.push_str(if rank.dashes {
+            "/Dashes true >> "
+        } else {
+            ">> "
+        });
     }
     let after = GROUPS + layers.len();
     let mut fonts: String = (0..codes.objects.len())
@@ -371,6 +472,9 @@ pub(crate) fn page(
         lines: own,
         undashed,
         left_out,
+        hatches_left_out,
+        untold,
+        many,
         letters: !codes.objects.is_empty(),
     })
 }
@@ -402,8 +506,9 @@ fn content<'a>(
     out.push_str("0 w 1 j 1 J\n");
     let short = SHORT.max(width.max(height) * SHORT_PART);
     let mut used = BTreeSet::new();
-    // What the last path was shown by, and the list of its level.
-    let mut last: Option<(Shown, bool)> = None;
+    // What the last path was shown by and painted as, and the lists of its levels: that of a hatch's
+    // lines, then that of every thing.
+    let mut last: Option<(Shown, Paint)> = None;
     let mut level = None;
     for (i, (shown, what, on)) in things.enumerate() {
         if i % PATHS_A_LOOK == 0 && stopped.is_set() {
@@ -412,15 +517,19 @@ fn content<'a>(
         if !on {
             continue;
         }
-        let filled = !matches!(what, What::Stroke(_));
+        let paint = what.paint();
+        let hatch = match what {
+            What::Lines(at, _) => Some(at),
+            _ => None,
+        };
         let list = match lists {
             Lists::Of { of, .. } => of.get(i).copied(),
             Lists::None | Lists::TooLarge => None,
         };
+        let list = list.map(|list| (hatch, list));
         let same = last.is_some_and(|(last, _)| last.layer == shown.layer);
-        if level.is_some() && !(same && level == list) {
-            out.push_str("EMC\n");
-            level = None;
+        if !(same && level == list) {
+            close(&mut out, level.take());
         }
         if !same {
             if last.is_some() {
@@ -429,26 +538,35 @@ fn content<'a>(
             let _ = writeln!(out, "/OC /L{} BDC", shown.layer);
             used.insert(shown.layer);
         }
-        if !same || last.is_some_and(|(last, was)| last.color != shown.color || was != filled) {
-            let color = stroke(color_on(background, shown.color));
+        if !same || last.is_some_and(|(last, was)| last.color != shown.color || was != paint) {
+            let color = stroke(match paint {
+                Paint::Stroke | Paint::Fill => color_on(background, shown.color),
+                Paint::Solid => color_of_solid(background, shown.color),
+            });
             numbers(&mut out, &color);
-            out.push_str(match (color.len(), filled) {
+            out.push_str(match (color.len(), paint != Paint::Stroke) {
                 (1, false) => "G\n",
                 (_, false) => "RG\n",
                 (1, true) => "g\n",
                 (_, true) => "rg\n",
             });
         }
-        last = Some((shown, filled));
+        last = Some((shown, paint));
         // Marked content of View's own, which `ifpdf-view-drawing` finds by this tag (`dashes.rs`
-        // there): a PDF reader passes it over (ISO 32000-2, 14.6.1).
-        if let Some(list) = list.filter(|_| level.is_none()) {
-            let _ = writeln!(out, "/{LINES_TAG} /D{list} BDC");
-            level = Some(list);
+        // there): a PDF reader passes it over (ISO 32000-2, 14.6.1). So is the one round it, by which
+        // the lines of a dense hatch are thinned.
+        if let Some((hatch, line)) = list.filter(|_| level.is_none()) {
+            if let Some(hatch) = hatch {
+                let _ = writeln!(out, "/IFPDFHatch /H{hatch} BDC");
+            }
+            let _ = writeln!(out, "/{LINES_TAG} /D{line} BDC");
+            level = list;
         }
         match what {
-            What::Stroke(path) => draw(&mut out, path, shift, short, false),
-            What::Fill(path) => draw(&mut out, path, shift, short, true),
+            What::Stroke(path) => draw(&mut out, path, shift, short, "S\n"),
+            What::Fill(path) => draw(&mut out, path, shift, 0.0, "f\n"),
+            What::Solid(path) => draw(&mut out, path, shift, 0.0, "f*\n"),
+            What::Lines(_, path) => draw(&mut out, path, shift, 0.0, "S\n"),
             What::Words(words, map) => {
                 let letters = Letters::of(fonts.get(words.font).map_or("", |font| font));
                 let map = Map {
@@ -460,22 +578,30 @@ fn content<'a>(
             }
         }
     }
-    if level.is_some() {
-        out.push_str("EMC\n");
-    }
+    close(&mut out, level);
     if last.is_some() {
         out.push_str("EMC");
     }
     Ok((out, used))
 }
 
-/// One path, stroked; one smaller than `short` on both sides with a point at its start, in a subpath
-/// of its own before it: the round cap marks the pixel it is in. Or filled.
-fn draw(out: &mut String, path: &Path, shift: Point, short: f64, filled: bool) {
+/// Ends the levels of a thing: that of its list, and round it that of a hatch.
+fn close(out: &mut String, level: Option<(Option<usize>, usize)>) {
+    if let Some((hatch, _)) = level {
+        out.push_str(if hatch.is_some() {
+            "EMC\nEMC\n"
+        } else {
+            "EMC\n"
+        });
+    }
+}
+
+/// One path, painted by `operator`; one smaller than `short` on both sides with a point at its start, in
+/// a subpath of its own before it: the round cap marks the pixel it is in.
+fn draw(out: &mut String, path: &Path, shift: Point, short: f64, operator: &str) {
     let mut b = Bbox::of_points([]);
     widen(&mut b, path);
-    if !filled
-        && let Some(&Segment::MoveTo(p)) = path.0.first()
+    if let Some(&Segment::MoveTo(p)) = path.0.first()
         && b.x1 - b.x0 < short
         && b.y1 - b.y0 < short
     {
@@ -496,7 +622,7 @@ fn draw(out: &mut String, path: &Path, shift: Point, short: f64, filled: bool) {
         }
         out.push_str(operator);
     }
-    out.push_str(if filled { "f\n" } else { "S\n" });
+    out.push_str(operator);
 }
 
 /// Numbers with a space after each, at most 4 decimals (0.00004 mm).
@@ -545,6 +671,16 @@ pub(crate) fn color_on(background: Background, shown: Option<Color>) -> [u8; 3] 
         (Background::Darkened, Some(Color::Number(0 | 7)) | None) => BLACK,
         (Background::Darkened, _) => darkened(file),
         _ => file,
+    }
+}
+
+/// The color of a solid hatch: the file's on every ground, for the lines on it are told from it by
+/// theirs; only number 7 and none are the ground's opposite.
+pub(crate) fn color_of_solid(background: Background, shown: Option<Color>) -> [u8; 3] {
+    match shown {
+        Some(Color::Rgb(rgb)) => rgb,
+        Some(Color::Number(number)) if !matches!(number, 0 | 7) => color(Some(number)),
+        _ => color_on(background, shown),
     }
 }
 
@@ -620,7 +756,7 @@ fn extent(paths: &[Path], stopped: &Stopped) -> Result<Option<Bbox>, Unpaged> {
 }
 
 /// `b` made wide enough for `path`, a curve by its extremes: its control points lie outside it.
-fn widen(b: &mut Bbox, path: &Path) {
+pub(crate) fn widen(b: &mut Bbox, path: &Path) {
     let mut take = |p: Point| {
         b.x0 = b.x0.min(p.x);
         b.y0 = b.y0.min(p.y);
@@ -673,6 +809,7 @@ fn cubic([p0, p1, p2, p3]: [f64; 4], t: f64) -> f64 {
 mod tests {
     use super::*;
     use crate::aside::BOUNDS;
+    use crate::hatches::tests::squares;
     use crate::line_types::LISTS;
     use crate::read_dxf;
 
@@ -1340,5 +1477,161 @@ endstream";
         }
         let gone = objects[1].2 - objects[0].2;
         assert!((gone - 250.0 * (H + N) / 1000.0).abs() < 1.0e-3, "{gone}");
+    }
+
+    /// The hatches come first, those of blocks and of dimensions too, a pattern with its map: here mirrored
+    /// and turned, twice as long along its lines. Only its lines stand in the level the drawer thins by,
+    /// the middle one without a width. A solid is what its style leaves of the loops, in the color of the
+    /// file on every ground. The drawing's box stays that of its lines, and is that of a hatch where there
+    /// is nothing else.
+    #[test]
+    fn hatches_lie_under_the_lines() {
+        let hatch = |head: &str, loops: &[[f64; 3]], more: &str| {
+            squares(head, loops, more).replace(',', "\n")
+        };
+        let tables = "0 LAYER\n2 0\n70 0\n62 5\n0 LAYER\n2 Cut\n70 0\n62 1\n";
+        let pattern = "75 0,76 1,78 1,53 0,43 0,44 0,45 1,46 4,79 2,49 3,49 -2";
+        let blocks = "0 BLOCK\n2 P\n".to_string()
+            + &hatch("8 0,62 0,10 0,20 0,70 0", &[[0.0, 0.0, 10.0]], pattern)
+            + "0 ENDBLK\n0 BLOCK\n2 *D1\n"
+            + &hatch(
+                "8 0,62 0,10 0,20 0,70 1",
+                &[[60.0, 10.0, 10.0]],
+                "75 0,76 1",
+            )
+            + "0 ENDBLK\n";
+        let cut = line("Cut", "", [0.0, 0.0, 100.0, 0.0]);
+        let red = |solid: u8, loops: [f64; 3], more: &str| {
+            hatch(&format!("8 Cut,62 1,10 0,20 0,70 {solid}"), &[loops], more)
+        };
+        let entities = cut.clone()
+            + "0 INSERT\n8 Cut\n62 3\n2 P\n10 40\n20 40\n41 -2\n42 1\n50 90\n"
+            + "0 DIMENSION\n8 Dims\n62 5\n2 *D1\n70 32\n"
+            + &red(0, [80.0, 10.0, 10.0], "75 0,76 1")
+            + &red(1, [80.0, 25.0, 5.0], "75 0,76 1,98 0,450 1");
+        // The pattern covers s * 0.6 / 4 + s * s / 40 of its area, a third at 1.7258.
+        let content = "\
+0 w 1 j 1 J
+/OC /L1 BDC
+0 1 0 RG
+/IFPDFHatch /H0 BDC
+/IFPDFLine /D0 BDC
+41 43 m 41 37 l 41 33 m 41 27 l S
+EMC
+EMC
+/IFPDFHatch /H1 BDC
+/IFPDFLine /D0 BDC
+45 45 m 45 39 l 45 35 m 45 29 l 37 41 m 37 35 l 37 31 m 37 25 l S
+EMC
+EMC
+EMC
+/OC /L2 BDC
+0 0 1 rg
+/IFPDFLine /D1 BDC
+65 15 m 75 15 l 75 25 l 65 25 l 65 15 l h f*
+EMC
+EMC
+/OC /L1 BDC
+1 0 0 RG
+/IFPDFLine /D2 BDC
+85 15 m 95 15 l 95 25 l 85 25 l 85 15 l h S
+85 30 m 90 30 l 90 35 l 85 35 l 85 30 l h S
+5 5 m 105 5 l S
+EMC
+EMC
+endstream";
+        let sheet = made(
+            &drawn([tables, &blocks, &entities]),
+            Background::White,
+            POINT,
+            LISTS,
+        );
+        let sheet = sheet.expect("a page");
+        assert_eq!((sheet.left_out.len(), sheet.hatches_left_out), (0, 0));
+        let pdf = String::from_utf8(sheet.pdf).expect("text alone");
+        let written = pdf.split_once("stream\n").expect("a stream").1;
+        assert_eq!(written.split_once("\nendobj").expect("its end").0, content);
+        for told in [
+            "/MediaBox [0 0 110 50] /ArtBox [5 5 105 5] ",
+            "/H0 << /Dashes true >> /H1 << /Widest 1.72 /Dashes true >> ",
+        ] {
+            assert!(pdf.contains(told), "{told}: {pdf}");
+        }
+
+        // The rows of a page of these entities that paint or set a color to fill with, but for the ground.
+        let painted = |on: Background, header: &str, entities: &str| -> Vec<String> {
+            let drawing = scaled(&format!("1\n{header}"), [tables, &blocks, entities]);
+            let pdf = written_of(made(&drawing, on, POINT, LISTS));
+            assert!(header.is_empty() || !pdf.contains("/IFPDFHatch"), "{pdf}");
+            let rows = pdf.lines().filter(|row| {
+                [" S", " f*", " g", " rg"]
+                    .iter()
+                    .any(|end| row.ends_with(end))
+            });
+            rows.map(str::to_string).collect()
+        };
+        let [outer, middle, inner] = [
+            "5 5 m 15 5 l 15 15 l 5 15 l 5 5 l h ",
+            "7 7 m 13 7 l 13 13 l 7 13 l 7 7 l h ",
+            "9 9 m 11 9 l 11 11 l 9 11 l 9 9 l h ",
+        ];
+        for (style, left) in [
+            [inner, outer, middle].concat(),
+            [outer, middle].concat(),
+            outer.to_string(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let loops = [[4.0, 4.0, 2.0], [0.0, 0.0, 10.0], [2.0, 2.0, 6.0]];
+            let solid = hatch(
+                "8 0,62 2,10 0,20 0,70 1",
+                &loops,
+                &format!("75 {style},76 1"),
+            );
+            let rows = painted(Background::Black, "", &(cut.clone() + &solid));
+            assert_eq!(
+                rows[..2],
+                ["1 1 0 rg".to_string(), format!("{left}f*")],
+                "{style}"
+            );
+        }
+        for (on, seventh) in [
+            (Background::Black, "1 g"),
+            (Background::White, "0 g"),
+            (Background::Darkened, "0 g"),
+        ] {
+            for (color, expected) in [("420 16777215", "1 g"), ("420 0", "0 g"), ("62 7", seventh)]
+            {
+                let head = format!("8 0,{color},10 0,20 0,70 1");
+                let solid = hatch(&head, &[[0.0, 0.0, 10.0]], "75 0,76 1");
+                let rows = painted(on, "", &(cut.clone() + &solid));
+                let at = rows
+                    .iter()
+                    .position(|row| row.ends_with("f*"))
+                    .expect("a solid");
+                assert_eq!(rows[at - 1], expected, "{color} {on:?}");
+            }
+        }
+        // By their outline where the drawing shows no fill: no row but strokes.
+        let hollow = painted(Background::White, "9 $FILLMODE\n70 0\n", &entities);
+        assert_eq!(hollow.len(), 5);
+        assert!(
+            hollow
+                .iter()
+                .all(|row| row.ends_with(" l h S") || row.ends_with("105 5 l S"))
+        );
+
+        let alone = hatch("8 0,10 0,20 0,70 0", &[[20.0, 30.0, 10.0]], pattern);
+        let [media, art] =
+            boxes(&paged(Background::Black, ["", "", &alone], POINT).expect("a page"));
+        assert_eq!(
+            (media, art),
+            (vec![0.0, 0.0, 12.0, 12.0], vec![1.0, 1.0, 11.0, 11.0])
+        );
+    }
+
+    fn written_of(sheet: Result<Paged, Unpaged>) -> String {
+        String::from_utf8(sheet.expect("a page").pdf).expect("text alone")
     }
 }

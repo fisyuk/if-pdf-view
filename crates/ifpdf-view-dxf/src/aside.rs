@@ -9,6 +9,7 @@ use ifpdf_view_extension::Stopped;
 use ifpdf_view_shapes::flatten::Budget;
 use ifpdf_view_shapes::model::{POINTS_PER_MM, Path, Point, Segment, ShapeError, coordinate_ok};
 
+use crate::hatches::{Definition, Hatch, Hatched, MOST, Most};
 use crate::read::Map;
 use crate::texts::{Letters, Words};
 use crate::{Dashed, DxfDrawing, DxfNote, DxfPath, DxfUnit, Passes, Shown};
@@ -57,6 +58,12 @@ pub(crate) struct Aside {
     /// The layers no line of the drawing uses and its table lacks: their numbers go on after
     /// [`DxfDrawing::layers`].
     pub(crate) layers: Vec<String>,
+    /// The hatches in the order of the file, those in blocks and in dimensions too, and what the file
+    /// tells of each.
+    pub(crate) hatches: Vec<Hatch>,
+    pub(crate) definitions: Vec<Definition>,
+    /// `$FILLMODE` is 0: a hatch is shown by its outline.
+    pub(crate) hollow: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -123,17 +130,39 @@ fn round([a, b, c, d]: [Point; 4]) -> Path {
     ])
 }
 
+/// What stands beside the lines of the page.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Beside<'a> {
+    pub(crate) items: Vec<Item<'a>>,
+    /// The numbers of the dimensions and solids with something left out of them.
+    pub(crate) left_out: BTreeSet<usize>,
+    /// The hatches, in the order they are painted, before the lines, and how many are left out.
+    pub(crate) hatches: Vec<Hatched>,
+    pub(crate) hatches_left_out: usize,
+}
+
 impl DxfDrawing {
-    /// What stands beside the lines, in points as [`DxfDrawing::paths`] has them, and the numbers
-    /// of the dimensions and solids with something left out here, `steps` the bound of it; none where
-    /// `stopped` ended it.
+    /// What stands beside the lines, in points as [`DxfDrawing::paths`] has them, `steps` the bound of
+    /// all but the hatches; none where `stopped` ended it.
     pub(crate) fn beside(
         &self,
         unit: DxfUnit,
         scale: f64,
         steps: usize,
         stopped: &Stopped,
-    ) -> Option<(Vec<Item<'_>>, BTreeSet<usize>)> {
+    ) -> Option<Beside<'_>> {
+        self.beside_within(unit, scale, steps, MOST, stopped)
+    }
+
+    /// [`DxfDrawing::beside`], `most` the bounds of the hatches.
+    pub(crate) fn beside_within(
+        &self,
+        unit: DxfUnit,
+        scale: f64,
+        steps: usize,
+        most: Most,
+        stopped: &Stopped,
+    ) -> Option<Beside<'_>> {
         let f = unit.millimeters() * scale * POINTS_PER_MM;
         let passes = Passes::new(stopped);
         let mut budget = Budget::new(steps);
@@ -145,13 +174,14 @@ impl DxfDrawing {
             ..Map::ID
         };
         let mut left_out = BTreeSet::new();
-        let mut over = false;
+        // The number of the one that reached the bound: from it on each is left out whole.
+        let mut over = None;
         for (of, thing) in &self.aside.things {
             if !passes.go_on() {
                 return None;
             }
             let item = match thing {
-                _ if over => Err(ShapeError::Coordinate),
+                _ if over.is_some() => Err(ShapeError::Coordinate),
                 Thing::Line(path) => match self.path(path, f, &mut budget, &passes) {
                     Ok(None) => return None,
                     Ok(Some(made)) => Ok((path.shown, Drawn::Line(path.dashed, made))),
@@ -185,12 +215,19 @@ impl DxfDrawing {
                     left_out.insert(*of);
                     if let ShapeError::TooLarge { .. } = error {
                         // Half a picture would mislead.
-                        over = true;
+                        over = Some(*of);
                         out.retain(|item| item.of != *of);
                     }
                 }
             }
         }
-        Some((out, left_out))
+        let gone = |of: usize| over.is_some_and(|over| of >= over) && left_out.contains(&of);
+        let (hatches, hatches_left_out) = self.hatched(f, gone, most, &passes)?;
+        Some(Beside {
+            items: out,
+            left_out,
+            hatches,
+            hatches_left_out,
+        })
     }
 }

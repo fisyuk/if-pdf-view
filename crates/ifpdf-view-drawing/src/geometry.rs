@@ -17,9 +17,9 @@ use ifpdf_host::Cancel;
 use ifpdf_model::BoxKind;
 use ifpdf_view_document::Document;
 
-use crate::dashes::{self, Color, Pattern, Thing, Track, Wrong};
+use crate::dashes::{self, Color, Hatch, Pattern, Thing, Track, Wrong};
 use crate::fills::{self, Fill};
-use crate::{DrawError, LayerChoice, canceled, engine_of, page_of, refused};
+use crate::{DrawError, LayerChoice, LineWeight, canceled, engine_of, page_of, refused};
 
 /// The painted geometry of one page, walked once, with the crosses of its images'
 /// frames.
@@ -33,8 +33,13 @@ pub struct Painted {
     crosses_refused: Option<&'static str>,
     /// Where the content of each layer and each rule over layers is, by its object.
     layers: HashMap<[u32; 2], LayerPlace>,
+    /// The lines of the patterns of hatches, by their objects; none on a page of another kind than one
+    /// of lines.
+    hatches: HashMap<u32, Hatch>,
     /// What the page tells of its lines, for the walk of [`Painted::of_lines`] alone.
     told: Option<Lines>,
+    /// The page breaks a rule of a page of lines: View draws none of its lines.
+    left_to_engine: bool,
 }
 
 /// The colors and the dashes of the lines of a page that tells them,
@@ -84,6 +89,14 @@ const NO_RECTANGLE: Wrong = Wrong {
     reason: "in no level of lines, and no ground, for it is not one rectangle",
 };
 
+/// The bytes a walked page holds for each of its objects.
+///
+///
+pub(crate) const OBJECT_BYTES: u64 = 1 << 10;
+
+/// A ring an ink paints: its points, and whether it is closed ([`Painted::ink_rings`]).
+pub type InkRing = (Vec<[f64; 2]>, bool);
+
 /// The lines of an image's cross, two points each.
 type Cross = Vec<[[f64; 2]; 2]>;
 
@@ -113,28 +126,31 @@ pub enum Strokes {
 
 impl Painted {
     /// Walks `page` (numbered as [`crate::EngineRender`] asks the engine) of `document` under
-    /// `layers`, the annotations as the pictures draw them.
+    /// `layers`, the annotations as the pictures draw them. On a page of lines with the levels that tell
+    /// the lines of a hatch, which nobody reads on another.
     pub fn new(
         document: &Document,
         page: usize,
         layers: &LayerChoice,
         cancel: &Cancel,
     ) -> Result<Painted, DrawError> {
-        Painted::walked(document, page, layers, false, cancel).map(|(painted, _)| painted)
+        let lines = document.made().is_some_and(|made| made.lines);
+        Painted::walked(document, page, layers, lines, cancel).map(|(painted, _)| painted)
     }
 
     /// The walk of a page of lines, for View's drawer ([`crate::lines`]): that of [`Painted::new`],
-    /// and what the page tells of its lines, the colors it names drawn. A page that breaks a rule of
-    /// the interface ("A page of lines" of `ifpdf-view-extension`) is refused, and so stays the
-    /// engine's; the log says why, of every other refusal too.
+    /// and what the page tells of its lines, the colors it names drawn. The lines of a page that
+    /// breaks a rule of the interface ("A page of lines" of `ifpdf-view-extension`) stay the engine's
+    /// ([`Painted::left_to_engine`]), and the tools read its walk all the same; the log says why, of every
+    /// refusal too.
     pub(crate) fn of_lines(
         document: &Document,
         page: usize,
         layers: &LayerChoice,
         cancel: &Cancel,
     ) -> Result<Painted, DrawError> {
-        let logged = |object: Option<u32>, error: DrawError| {
-            if error != DrawError::Canceled {
+        let logged = |object: Option<u32>, error: &DrawError| {
+            if *error != DrawError::Canceled {
                 tracing::warn!(
                     format = document.made().map(|made| made.id.as_str()),
                     page,
@@ -143,18 +159,36 @@ impl Painted {
                     "a page of lines is left to the engine, without lines of View's"
                 );
             }
-            error
         };
-        let refusal = |error: DrawError| logged(None, error);
-        let (mut painted, crop) =
-            Painted::walked(document, page, layers, true, cancel).map_err(refusal)?;
-        let told = match dashes::told(&painted.geometry, crop) {
-            Ok(Some(told)) if painted.ground_is_a_rectangle(cancel).map_err(refusal)? => told,
-            Ok(None) => return Ok(painted),
+        let (mut painted, crop) = Painted::walked(document, page, layers, true, cancel)
+            .inspect_err(|error| logged(None, error))?;
+        match painted.lines_told(document, crop, cancel) {
+            Ok(told) => painted.told = told,
+            Err((_, DrawError::Canceled)) => return Err(DrawError::Canceled),
+            Err((object, error)) => {
+                logged(object, &error);
+                painted.left_to_engine = true;
+            }
+        }
+        Ok(painted)
+    }
+
+    /// What the walked page tells of its lines; none where it has no level of them. A refusal is with
+    /// the object that breaks a rule, if one does.
+    fn lines_told(
+        &self,
+        document: &Document,
+        crop: Option<[f64; 4]>,
+        cancel: &Cancel,
+    ) -> Result<Option<Lines>, (Option<u32>, DrawError)> {
+        let refusal = |error: DrawError| (None, error);
+        let told = match dashes::told(&self.geometry, crop) {
+            Ok(Some(told)) if self.ground_is_a_rectangle(cancel).map_err(refusal)? => told,
+            Ok(None) => return Ok(None),
             wrong => {
                 let wrong = wrong.err().unwrap_or(NO_RECTANGLE);
                 let error = refused("draw.lines", wrong.reason);
-                return Err(logged(Some(wrong.object), error));
+                return Err((Some(wrong.object), error));
             }
         };
         let mut dashed: HashMap<u32, (Arc<Pattern>, Vec<Track>)> = HashMap::new();
@@ -167,7 +201,7 @@ impl Painted {
         query.strokes = StrokeAs::Path;
         query.budget = None;
         query.cancel = cancel.clone();
-        (painted.geometry)
+        (self.geometry)
             .edges(&query, &mut |hit: Hit<'_>| {
                 let object = hit.object.index;
                 match (hit.part, told.objects.get(&object)) {
@@ -214,7 +248,7 @@ impl Painted {
             Color::Told(_) => drawn.next().unwrap_or_default(),
             Color::Own(samples) => samples,
         });
-        painted.told = Some(Lines {
+        Ok(Some(Lines {
             samples: samples.collect(),
             colors: (told.objects.into_iter())
                 .filter_map(|(object, thing)| Some((object, thing.stroke?)))
@@ -222,8 +256,12 @@ impl Painted {
             dashed,
             fills,
             bytes,
-        });
-        Ok(painted)
+        }))
+    }
+
+    /// Whether the lines of a page of lines are left to the engine, for it breaks a rule of them.
+    pub(crate) fn left_to_engine(&self) -> bool {
+        self.left_to_engine
     }
 
     /// The ground of the page is one rectangle, or the page has none. The first hit of the query is
@@ -250,7 +288,7 @@ impl Painted {
         Ok(rectangle)
     }
 
-    /// The walk, and the page's crop box.
+    /// The walk, with the levels of marked content where `marked`, and the page's crop box.
     fn walked(
         document: &Document,
         page: usize,
@@ -279,11 +317,13 @@ impl Painted {
         });
         let layers = layer_places(geometry.objects(), crop);
         let painted = Painted {
+            hatches: dashes::hatches(&geometry),
             geometry,
             crosses,
             crosses_refused,
             layers,
             told: None,
+            left_to_engine: false,
         };
         Ok((painted, crop))
     }
@@ -295,14 +335,32 @@ impl Painted {
         self.layers.get(&object).copied()
     }
 
-    /// How many objects the page has.
-    pub(crate) fn objects(&self) -> usize {
-        self.geometry.objects().len()
+    /// The bytes the walked page is taken to hold: the engine tells its objects alone,
+    /// and the paths kept for the dashes and the
+    /// fills are counted.
+    pub fn bytes(&self) -> u64 {
+        let paths = self.told.as_ref().map_or(0, |told| told.bytes);
+        self.geometry.objects().len() as u64 * OBJECT_BYTES + paths as u64
     }
 
-    /// The bytes of the paths kept for the dashes and the fills.
-    pub(crate) fn dashed_bytes(&self) -> usize {
-        self.told.as_ref().map_or(0, |told| told.bytes)
+    /// The rings `ink` paints (its name's bytes), a fill's outlines and holes and a stroke's paths,
+    /// as points of default user space within `tolerance` points, each with whether it is closed: of
+    /// the content that is off too, whatever layers the page was walked under
+    /// (`PageGeometry::ink`).
+    pub fn ink_rings(
+        &self,
+        ink: &[u8],
+        tolerance: f64,
+        cancel: &Cancel,
+    ) -> Result<Vec<InkRing>, DrawError> {
+        let paths = (self.geometry.ink(ink, tolerance, cancel))
+            .map_err(|error| geometry_error(error, cancel))?;
+        let rings = paths.paths.into_iter().flat_map(|path| {
+            let areas = path.area.into_iter();
+            let areas = areas.flat_map(|area| std::iter::once(area.outer).chain(area.holes));
+            areas.chain(path.lines)
+        });
+        Ok(rings.map(|ring| (ring.points, ring.closed)).collect())
     }
 
     /// The samples of the colors [`Painted::middles`] names, by the plates' names in View; none
@@ -327,16 +385,25 @@ impl Painted {
     /// engine's), as polylines within `tolerance` points, in paint order (`PageGeometry::edges`),
     /// whole over the gaps the file's own dashes leave. On a page that tells its lines the dashes of
     /// a dashed one that meet the area stand in its place, by the length `pixel` of a device pixel and
-    /// drawn in by `into` for the line's weight ([`dashes::lay`]), and each line has its color. No work
-    /// bound; a stop by `cancel` is [`DrawError::Canceled`].
+    /// drawn in by `into` for the line's weight ([`dashes::lay`]), and each line has its color. Of a
+    /// hatch the lines too dense for this weight are left out, and its dashes are drawn in as well. No
+    /// work bound; a stop by `cancel` is [`DrawError::Canceled`].
     pub(crate) fn middles(
         &self,
         area: [f64; 4],
         [tolerance, pixel, into]: [f64; 3],
         cancel: &Cancel,
     ) -> Result<Middles, DrawError> {
+        // A dash of a hatch cut by the query is drawn in from the cut: no farther than `into` from it, so
+        // the cut lies that much outside of the area.
+        let cut = match self.hatches.values().any(|hatch| hatch.dashes) {
+            true => into,
+            false => 0.0,
+        };
+        let [x0, y0, x1, y1] = area;
+        let width = 2.0 * into + LineWeight::default().width() * pixel;
         let mut query = Query::default();
-        query.region = Region::Rect(area);
+        query.region = Region::Rect([x0 - cut, y0 - cut, x1 + cut, y1 + cut]);
         query.tolerance = tolerance;
         query.strokes = StrokeAs::Path;
         query.budget = None;
@@ -347,6 +414,10 @@ impl Painted {
                 if hit.object.visible && hit.part == Part::Stroke {
                     let told = self.told.as_ref();
                     let object = &hit.object.index;
+                    let hatch = self.hatches.get(object).copied().unwrap_or_default();
+                    if hatch.widest.is_some_and(|widest| widest < width) {
+                        return Flow::Continue;
+                    }
                     if let Some((pattern, parts)) = told.and_then(|t| t.dashed.get(object)) {
                         for part in parts {
                             let near = [tolerance, pixel, into];
@@ -355,7 +426,10 @@ impl Painted {
                     } else {
                         let lines = hit.edges.iter();
                         let lines = lines.filter_map(|edge| polyline(edge, hit.tolerance));
-                        found.lines.extend(lines);
+                        found.lines.extend(lines.map(|line| match hatch.dashes {
+                            true => dashes::shorter(line, into),
+                            false => line,
+                        }));
                     }
                     if let Some(told) = told {
                         let color = told.colors.get(object).copied();
@@ -430,10 +504,11 @@ impl Painted {
     /// engine's) of the parts that count for `inks`, View's names of the inks shown,
     /// as polylines within `tolerance` points (a curve at its hit's own tolerance, which may be
     /// coarser), each with the indices in `inks` of those it counts by, the strokes as `strokes`
-    /// says. `budget` is the work left
+    /// says; without the lines of the patterns of hatches, whose ends would crowd out the corners of the
+    /// contour. `budget` is the work left
     /// (the engine's `Query::budget`: the candidates of the page's index, the points flattened
     /// and the polygon operations' points), lessened by this query's; `Ok(None)` where the engine
-    /// gave up at it, with nothing left.
+    /// gave up at it, with nothing left. A `cancel` set ends the query as [`DrawError::Canceled`].
     pub fn edges(
         &self,
         area: [f64; 4],
@@ -441,8 +516,12 @@ impl Painted {
         strokes: Strokes,
         inks: &[&str],
         budget: &mut u64,
+        cancel: Option<&Cancel>,
     ) -> Result<Option<Vec<PaintedEdge>>, DrawError> {
         let mut query = Query::default();
+        if let Some(cancel) = cancel {
+            query.cancel = cancel.clone();
+        }
         query.region = Region::Rect(area);
         query.tolerance = tolerance;
         query.strokes = match strokes {
@@ -455,7 +534,7 @@ impl Painted {
             .geometry
             .edges(&query, &mut |hit: Hit<'_>| {
                 let by = counted(hit.object, hit.part, inks);
-                if !by.is_empty() {
+                if !by.is_empty() && !self.hatches.contains_key(&hit.object.index) {
                     for edge in &hit.edges {
                         if let Some(points) = polyline(edge, hit.tolerance) {
                             found.push(PaintedEdge {
@@ -1095,10 +1174,55 @@ mod tests {
             .expect("dashes");
         // 80 long: 4 periods, the first and the last dash half.
         assert_eq!(dashes.lines.len(), 5);
-        let edges = (painted.edges(area, 0.1, Strokes::Middle, &["Black"], &mut { 1 << 20 }))
-            .expect("the edges")
-            .expect("within the budget");
+        let edges = (painted.edges(
+            area,
+            0.1,
+            Strokes::Middle,
+            &["Black"],
+            &mut { 1 << 20 },
+            None,
+        ))
+        .expect("the edges")
+        .expect("within the budget");
         let points: Vec<_> = edges.into_iter().map(|edge| edge.points).collect();
         assert_eq!(points, [[[10.0, 50.0], [90.0, 50.0]]]);
+    }
+
+    /// the pieces of a hatch are drawn in for a thick line as if each were whole, wherever the
+    /// area asked for cuts them. Defect: a mark along the edge of a tile where the pattern has a gap.
+    #[test]
+    fn a_piece_is_drawn_in_alike_in_every_area() {
+        let list = "/Properties << /D0 << /Color [0] >> /H0 << /Dashes true >> >>";
+        // Pieces of 8 from 10 on, with gaps of 4.
+        let pieces: String = (0..6)
+            .map(|i| format!("{} 50 m {} 50 l ", 10 + 12 * i, 18 + 12 * i))
+            .collect();
+        let content = format!("0 w 0 G /IFPDFHatch /H0 BDC /IFPDFLine /D0 BDC {pieces}S EMC EMC");
+        let file = crate::dashes::pdf([100, 100], list, &content);
+        let document = Document::open(file).expect("the file opens");
+        let cancel = Cancel::new();
+        let painted =
+            Painted::of_lines(&document, 1, &LayerChoice::Document, &cancel).expect("the walk");
+        // Of the width 8 at a pixel to a point.
+        let into = (8.0 - 1.25) / 2.0;
+        // 4 before the end of the second piece, 2 past the beginning of the fifth.
+        let area = [26.0, 40.0, 60.0, 60.0];
+        let within = |asked: [f64; 4]| -> Vec<[f64; 2]> {
+            let found = painted.middles(asked, [0.1, 1.0, into], &cancel);
+            let ends = found.expect("the pieces").lines.into_iter().map(|line| {
+                let [first, last] = [line[0], line[line.len() - 1]];
+                [first[0].max(area[0]), last[0].min(area[2])]
+            });
+            ends.filter(|[from, to]| from <= to).collect()
+        };
+        let whole = within([0.0, 0.0, 100.0, 100.0]);
+        let expected = [[22.0, 30.0], [34.0, 42.0], [46.0, 54.0]]
+            .map(|[from, to]| [f64::max(from + into, area[0]), to - into]);
+        for found in [whole, within(area)] {
+            let near = found.len() == expected.len()
+                && (found.iter().flatten().zip(expected.iter().flatten()))
+                    .all(|(a, b)| (a - b).abs() < 1e-6);
+            assert!(near, "{found:?} for {expected:?}");
+        }
     }
 }

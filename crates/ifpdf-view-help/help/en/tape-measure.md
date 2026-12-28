@@ -35,7 +35,7 @@ words: ruler, measure distance, length, angle, dimension, tape, trap width, snap
 - A line up to 12 pixels wide on the screen catches by its middle, so the distance from one crease to another is exact; a thin dashed line catches in its gaps too. Zoom in until a line is wider, and its sides and corners catch as well; the outer tip of a sharp corner may not.
 - To place or move an end freely for a moment, hold Cmd on macOS or Ctrl on Windows and Linux.
 - Page boxes catch only while they are drawn: {cmd:view.boxes}. Hidden layers and inks do not catch.
-- Snapping finds lines from the vectors of the file: an image catches by its edges, not by what it shows. In a very dense place of the artwork an end may not snap.
+- Snapping finds lines from the vectors of the file: an image catches by its edges, not by what it shows. In a very dense place of the artwork an end may not snap. Where the search takes longer, the end snaps a moment after the pointer stops: wait for it before you click or let go of the button.
 - Under **Staggered cut** of {cmd:repeat.on}, an end does not snap to the artwork.
 - If you choose {cmd:view.draw.stop} while the edges of a heavy page are still being found, an end does not snap to the artwork until you change the view, pick another tool, or turn **Snap to edges** off and on.
 - The line stays when you pick another tool and comes back with {tool:view.tape}.

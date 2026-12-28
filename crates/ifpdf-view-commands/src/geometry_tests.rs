@@ -5,14 +5,16 @@
 //!
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use ifpdf_view_document::testing::{
     EDGES_LAYER, EDGES_MY, EDGES_PANEL, EDGES_TURNED, EDGES_X, OVERHANG_PAGE, OVERHANG_TRIM,
     SEAMLESS_PAGE, SEAMLESS_STEP, SEAMLESS_TRIM, SNAPS_CREASE, SNAPS_DISC, SNAPS_INSET, SNAPS_PAGE,
-    SNAPS_UPRIGHT, SNAPS_WIDE, STAGGERED_DIE, edges_pdf, edges_turn, overhang_pdf, seamless_pdf,
-    snaps_pdf, staggered_pdf,
+    SNAPS_UPRIGHT, SNAPS_WIDE, STAGGERED_DIE, edges_pdf, edges_turn, overhang_pdf, pages_pdf,
+    seamless_pdf, snaps_pdf, staggered_pdf,
 };
-use ifpdf_view_drawing::EngineRender;
+use ifpdf_view_document::{Document, MadeOf};
+use ifpdf_view_drawing::{CUT_PAGE_BYTES, EngineRender, KEPT_BYTES, Kept};
 use ifpdf_view_qc::{Apart, BUDGET};
 use serde_json::json;
 
@@ -25,6 +27,10 @@ use crate::gauge::GAUGE;
 use crate::jobs::JobError;
 use crate::session::Kind;
 use crate::{MISREGISTRATION, PointerEvent, PointerKind, SurfacePoint};
+
+/// The questions of a move whose answer comes late.
+#[path = "catch_tests.rs"]
+mod late;
 
 const MM: f64 = 72.0 / 25.4;
 
@@ -352,6 +358,116 @@ fn a_stop_holds_the_walk() {
     stop(&mut bench);
     bench.run("tool.pick", json!({ "id": GAUGE }));
     assert_eq!(polled(&mut bench), [1, 1], "nothing was stopped");
+}
+
+/// one walk of a page for all who read it, by the holder's
+/// count of the walks started. Defects: a taker that walks for itself; a staggered cut that looks for
+/// a walk by its layers, or loses the ink of what is off.
+#[test]
+fn one_walk_of_a_page() {
+    let folder = Folder::new("one-walk-of-a-page");
+    let started = |bench: &Bench| bench.session.kept_walks_started();
+    // A second window on the document of the first.
+    let twin = |bench: &mut Bench| {
+        let second = bench.session.open_window();
+        let view = bench.session.views[&bench.window].clone();
+        bench.session.views.insert(second, view);
+        second
+    };
+    let shown = |file: &[u8]| {
+        let mut bench = Bench::new(Arc::new(EngineRender), 2);
+        points(&mut bench);
+        bench.session.set_area(bench.window, 900.0, 900.0, 1.0);
+        bench.open(&folder.file("page.pdf", file));
+        settle(&mut bench);
+        bench
+    };
+    let gauge = json!({ "id": GAUGE });
+    let walk = |bench: &Bench, window| {
+        let view = bench.session.view(window).expect("a view");
+        let walk = bench.session.walk_held(view).expect("the walk is in");
+        walk.as_ref().expect("walked").clone()
+    };
+
+    // Two windows on one page.
+    let mut bench = shown(&edges_pdf());
+    let (one, two) = (bench.window, twin(&mut bench));
+    bench.run_in(one, "tool.pick", gauge.clone());
+    bench.run_in(two, "tool.pick", gauge.clone());
+    settle(&mut bench);
+    assert_eq!(started(&bench), 1, "two windows");
+    assert!(walk(&bench, one).same(&walk(&bench, two)));
+
+    // A staggered cut by "Die cut", whose layer the file has off: with no walk held, beside the same
+    // window's gauge, and in a second window that shows the layer beside the first's gauge.
+    let faces = |bench: &Bench| -> Vec<String> {
+        let open = bench.session.documents.values().next().expect("open");
+        assert!(!open.dies.is_empty(), "the die is read");
+        (open.dies.iter().map(|die| format!("{:?}", die.read))).collect()
+    };
+    let stagger = |bench: &mut Bench, window| {
+        bench.run_in(window, "repeat.on", json!({}));
+        let cut = json!({ "on": true, "ink": "Die cut" });
+        bench.run_in(window, "repeat.stagger", cut);
+        settle(bench);
+        let view = bench.session.view(window).expect("a view");
+        let cut = view.repetition().and_then(|repeat| repeat.cut);
+        assert!(cut.is_some(), "the cut in effect");
+    };
+    let mut bench = shown(&staggered_pdf());
+    let window = bench.window;
+    stagger(&mut bench, window);
+    let alone = faces(&bench);
+    assert_eq!(started(&bench), 1, "the die's own walk");
+
+    let mut bench = shown(&staggered_pdf());
+    let window = bench.window;
+    bench.run("tool.pick", gauge.clone());
+    settle(&mut bench);
+    stagger(&mut bench, window);
+    assert_eq!(started(&bench), 1, "the gauge's walk serves the die");
+    assert_eq!(faces(&bench), alone);
+
+    let mut bench = shown(&staggered_pdf());
+    let (one, two) = (bench.window, twin(&mut bench));
+    bench.window = two;
+    on_layer(&mut bench, "layer.visible", "Die line", Some(true)).expect("the layer");
+    bench.window = one;
+    bench.run_in(one, "tool.pick", gauge);
+    settle(&mut bench);
+    let layers = [one, two].map(|window| bench.session.view(window).map(|v| v.drawn().layers));
+    assert_ne!(layers[0], layers[1], "the layer is off in one window alone");
+    stagger(&mut bench, two);
+    assert_eq!(started(&bench), 1, "a walk under other layers serves it");
+    assert_eq!(faces(&bench), alone);
+
+    // A drawing, drawn one sample to a pixel, measured.
+    let lines = b"10 10 m 60 40 l S 10 40 m 60 10 l S".to_vec();
+    let pdf = pages_pdf(72.0, 72.0, &[(String::from("<< >>"), lines)]);
+    let mut bench = shown(&pdf);
+    let made = MadeOf {
+        id: String::from("test.lines"),
+        format: String::from("Lines"),
+        bytes: 1,
+        hash: [0; 32],
+        hash_time: Duration::ZERO,
+        time: Duration::ZERO,
+        lines: true,
+    };
+    let document = Document::open_made(pdf, made).expect("the drawing opens");
+    let open = bench.session.documents.values_mut().next().expect("open");
+    open.kept = Kept::with_cut_pages(&document, KEPT_BYTES, CUT_PAGE_BYTES);
+    open.document = document;
+    let window = bench.window;
+    bench.session.with_view(window, |view| view.lines = true);
+    bench.run("tool.pick", json!({ "id": crate::TAPE }));
+    bench.run("view.zoom.set", json!({ "scale": 4.0 }));
+    settle(&mut bench);
+    let held = walk(&bench, window).painted().bytes();
+    assert!(held > 0, "measured");
+    let open = bench.session.documents.values().next().expect("open");
+    assert_eq!(open.kept.held() - open.kept.store_held(), held, "once");
+    assert_eq!(started(&bench), 1, "the tiles and the tape");
 }
 
 /// The place snapped to from `by` pixels beside `meant`, both shown points.

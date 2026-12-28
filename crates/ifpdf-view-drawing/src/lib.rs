@@ -103,7 +103,7 @@ pub use cover::{
 pub use cut::{CUT_NEAR, Class, Cut, CutEdge, CutFace, CutPlace, Mask};
 pub use field::{Field, Repeat, Run};
 pub use finer::{FINER_BYTES, FINER_RATIO, Finer, finer};
-pub use geometry::{LayerPlace, Painted, PaintedEdge, Strokes};
+pub use geometry::{InkRing, LayerPlace, Painted, PaintedEdge, Strokes};
 pub use letters::{LETTER_GLYPHS, LetterFont, LetterRun, Letters};
 pub use light::{
     LeveledBase, Overlay, TrialLevels, apply_levels, even_covered, shaded, simulate, trial_levels,
@@ -197,22 +197,57 @@ pub const CUT_PAGE_BYTES: u64 = 0;
 
 /// The engine's store of decoded page parts kept between the pictures of one document, the
 /// bound of its cut page records, the renders' `limits.cut_page_bytes` (`preview_options`), and
-/// for a window's store the walk of a page of lines alone; a clone shares the store. Empty for a
+/// for a window's store the walks of the document's pages; a clone shares the store. Empty for a
 /// file that is not a PDF.
 #[derive(Clone)]
 pub struct Kept {
     store: Option<KeptDocument>,
     cut_page_bytes: u64,
-    /// The holder of the page's walk; none in a store
-    /// that is not a window's, whose tiles are read and never shown.
+    /// The holder of the pages' walks; none in a
+    /// store that is not a window's, whose tiles are read and never shown.
     walks: Option<Arc<Walks<Painted>>>,
     /// The holder is another store's, which counts its bytes.
     shares: bool,
 }
 
-/// The bytes a walked page holds for each of its objects.
-///
-const OBJECT_BYTES: u64 = 1 << 10;
+/// The walk of a page as a window holds it: while it lives, every taker of the page finds it.
+#[derive(Clone)]
+pub struct PageWalk {
+    walk: Arc<Walk<Painted>>,
+    painted: Arc<Painted>,
+}
+
+impl PageWalk {
+    /// What was walked, shared by all who hold the walk.
+    pub fn painted(&self) -> &Arc<Painted> {
+        &self.painted
+    }
+
+    /// What was walked, the walk itself let go of at once: nobody finds or counts it by this hold
+    /// any more, whenever the page's memory is freed.
+    pub fn into_painted(self) -> Arc<Painted> {
+        self.painted
+    }
+
+    /// Whether two hold one walk.
+    pub fn same(&self, other: &PageWalk) -> bool {
+        Arc::ptr_eq(&self.walk, &other.walk)
+    }
+}
+
+impl std::ops::Deref for PageWalk {
+    type Target = Painted;
+
+    fn deref(&self) -> &Painted {
+        &self.painted
+    }
+}
+
+impl fmt::Debug for PageWalk {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.painted.fmt(f)
+    }
+}
 
 impl Kept {
     /// A store for `document` holding at most `bytes`, its cut page records under the engine's
@@ -236,7 +271,7 @@ impl Kept {
         }
     }
 
-    /// The store with the holder of `of`'s walk in place of its own: one document has one.
+    /// The store with the holder of `of`'s walks in place of its own: one document has one.
     pub fn with_walks_of(self, of: &Kept) -> Kept {
         Kept {
             walks: of.walks.clone(),
@@ -253,17 +288,60 @@ impl Kept {
             .unwrap_or_default()
     }
 
-    /// The bytes the store holds, the page's walk among them.
+    /// The walk of `page` of `document` under `layers`, waited for until `cancel` is set: the one
+    /// somebody holds, else one started here.
+    pub fn walk(
+        &self,
+        document: &Document,
+        page: usize,
+        layers: &LayerChoice,
+        cancel: &Cancel,
+    ) -> Result<PageWalk, DrawError> {
+        self.joined(document, (page, layers.clone()), false, cancel)
+    }
+
+    /// [`Kept::walk`] for a reader whose answer is the same under any layers
+    /// ([`Painted::ink_rings`]): any walk of the page does.
+    pub fn walk_of_any_layers(
+        &self,
+        document: &Document,
+        page: usize,
+        layers: &LayerChoice,
+        cancel: &Cancel,
+    ) -> Result<PageWalk, DrawError> {
+        self.joined(document, (page, layers.clone()), true, cancel)
+    }
+
+    fn joined(
+        &self,
+        document: &Document,
+        key: walk::Key,
+        any_layers: bool,
+        cancel: &Cancel,
+    ) -> Result<PageWalk, DrawError> {
+        let walked = walked(document, &key);
+        let walk = match &self.walks {
+            Some(walks) => walks.join(key, any_layers, walked),
+            None => Walks::new().join(key, any_layers, walked),
+        };
+        let painted = walk.wait(cancel)?;
+        Ok(PageWalk { walk, painted })
+    }
+
+    /// The walks of pages started for the document.
+    pub fn walks_started(&self) -> u64 {
+        self.walks.as_ref().map_or(0, |walks| walks.started())
+    }
+
+    /// The bytes the store holds, among them every walk of a page that somebody
+    /// holds, once.
     pub fn held(&self) -> u64 {
         let walks = self.walks.as_ref().filter(|_| !self.shares);
-        let bytes = |painted: &Painted| {
-            painted.objects() as u64 * OBJECT_BYTES + painted.dashed_bytes() as u64
-        };
-        let walked = walks.map_or(0, |walks| walks.held(bytes));
+        let walked = walks.map_or(0, |walks| walks.held(Painted::bytes));
         self.store_held().saturating_add(walked)
     }
 
-    /// The bytes of the engine's store alone: what grows with the calls, for the walk is made once.
+    /// The bytes of the engine's store alone: what grows with the calls, for a walk is made once.
     pub fn store_held(&self) -> u64 {
         self.counted().held
     }
@@ -310,7 +388,8 @@ impl Kept {
         self.counted().redone
     }
 
-    /// Drops every entry of the store and the page's walk.
+    /// Drops every entry of the store and the walk kept for the tiles; one that a
+    /// window holds stays, and is counted.
     pub fn clear(&self) {
         if let Some(kept) = &self.store {
             kept.clear();
@@ -1023,8 +1102,14 @@ impl EngineRender {
             column,
             row,
         });
-        if let Some(walk) = walk.filter(|_| preview.k == 1)
-            && let Some(painted) = walk.wait(&request.cancel)?
+        let painted = match walk.filter(|_| preview.k == 1) {
+            Some(walk) => match walk.wait(&request.cancel) {
+                Err(DrawError::Canceled) => return Err(DrawError::Canceled.into()),
+                walked => walked.ok().filter(|painted| !painted.left_to_engine()),
+            },
+            None => None,
+        };
+        if let Some(painted) = painted
             && let Ok(matrix) = self.raster_matrix(document, request, raster)
         {
             let drawn = (region, planes.as_slice());
@@ -1064,14 +1149,29 @@ fn walk_of(document: &Document, request: &PlatesRequest) -> Option<Arc<Walk<Pain
     if !document.made().is_some_and(|made| made.lines) {
         return None;
     }
-    let (page, layers) = (request.page, request.drawn.layers.clone());
-    let walked = {
-        let (document, layers) = (document.clone(), layers.clone());
-        move |cancel: &Cancel| Painted::of_lines(&document, page, &layers, cancel)
-    };
+    let key = (request.page, request.drawn.layers.clone());
+    let walked = walked(document, &key);
     match &request.kept {
-        Some(kept) => Some(kept.walks.as_ref()?.take((page, layers), walked)),
-        None => Some(Walks::new().take((page, layers), walked)),
+        Some(kept) => Some(kept.walks.as_ref()?.take(key, walked)),
+        None => Some(Walks::new().take(key, walked)),
+    }
+}
+
+/// What walks the page of `key` in `document`.
+fn walked(
+    document: &Document,
+    key: &walk::Key,
+) -> impl FnOnce(&Cancel) -> Result<Painted, DrawError> + Send + 'static {
+    let (document, (page, layers)) = (document.clone(), key.clone());
+    // One walk serves the drawer of lines and the tools: it tells the lines' colors and dashes too.
+    let lines = document.made().is_some_and(|made| made.lines);
+    move |cancel: &Cancel| {
+        let walk = if lines {
+            Painted::of_lines
+        } else {
+            Painted::new
+        };
+        walk(&document, page, &layers, cancel)
     }
 }
 
@@ -1303,7 +1403,7 @@ mod tests {
         EngineRender.plates(&document, &request).expect("the tiles");
         assert_eq!(
             window.held(),
-            2 * OBJECT_BYTES,
+            2 * geometry::OBJECT_BYTES,
             "the window counts the walk"
         );
         assert_eq!(window.store_held(), 0, "no call went through its store");

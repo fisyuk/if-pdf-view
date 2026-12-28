@@ -30,6 +30,12 @@ pub const TOLERANCE: f64 = 0.25;
 ///
 ///
 pub const BUDGET: u64 = 8 * ifpdf_geometry::WORK_PER_MS;
+/// The work the questions of a frame's newest move may take together, for all the windows:
+/// 5 ms of the engine's reference machine, 16.1 at the
+/// worst pace of [`BUDGET`]'s doc, under a frame of 16.7 at 60 Hz. What does not fit goes to a job.
+pub const MOVE_BUDGET: u64 = 5 * ifpdf_geometry::WORK_PER_MS;
+/// The work one question may take in that job: the engine's own default, about 21 ms.
+pub const LATE_BUDGET: u64 = 1 << 21;
 
 /// Where to look: the pointer's foot (shown points), the lines' angle on the shown page
 /// (degrees counterclockwise from the level, y down), a logical pixel in shown points.
@@ -288,6 +294,7 @@ mod tests {
                 Strokes::Outline,
                 inks,
                 &mut left,
+                None,
             )
             .unwrap()
             .unwrap();

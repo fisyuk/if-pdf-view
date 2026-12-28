@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use ifpdf_host::Cancel;
@@ -83,6 +83,8 @@ pub(crate) mod attend;
 pub(crate) mod barcodes;
 #[path = "breaks.rs"]
 pub(crate) mod breaks;
+#[path = "catch.rs"]
+pub(crate) mod catch;
 #[path = "changed.rs"]
 pub(crate) mod changed;
 #[path = "comments.rs"]
@@ -497,6 +499,9 @@ enum Kind {
     /// The reading of a page's live text for the Size Gauge's readout, under the view's letters
     /// generation.
     Letters,
+    /// The open questions of a window's newest move, on a thread of its own, under the move's number.
+    ///
+    Catch,
     /// The reading of a PDF page's forms and their layout data for Objects, under its own
     /// generation.
     Objects,
@@ -765,6 +770,9 @@ pub struct Session {
     map_pinned: u64,
     /// The windows whose tool has an aim: the map goes before the ring there.
     measuring: HashSet<WindowId>,
+    /// The questions of the tools' catches and the purse they draw on: behind a lock, for they are
+    /// asked of the session as it is read.
+    catches: Mutex<catch::Catches>,
     /// A text for the clipboard, until the shell takes it.
     copied: Option<String>,
     /// The read of a curve file of Simulate Flexo on its way, and the look after it.
@@ -923,6 +931,7 @@ impl Session {
             pictures: picture::Pictures::default(),
             panel_windows: Vec::new(),
             linked: linked::Linked::default(),
+            catches: Mutex::default(),
         }
     }
 
@@ -1434,9 +1443,37 @@ impl Session {
         self.readers = crate::guest::Readers::new(bytes, crate::guest::IDLE);
     }
 
-    /// The bytes the open documents' kept stores hold.
+    /// The bytes the open documents' kept stores hold, the walks of their pages among
+    /// them, and the windows' lists of letters, a list for each window.
     pub fn kept_held(&self) -> u64 {
-        self.documents.values().map(|open| open.kept.held()).sum()
+        let stores: u64 = self.documents.values().map(|open| open.kept.held()).sum();
+        let letters: u64 = self.views.values().map(|view| view.letters.bytes()).sum();
+        stores + letters
+    }
+
+    /// The walks of pages started for the open documents:
+    /// the timing log and the tests read it.
+    pub fn kept_walks_started(&self) -> u64 {
+        (self.documents.values())
+            .map(|open| open.kept.walks_started())
+            .sum()
+    }
+
+    /// Lets go of every page's walk and list of letters that nothing reads, in every window:
+    /// at each poll under memory pressure, and over
+    /// the kept stores' limit before any store. Their memory is freed and reclaimed off this thread,
+    /// for the pressure's own reclaim came before; what is read stays, for the next poll would only
+    /// walk it again.
+    fn drop_unread(&mut self) {
+        let mut walks = Vec::new();
+        let mut lists = Vec::new();
+        for window in self.windows.clone() {
+            walks.extend(self.take_unread_geometry(window));
+            lists.extend(self.take_unread_letters(window));
+        }
+        if !(walks.is_empty() && lists.is_empty()) {
+            self.drop_and_reclaim((walks, lists), true);
+        }
     }
 
     /// The renders the open documents' kept stores served from a page record.
@@ -1566,7 +1603,8 @@ impl Session {
     /// documents not in the front window and with no work in flight, lets the formats' readers at
     /// rest go and shrinks the tile cache to
     /// [`WARNED_BYTES`] once, its bound as before; critical clears every store, the tile
-    /// cache down to the held tiles and each view's kept composites down to the pinned ones.
+    /// cache down to the held tiles and each view's kept composites down to the pinned ones. What
+    /// nothing reads of the pages' walks and letters goes at the next poll ([`Session::drop_unread`]).
     pub fn on_pressure(&mut self, level: Pressure) {
         let rises = level > self.pressure;
         if rises {
@@ -1656,19 +1694,22 @@ impl Session {
         })
     }
 
-    /// Clears background stores, the least recently in front first, while the open documents'
-    /// kept stores hold more than the limit, then gives the tiles what they leave of
+    /// While the open documents' kept stores hold more than the limit: lets go of the walks and
+    /// letters nothing reads, then clears background stores, the least recently in front first; then gives the tiles what they leave of
     /// Unlimited; at every poll.
     fn keep_within(&mut self) {
         let mut held = self.kept_held();
         if held > self.kept_limit {
+            self.drop_unread();
+            held = self.kept_held();
             for id in self.background() {
                 if held <= self.kept_limit {
                     break;
                 }
                 if let Some(open) = self.documents.get(&id) {
-                    held -= open.kept.held();
                     open.kept.clear();
+                    // Anew: a walk that a window reads outlives the store's clearing.
+                    held = self.kept_held();
                 }
             }
         }
@@ -2272,6 +2313,7 @@ impl Session {
         self.unlink(id);
         self.drop_waiting(id);
         self.forget_objects(id);
+        self.forget_catch(id);
         self.pictures.forget(id);
         self.near.remove(&id);
         self.rows_near.remove(&id);
@@ -3038,6 +3080,10 @@ impl Session {
                 Kind::Geometry => self.apply_geometry(job.window, job.generation, result),
                 Kind::Letters => self.apply_letters(job.window, job.generation, result),
                 Kind::Objects => self.apply_objects(job.window, job.generation, result),
+                Kind::Catch => {
+                    self.apply_catch(job.window, job.generation, result);
+                    false
+                }
             };
         }
         changed |= self.apply_info();
@@ -3077,6 +3123,7 @@ impl Session {
         changed |= self.schedule_dies(jobs);
         self.schedule_geometry(jobs);
         self.schedule_letters(jobs);
+        self.schedule_catch(jobs);
         self.schedule_objects(jobs);
         // A page's notes that changed refresh the panels, as a pass's end does: an
         // open Messages gains the rows of a page drawn.
@@ -3088,6 +3135,9 @@ impl Session {
         self.start_host(jobs);
         self.start_look(jobs);
         self.start_attended(jobs);
+        if self.pressure > Pressure::Normal {
+            self.drop_unread();
+        }
         self.keep_within();
         // The formats' readers that nothing has asked for a time: theirs is memory.
         self.readers.rest(std::time::Instant::now());
@@ -3125,7 +3175,9 @@ impl Session {
             Kind::Geometry => view.geometry.generation,
             Kind::Letters => view.letters.generation,
             Kind::Reload => self.files.reload_number(job.window).unwrap_or_default(),
-            Kind::Apply | Kind::Coverage | Kind::Codes | Kind::Objects => job.generation,
+            Kind::Apply | Kind::Coverage | Kind::Codes | Kind::Objects | Kind::Catch => {
+                job.generation
+            }
         });
         let (outcome, code) = match result {
             Ok(_) if job.log.stop.is_some() => ("stopped", None),

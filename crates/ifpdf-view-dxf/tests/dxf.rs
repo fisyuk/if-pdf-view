@@ -854,6 +854,74 @@ fn a_dimension_is_its_block() {
     assert_eq!(d.paths(DxfUnit::Millimeters, 1.0).unwrap(), [path]);
 }
 
+/// a hatch, one spoiled and one off the drawing's plane reach no
+/// one who reads a drawing, but as skipped, each of the inserts of a block anew.
+#[test]
+fn a_hatch_is_told_as_skipped() {
+    let hatch = |layer: &str, x: &str, z: i32| {
+        pairs(&[
+            (0, &"HATCH"),
+            (8, &layer),
+            (10, &0),
+            (20, &0),
+            (30, &0),
+            (210, &(1 - z)),
+            (220, &0),
+            (230, &z),
+            (2, &"SOLID"),
+            (70, &1),
+            (71, &0),
+            (91, &1),
+            (92, &2),
+            (72, &0),
+            (73, &1),
+            (93, &3),
+            (10, &x),
+            (20, &0),
+            (10, &10),
+            (20, &0),
+            (10, &0),
+            (20, &10),
+            (97, &0),
+            (75, &0),
+            (76, &1),
+            (98, &0),
+        ])
+    };
+    let blocks = pairs(&[(0, &"BLOCK"), (2, &"B")])
+        + &hatch("0", "0", 1)
+        + &hatch("Deep", "x", 1)
+        + &pairs(&[(0, &"ENDBLK")]);
+    let insert = pairs(&[(0, &"INSERT"), (8, &"Cut"), (2, &"B"), (70, &2), (44, &20)]);
+    let entities = hatch("Flap", "0", 1)
+        + &hatch("Cut", "nan", 1)
+        + &line_e("Cut", (0.0, 0.0), (10.0, 0.0))
+        + &hatch("Cut", "0", 0)
+        + &insert;
+    let table = layer_e("Cut", 1, 0);
+    let d = read_dxf(&file(&mm_header(), Some(&table), &blocks, &entities)).unwrap();
+    let skipped = DxfNote::Skipped {
+        entity: "HATCH".into(),
+        count: 7,
+    };
+    assert_eq!(d.notes, [skipped]);
+    let names: Vec<&str> = d.layers.iter().map(|layer| layer.name.as_str()).collect();
+    assert_eq!(names, ["Cut", "Flap", "0", "Deep"]);
+    let group = LineGroup {
+        layer: "Cut".into(),
+        color: Some(1),
+        line_type: "CONTINUOUS".into(),
+        count: 1,
+        length: 10.0,
+    };
+    assert_eq!(d.groups, [group]);
+    let path = Path(vec![
+        Segment::MoveTo(mm(0.0, 0.0)),
+        Segment::LineTo(mm(10.0, 0.0)),
+    ]);
+    assert_eq!(d.paths(DxfUnit::Millimeters, 1.0).unwrap(), [path]);
+}
+
 /// Runs `f` on a thread, failing at the hang guard of 15 min: its time is the speed run's, not this
 /// test's; the guard ends unbounded work. One helper and one test use it, so the binary needs no
 /// hang flag.

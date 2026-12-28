@@ -15,8 +15,8 @@ use ifpdf_view_commands::{
 };
 use ifpdf_view_document::testing::{pages_pdf, separation};
 use ifpdf_view_drawing::{
-    Drawn, EngineRender, LayerChoice, Painted, PlatesRequest, ROUGH_K, Region, Render, Strokes,
-    TILE_SIDE, Tile,
+    Drawn, EngineRender, LayerChoice, LineWeight, Painted, PlatesRequest, ROUGH_K, Region, Render,
+    Strokes, TILE_SIDE, Tile,
 };
 use ifpdf_view_extension as wire;
 use ifpdf_view_extension::Draft;
@@ -3410,11 +3410,230 @@ fn lines_document(pdf: Vec<u8>) -> ifpdf_view_document::Document {
     ifpdf_view_document::Document::open_made(pdf, made).expect("the page opens")
 }
 
+/// A hatch over the rectangle `[x0, y0, x1, y1]`: `head` before its loop, `more` after it.
+fn hatch(head: &str, [x0, y0, x1, y1]: [f64; 4], more: &str) -> String {
+    format!(
+        "0 HATCH,8 0,62 8,10 0,20 0,{head},91 1,92 2,72 0,73 1,93 4,10 {x0},20 {y0},10 {x1},20 {y0},\
+         10 {x1},20 {y1},10 {x0},20 {y1},97 0,75 0,76 1,{more}98 0,"
+    )
+}
+
+/// The frame of [`hatched`], millimeters, its two dense areas and the one of five lines.
+const FRAME: [f64; 4] = [0.0, 0.0, 187.0, 84.0];
+const CROSSED: [f64; 4] = [10.0, 10.0, 74.0, 74.0];
+const BROKEN: [f64; 4] = [84.0, 10.0, 148.0, 74.0];
+const FEW: [f64; 4] = [158.0, 10.0, 177.0, 29.0];
+const SOLID: [f64; 4] = [158.0, 40.0, 170.0, 50.0];
+const NAMED: [f64; 4] = [158.0, 60.0, 170.0, 70.0];
+
+/// A drawing in millimeters: a frame of lines and in it five hatches: lines 1 mm apart at 45 and at 135
+/// degrees through the middle of the area; lines 4/3 mm apart, each a dash of 2/3 mm, another and a
+/// dot, with a gap of 1/3 mm after each; five lines; a solid; one by its name alone.
+fn hatched() -> ifpdf_view_document::Document {
+    const HALF: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    let [middle, third] = [42.0, 1.0 / 3.0];
+    let crossed = format!(
+        "78 2,53 45,43 {middle},44 {middle},45 -{HALF},46 {HALF},79 0,\
+         53 135,43 {middle},44 {middle},45 -{HALF},46 -{HALF},79 0,"
+    );
+    let [dash, first] = [2.0 * third, BROKEN[1] + 2.0 * third];
+    let broken = format!(
+        "78 1,53 0,43 {},44 {first},45 0,46 {},79 6,49 {dash},49 -{third},49 {dash},49 -{third},49 0,\
+         49 -{third},",
+        BROKEN[0],
+        4.0 * third
+    );
+    let few = format!("78 1,53 0,43 0,44 {},45 0,46 4,79 0,", FEW[1] + 1.5);
+    let [x0, y0, x1, y1] = FRAME;
+    let sides = [
+        [x0, y0, x1, y0],
+        [x1, y0, x1, y1],
+        [x1, y1, x0, y1],
+        [x0, y1, x0, y0],
+    ];
+    let frame =
+        sides.map(|[x0, y0, x1, y1]| format!("0 LINE,8 0,62 8,10 {x0},20 {y0},11 {x1},21 {y1},"));
+    let entities = [
+        frame.concat(),
+        hatch("70 0", CROSSED, &crossed),
+        hatch("70 0", BROKEN, &broken),
+        hatch("70 0", FEW, &few),
+        hatch("70 1", SOLID, ""),
+        hatch("70 0", NAMED, ""),
+    ];
+    lines_document(made_of(&dxf(Some(4), ["", "", &entities.concat()])))
+}
+
+/// The margin round the drawing of [`hatched`], millimeters.
+const AROUND: f64 = 187.0 / 20.0;
+
+/// at every zoom and width the lines of a hatch leave two thirds of its area free, all of
+/// them stand where they fit, the middle one always, and the lines of the drawing are whole. Defects:
+/// a flat dark area; an empty one; the ranks told in another unit than the drawer reads, or by another
+/// tag; a dashed pattern that a thick line closes.
+#[test]
+fn a_dense_hatch_leaves_the_ground() {
+    let document = hatched();
+    // Pixels a millimeter: 0.3, 1, 3 and 12.
+    for (ppi, width, thinned) in [
+        (8, 1, [true, true]),
+        (25, 1, [true, true]),
+        (75, 1, [true, false]),
+        (305, 1, [false, false]),
+        (305, 4, [true, false]),
+    ] {
+        let what = format!("{ppi} ppi, the width {width}");
+        let raster = EngineRender.raster(&document, 1, ppi).expect("the raster");
+        let page = Region {
+            x: 0,
+            y: 0,
+            width: raster.0,
+            height: raster.1,
+        };
+        let mut shares = vec![0; (raster.0 * raster.1) as usize];
+        for tile in lines_tiles_as(&document, ppi, page, LineWeight::new(width)) {
+            let of = tile.region;
+            let rows = tile
+                .lines
+                .as_ref()
+                .expect("the lines")
+                .share
+                .chunks(of.width as usize);
+            for (y, row) in (of.y..).zip(rows) {
+                let from = (y * raster.0 + of.x) as usize;
+                shares[from..from + row.len()].copy_from_slice(row);
+            }
+        }
+        let pixel = f64::from(ppi) / 25.4;
+        let place = |[x, y]: [f64; 2]| {
+            [
+                (x + AROUND) * pixel,
+                f64::from(raster.1) - (y + AROUND) * pixel,
+            ]
+        };
+        let share = |at: [f64; 2]| {
+            let [x, y] = place(at).map(|v| v as u32);
+            shares[(y * raster.0 + x) as usize]
+        };
+        // The rows and columns whose middles lie in an area.
+        let within = |[x0, y0, x1, y1]: [f64; 4]| {
+            let ([left, top], [right, bottom]) = (place([x0, y1]), place([x1, y0]));
+            [[left, right], [top, bottom]].map(|side| {
+                let [from, to] = side.map(|v| (v - 0.5).ceil() as u32);
+                from..to
+            })
+        };
+
+        let [x0, y0, x1, y1] = FRAME;
+        for part in (0..=100).map(|part| f64::from(part) / 100.0) {
+            let (x, y) = (x0 + (x1 - x0) * part, y0 + (y1 - y0) * part);
+            for at in [[x, y0], [x, y1], [x0, y], [x1, y]] {
+                assert_eq!(share(at), u8::MAX, "{what}: the frame at {at:?}");
+            }
+        }
+        for (name, area, thinned) in [
+            ("crossed", CROSSED, thinned[0]),
+            ("broken", BROKEN, thinned[1]),
+        ] {
+            let [columns, rows] = within(area);
+            let count = columns.len() * rows.len();
+            let sum: f64 = rows
+                .flat_map(|y| columns.clone().map(move |x| y * raster.0 + x))
+                .map(|at| f64::from(shares[at as usize]) / 255.0)
+                .sum();
+            let covered = sum / count as f64;
+            let least = if thinned { 0.1 } else { 0.0 };
+            assert!(
+                (least..=0.35).contains(&covered),
+                "{what}: {name} covered by {covered}"
+            );
+        }
+        if ppi == 8 {
+            let [columns, rows] = within(FEW);
+            let x = columns.start.midpoint(columns.end);
+            let full = rows.filter(|y| shares[(y * raster.0 + x) as usize] == u8::MAX);
+            assert_eq!(full.count(), 1, "{what}: of five lines the middle one");
+        }
+        let lines = |y: i32| BROKEN[1] + (2.0 + 4.0 * f64::from(y)) / 3.0;
+        if ppi == 305 {
+            // In the middle of the first dash, and of the gap after it.
+            for y in (0..48).map(lines) {
+                let [dash, gap] = [1.0 / 3.0, 5.0 / 6.0].map(|x| share([BROKEN[0] + x, y]));
+                assert!(dash > 0 && gap == 0, "{what}: {dash} and {gap} at {y}");
+            }
+        }
+        if ppi == 305 && width == 1 {
+            // Halfway between two lines of the other family.
+            let middle = CROSSED[0].midpoint(CROSSED[2]);
+            for line in (-44..=44).map(f64::from) {
+                for way in [1.0, -1.0] {
+                    let [along, up] = [0.5 - line, 0.5 + line].map(|v| v * 0.5_f64.sqrt());
+                    let at = [middle + along * way, middle + up];
+                    assert!(share(at) > 0, "{what}: the line {line} at {at:?}");
+                }
+            }
+        }
+    }
+}
+
+/// the Tape Measure and the Gauge find the frame, the edge of a solid hatch, the outline
+/// of one without a pattern and the ground, and no line of a pattern. Defects: a measure that ends at a
+/// line of a hatch; a solid or an outline that cannot be measured.
+#[test]
+fn the_tools_pass_over_a_pattern() {
+    let painted = Painted::new(&hatched(), 1, &LayerChoice::default(), &Cancel::new());
+    let area = [-1.0, -1.0, 1000.0, 1000.0];
+    let edges = painted.expect("the walk").edges(
+        area,
+        0.01,
+        Strokes::Middle,
+        &["Black"],
+        &mut u64::MAX.clone(),
+        None,
+    );
+    let found: Vec<(bool, [f64; 4])> = (edges.expect("the edges").expect("no bound").iter())
+        .map(|edge| {
+            let side = |axis: usize, pick: fn(f64, f64) -> f64| {
+                let all = edge.points.iter().map(|point| point[axis]);
+                all.reduce(pick).expect("a point") * 25.4 / 72.0 - AROUND
+            };
+            let [low, high] = [f64::min, f64::max];
+            (
+                edge.stroke,
+                [side(0, low), side(1, low), side(0, high), side(1, high)],
+            )
+        })
+        .collect();
+    let [x0, y0, x1, y1] = FRAME;
+    let expected = [
+        (false, [x0 - AROUND, y0 - AROUND, x1 + AROUND, y1 + AROUND]),
+        (false, SOLID),
+        (true, NAMED),
+        (true, [x0, y0, x1, y0]),
+        (true, [x1, y0, x1, y1]),
+        (true, [x0, y1, x1, y1]),
+        (true, [x0, y0, x0, y1]),
+    ];
+    let near = |a: &[f64; 4], b: &[f64; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.001);
+    let same = found.len() == expected.len()
+        && (found.iter().zip(&expected)).all(|(a, b)| a.0 == b.0 && near(&a.1, &b.1));
+    assert!(same, "{found:?}");
+}
+
 /// The tiles of `region` of page 1, by a call of their own.
 fn lines_tiles(
     document: &ifpdf_view_document::Document,
     ppi: u32,
     region: Region,
+) -> Vec<Arc<Tile>> {
+    lines_tiles_as(document, ppi, region, LineWeight::default())
+}
+
+fn lines_tiles_as(
+    document: &ifpdf_view_document::Document,
+    ppi: u32,
+    region: Region,
+    lines: LineWeight,
 ) -> Vec<Arc<Tile>> {
     let request = PlatesRequest {
         page: 1,
@@ -3422,7 +3641,10 @@ fn lines_tiles(
         region,
         max_k: 1,
         kept: None,
-        drawn: Drawn::default(),
+        drawn: Drawn {
+            lines,
+            ..Drawn::default()
+        },
         cancel: Cancel::new(),
         spots: None,
         ceiling: 1,
@@ -3471,6 +3693,7 @@ fn the_letters_are_as_wide_as_measured() {
         Strokes::Middle,
         &["Black"],
         &mut u64::MAX.clone(),
+        None,
     );
     let edges = edges.expect("the edges").expect("no bound");
     let right = |object: Option<u32>| {
@@ -3767,15 +3990,16 @@ fn a_drawing_tells_what_is_not_shown() {
     let line = "0 LINE,8 0,10 0,20 0,11 9,21 0,";
     let blocks = format!(
         "0 BLOCK,2 AWAY,70 4,0 ENDBLK,0 BLOCK,2 ROUND,70 0,{line}0 INSERT,8 0,2 ROUND,0 ENDBLK,\
-         0 BLOCK,2 INNER,70 1,{line}0 HATCH,8 0,0 POINT,8 0,10 0,20 0,0 ENDBLK,"
+         0 BLOCK,2 INNER,70 1,{line}0 LEADER,8 0,0 POINT,8 0,10 0,20 0,0 ENDBLK,"
     );
+    let square = [0.0, 0.0, 9.0, 9.0];
     let entities = [
         line,
         "0 LINE,8 0,6 DASHED,10 0,20 5,11 9,21 5,",
         "0 LINE,8 0,10 1,20 1,11 1,21 1,",
         // A letter the stand-ins lack, one in a private place; a text of no point; no block. A type may
         // be in small letters.
-        "0 text,8 0,10 0,20 0,40 1,1 A\u{e000},0 HATCH,8 0,0 TEXT,8 0,1 B,",
+        "0 text,8 0,10 0,20 0,40 1,1 A\u{e000},0 LEADER,8 0,0 TEXT,8 0,1 B,",
         "0 DIMENSION,8 0,2 NOWHERE,0 ATTDEF,8 0,10 0,20 0,40 1,1 C,",
         "0 DIMENSION,8 0,2 INNER,",
         "0 CIRCLE,8 0,10 0,20 0,40 5,210 1,220 0,230 0,",
@@ -3783,6 +4007,11 @@ fn a_drawing_tells_what_is_not_shown() {
         "0 SPLINE,8 0,71 3,11 0,21 0,11 5,21 5,",
         "0 SPLINE,8 0,71 3,10 0,20 0,",
         "0 INSERT,8 0,2 AWAY,0 INSERT,8 0,2 NOWHERE,0 INSERT,8 0,2 ROUND,",
+        // By the name alone, a gradient, a damaged one, and lines without number.
+        &hatch("70 0", square, ""),
+        &hatch("70 1", square, "").replace("98 0,", "98 0,450 1,"),
+        "0 HATCH,8 0,70 1,91 1,",
+        &hatch("70 0", square, "78 1,53 0,43 0,44 0,45 0,46 1e-9,79 0,").repeat(3),
     ]
     .concat();
     bench.open(w, "a.dxf", &dxf(None, ["", &blocks, &entities]));
@@ -3823,9 +4052,11 @@ fn a_drawing_tells_what_is_not_shown() {
         (Error, "remark-dxf-splines 2"),
         (Error, "remark-dxf-dimensions 1"),
         (Warning, "remark-dxf-unit"),
-        (Warning, "remark-dxf-skipped HATCH 2"),
+        (Warning, "remark-dxf-skipped LEADER 2"),
         (Warning, "remark-dxf-skipped ATTDEF 1"),
-        (Warning, "remark-dxf-aside 1"),
+        (Warning, "remark-dxf-aside 2"),
+        (Warning, "remark-dxf-hatches-outline 2"),
+        (Warning, "remark-dxf-hatches-many 3"),
         (Warning, "remark-dxf-letters-missing 1"),
         (Note, "remark-dxf-zero 1"),
         (Note, "remark-dxf-paper 1"),

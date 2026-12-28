@@ -6,7 +6,8 @@
 //! depends on neither.
 //!
 //! Beside the workers that draw stands a lane apart ([`Jobs::spawn_apart`]) for work that would hold
-//! them long: the makings of PDFs.
+//! them long: the makings of PDFs. A short job that the
+//! pointer waits for runs on a thread of its own at once ([`Jobs::spawn_alone`]).
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
@@ -393,6 +394,38 @@ impl Jobs {
                     self.unrun(tasks);
                 }
             }
+        }
+        handle
+    }
+
+    /// Runs a job at once on a thread of its own, without a queue and without a collect after it: for
+    /// work of some milliseconds that is to stand behind neither the tiles nor a making.
+    /// It wakes the loop, and closing the pool stops it.
+    /// Where the system gives no thread, the handle answers as for a worker that ended.
+    pub fn spawn_alone(&self, job: Job) -> JobHandle {
+        let (stop, key) = self.enter();
+        let (sender, result) = mpsc::channel();
+        let ran = Ran::default();
+        let handle = JobHandle {
+            stop: stop.clone(),
+            result,
+            ran: Arc::clone(&ran),
+        };
+        let (live, wake) = (Arc::clone(&self.live), self.wake.clone());
+        let task = (job, stop, sender, ran, key);
+        // The handle is dropped: the thread is detached and ends with its job.
+        let started = std::thread::Builder::new()
+            .name("asked alone".to_string())
+            .spawn(move || {
+                run(task, &live);
+                call(wake.as_deref());
+            });
+        if let Err(error) = started {
+            tracing::warn!(%error, "no thread for a question");
+            let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
+            live.stops.remove(&key);
+            drop(live);
+            call(self.wake.as_deref());
         }
         handle
     }
@@ -831,5 +864,43 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected),
             "the third never runs"
         );
+    }
+
+    /// a job alone waits for no worker, and wakes the loop;
+    /// closing the pool stops one that runs.
+    #[test]
+    fn a_job_alone_waits_for_no_worker() {
+        let (woken, wakes) = mpsc::channel::<()>();
+        let jobs = Jobs::new(1, Some(Arc::new(move || _ = woken.send(()))));
+        let (told, tells) = mpsc::channel::<&str>();
+        let (go, wait) = mpsc::channel::<()>();
+        let begun = told.clone();
+        let blocked = jobs.spawn(Job::new(move |_| {
+            let _ = begun.send("the worker is taken");
+            let _ = wait.recv_timeout(TIMEOUT);
+            Ok(Box::new(()))
+        }));
+        assert_eq!(tells.recv_timeout(TIMEOUT), Ok("the worker is taken"));
+        let alone = jobs.spawn_alone(Job::new(|_| Ok(Box::new(7_usize))));
+        assert_eq!(wakes.recv_timeout(TIMEOUT), Ok(()), "it wakes the loop");
+        let answer = alone.try_result().expect("ended before the wake");
+        let answer = answer.map(|value| value.downcast::<usize>().ok());
+        assert_eq!(answer.ok().flatten().as_deref(), Some(&7));
+        assert!(blocked.try_result().is_none(), "the worker is taken still");
+
+        let runs = jobs.spawn_alone(Job::new(move |stop| {
+            let _ = told.send("runs");
+            let start = Instant::now();
+            while !stop.is_stopped() && start.elapsed() < TIMEOUT {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = told.send(if stop.is_stopped() { "stopped" } else { "late" });
+            Ok(Box::new(()))
+        }));
+        assert_eq!(tells.recv_timeout(TIMEOUT), Ok("runs"));
+        go.send(()).expect("the worker waits");
+        drop(jobs);
+        assert_eq!(tells.recv_timeout(TIMEOUT), Ok("stopped"));
+        assert!(runs.wait().is_ok());
     }
 }

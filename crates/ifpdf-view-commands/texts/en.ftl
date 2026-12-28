@@ -1702,6 +1702,7 @@ log-row-map = tiles ahead for Deeper Zoom
 log-row-barcodes = reading barcodes in a frame
 log-row-geometry = the page's shapes for Size Gauge
 log-row-letters = the page's text for Size Gauge
+log-row-catch = finding the edge under the pointer
 log-row-objects = reading the page's objects
 log-row-thumbnail = page thumbnail
 log-row-ended-plates = plates of the page
@@ -2106,7 +2107,9 @@ remark-dxf-zero = Lines of zero length are left out: { $count }.
 remark-dxf-letters = The texts of the drawing are shown in similar letters: a DXF names its fonts but does not hold them.
 remark-dxf-letters-missing = Characters with no letter to show them are left blank: { $count }.
 remark-dxf-dimensions = Dimensions with no picture in the file are not shown: { $count }.
-remark-dxf-aside = Texts, dimensions and solids that are damaged, too far away or too many are not shown: { $count }.
+remark-dxf-hatches-outline = Hatches whose pattern or colors are not in the file are shown by their outline alone: { $count }.
+remark-dxf-hatches-many = Hatches with too many lines for one drawing are shown by their outline alone: { $count }.
+remark-dxf-aside = Texts, dimensions, solids and hatches that are damaged, too far away or too many are not shown: { $count }.
 
 ## The debug panel
 

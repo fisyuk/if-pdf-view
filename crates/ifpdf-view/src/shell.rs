@@ -16,15 +16,15 @@ use ifpdf_view_commands::display::DisplayColor;
 use ifpdf_view_commands::jobs::{JobHandle, Jobs, Wake};
 use ifpdf_view_commands::timing::Graphics;
 use ifpdf_view_commands::{
-    Aim, Arrangement, BACK, Button, Chord, CommandId, Content, DEEPER_ICON, DeeperShown, Display,
-    DocumentId, Error, FilePermission, FileStatus, HAND, Hands, Icon, Invocation, Key, KeyEvent,
-    Language, Layout, MAX_LEVEL, MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct, Orientation,
-    PAGE_FIELD, PLACE_NEXT, PLACE_PREVIOUS, PagePoint, PageSheet, PanelPlace, PanelView, Periods,
-    PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply, RunContext, SMOOTHING,
-    Session, Shortcuts, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag, TextKey, Texts, Tool,
-    ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units, WINDOW_DRAWER, WindowId,
-    WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS, ZOOM_SET, Zoom, path_refused,
-    visible_drawers, visible_sections,
+    Aim, Arrangement, BACK, Button, CatchWork, Chord, CommandId, Content, DEEPER_ICON, DeeperShown,
+    Display, DocumentId, Error, FilePermission, FileStatus, HAND, Hands, Icon, Invocation, Key,
+    KeyEvent, Language, Layout, MAX_LEVEL, MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct,
+    Orientation, PAGE_FIELD, PLACE_NEXT, PLACE_PREVIOUS, PagePoint, PageSheet, PanelPlace,
+    PanelView, Periods, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply,
+    RunContext, SMOOTHING, Session, Shortcuts, Sign, SurfacePoint, TOOL_DEEPER, TOOL_PICK, Tag,
+    TextKey, Texts, Tool, ToolContext, ToolView, ToolbarPlace, UNITS, UNITS_FIELD, Units,
+    WINDOW_DRAWER, WindowId, WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS,
+    ZOOM_SET, Zoom, path_refused, visible_drawers, visible_sections,
 };
 use ifpdf_view_drawing::{Render, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage};
 use serde_json::json;
@@ -600,6 +600,8 @@ pub(crate) struct Shell {
     platform: Platform,
     /// A move that may wait is given ([`Shell::moved`]): what asks for a round owes one.
     lazy: bool,
+    /// Whose work the questions of a move given once more take ([`Shell::once_more`]).
+    again: Option<CatchWork>,
     /// Since when a round waits, owed by a move.
     owed: Option<Instant>,
     /// When the last refresh of the windows began, and whether a hover after it waits to be shown
@@ -616,6 +618,9 @@ pub(crate) struct Shell {
     /// The rounds made.
     #[cfg(test)]
     rounds: usize,
+    /// The pointer events the windows' own tools were given.
+    #[cfg(test)]
+    reached: usize,
     /// Every invocation run, in order: the tests' record.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) ran: Vec<Invocation>,
@@ -744,6 +749,7 @@ impl Shell {
             collect,
             platform: Platform::current(),
             lazy: false,
+            again: None,
             owed: None,
             refreshed: None,
             hover: false,
@@ -752,6 +758,8 @@ impl Shell {
             pressure: ifpdf_view_commands::Pressure::Normal,
             #[cfg(test)]
             rounds: 0,
+            #[cfg(test)]
+            reached: 0,
             #[cfg(any(test, feature = "testing"))]
             ran: Vec::new(),
         };
@@ -1453,6 +1461,7 @@ impl Shell {
             },
             page: view.user_point(from),
         };
+        self.session.catch_dropped(window);
         let Some(tool) = self.tools.get_mut(&window) else {
             return true;
         };
@@ -1644,10 +1653,12 @@ impl Shell {
         }
     }
 
-    /// A window was redrawn: the next frame of the dragged one has its own rounds.
+    /// A window was redrawn: the next frame of the dragged one has its own rounds, and its moves the
+    /// work of a frame.
     pub(crate) fn drawn(&mut self, window: u64) {
         if self.dragged == Some(window) {
             self.ahead = 0;
+            self.session.fill_purse(Instant::now());
         }
     }
 
@@ -1790,9 +1801,15 @@ impl Shell {
                         .view(window)
                         .and_then(|view| view.user_point([event.surface.x, event.surface.y])),
                 };
+                match event.kind {
+                    PointerKind::Down | PointerKind::Up => self.settle_catch(window, &event),
+                    PointerKind::Leave => self.session.catch_dropped(window),
+                    _ => {}
+                }
                 self.session.pointer(window, &event);
                 self.pointer(window, event);
                 self.aimed(window);
+                self.owe_waiting(window);
             }
         }
     }
@@ -1808,6 +1825,65 @@ impl Shell {
         lent.space = down;
         if down && lent.hand.is_none() {
             lent.hand = self.registrar.make_tool(HAND);
+        }
+        self.owe_waiting(window);
+    }
+
+    /// Whether the window's tool has the pointer, so that a move may be given to it once more: no lent
+    /// Hand, no press on a side or a sign of the page, no place brought by the arrows but one that goes
+    /// with the pointer.
+    fn tool_has(&self, window: WindowId) -> bool {
+        let lent = self.lent.get(&window);
+        let pressed = lent.and_then(|lent| lent.press);
+        let brought = lent.and_then(|lent| lent.brought);
+        !self.hand_lent(window)
+            && !self.session.waiting(window)
+            && pressed.is_none_or(|press| press.owner == Owner::Tool)
+            && brought.is_none_or(|brought| brought.goes)
+    }
+
+    /// Owes a round where a move waits to be given once more to a tool that has the pointer: the lent
+    /// Hand was let go, or a press on a side.
+    fn owe_waiting(&mut self, window: WindowId) {
+        if self.tool_has(window) && self.session.catch_waits(window).is_some() {
+            self.owe();
+        }
+    }
+
+    /// Gives the newest move of `window`, the very event, to its tool once more, its questions with the
+    /// work `work`. The log counts no second move.
+    fn once_more(&mut self, window: WindowId, event: PointerEvent, work: CatchWork) {
+        let lazy = std::mem::replace(&mut self.lazy, true);
+        self.again = Some(work);
+        self.route_pointer(window, event);
+        self.again = None;
+        self.aimed(window);
+        self.lazy = lazy;
+    }
+
+    /// Gives each window's newest move once more where it waits for `work`; whether any was.
+    fn give_waiting(&mut self, work: CatchWork) -> bool {
+        let mut given = false;
+        for window in self.session.windows().to_vec() {
+            let waits = self.session.catch_waits(window);
+            if let Some((event, _)) = waits.filter(|(_, waits)| *waits == work)
+                && self.tool_has(window)
+            {
+                self.once_more(window, event, work);
+                given = true;
+            }
+        }
+        given
+    }
+
+    /// A press or a release settles the open questions of the move at its place first, in place; a
+    /// move at another place is dropped.
+    fn settle_catch(&mut self, window: WindowId, event: &PointerEvent) {
+        if let Some(newest) = self.session.catch_pressed(window, event)
+            && self.tool_has(window)
+        {
+            self.once_more(window, newest, CatchWork::Press);
+            self.session.catch_dropped(window);
         }
     }
 
@@ -2001,7 +2077,7 @@ impl Shell {
         let Some(lent) = self.lent.get_mut(&window) else {
             return false;
         };
-        lent.space = false;
+        let hand = std::mem::take(&mut lent.space);
         lent.alt = false;
         if let Some(press) = lent.press {
             let leave = PointerEvent {
@@ -2010,7 +2086,11 @@ impl Shell {
                 page: None,
                 ..press.last
             };
+            self.session.catch_dropped(window);
             self.pointer(window, leave);
+        }
+        if hand {
+            self.owe_waiting(window);
         }
         self.aimed(window)
     }
@@ -2092,9 +2172,28 @@ impl Shell {
             .pointer_line(window, (kind, logged), woke, began.elapsed(), actions);
     }
 
-
-
+    ///
+    ///
+    ///
+    /// The session is told whose work the questions of a move take, and that it is over: one that
+    /// reaches no tool too, for it is newer than the one whose questions are open.
     fn route_pointer(&mut self, window: WindowId, event: PointerEvent) {
+        if event.kind != PointerKind::Move {
+            return self.route(window, event);
+        }
+        let fresh = if self.lazy {
+            CatchWork::Later
+        } else {
+            CatchWork::Frame
+        };
+        let work = self.again.unwrap_or(fresh);
+        (self.session).catch_tells(window, work, &event, Instant::now());
+        self.route(window, event);
+        // Where it reached no tool, nobody asked by it.
+        self.session.catch_told();
+    }
+
+    fn route(&mut self, window: WindowId, event: PointerEvent) {
         let lent = self.lent.entry(window).or_default();
         let by_space = if lent.space { Owner::Hand } else { Owner::Tool };
         if let Some(press) = &mut lent.press {
@@ -2194,6 +2293,10 @@ impl Shell {
             }
             return;
         }
+        #[cfg(test)]
+        {
+            self.reached += usize::from(owner == Some(Owner::Tool));
+        }
         let reply = match owner {
             Some(Owner::Tool) => self.tools.get_mut(&window),
             Some(Owner::Hand) => {
@@ -2205,6 +2308,11 @@ impl Shell {
             Some(Owner::Sides | Owner::Triangle) | None => None,
         }
         .map(|tool| tool.pointer(&mut ToolContext::new(&self.session, window), &event));
+        // The tool has had its move, before the command it asks for, whose questions are its own: a
+        // question left open owes a round.
+        if self.session.catch_told() {
+            self.owed.get_or_insert_with(Instant::now);
+        }
         if let Some(reply) = reply {
             // A primary press the tool takes during its secondary one owns the press from here:
             // else the secondary's release would end it and its own would be dropped. One the tool
@@ -2379,6 +2487,8 @@ impl Shell {
 
     /// [`Shell::poll`], and whether a command asked for ran in it.
     fn round(&mut self) -> (bool, bool) {
+        // The newest move asks now, on the work of the frame; this round is its own.
+        self.give_waiting(CatchWork::Frame);
         self.owed = None;
         #[cfg(test)]
         {
@@ -2424,6 +2534,8 @@ impl Shell {
             ran |= self.after_poll();
             changed |= ran || self.requests.len() > asked;
         }
+        // A job of its questions ended: the newest move has its answers, and owes its own round.
+        changed |= self.give_waiting(CatchWork::Kept);
         let running = self.started.len();
         self.started.retain(|job| match job.try_result() {
             Some(Err(error)) => {
@@ -2444,13 +2556,16 @@ impl Shell {
         (changed || ended, ran)
     }
 
-    /// Waits until no job of the session runs: the tests' way; the Window never calls it.
+    /// Waits until no job of the session runs and no move waits to be given once more: the tests' way;
+    /// the Window never calls it.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn settle(&mut self) {
-        self.owed = None;
         loop {
+            self.give_waiting(CatchWork::Frame);
+            self.owed = None;
             self.session.settle(&self.jobs);
-            if !self.after_poll() {
+            let given = self.give_waiting(CatchWork::Kept);
+            if !self.after_poll() && !given {
                 break;
             }
         }
@@ -2464,7 +2579,7 @@ impl Shell {
     pub(crate) fn settle_unless(&mut self, stop: &dyn Fn() -> bool) -> bool {
         loop {
             let (_, ran) = self.round();
-            if !ran && !self.session.busy() {
+            if !ran && self.owed.is_none() && !self.session.busy() {
                 return true;
             }
             if stop() {
@@ -4961,12 +5076,16 @@ mod tests {
 
     impl Rig {
         fn new(file: &File, tool: &str) -> Rig {
+            Rig::drawn_by(Arc::new(Stub), file, tool)
+        }
+
+        fn drawn_by(render: Arc<dyn ifpdf_view_drawing::Render>, file: &File, tool: &str) -> Rig {
             let mut registrar = Registrar::new();
             registrar
                 .add(&ViewExtension)
                 .expect("View's extension registers");
-            let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
-                .expect("the shell starts");
+            let mut shell =
+                Shell::new("ifPDF View", registrar, render, None, None).expect("the shell starts");
             let window = shell.open_window();
             let area = Input::Area {
                 width: 800.0,
@@ -5081,6 +5200,218 @@ mod tests {
                 self.place(run, "from_x", "from_y"),
                 self.place(run, "to_x", "to_y"),
             ]
+        }
+    }
+
+    /// a window on `edges_pdf()` drawn by the engine, the
+    /// catch of `tool` on, and what the frame gives its questions.
+    mod late {
+        use ifpdf_view_commands::PointerKind::{Down, Leave, Move, Up};
+        use ifpdf_view_document::testing::{EDGES_PANEL, EDGES_X, edges_pdf};
+        use ifpdf_view_drawing::EngineRender;
+        use ifpdf_view_qc::{BUDGET, LATE_BUDGET, MOVE_BUDGET};
+
+        use super::*;
+
+        const TOOLS: [&str; 2] = ["view.gauge", "view.tape"];
+
+        impl Rig {
+            /// What the tool asks at `at`, asked in place: where the line or the end stands.
+            fn meant(&self, tool: &str, at: [f64; 2]) -> [f64; 2] {
+                let session = self.shell.session();
+                let view = session.view(self.window).expect("a view");
+                let shown = view.page_point(at).expect("on the page");
+                let place = if tool == TOOLS[0] {
+                    let line = session.gauge_edge(self.window, shown, 0.0);
+                    [shown[0], line.expect("an edge")]
+                } else {
+                    let place = session.snap_place(self.window, shown, None);
+                    place.expect("a place")
+                };
+                view.area_point(place).expect("shown")
+            }
+
+            /// Moves on beside `at`, no round after them.
+            fn moves(&mut self, at: [f64; 2], count: usize) {
+                for n in (0..count).rev() {
+                    let at = [at[0] + 2.0 * n as f64, at[1]];
+                    self.shell
+                        .moved(DRAGGED, self.window, pointer_at(Move, None, at));
+                }
+            }
+
+            /// Rounds with no event, until none is owed and no job runs.
+            fn rounds(&mut self) {
+                let start = std::time::Instant::now();
+                while self.shell.owes().is_some() || self.shell.session().busy() {
+                    assert!(start.elapsed().as_secs() < 10, "the rounds end");
+                    self.round();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+
+            fn counts(&self) -> [usize; 2] {
+                let counts = self.shell.session().catch_counts();
+                [counts.worked, counts.jobs]
+            }
+
+            /// The purse holds `work` at each filling, and is full.
+            fn purse(&mut self, work: u64) {
+                self.shell.session.set_catch_work(work, LATE_BUDGET);
+            }
+        }
+
+        /// Within a third of a pixel: a step of the box, more than its rounding.
+        #[track_caller]
+        fn stands(place: [f64; 2], meant: [f64; 2], what: &str) {
+            let off = (place[0] - meant[0]).hypot(place[1] - meant[1]);
+            assert!(off < 0.34, "{what}: {place:?} for {meant:?}");
+        }
+
+        #[test]
+        fn the_catch_comes_to_the_newest_move() {
+            let file = File::new("late-catch", &edges_pdf());
+            for tool in TOOLS {
+                let mut rig = Rig::drawn_by(Arc::new(EngineRender), &file, tool);
+                rig.shell.settle();
+                let set = if tool == TOOLS[0] { "gauge" } else { "tape" };
+                rig.run(&format!("{set}.snap"), json!({ "on": true }));
+                // Three pixels beside the lone "x", and beside the panel's top edge.
+                let [x, y] = rig.surface(EDGES_X[0], EDGES_X[1]);
+                let beside = [x + 2.0, y + 3.0];
+                let [left, _, _, top] = EDGES_PANEL;
+                let [px, py] = rig.surface(left + 60.0, top);
+                let other = [px, py - 3.0];
+                let meant = [beside, other].map(|at| rig.meant(tool, at));
+                for (at, meant) in [beside, other].iter().zip(meant) {
+                    assert!((at[0] - meant[0]).hypot(at[1] - meant[1]) > 1.0, "{tool}");
+                }
+
+                // One of seventeen moves has work, in the round after them, and needs no job.
+                rig.purse(MOVE_BUDGET);
+                let before = rig.counts();
+                rig.moves(beside, 17);
+                assert_eq!(rig.counts(), before, "{tool}: no work before the round");
+                rig.round();
+                let after = rig.counts();
+                assert_eq!(after, [before[0] + 1, before[1]], "{tool}: one move's");
+                stands(rig.aim(), meant[0], tool);
+
+                // No work in the frame: the aim comes to the edge with no event more.
+                rig.purse(0);
+                rig.go([400.0, 300.0]);
+                rig.rounds();
+                let jobs = rig.counts()[1];
+                rig.moves(beside, 1);
+                rig.round();
+                stands(rig.aim(), beside, tool);
+                assert_eq!(rig.counts()[1], jobs + 1, "{tool}: its job");
+                rig.rounds();
+                stands(rig.aim(), meant[0], tool);
+
+                // A move and a press at once, twice: what is put stands on both edges.
+                let puts = |rig: &mut Rig| {
+                    for at in [beside, other] {
+                        rig.moves(at, 1);
+                        rig.click(NONE, at);
+                    }
+                    let ends = rig.ends(&rig.last(&format!("{set}.set")));
+                    rig.run(&format!("{set}.clear"), json!({}));
+                    ends
+                };
+                rig.go([400.0, 300.0]);
+                rig.rounds();
+                for (end, meant) in puts(&mut rig).into_iter().zip(meant) {
+                    if tool == TOOLS[0] {
+                        stands([0.0, end[1]], [0.0, meant[1]], tool);
+                    } else {
+                        stands(end, meant, tool);
+                    }
+                }
+
+                // The pointer gone before the answer, or a press elsewhere: the move is not given again.
+                let flies = |rig: &mut Rig| {
+                    rig.go([400.0, 300.0]);
+                    rig.rounds();
+                    let jobs = rig.counts()[1];
+                    rig.moves(beside, 1);
+                    rig.round();
+                    assert_eq!(rig.counts()[1], jobs + 1, "{tool}: its job");
+                };
+                let far = [beside[0], beside[1] + 20.0];
+                for (kind, button, at) in [(Leave, None, beside), (Down, PRIMARY, far)] {
+                    flies(&mut rig);
+                    // The press makes a round of its own for the box, so it is counted with it.
+                    let reached = rig.shell.reached;
+                    rig.send(kind, button, NONE, at);
+                    rig.rounds();
+                    assert_eq!(rig.shell.reached, reached + 1, "{tool}: {kind:?} alone");
+                }
+                rig.send(Up, PRIMARY, NONE, far);
+                rig.run(&format!("{set}.clear"), json!({}));
+                rig.run("tool.pick", json!({ "id": "view.hand" }));
+                rig.run("tool.pick", json!({ "id": tool }));
+
+                // Nor while Space lends the Hand; after it the click has the edge.
+                flies(&mut rig);
+                rig.shell.space(rig.window, true);
+                let reached = rig.shell.reached;
+                rig.rounds();
+                assert_eq!(rig.shell.reached, reached, "{tool}: under Space");
+                rig.shell.space(rig.window, false);
+                rig.click(NONE, beside);
+                rig.moves(other, 1);
+                rig.click(NONE, other);
+                let [first, _] = rig.ends(&rig.last(&format!("{set}.set")));
+                stands([0.0, first[1]], [0.0, meant[0][1]], tool);
+            }
+        }
+
+        /// The gauge's band of a set size asks twice: the frame answers the first question alone, and
+        /// the late answer to the second does not take the band off the first's edge.
+        #[test]
+        fn a_late_answer_keeps_the_frames() {
+            let file = File::new("late-band", &edges_pdf());
+            let mut rig = Rig::drawn_by(Arc::new(EngineRender), &file, TOOLS[0]);
+            rig.shell.settle();
+            rig.run("gauge.snap", json!({ "on": true }));
+            // As high as the panel and two pixels more: its lower line, asked first, a pixel off the
+            // panel's lower edge, and its upper one three off the upper.
+            let [left, bottom, _, top] = EDGES_PANEL;
+            let [x, low] = rig.surface(left + 60.0, bottom);
+            let [_, high] = rig.surface(left + 60.0, top);
+            let points = (low - high + 2.0) * (top - bottom) / (low - high);
+            let size = points * 25.4 / 72.0;
+            rig.run("gauge.show", json!({ "size": size }));
+            let half = 0.5 * (low - high + 2.0);
+            let at = [x, low - 1.0 - half];
+            let lines = [at[1] + half, at[1] - half];
+            let edges = lines.map(|y| rig.meant(TOOLS[0], [x, y])[1]);
+            stands(edges, [low, high], "both in reach");
+            // The aim of a band is its second line, which goes with the first: a pixel down.
+            // The first question's work alone.
+            let first = {
+                let session = rig.shell.session();
+                let view = session.view(rig.window).expect("a view");
+                let shown = view.page_point([x, lines[0]]).expect("on the page");
+                let mut left = BUDGET;
+                let found = session.edge_within(rig.window, shown, 0.0, &mut left);
+                assert!(found.is_some());
+                BUDGET - left
+            };
+            rig.purse(first);
+            let jobs = rig.counts()[1];
+            rig.moves(at, 1);
+            rig.round();
+            stands([0.0, rig.aim()[1]], [0.0, lines[1] + 1.0], "in the frame");
+            assert_eq!(rig.counts()[1], jobs + 1);
+            rig.rounds();
+            stands([0.0, rig.aim()[1]], [0.0, lines[1] + 1.0], "after the job");
+            assert_eq!(rig.counts()[1], jobs + 1);
+            rig.click(NONE, at);
+            let [from, to] = rig.ends(&rig.last("gauge.set"));
+            stands([0.0, from[1]], [0.0, low], "the first line put");
+            stands([0.0, to[1]], [0.0, low - 2.0 * half], "the second");
         }
     }
 

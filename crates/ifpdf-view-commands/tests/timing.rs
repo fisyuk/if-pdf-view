@@ -219,6 +219,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "placed_bytes",
             "cache",
             "kept_held",
+            "walks",
             "composites_kept",
             "resident_mib",
             "idle",

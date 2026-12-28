@@ -85,6 +85,12 @@ impl Letters {
         Ok(Letters::of(&text))
     }
 
+    /// The bytes the list holds: its runs and the names of its fonts.
+    pub fn bytes(&self) -> u64 {
+        let names: usize = self.fonts.iter().map(|font| font.name.len()).sum();
+        (std::mem::size_of_val(self.runs.as_slice()) + names) as u64
+    }
+
     /// the runs kept, in the engine's order, and every font with its index.
     fn of(text: &PageText) -> Letters {
         let runs = text.runs.iter().flat_map(kept).collect();

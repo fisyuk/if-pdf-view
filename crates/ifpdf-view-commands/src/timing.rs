@@ -1991,6 +1991,7 @@ impl Session {
                         ]),
                     )
                     .with("kept_held", kept_held)
+                    .with("walks", self.kept_walks_started())
                     .with("composites_kept", composites)
                     .maybe("resident_mib", resident)
                     .with("idle", idle),
@@ -2206,6 +2207,7 @@ impl Session {
             Kind::Frame => "frame",
             Kind::Geometry => "geometry",
             Kind::Letters => "letters",
+            Kind::Catch => "catch",
             Kind::Objects => "objects",
         }
     }
@@ -2235,7 +2237,8 @@ impl Session {
                 Kind::Codes => Kind::Frame,
                 Kind::Frame => Kind::Geometry,
                 Kind::Geometry => Kind::Letters,
-                Kind::Letters => Kind::Objects,
+                Kind::Letters => Kind::Catch,
+                Kind::Catch => Kind::Objects,
                 Kind::Objects => return None,
             })
         };

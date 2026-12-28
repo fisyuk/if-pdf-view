@@ -310,7 +310,7 @@ fn not_shown(drawing: &DxfDrawing, stopped: &Stopped) -> Option<Vec<DxfNote>> {
     let kept = |note: &DxfNote| match note {
         DxfNote::Skipped { entity, .. } => !matches!(
             entity.to_ascii_uppercase().as_str(),
-            "DIMENSION" | "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF" | "SOLID" | "TRACE"
+            "DIMENSION" | "TEXT" | "MTEXT" | "ATTRIB" | "ATTDEF" | "SOLID" | "TRACE" | "HATCH"
         ),
         _ => true,
     };
@@ -379,14 +379,16 @@ fn remark(level: Level, key: &str, args: &[(&str, String)]) -> Remark {
     }
 }
 
-/// What the person should know of the texts, dimensions and solids of the drawing and of its page,
-/// by the levels of [`remarks`].
+/// What the person should know of the texts, dimensions, solids and hatches of the drawing and of its
+/// page, by the levels of [`remarks`].
 fn remarks_beside(drawing: &DxfDrawing, paged: &Paged) -> Vec<Remark> {
     let aside = &drawing.aside;
-    let left_out = aside.left_out + paged.left_out.len();
+    let left_out = aside.left_out + paged.left_out.len() + paged.hatches_left_out;
     let counted = [
         (Level::Error, "dimensions", aside.without_picture),
         (Level::Warning, "aside", left_out),
+        (Level::Warning, "hatches-outline", paged.untold),
+        (Level::Warning, "hatches-many", paged.many),
         (Level::Warning, "letters-missing", aside.missing),
     ];
     let mut out: Vec<Remark> = (counted.iter())
@@ -487,6 +489,8 @@ mod tests {
 
     use super::*;
     use crate::aside::Bounds;
+    use crate::hatches::tests::squares;
+    use crate::hatches::{Hatched, MOST, Most, NUMBERS, Part};
     use crate::read_dxf;
 
     /// The file of `text`, its pairs written `code value` between commas.
@@ -773,14 +777,266 @@ mod tests {
         assert_eq!(shown(&sound, small, &never), Ok((0, false)));
     }
 
+
+
+
+    #[test]
+    fn a_hatch_refuses_no_drawing() {
+        let line = "0 LINE,8 0,10 0,20 0,11 9,21 0,";
+        let file = |blocks: &str, entities: &str| {
+            written(&format!(
+                "0 SECTION,2 BLOCKS,0 BLOCK,2 D,70 1,{line}0 ENDBLK,{blocks}0 ENDSEC,\
+                 0 SECTION,2 ENTITIES,{line}{entities}0 TEXT,8 0,10 0,20 0,40 1,1 A,\
+                 0 DIMENSION,8 0,2 D,0 ENDSEC,0 EOF"
+            ))
+        };
+        // What there is of each hatch: how many lines of a pattern, or of what else.
+        #[derive(Debug, PartialEq)]
+        enum Is {
+            Lines(usize),
+            Solid,
+            Outline,
+        }
+        // Of a file its hatches, how many are left out, and whether its text and its dimension are there.
+        let shown =
+            |file: &str, (bounds, numbers, most): (Bounds, usize, Most), stopped: &Stopped| {
+                let drawing = read::read_hatched(file.as_bytes(), stopped, bounds, numbers)?;
+                let (unit, scale) = (DxfUnit::Millimeters, 1.0);
+                let paths = drawing.paths_until(unit, scale, stopped);
+                let paths = paths.expect("in range").ok_or(DxfError::Stopped)?;
+                let beside = drawing.beside_within(unit, scale, bounds.steps, most, stopped);
+                let beside = beside.ok_or(DxfError::Stopped)?;
+                let is = |hatch: &Hatched| {
+                    let lines = hatch.parts.iter().map(|part| match part {
+                        Part::Lines(_, path) => path.0.len() / 2,
+                        _ => 0,
+                    });
+                    match hatch.parts.first() {
+                        Some(Part::Outline(_)) => Is::Outline,
+                        Some(Part::Solid(_)) => Is::Solid,
+                        _ => Is::Lines(lines.sum()),
+                    }
+                };
+                let is: Vec<Is> = beside.hatches.iter().map(is).collect();
+                let there = beside.items.len();
+                let (on, size) = (Background::Black, (unit, scale));
+                let paged = page(&drawing, &paths, beside, size, on, LISTS, stopped);
+                let paged = paged.ok().ok_or(DxfError::Stopped)?;
+                let pdf = String::from_utf8_lossy(&paged.pdf);
+                for row in pdf.lines().filter(|row| row.ends_with(" S")) {
+                    let pieces = row.split(' ').filter(|word| ["l", "h"].contains(word));
+                    // The straight ones: there is no other here.
+                    assert!(pieces.count() <= 1_000, "{row:.60}");
+                }
+                let left_out = paged.hatches_left_out + drawing.aside.left_out;
+                Ok::<_, DxfError>((is, left_out, there + paged.left_out.len()))
+            };
+        // Hatches over a square of 10 millimeters: a pattern of lines so far apart, of dashes, a solid.
+        let square = [[0.0, 0.0, 10.0]];
+        let pattern = |apart: &str, dashes: &str| {
+            let more = format!("75 0,76 1,78 1,53 0,43 0,44 0,45 0,46 {apart},{dashes}");
+            squares("8 0,10 0,20 0,70 0", &square, &more)
+        };
+        let far = |lines: &str, dashes: &str| {
+            let more = format!("75 0,76 1,78 1,53 0,{lines},79 2,{dashes}");
+            squares("8 0,10 0,20 0,70 0", &square, &more)
+        };
+        let five = || pattern("2", "79 0");
+        let many = |solid: u8, count: u8| {
+            let loops: Vec<_> = (0..count).map(|x| [f64::from(x) * 2.0, 0.0, 1.0]).collect();
+            squares(&format!("8 0,10 0,20 0,70 {solid}"), &loops, "75 0,76 1")
+        };
+        let none = usize::MAX;
+        let wide = Most {
+            pieces: none,
+            own: none,
+            all: none,
+            work: none,
+        };
+        let small = |numbers: usize, most: Most| (BOUNDS, numbers, most);
+        let triangle = "0 HATCH,8 0,10 0,20 0,70 0,91 1,92 2,72 0,73 1,93 3,10 0,20 0,10 9,20 0,10 0,20 9,\
+                        97 0,75 0,76 1,98 0,";
+        let block = format!("0 BLOCK,2 T,70 0,{triangle}0 ENDBLK,");
+        let array = "0 INSERT,8 0,2 T,70 20,71 1,44 1,45 1,";
+        let own = Most { own: 50, ..wide };
+        let letters = Bounds {
+            letters: 1,
+            ..BOUNDS
+        };
+        let outlines = |n: usize| (0..n).map(|_| Is::Outline).collect::<Vec<_>>();
+        for (name, blocks, entities, bounds, expected, left_out, there) in [
+            // 100 lines; 5 lines of 50 dashes.
+            (
+                "own, lines",
+                "",
+                pattern("0.1", "79 0") + &five(),
+                small(none, own),
+                vec![Is::Outline, Is::Lines(5)],
+                0,
+                2,
+            ),
+            (
+                "own, dashes",
+                "",
+                pattern("2", "79 2,49 0.1,49 -0.1") + &five(),
+                small(none, own),
+                vec![Is::Outline, Is::Lines(5)],
+                0,
+                2,
+            ),
+            // The third would fit, and a solid is none of them.
+            (
+                "all",
+                "",
+                [five(), five(), pattern("5", "79 0"), many(1, 1)].concat(),
+                small(none, Most { all: 8, ..wide }),
+                vec![Is::Lines(5), Is::Outline, Is::Outline, Is::Solid],
+                0,
+                2,
+            ),
+            // 40 loops are 780 pairs.
+            (
+                "work",
+                "",
+                [five(), many(1, 40), five(), many(1, 1)].concat(),
+                small(none, Most { work: 700, ..wide }),
+                vec![Is::Lines(5), Is::Outline, Is::Outline, Is::Outline],
+                0,
+                2,
+            ),
+            (
+                "numbers",
+                "",
+                [five(), many(0, 40), five()].concat(),
+                small(100, wide),
+                vec![Is::Lines(5)],
+                2,
+                2,
+            ),
+            (
+                "pieces",
+                &*block,
+                array.to_string() + &five(),
+                small(none, Most { pieces: 99, ..wide }),
+                outlines(19),
+                2,
+                2,
+            ),
+            // The text ends what stands beside the lines, and no hatch.
+            (
+                "letters",
+                "",
+                "0 TEXT,8 0,10 0,20 0,40 1,1 AAA,".to_string() + &five(),
+                (letters, NUMBERS, MOST),
+                vec![Is::Lines(5)],
+                3,
+                0,
+            ),
+            (
+                "step",
+                "",
+                pattern("1e-12", "79 0") + &pattern("0.002", "79 0"),
+                small(NUMBERS, MOST),
+                vec![Is::Outline, Is::Lines(5_000)],
+                0,
+                2,
+            ),
+            // Origins and a base too far off along their lines for a period to count there.
+            (
+                "far origins",
+                "",
+                far("43 0,44 -1000000000,45 100000000,46 1", "49 1,49 -1.2") + &five(),
+                small(NUMBERS, MOST),
+                // The lines at 0 to 9, 5 dashes each wherever the first begins: 10 = 5 * 2.2 - 1.
+                vec![Is::Lines(50), Is::Lines(5)],
+                0,
+                2,
+            ),
+            (
+                "far base",
+                "",
+                far("43 1e16,44 0,45 0,46 2", "49 0.1,49 -0.1") + &five(),
+                small(NUMBERS, MOST),
+                vec![Is::Outline, Is::Lines(5)],
+                0,
+                2,
+            ),
+            // 303,030 crossings of one side, and the next goes over what is held.
+            (
+                "crossings",
+                "",
+                pattern("3.3e-5", "79 0") + &five(),
+                small(
+                    NUMBERS,
+                    Most {
+                        work: 300_000,
+                        ..MOST
+                    },
+                ),
+                vec![Is::Outline, Is::Outline],
+                0,
+                2,
+            ),
+            (
+                "gap",
+                "",
+                pattern("2", "79 2,49 0,49 -1e-12") + &five(),
+                small(NUMBERS, MOST),
+                vec![Is::Outline, Is::Lines(5)],
+                0,
+                2,
+            ),
+            (
+                "loops",
+                "",
+                squares("8 0,10 0,20 0,70 0", &[[0.0, 0.0, 1.0]; 1_000], "75 0,76 1") + &five(),
+                small(NUMBERS, MOST),
+                vec![Is::Outline, Is::Lines(5)],
+                0,
+                2,
+            ),
+        ] {
+            let found = shown(&file(blocks, &entities), bounds, &stop(5_000).0);
+            assert_eq!(found, Ok((expected, left_out, there)), "{name}");
+        }
+
+        // Each loop that may be long, with the least of its looks, one in 1,024 steps.
+        let corners: String = (0..4_096)
+            .map(|x| format!("10 {x},20 {},", x % 2))
+            .collect();
+        let corners = format!(
+            "0 HATCH,8 0,10 0,20 0,70 1,91 1,92 2,72 0,73 1,93 4096,{corners}97 0,75 0,76 1,98 0,"
+        );
+        for (name, entity, least) in [
+            // The crossings, each again on its line, the count and the making.
+            ("lines", pattern("0.002", "79 0"), 9 + 9 + 4 + 4),
+            ("dashes", pattern("5", "79 2,49 0.001,49 -0.001"), 9),
+            // Every loop against every other.
+            ("solid", many(1, 100).replace("75 0", "75 2"), 9),
+            // The pairs of the file, and its corners on the page.
+            ("corners", corners, 8 + 4),
+        ] {
+            let file = file("", &entity);
+            let (never, looks) = stop(usize::MAX);
+            let bounds = (BOUNDS, NUMBERS, MOST);
+            shown(&file, bounds, &never).expect(name);
+            let looks = looks.load(Ordering::Relaxed);
+            assert!(looks >= least, "{name}: {looks} looks");
+            for k in 1..=looks {
+                let found = shown(&file, bounds, &stop(k).0);
+                assert_eq!(found, Err(DxfError::Stopped), "{name}: look {k}");
+            }
+        }
+    }
+
     /// What a drawing and the pictures of its dimensions do not show has one row, in the order met.
     #[test]
     fn what_is_not_shown_is_told_once() {
         let circle = "0 CIRCLE,8 0,10 0,20 0,40 5,210 1,220 0,230 0,";
         let drawing = drawn(&format!(
-            "0 SECTION,2 BLOCKS,0 BLOCK,2 D,70 1,0 WIPEOUT,8 0,0 LEADER,8 0,0 HATCH,8 0,{circle}\
+            "0 SECTION,2 BLOCKS,0 BLOCK,2 D,70 1,0 WIPEOUT,8 0,0 LEADER,8 0,0 TOLERANCE,8 0,{circle}\
              0 INSERT,8 0,2 M,0 INSERT,8 0,2 N,0 ENDBLK,0 ENDSEC,\
-             0 SECTION,2 ENTITIES,0 HATCH,8 0,0 LEADER,8 0,0 HATCH,8 0,{circle}0 INSERT,8 0,2 M,\
+             0 SECTION,2 ENTITIES,0 TOLERANCE,8 0,0 LEADER,8 0,0 TOLERANCE,8 0,{circle}0 INSERT,8 0,2 M,\
              0 ATTDEF,8 0,10 0,20 0,40 1,1 A,2 T,70 0,0 TEXT,8 0,10 0,20 0,40 1,1 A,\
              0 DIMENSION,8 0,2 D,0 ENDSEC,0 EOF"
         ));
@@ -789,7 +1045,7 @@ mod tests {
             count,
         };
         let expected = [
-            skipped("HATCH", 3),
+            skipped("TOLERANCE", 3),
             skipped("LEADER", 2),
             DxfNote::OffPlane(2),
             DxfNote::MissingBlock("M".to_string()),

@@ -52,9 +52,9 @@ fn busy(kind: Kind) -> bool {
         | Kind::Geometry
         | Kind::Letters
         | Kind::Objects => true,
-        // The makings run apart from the workers that draw, up to a minute each; a reload's
-        // gathering holds nothing back, as an opening's does not.
-        Kind::Host | Kind::Codes | Kind::Making | Kind::Reload => false,
+        // The makings run apart from the workers that draw, up to a minute each; the catch takes no
+        // worker; a reload's gathering holds nothing back, as an opening's does not.
+        Kind::Host | Kind::Codes | Kind::Making | Kind::Catch | Kind::Reload => false,
     }
 }
 
