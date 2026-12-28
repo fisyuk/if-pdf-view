@@ -110,9 +110,9 @@ pub use extension::{
     EntryTabs, ExtSelection, Extension, Fact, Graph, GraphLine, GraphMark, Holding, Hover,
     Invocation, KeyEvent, Lead, LengthField, Lines, Mark, MenuEntry, NOTE_FIELD, Overlay,
     PagePoint, PageRect, PaletteGroup, PaletteItem, Panel, PanelContext, PanelPlace, PanelSpec,
-    PanelView, PickOption, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply,
-    Selection, SelectionKind, SettingNote, Shape, Space, Style, SurfacePoint, Tag, Takes, Text,
-    Tool, ToolContext, ToolFactory, ToolGate, ToolSpec, ToolView, TreatmentPart, TreeItem,
+    PanelView, PickOption, PlaceTurn, PointerEvent, PointerKind, PointerShape, Popup, Registrar,
+    Reply, Selection, SelectionKind, SettingNote, Shape, Space, Style, SurfacePoint, Tag, Takes,
+    Text, Tool, ToolContext, ToolFactory, ToolGate, ToolSpec, ToolView, TreatmentPart, TreeItem,
     TreeNode,
 };
 pub use gauge::{
@@ -229,11 +229,12 @@ pub use units::Units;
 pub use view::{Area, DocumentId, DrawState, MAX_LEVEL, MIN_LEVEL, Orientation, View, Zoom};
 pub use viewing::{
     AreaPoint, BACK, BackSettings, DRAW_STOP, FactorSettings, HAND, HAND_ICON, LINK, LINK_ALONE,
-    MAGNIFIER, MAGNIFIER_ICON, MIRROR, MirrorSettings, NaturalSettings, OPEN, ORIENTATION_RESET,
-    OpenSettings, PAGE_FIELD, PAGE_FIRST, PAGE_LAST, PAGE_NEXT, PAGE_PREVIOUS, PAN, PLACE_NEXT,
-    PLACE_PREVIOUS, PanSettings, PpiSettings, RECENT_CLEAR, RELOAD, RectSettings, TURN_CLOCKWISE,
-    TURN_COUNTERCLOCKWISE, UNITS_FIELD, UNLINK, WHEEL_NOTCH, ZOOM_FIELD, ZOOM_FIT, ZOOM_IN,
-    ZOOM_NATURAL, ZOOM_OUT, ZOOM_PIXELS, ZOOM_RECT, ZOOM_SET, ZoomSetSettings, wheel_pixels,
+    MAGNIFIER, MAGNIFIER_ICON, MIRROR, MirrorSettings, NEXT_ICON, NaturalSettings, OPEN,
+    ORIENTATION_RESET, OpenSettings, PAGE_FIELD, PAGE_FIRST, PAGE_LAST, PAGE_NEXT, PAGE_PREVIOUS,
+    PAN, PLACE_NEXT, PLACE_PREVIOUS, PREVIOUS_ICON, PanSettings, PpiSettings, RECENT_CLEAR, RELOAD,
+    RectSettings, TURN_CLOCKWISE, TURN_COUNTERCLOCKWISE, UNITS_FIELD, UNLINK, WHEEL_NOTCH,
+    ZOOM_FIELD, ZOOM_FIT, ZOOM_IN, ZOOM_IN_ICON, ZOOM_NATURAL, ZOOM_OUT, ZOOM_OUT_ICON,
+    ZOOM_PIXELS, ZOOM_PLACE, ZOOM_RECT, ZOOM_SET, ZoomSetSettings, wheel_pixels, zoom_place_name,
 };
 
 #[cfg(test)]

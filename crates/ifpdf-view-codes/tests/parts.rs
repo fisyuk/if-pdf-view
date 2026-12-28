@@ -10,6 +10,7 @@ use ifpdf_view_barcodes::{
     Answer, Bits, Code, Page, Place, Turned, Type, Verdict, read as read_straight, read_turned,
     shape,
 };
+use ifpdf_view_codes::CodeGo;
 use ifpdf_view_codes::barcodes::guest::CodeCopySettings;
 use ifpdf_view_codes::barcodes::list::frame_state;
 use ifpdf_view_codes::barcodes::section::{
@@ -660,7 +661,9 @@ fn an_open_row_with_fewer_codes_shows_its_first() {
     let mut frames = Frames::<Widths>::default();
     let (four, two) = (equal(4), equal(2));
     for _ in 0..4 {
-        frames.show(WINDOW, (PAGE, 1), &four).expect("shown");
+        frames
+            .show(WINDOW, (PAGE, 1), Some(CodeGo::Next), &four)
+            .expect("shown");
     }
     assert_eq!(frames.open(WINDOW, PAGE, &four), Some((0, 3)));
 
@@ -676,7 +679,9 @@ fn an_open_row_with_fewer_codes_shows_its_first() {
     assert_eq!(marks, [true, false]);
 
     assert_eq!(frames.open(WINDOW, PAGE, &four), Some((0, 3)));
-    frames.show(WINDOW, (PAGE, 1), &two).expect("shown");
+    frames
+        .show(WINDOW, (PAGE, 1), Some(CodeGo::Next), &two)
+        .expect("shown");
     assert_eq!(frames.open(WINDOW, PAGE, &two), Some((0, 1)));
 }
 

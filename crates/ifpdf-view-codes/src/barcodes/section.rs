@@ -12,6 +12,7 @@ use super::guest::{
 };
 use super::list::has_parts;
 use super::read::{Corners, Found, FoundCode, RowKey, other_reading};
+use crate::CodeGo;
 use crate::common::{
     WRONG_ICON, button, frame_words, key, message, moved_by_copy, popup_line, run, said,
 };
@@ -41,20 +42,23 @@ pub fn counted(told: &[(usize, Arc<Found>)]) -> Text {
     Text::Join(out)
 }
 
-/// "Next (3 of 15)", with more than one, and "Copy", under the details of an open row.
-fn buttons(page: usize, row: usize, at: usize, count: usize) -> Content {
-    let of = json!({ "row": row, "page": page });
-    let copy = (key("codes-copy"), run(BARCODES_COPY, of.clone()));
-    let args = [("k", (at + 1).to_string()), ("n", count.to_string())];
-    let next = (message("codes-next", &args), run(BARCODES_SHOW, of));
-    let (first, second) = match count {
-        1 => (copy, None),
-        _ => (next, Some(copy)),
-    };
-    Content::Buttons {
+/// The buttons under the details of an open row, which is at its code `at`, from 0, of `count`.
+fn buttons(page: usize, row: usize, (at, count): (usize, usize), code: &FoundCode) -> Content {
+    let number = |of: usize| u32::try_from(of).unwrap_or(u32::MAX);
+    let go = |to: CodeGo| run(BARCODES_SHOW, json!({ "row": row, "page": page, "go": to }));
+    let turn = (count > 1).then(|| wire::Turn {
+        at: number(at + 1),
+        count: number(count),
+        previous: go(CodeGo::Previous),
+        next: go(CodeGo::Next),
+    });
+    let copy = run(BARCODES_COPY, json!({ "row": row, "page": page }));
+    Content::Places {
         depth: 1,
-        first,
-        second,
+        turn,
+        page,
+        rect: code.bounds(),
+        right: vec![(key("codes-copy"), copy)],
     }
 }
 
@@ -68,7 +72,7 @@ fn code_row(
     selected: bool,
 ) -> Content {
     let show = run(BARCODES_SHOW, json!({ "row": row, "page": page }));
-    // The triangle of an open row closes it, a click beside it goes to the next code.
+    // The triangle of an open row closes it, a click beside it shows its current code again.
     let fold = if open {
         run(BARCODES_SHOW, json!({}))
     } else {
@@ -384,10 +388,10 @@ pub fn rows(of: &Rows<'_>) -> Vec<Content> {
             let (open, selected) = (at.is_some(), at.is_some() || just);
             items.push(code_row(*page, row, first.1, codes.len(), open, selected));
             if let Some(at) = at {
-                // The details of the code shown, "Next (k of n)": a Pharmacode's own arrows.
+                // The details of the code shown: a Pharmacode's own arrows.
                 let (index, code) = codes.get(at).unwrap_or(first);
                 items.extend(details(code, (of.further)(*page, *index)));
-                items.push(buttons(*page, row, at, codes.len()));
+                items.push(buttons(*page, row, (at, codes.len()), code));
             }
         }
         if !found.unread.is_empty() {

@@ -42,6 +42,18 @@ pub struct CodeShowSettings {
     /// The page of the row, from 1; the window's by default.
     #[serde(default)]
     pub page: Option<usize>,
+    /// Of the open row, the code to go on to from the current one, round; left out, the current
+    /// one. A row not open leads to its first code.
+    #[serde(default)]
+    pub go: Option<CodeGo>,
+}
+
+/// Which of the equal codes of the open row `barcodes.show` goes on to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeGo {
+    Next,
+    Previous,
 }
 
 /// The settings of `barcodes.rows`.

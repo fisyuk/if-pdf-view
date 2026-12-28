@@ -2436,6 +2436,29 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 let buttons: Vec<String> = buttons.collect();
                 out.push(format!("{pad}{indent}{}", buttons.join(" ")));
             }
+            Content::Places {
+                depth,
+                turn,
+                near,
+                right,
+                ..
+            } => {
+                let word = |key| format!("[{}]", text(texts, &Text::Key(TextKey::message(key))));
+                let turn = turn.iter().flat_map(|turn| {
+                    [
+                        word("place-previous"),
+                        text(texts, &turn.note()),
+                        word("place-next"),
+                    ]
+                });
+                let zoom = word(crate::viewing::zoom_place_name(*near));
+                let right = right
+                    .iter()
+                    .map(|(label, _)| format!("[{}]", text(texts, label)));
+                let buttons: Vec<String> = turn.chain([zoom]).chain(right).collect();
+                let indent = "  ".repeat(usize::from(*depth));
+                out.push(format!("{pad}{indent}{}", buttons.join(" ")));
+            }
             Content::Under { text, .. } => walk(texts, text, indent, out),
             Content::Note(note) | Content::Whole(note) => {
                 out.push(format!("{pad}{}", text(texts, note)));

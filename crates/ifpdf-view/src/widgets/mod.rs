@@ -33,6 +33,7 @@ pub(crate) mod pair;
 pub(crate) mod palette;
 pub(crate) mod picker;
 pub(crate) mod picture;
+pub(crate) mod places;
 pub(crate) mod popup_box;
 pub(crate) mod ring;
 pub(crate) mod rows;

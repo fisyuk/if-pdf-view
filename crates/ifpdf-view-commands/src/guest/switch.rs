@@ -64,7 +64,10 @@ impl GuestSwitch {
             items: vec![item],
             joined: true,
         };
-        Ok((group, self.hosted.contents(part.rows, None)?))
+        Ok((
+            group,
+            self.hosted.contents(part.rows, super::Stands::default())?,
+        ))
     }
 }
 

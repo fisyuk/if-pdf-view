@@ -266,7 +266,7 @@
 //! | a second list | one panel |
 //! | more rows than asked | [`Response::Rows`] |
 //! | a row that is no [`Content::Row`] | [`Response::Rows`] |
-//! | a list, a picture or the Navigator | in a row |
+//! | a list, a picture, the Navigator or the buttons of a place ([`Content::Places`]) | in a row |
 //!
 //! A failure of [`Request::Rows`] stops nothing: its rows are late.
 //!
@@ -347,7 +347,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 30);
+pub const INTERFACE: (u16, u16) = (0, 31);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1438,6 +1438,24 @@ pub enum Content {
         first: (Text, Invocation),
         second: Option<(Text, Invocation)>,
     },
+    /// The buttons under an open row that leads to places (0.31), the same in every list, `depth`
+    /// steps of 16 in: Previous, "2 of 5" and Next, a zoom button, then the worded ones of `right` at
+    /// the right edge, under the others where the line is short. The guest gives numbers, a place and
+    /// commands; the order, the icons and their words are View's. So is the zoom button's work: it
+    /// brings the place to the middle, half the window large, and at the next press gives the zoom
+    /// back that there was; it runs no command of the guest. In a panel, its own window and a check's
+    /// settings alone; elsewhere it stops the guest, and so do a turn that is none of its count and a
+    /// side that is no number.
+    Places {
+        depth: u8,
+        /// `None` where the row has one place.
+        turn: Option<Turn>,
+        /// The place the row is at now, as [`Effect::Show`] names one.
+        page: usize,
+        rect: [f64; 4],
+        /// Any number of them, their order from the left.
+        right: Vec<(Text, Invocation)>,
+    },
     Eye {
         label: Text,
         on: bool,
@@ -1648,6 +1666,17 @@ pub enum Content {
 
 /// The least and the most height of a row of [`Content::Rows`], logical pixels.
 pub const ROW_HEIGHTS: [f64; 2] = [16.0, 240.0];
+
+/// Which place of its row a [`Content::Places`] is at (0.31): `at`, from 1, of `count`; `previous` and
+/// `next` go to the ones beside it, by the guest's rule at the ends.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Turn {
+    pub at: u32,
+    pub count: u32,
+    pub previous: Invocation,
+    pub next: Invocation,
+}
 
 /// A row of [`Content::Rows`] to be brought into view, once for each `request`: View scrolls when it
 /// differs from the last one it obeyed for this list. A `row` at or past `count` is the last one.

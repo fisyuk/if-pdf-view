@@ -588,8 +588,8 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        446,
-        "twelve built-in commands, among them four of the help, twenty-three of viewing, three of the linked windows, three of edge smoothing, twenty-six of \
+        448,
+        "twelve built-in commands, among them four of the help, twenty-four of viewing, three of the linked windows, three of edge smoothing, twenty-six of \
          the application's settings, six of the debug panel, twelve of the \
          frame, three of the information, thirteen of the inks, six of the layers, one of the embedded profiles, four of the \
          substrate, seven of the meter and twenty-two of quality control, eight of the barcodes, thirteen of the repeat, \
@@ -607,7 +607,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        446 + 12 + 13,
+        448 + 12 + 13,
         "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
          description, and thirteen panels, the navigator one, Ink Details, Fonts and Comments"
     );
@@ -1253,6 +1253,10 @@ fn every_text_is_in_english_and_russian() {
         "remark-warning",
         "place-at",
         "place-count",
+        "place-previous",
+        "place-next",
+        "place-zoom",
+        "place-zoom-back",
         "remarks-mark",
         "remarks-mark-tip",
         "remarks-warning-mark",

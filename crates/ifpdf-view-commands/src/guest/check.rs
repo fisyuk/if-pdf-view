@@ -7,7 +7,7 @@ use std::sync::Arc;
 use ifpdf_view_extension as wire;
 use ifpdf_view_extension::Reach;
 
-use super::{Hosted, Look};
+use super::{Hosted, Look, Stands};
 use crate::Error;
 use crate::extension::{
     Check, CheckSpec, Content, FieldOwner, Invocation, ModeOwner, Overlay, PanelView, Text,
@@ -230,8 +230,12 @@ impl Check for GuestCheck {
             window,
             check,
         });
+        let stands = Stands {
+            panel: None,
+            near: Some(cx.session().zoomed_in(cx.window())),
+        };
         let rows = match response {
-            Some(wire::Response::Contents(rows)) => self.hosted.contents(rows, None),
+            Some(wire::Response::Contents(rows)) => self.hosted.contents(rows, stands),
             Some(_) => out_of_place("check_settings"),
             None => Ok(Vec::new()),
         };
@@ -404,7 +408,7 @@ impl ModeOwner for GuestMode {
             mode: id.to_string(),
         };
         let line = match hosted.call(&mut reach, request) {
-            Ok(wire::Response::Contents(line)) => hosted.contents(line, None),
+            Ok(wire::Response::Contents(line)) => hosted.contents(line, Stands::default()),
             Ok(_) => out_of_place("mode_options"),
             Err(error) => {
                 tracing::warn!(extension = hosted.id, %error, "extension's mode failed");

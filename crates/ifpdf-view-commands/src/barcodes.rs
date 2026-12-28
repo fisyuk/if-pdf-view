@@ -36,7 +36,8 @@ use crate::view::{View, invert};
 pub const BARCODES: &str = "view.barcodes";
 /// `barcodes.list`: the codes found so far, as data.
 pub const BARCODES_LIST: CommandId = CommandId::new("barcodes.list");
-/// `barcodes.show`: opens a row and goes to its next code.
+/// `barcodes.show`: opens a row and goes to its first code, of the open one to its
+/// current code, or to the one before or after it.
 pub const BARCODES_SHOW: CommandId = CommandId::new("barcodes.show");
 /// `barcodes.rows`: all rows of the list, or the first ones.
 pub const BARCODES_ROWS: CommandId = CommandId::new("barcodes.rows");

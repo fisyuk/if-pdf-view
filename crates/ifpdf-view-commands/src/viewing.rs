@@ -21,6 +21,7 @@ use crate::keys::{Chord, Key, Mods};
 use crate::registry::{
     Command, CommandId, Icon, MenuId, MenuPlace, NoOutput, NoSettings, Spec, ToolbarPlace,
 };
+use crate::session::places::page_rect;
 use crate::session::settings::{WheelDoes, WheelHeld};
 use crate::session::{RunContext, Session, Source, WindowId, WindowRequest};
 use crate::view::{DocumentId, Orientation, Zoom};
@@ -41,6 +42,8 @@ pub const ZOOM_IN: CommandId = CommandId::new("view.zoom.in");
 pub const ZOOM_OUT: CommandId = CommandId::new("view.zoom.out");
 pub const ZOOM_SET: CommandId = CommandId::new("view.zoom.set");
 pub const ZOOM_RECT: CommandId = CommandId::new("view.zoom.rect");
+/// `view.zoom.place`: a place of a list brought nearer, or the zoom before given back.
+pub const ZOOM_PLACE: CommandId = CommandId::new("view.zoom.place");
 /// Previous and Next View; `view.back` is the sheet's back side.
 pub const PLACE_PREVIOUS: CommandId = CommandId::new("view.place.previous");
 pub const PLACE_NEXT: CommandId = CommandId::new("view.place.next");
@@ -76,14 +79,14 @@ const OPEN_ICON: Icon = Icon("M3 6H9L11 8H21V19H3Z");
 const FIT_ICON: Icon = Icon("M4 9V4H9M15 4H20V9M20 15V20H15M9 20H4V15");
 const NATURAL_ICON: Icon = Icon("M6 3H18V21H6ZM10 9L12 7V17");
 const PIXELS_ICON: Icon = Icon("M4 4H20V20H4ZM4 12H20M12 4V20");
-const ZOOM_OUT_ICON: Icon = Icon(
+pub const ZOOM_OUT_ICON: Icon = Icon(
     "M10 3C14 3 17 6 17 10C17 14 14 17 10 17C6 17 3 14 3 10C3 6 6 3 10 3ZM15 15L21 21M7 10H13",
 );
-const ZOOM_IN_ICON: Icon = Icon(
+pub const ZOOM_IN_ICON: Icon = Icon(
     "M10 3C14 3 17 6 17 10C17 14 14 17 10 17C6 17 3 14 3 10C3 6 6 3 10 3ZM15 15L21 21M7 10H13M10 7V13",
 );
-const PREVIOUS_ICON: Icon = Icon("M15 5L8 12L15 19");
-const NEXT_ICON: Icon = Icon("M9 5L16 12L9 19");
+pub const PREVIOUS_ICON: Icon = Icon("M15 5L8 12L15 19");
+pub const NEXT_ICON: Icon = Icon("M9 5L16 12L9 19");
 /// The orientation's icons: three quarters of a circle with an arrowhead at its
 /// clockwise end; a dashed vertical axis between two triangles pointing away from it; a sheet
 /// whose top right corner is turned over.
@@ -195,6 +198,37 @@ pub struct RectSettings {
     pub top: f64,
     pub right: f64,
     pub bottom: f64,
+}
+
+/// The settings of `view.zoom.place`: a rectangle of a page in its default user space, points, y up.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlaceSettings {
+    /// The page, from 1.
+    pub page: usize,
+    pub left: f64,
+    pub bottom: f64,
+    pub right: f64,
+    pub top: f64,
+}
+
+/// `view.zoom.place` of `rect` (left, bottom, right, top) of `page`.
+pub(crate) fn zoom_place_run(page: usize, [left, bottom, right, top]: [f64; 4]) -> Invocation {
+    Invocation {
+        id: ZOOM_PLACE.as_str().to_string(),
+        settings: serde_json::json!({
+            "page": page, "left": left, "bottom": bottom, "right": right, "top": top
+        }),
+    }
+}
+
+/// The text of the button that runs `view.zoom.place` in a window that is `near` or not.
+pub fn zoom_place_name(near: bool) -> &'static str {
+    if near {
+        "place-zoom-back"
+    } else {
+        "place-zoom"
+    }
 }
 
 /// The settings of `view.mirror`.
@@ -346,6 +380,20 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         spec: Spec::new(ZOOM_RECT),
         check: rectangle,
         act: |s, w, r| s.zoom_rect(w, [r.left, r.top, r.right, r.bottom]),
+    })?;
+    r.command(Checked::<PlaceSettings> {
+        spec: Spec::new(ZOOM_PLACE),
+        check: |of| {
+            let sides = [of.left, of.bottom, of.right, of.top];
+            match sides.iter().all(|side| side.is_finite()) {
+                true => Ok(()),
+                false => Err(format!("the place's sides must be numbers, got {sides:?}")),
+            }
+        },
+        act: |s, w, of| {
+            let rect = [of.left, of.bottom, of.right, of.top];
+            s.zoom_place(w, page_rect(of.page, rect));
+        },
     })?;
     r.command(Act::<PanSettings> {
         spec: Spec::new(PAN),

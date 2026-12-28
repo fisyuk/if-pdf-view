@@ -19,6 +19,7 @@ use super::guest::{
 use super::read::{Due, Found, FoundCode, LOOKS, Look, PPI, PlateRead, RowKey};
 use super::records::{Beside, Record, Told};
 use super::section::readings;
+use crate::CodeGo;
 use crate::common::NoOutput;
 
 /// A tile's side, pixels.
@@ -455,35 +456,35 @@ impl<B: Beside> Frames<B> {
     }
 
     /// `barcodes.show` of the row `row`, from 1, of the list `found` of `page`: opens it and goes
-    /// to its first code, then to the next one; another page first, one step of the history.
-    ///
+    /// to its first code; of the open row to the current code again, or to the one before or after
+    /// it by `go`, round. Another page first, one step of the history.
     pub fn show(
         &mut self,
         window: u64,
         (page, row): (usize, usize),
+        go: Option<CodeGo>,
         found: &Found,
     ) -> Result<Response, Failure> {
         let codes = codes_of(found, row)?;
         let shown = self.open(window, page, found);
         let window = self.window(window);
         window.at = match shown {
-            Some((open, at)) if open + 1 == row => (at + 1) % codes.len(),
+            Some((open, at)) if open + 1 == row => match go {
+                None => at,
+                Some(CodeGo::Next) => (at + 1) % codes.len(),
+                Some(CodeGo::Previous) => (at + codes.len() - 1) % codes.len(),
+            },
             _ => 0,
         };
         window.open = codes.first().map(|first| (page, first.key()));
         let Some(code) = codes.get(window.at) else {
             return done();
         };
-        let [mut x, mut y] = [[f64::MAX, f64::MIN]; 2];
-        for [px, py] in code.page {
-            x = [x[0].min(px), x[1].max(px)];
-            y = [y[0].min(py), y[1].max(py)];
-        }
         Ok(Response::Ran {
             output: json!({}),
             effects: vec![wire::Effect::Show {
                 page,
-                rect: [x[0], y[0], x[1], y[1]],
+                rect: code.bounds(),
                 tool: Some(BARCODE.to_string()),
             }],
         })

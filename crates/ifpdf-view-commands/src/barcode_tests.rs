@@ -646,8 +646,20 @@ fn a_row_goes_to_its_codes_and_gives_its_content() {
     let found = bench.session.codes_read(w, 1);
     let fit = bench.session.view(w).unwrap().scale();
     let mut scales = Vec::new();
-    for at in [0, 1, 2, 0] {
-        bench.run("barcodes.show", json!({ "row": 2 }));
+    // On a row not open `go` changes nothing. Next and Previous go round, and a click stays.
+    let steps = [
+        (Some("previous"), 0),
+        (Some("next"), 1),
+        (None, 1),
+        (Some("next"), 2),
+        (Some("next"), 0),
+        (Some("previous"), 2),
+        (Some("previous"), 1),
+        (Some("previous"), 0),
+        (None, 0),
+    ];
+    for (go, at) in steps {
+        bench.run("barcodes.show", json!({ "row": 2, "go": go }));
         bench.settle();
         assert_eq!(bench.session.open_code(w, 1, &found), Some((1, at)));
         let view = bench.session.view(w).unwrap();
@@ -667,16 +679,16 @@ fn a_row_goes_to_its_codes_and_gives_its_content() {
     assert!(scales.iter().all(|scale| *scale == fit), "{scales:?}");
 
     // A double click: the second press brings the code of the first one nearer, the next of
-    // the equal ones not gone to; a click after it goes on.
+    // the equal ones not gone to; Next after it goes on.
     let scale = |bench: &Bench| bench.session.view(w).unwrap().scale();
     let show = crate::Invocation {
         id: "barcodes.show".to_string(),
-        settings: json!({ "row": 2 }),
+        settings: json!({ "row": 2, "go": null }),
     };
     assert!(bench.session.bring_nearer(w, &show));
     assert!(scale(&bench) > fit);
     assert_eq!(bench.session.open_code(w, 1, &found), Some((1, 0)));
-    bench.run("barcodes.show", json!({ "row": 2 }));
+    bench.run("barcodes.show", json!({ "row": 2, "go": "next" }));
     assert_eq!(bench.session.open_code(w, 1, &found), Some((1, 1)));
 
     bench.run("barcodes.show", json!({}));
@@ -1739,9 +1751,9 @@ fn pharmacodes_stand_where_the_file_draws_them_in_rows_of_their_two_readings() {
     }
     assert_eq!(rows[0], rows[1], "the two 25s, one row");
     assert!(rows[2] != rows[0] && rows[3] != rows[0] && rows[2] != rows[3]);
-    // The open row's Content line is the code's shown, "Next (2 of 2)" the 25 seen at 90°.
+    // The open row's Content line is the code's shown, "2 of 2" the 25 seen at 90°.
     for at in [0, 1] {
-        bench.run("barcodes.show", json!({ "row": rows[0] }));
+        bench.run("barcodes.show", json!({ "row": rows[0], "go": "next" }));
         bench.settle();
         let row = usize::try_from(rows[0]).unwrap() - 1;
         let open = bench.session.open_code(bench.window, 1, &found);
@@ -1827,6 +1839,7 @@ fn copies(items: &[Content]) -> Vec<&Invocation> {
                         .filter(|run| run.id == "barcodes.copy"),
                 );
             }
+            Content::Places { right, .. } => out.extend(right.iter().map(|(_, run)| run)),
             _ => {}
         }
     }

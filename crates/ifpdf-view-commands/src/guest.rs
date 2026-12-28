@@ -731,7 +731,7 @@ impl Hosted {
             for size in &tab.rows {
                 self.text(size.name.clone())?;
                 self.text(size.measured.clone())?;
-                self.contents(size.about.clone(), None)?;
+                self.contents(size.about.clone(), Stands::default())?;
             }
         }
         Ok(())
@@ -835,17 +835,17 @@ impl Hosted {
     /// A guest's content as View draws it; [`wire::Content::Navigator`] is refused, the overview
     /// being the core's, but in a panel ([`Hosted::fill`]).
     fn content(&self, content: wire::Content) -> Result<Content, String> {
-        self.fill(content, None)
+        self.fill(content, Stands::default())
     }
 
-    /// A guest's content as View draws it, each [`wire::Content::Navigator`] filled by `overview`,
-    /// the core's, and refused where there is none.
-    fn fill(&self, content: wire::Content, overview: Overview<'_>) -> Result<Content, String> {
+    /// A guest's content as View draws it, where it stands: a [`wire::Content::Navigator`] is filled
+    /// by the core's overview, and refused where there is none.
+    fn fill(&self, content: wire::Content, stands: Stands<'_>) -> Result<Content, String> {
         use wire::Content as W;
         let text = |text| self.text(text);
         let run = |run| self.invocation(run).map_err(|error| error.to_string());
         let maybe = |text: Option<wire::Text>| text.map(|text| self.text(text)).transpose();
-        let boxed = |content: Box<wire::Content>| self.fill(*content, overview).map(Box::new);
+        let boxed = |content: Box<wire::Content>| self.fill(*content, stands).map(Box::new);
         let pair = |(label, invocation): (wire::Text, wire::Invocation)| -> Result<_, String> {
             Ok((self.text(label)?, run(invocation)?))
         };
@@ -881,10 +881,10 @@ impl Hosted {
                 enabled,
                 tip: maybe(tip)?,
             },
-            W::List(contents) => Content::List(self.contents(contents, overview)?),
+            W::List(contents) => Content::List(self.contents(contents, stands)?),
             // The core's overview: its panel fills it.
             W::Navigator => {
-                let panel = overview.ok_or("a picture of the core's")?;
+                let panel = stands.panel.ok_or("a picture of the core's")?;
                 (panel.navigator)().map_or_else(|| Content::List(Vec::new()), Content::Navigator)
             }
             W::Picture {
@@ -893,7 +893,7 @@ impl Hosted {
                 ratio,
                 name,
             } => {
-                let panel = overview.ok_or("a picture out of a panel")?;
+                let panel = stands.panel.ok_or("a picture out of a panel")?;
                 if self.origin == Origin::Outside {
                     return Err("a picture of an outside extension".to_string());
                 }
@@ -911,7 +911,7 @@ impl Hosted {
             }
             // Where one may stand, [`Hosted::panel`] takes it before it comes here.
             W::Rows { id, .. } => {
-                return Err(match overview {
+                return Err(match stands.panel {
                     Some(panel) if panel.drawer => {
                         format!("the long list `{id}` deeper than the top list of its drawer")
                     }
@@ -962,7 +962,7 @@ impl Hosted {
                 tree,
                 hover,
             } => Content::Row {
-                items: self.contents(items, overview)?,
+                items: self.contents(items, stands)?,
                 selected,
                 dimmed,
                 tooltip: maybe(tooltip)?,
@@ -1014,6 +1014,38 @@ impl Hosted {
                 first: pair(first)?,
                 second: second.map(pair).transpose()?,
             },
+            W::Places {
+                depth,
+                turn,
+                page,
+                rect,
+                right,
+            } => {
+                let near = stands
+                    .near
+                    .ok_or("the buttons of a place out of a panel and of a check")?;
+                if rect.iter().any(|side| !side.is_finite()) {
+                    return Err("a place with a side that is no number".to_string());
+                }
+                let turn_of = |of: wire::Turn| -> Result<_, String> {
+                    if !(1..=of.count).contains(&of.at) {
+                        return Err(format!("the place {} of {}", of.at, of.count));
+                    }
+                    Ok(crate::PlaceTurn {
+                        at: of.at,
+                        count: of.count,
+                        previous: run(of.previous)?,
+                        next: run(of.next)?,
+                    })
+                };
+                Content::Places {
+                    depth,
+                    turn: turn.map(turn_of).transpose()?,
+                    zoom: crate::viewing::zoom_place_run(page, rect),
+                    near,
+                    right: right.into_iter().map(pair).collect::<Result<_, _>>()?,
+                }
+            }
             W::Eye {
                 label,
                 on,
@@ -1310,9 +1342,9 @@ impl Hosted {
                 last,
                 under,
             } => Content::Bar {
-                needed: self.contents(needed, overview)?,
+                needed: self.contents(needed, stands)?,
                 last: last.map(boxed).transpose()?,
-                under: self.contents(under, overview)?,
+                under: self.contents(under, stands)?,
             },
             W::Link {
                 label,
@@ -1325,7 +1357,7 @@ impl Hosted {
             },
             W::Tree(nodes) => {
                 fits::tree(&nodes)?;
-                Content::Tree(self.nodes(nodes, overview)?)
+                Content::Tree(self.nodes(nodes, stands)?)
             }
         })
     }
@@ -1334,13 +1366,13 @@ impl Hosted {
     fn nodes(
         &self,
         nodes: Vec<wire::TreeNode>,
-        overview: Overview<'_>,
+        stands: Stands<'_>,
     ) -> Result<Vec<crate::extension::TreeNode>, String> {
         (nodes.into_iter())
             .map(|node| {
                 Ok(crate::extension::TreeNode {
-                    content: self.fill(node.content, overview)?,
-                    children: self.nodes(node.children, overview)?,
+                    content: self.fill(node.content, stands)?,
+                    children: self.nodes(node.children, stands)?,
                 })
             })
             .collect()
@@ -1349,9 +1381,9 @@ impl Hosted {
     fn contents(
         &self,
         contents: Vec<wire::Content>,
-        overview: Overview<'_>,
+        stands: Stands<'_>,
     ) -> Result<Vec<Content>, String> {
-        let fill = |content| self.fill(content, overview);
+        let fill = |content| self.fill(content, stands);
         contents.into_iter().map(fill).collect()
     }
 
@@ -1848,9 +1880,16 @@ fn shows(session: &Session, window: u64) -> Option<wire::Shows> {
     })
 }
 
-/// The panel a guest's content is of, where the pictures stand; none for a content of any other
-/// place, which has none.
-type Overview<'a> = Option<&'a InPanel<'a>>;
+/// Where a guest's content stands; by default where neither the core's pictures nor the buttons of a
+/// place do.
+#[derive(Clone, Copy, Default)]
+struct Stands<'a> {
+    /// The panel it is of, where the pictures stand.
+    panel: Option<&'a InPanel<'a>>,
+    /// In a panel or under a check's icon: whether a list of places brought its window nearer
+    /// ([`Session::zoomed_in`]), what the zoom button of a [`wire::Content::Places`] does next.
+    near: Option<bool>,
+}
 
 struct InPanel<'a> {
     id: &'a str,

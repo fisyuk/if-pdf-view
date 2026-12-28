@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ifpdf_view_extension as wire;
 
-use super::{Hosted, InPanel, Look, fits, icon, keep};
+use super::{Hosted, InPanel, Look, Stands, fits, icon, keep};
 use crate::extension::{
     Content, Holding, Overlay, Panel, PanelContext, PanelPlace, PanelSpec, PanelView,
 };
@@ -137,6 +137,10 @@ impl Hosted {
         place: &InPanel<'_>,
     ) -> Result<Content, String> {
         let mut before: Option<String> = None;
+        let stands = Stands {
+            panel: Some(place),
+            near: Some(session.zoomed_in(window)),
+        };
         let mut item = |content| match content {
             wire::Content::Rows {
                 id,
@@ -159,7 +163,7 @@ impl Hosted {
                 };
                 self.rows(session, window, list).map(Content::Rows)
             }
-            content => self.fill(content, Some(place)),
+            content => self.fill(content, stands),
         };
         match content {
             wire::Content::List(items) => {
@@ -250,8 +254,12 @@ impl Hosted {
             navigator: &navigator,
             pictures: std::cell::RefCell::default(),
         };
+        let stands = Stands {
+            panel: Some(&place),
+            near: Some(session.zoomed_in(window)),
+        };
         let part = |content: Option<wire::Content>| {
-            (content.map(|content| self.fill(content, Some(&place)))).transpose()
+            (content.map(|content| self.fill(content, stands))).transpose()
         };
         let parts = |shown: wire::WindowContent| {
             let picture = match part(shown.picture)? {

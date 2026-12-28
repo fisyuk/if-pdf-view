@@ -26,15 +26,17 @@
 //! `Pick` a choice of one from a list that a click opens;
 //! `Colors` with a control before the squares. a
 //! `Toggle`'s short form in a bar, the checkbox alone ([`Bare`]). a `Button` with a tooltip in
-//! the same wrapper.
+//! the same wrapper. `Places` the buttons under an open row that leads to places, each bound to
+//! what it runs.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
 use ifpdf_view_commands::{
     BrailleCell, CellLook, CommandId, Content, EntryRow, EntryTabs, Error, Fact, Icon, Invocation,
-    Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NOTE_FIELD, PAGE_GO, PickOption,
-    SettingNote, Takes, Text, TextKey, Texts, TreeItem, TreeNode, Units, ZOOM_IN, ZOOM_OUT,
+    Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NEXT_ICON, NOTE_FIELD, PAGE_GO,
+    PREVIOUS_ICON, PickOption, SettingNote, Takes, Text, TextKey, Texts, TreeItem, TreeNode, Units,
+    ZOOM_IN, ZOOM_IN_ICON, ZOOM_OUT, ZOOM_OUT_ICON, zoom_place_name,
 };
 use ifpdf_view_extension::Level;
 use masonry::TextAlign;
@@ -77,6 +79,7 @@ use crate::widgets::navigator::{NavigatorView, ZoomSlider};
 use crate::widgets::pair::Pair;
 use crate::widgets::palette::{self, Palette};
 use crate::widgets::picture::PictureView;
+use crate::widgets::places::{Places, TurnButtons};
 use crate::widgets::rows::{Made, Rows};
 use crate::widgets::ruler::Ruler;
 use crate::widgets::section::{FOLDED, UNFOLDED};
@@ -1946,6 +1949,35 @@ pub(crate) fn build(
             };
             let indent = Padding::left((16.0 * f64::from(*depth)).px());
             NewWidget::new(SizedBox::new(buttons))
+                .with_props(indent)
+                .erased()
+        }
+        Content::Places {
+            depth,
+            turn,
+            zoom,
+            near,
+            right,
+        } => {
+            let mut press = |icon: Icon, name: &str, run: &Invocation| {
+                let name = text(texts, &Text::Key(TextKey::message(name)));
+                let button = IconButton::new(icon, &name, false, 24.0, 16.0).keys(Keys::Stop);
+                let button = NewWidget::new(button);
+                bound.push((button.id(), Bound::Run(run.clone())));
+                button
+            };
+            let turn = turn.as_ref().map(|turn| TurnButtons {
+                previous: press(PREVIOUS_ICON, "place-previous", &turn.previous),
+                count: NewWidget::new(Elided::new(text(texts, &turn.note())).color(SECONDARY)),
+                widest: turn.widest().iter().map(|note| text(texts, note)).collect(),
+                next: press(NEXT_ICON, "place-next", &turn.next),
+            });
+            let icon = if *near { ZOOM_OUT_ICON } else { ZOOM_IN_ICON };
+            let zoom = press(icon, zoom_place_name(*near), zoom);
+            let right = right.iter().map(|button| low(texts, button, bound));
+            let places = Places::new(turn, zoom, right.collect());
+            let indent = Padding::left((16.0 * f64::from(*depth)).px());
+            NewWidget::new(SizedBox::new(NewWidget::new(places)))
                 .with_props(indent)
                 .erased()
         }

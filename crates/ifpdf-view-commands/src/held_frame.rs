@@ -914,10 +914,12 @@ impl Session {
             return;
         }
         let from = self.spot(window);
+        let way_back = self.take_zoomed_in(window);
         self.in_one_step(window, |session| {
             session.go_to_page(window, |_, _| rect.page);
             session.bring_place(window, rect);
         });
+        self.put_zoomed_in(window, way_back);
         let blinks = self.blinks();
         if let Some(view) = self.views.get_mut(&window) {
             view.brought = Some(Brought::new(rect, by, blinks));

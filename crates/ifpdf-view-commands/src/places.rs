@@ -6,7 +6,9 @@
 //!
 //! And the place a command of an extension's showed: moved to by the
 //! same rules, a frame of View's own round it that blinks as long and goes ([`Brought`]). A double
-//! click on the row of either brings its place nearer: nothing else does.
+//! click on the row of either brings its place nearer, and so does the zoom button under the row of an
+//! extension's, whose next press gives the zoom before back:
+//! nothing else does.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,10 +22,11 @@ use serde_json::json;
 
 use super::omitted::{Sight, To, at_least};
 use super::{Session, WindowId, meter, omitted};
+use crate::extension::place_at;
 use crate::panels::MESSAGES;
 use crate::registry::CommandId;
-use crate::view::{View, apply, invert};
-use crate::{Content, Error, Invocation, Overlay, PageRect, Text, TextKey};
+use crate::view::{View, Zoom, apply, invert};
+use crate::{Content, Error, Invocation, Overlay, PageRect};
 
 /// `remarks.show`: an object an error or a warning about the file is about, shown.
 pub const REMARKS_SHOW: CommandId = CommandId::new("remarks.show");
@@ -107,6 +110,17 @@ impl Brought {
     }
 }
 
+/// The way back from the zoom a list of places made: the window's, not a row's. It begins where the
+/// zoom button under a row or a double click on one made the scale larger, and ends with any zoom that
+/// is not a list's, another page gone to by hand and another document.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ZoomedIn {
+    /// The mode there was, so that Fit comes back as Fit.
+    before: Zoom,
+    /// The zoom the lists left: while it is the view's, no other came between.
+    left: Zoom,
+}
+
 /// A row of the lists of Messages, by its index from 0: in the page's list, or in
 /// [`Session::remarks`]. Of the engine's notes one that has places of its own, those of the objects it
 /// concerns among them: one with a mark opens the row of an object of the lists above.
@@ -178,15 +192,8 @@ pub(crate) type Looked = Mutex<HashMap<WindowId, Instant>>;
 /// "2 of 5" of an open row whose turn is at `at`, from 0, of `count` places; `None` where there is
 /// but one.
 pub(crate) fn turn_note(at: usize, count: usize, more: bool) -> Option<Content> {
-    (count > 1 || count == 1 && more).then(|| {
-        Content::Note(Text::Message {
-            key: TextKey::message("place-at"),
-            args: vec![
-                ("at", (at + 1).to_string()),
-                ("count", at_least(count, more)),
-            ],
-        })
-    })
+    (count > 1 || count == 1 && more)
+        .then(|| Content::Note(place_at(&(at + 1).to_string(), &at_least(count, more))))
 }
 
 pub(crate) fn page_rect(page: usize, [left, bottom, right, top]: [f64; 4]) -> PageRect {
@@ -320,12 +327,14 @@ impl Session {
         let shown = list.get(at).copied();
         let to = shown.map_or(page, |place| place.page);
         let from = self.spot(window);
+        let way_back = self.take_zoomed_in(window);
         self.in_one_step(window, |session| {
             session.go_to_page(window, |_, _| to);
             if let Some(place) = shown {
                 session.bring_place(window, place);
             }
         });
+        self.put_zoomed_in(window, way_back);
         let blinks = self.blinks() == Some(true);
         if let Some(view) = self.views.get_mut(&window) {
             view.brought = shown.map(|place| Brought::new(place, by, None));
@@ -464,12 +473,14 @@ impl Session {
     /// the first press ([`Kept`]), where the place is that of the open one.
     pub fn bring_nearer(&mut self, window: WindowId, by: &Invocation) -> bool {
         let brought = self.brought(window).filter(|(_, of)| of.by == *by);
-        let Some(place) = brought.map(|(view, brought)| part_shown(view, brought.place)) else {
+        let Some(place) = brought.map(|(_, brought)| brought.place) else {
             return false;
         };
         let kept = (self.keeps(window)).then(|| self.rows_listed(window));
         self.with_view(window, |view| view.history.settle());
-        self.bring(window, place);
+        let way_back = self.take_zoomed_in(window);
+        self.zoom_in_on(window, place);
+        self.put_zoomed_in(window, way_back);
         if let (Some(rows), Some(view)) = (kept, self.views.get_mut(&window)) {
             let kept = Kept::at(view, rows);
             if let Some(open) = &mut view.omitted.open {
@@ -477,6 +488,84 @@ impl Session {
             }
         }
         true
+    }
+
+    /// `view.zoom.place`, the zoom button under an open row, which waits for no answer of the row's
+    /// extension: goes to the page of `place` and brings the place nearer as a double click on the row
+    /// does; near already, gives the zoom before back and has the place in sight as a click on the row
+    /// does. One step of the history. Nothing for a page the document has not.
+    pub(crate) fn zoom_place(&mut self, window: WindowId, place: PageRect) {
+        if self.refused_waiting(window) {
+            return;
+        }
+        let view = (self.views.get_mut(&window))
+            .filter(|view| view.document.is_some() && (1..=view.pages).contains(&place.page));
+        let Some(view) = view else {
+            return;
+        };
+        view.history.settle();
+        let from = self.spot(window);
+        let way_back = self.take_zoomed_in(window);
+        self.in_one_step(window, |session| {
+            session.go_to_page(window, |_, _| place.page);
+            if let Some(way_back) = way_back {
+                session.set_zoom(window, way_back.before, None);
+                session.bring_place(window, place);
+            } else {
+                session.zoom_in_on(window, place);
+            }
+        });
+        self.moved_from(window, from);
+    }
+
+    /// Brings the part of `place` the page shows to the middle, half the area large
+    /// ([`Session::bring`]). Where that makes the scale larger, the way back begins; where it cannot,
+    /// the place only moves, and the zoom keeps its mode.
+    fn zoom_in_on(&mut self, window: WindowId, place: PageRect) {
+        let Some(view) = self.views.get(&window) else {
+            return;
+        };
+        let (before, scale, part) = (view.zoom, view.scale(), part_shown(view, place));
+        self.bring(window, part);
+        let Some(view) = self.views.get_mut(&window) else {
+            return;
+        };
+        if view.scale() > scale {
+            let left = view.zoom;
+            view.zoomed_in = Some(ZoomedIn { before, left });
+        } else {
+            view.zoom = before;
+        }
+    }
+
+    /// Whether a list of places brought `window` nearer, and its zoom button gives the zoom before
+    /// back.
+    pub(crate) fn zoomed_in(&self, window: WindowId) -> bool {
+        (self.views.get(&window)).is_some_and(|view| view.zoomed_in.is_some())
+    }
+
+    /// Takes the way back out for a move of a list's, which does not end it
+    /// ([`Session::put_zoomed_in`]).
+    pub(super) fn take_zoomed_in(&mut self, window: WindowId) -> Option<ZoomedIn> {
+        self.views.get_mut(&window)?.zoomed_in.take()
+    }
+
+    /// Puts the way back in after a move of a list's, with the zoom it left: the first zoom before
+    /// stays, though the move began another.
+    pub(super) fn put_zoomed_in(&mut self, window: WindowId, way_back: Option<ZoomedIn>) {
+        if let Some((view, way_back)) = self.views.get_mut(&window).zip(way_back) {
+            let left = view.zoom;
+            view.zoomed_in = Some(ZoomedIn { left, ..way_back });
+        }
+    }
+
+    /// Ends the way back where the zoom of `window` is no longer the one the lists left.
+    pub(super) fn end_zoomed_in(&mut self, window: WindowId) {
+        if let Some(view) = self.views.get_mut(&window)
+            && (view.zoomed_in).is_some_and(|way_back| way_back.left != view.zoom)
+        {
+            view.zoomed_in = None;
+        }
     }
 
     /// Whether the place shown last in `window` is that of the open row of Messages, and its click

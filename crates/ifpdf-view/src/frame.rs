@@ -8852,8 +8852,7 @@ pub(crate) mod tests {
         // The row with the wrong digit is the first: a click opens it and frames its code, the
         // next one, on Next, the other. The widget in sight: the open row's details may put
         // Next and Copy past the panel's end, so the panel is scrolled to them.
-        let row = |bench: &Bench, row: usize| {
-            let settings = json!({ "row": row, "page": 1 });
+        let row = |bench: &Bench, settings: Value| {
             let side = bench.state.side_rect.get();
             let shown = (bench.state.bound.iter()).find_map(|(part, widget, bound)| match bound {
                 Bound::Run(run)
@@ -8866,7 +8865,7 @@ pub(crate) mod tests {
                 }
                 _ => None,
             });
-            shown.unwrap_or_else(|| panic!("row {row} in sight"))
+            shown.unwrap_or_else(|| panic!("{settings} in sight"))
         };
         let place = |bench: &Bench| {
             let view = bench.shell.session().view(window).unwrap();
@@ -8882,10 +8881,12 @@ pub(crate) mod tests {
             pump(bench);
         };
         for time in 0..2 {
+            let mut first = json!({ "row": 1, "page": 1 });
             if time == 1 {
                 scroll(&mut bench, -250.0);
+                first["go"] = json!("next");
             }
-            let first = row(&bench, 1);
+            let first = row(&bench, first);
             click(&mut bench, first);
             frames.push(strong(&bench).expect("the open code's frame"));
             seen.push(place(&bench));
@@ -8904,6 +8905,141 @@ pub(crate) mod tests {
         for language in ["ru", "en"] {
             run(&mut bench, "app.language", json!({ "language": language }));
             fits_the_panel(&mut bench);
+        }
+    }
+
+
+
+
+    #[test]
+    fn the_buttons_of_a_place_stand_still() {
+        use ifpdf_view_extension as wire;
+
+        type Shown = Arc<std::sync::Mutex<Option<wire::Content>>>;
+        struct Shop(Shown);
+
+        fn go(to: &str) -> wire::Invocation {
+            wire::Invocation {
+                id: "shop.go".to_string(),
+                settings: json!({ "to": to }),
+            }
+        }
+
+        impl wire::Guest for Shop {
+            fn declare(&self) -> wire::Declaration {
+                let texts = "shop-name = Shop\npanel-shop-places = Places\ncommand-shop-go = Go\n    .description = Goes.\n";
+                wire::Declaration {
+                    about: wire::About {
+                        id: "shop".to_string(),
+                        name: "shop-name".to_string(),
+                        ..Default::default()
+                    },
+                    commands: vec![wire::CommandDecl {
+                        id: "shop.go".to_string(),
+                        settings: json!({ "type": "object" }),
+                        output: json!({ "type": "object" }),
+                        ..Default::default()
+                    }],
+                    panels: vec![wire::PanelDecl {
+                        id: "shop.places".to_string(),
+                        place: wire::PanelPlace::Side,
+                        contexts: Vec::new(),
+                        full_mode: false,
+                        title: "panel-shop-places".to_string(),
+                        window: None,
+                    }],
+                    texts: vec![wire::TextTable {
+                        language: "en".to_string(),
+                        ftl: texts.to_string(),
+                    }],
+                    ..Default::default()
+                }
+            }
+
+            fn handle(
+                &mut self,
+                _reach: &mut dyn wire::Reach,
+                request: wire::Request,
+            ) -> Result<wire::Response, wire::Failure> {
+                Ok(match request {
+                    wire::Request::Panel { .. } => {
+                        wire::Response::Content(self.0.lock().expect("whole").clone())
+                    }
+                    wire::Request::Run { .. } => wire::Response::Output(json!({})),
+                    _ => wire::Response::Done,
+                })
+            }
+        }
+
+        let shown = Shown::default();
+        let mut registrar = Registrar::new();
+        (registrar.add(&ViewExtension)).expect("View's extension registers");
+        let of = Arc::clone(&shown);
+        let made = registrar.guest_module(Arc::new(move || Box::new(Shop(Arc::clone(&of)))));
+        made.expect("the module registers");
+        let render = Arc::new(EngineRender);
+        let mut bench = testing::bench_at("ifPDF View", registrar, render, (1200, 750), 1.0, None);
+        run(&mut bench, "app.language", json!({ "language": "ru" }));
+        let words = ["Копировать", "Показать в списке"];
+        for (width, worded) in [(280.0, 1), (200.0, 2)] {
+            let side = json!({ "place": "side", "width": width });
+            run(&mut bench, WINDOW_WIDTH.as_str(), side);
+            let mut stood: Option<Vec<Rect>> = None;
+            for (at, count) in [(9, 28), (10, 28), (100, 128)] {
+                let right = words[..worded].iter();
+                let right = right.map(|word| (wire::Text::Plain((*word).to_string()), go(word)));
+                *shown.lock().expect("whole") = Some(wire::Content::Places {
+                    depth: 1,
+                    turn: Some(wire::Turn {
+                        at,
+                        count,
+                        previous: go("previous"),
+                        next: go("next"),
+                    }),
+                    page: 1,
+                    rect: [0.0, 0.0, 10.0, 10.0],
+                    right: right.collect(),
+                });
+                pump(&mut bench);
+                let what = format!("{at} of {count} at {width}");
+                let panel = bench.state.side_rect.get();
+                let button = |to: &str| {
+                    let id = bound(&bench, Part::Sections, "shop.go", json!({ "to": to }));
+                    rect(&bench, id)
+                };
+                let turn = [button("previous"), button("next")];
+                let right = Vec::from_iter(words[..worded].iter().map(|word| button(word)));
+                for at in turn.iter().chain(&right) {
+                    assert!(at.x0 >= panel.x0 && at.x1 <= panel.x1, "{what}: {at:?}");
+                }
+                let count_text = format!("{at} из {count}");
+                for text in words[..worded].iter().chain([&count_text.as_str()]) {
+                    let label = rect(&bench, label_id(&bench, SIDE, text));
+                    assert!(
+                        label.width() + 0.01 >= whole_width(text),
+                        "{what}: {text} cut"
+                    );
+                    assert!(
+                        label.x0 >= panel.x0 && label.x1 <= panel.x1,
+                        "{what}: {text}"
+                    );
+                }
+                let count_at = rect(&bench, label_id(&bench, SIDE, &count_text));
+                assert!(
+                    turn[0].x1 <= count_at.x0 && count_at.x1 <= turn[1].x0,
+                    "{what}"
+                );
+                // The worded ones end at one edge, in whatever lines they are.
+                assert!(
+                    right.iter().all(|at| (at.x1 - right[0].x1).abs() < 0.5),
+                    "{what}"
+                );
+                let stands = Vec::from_iter([turn[1]].into_iter().chain(right));
+                if count == 28 {
+                    let stood = stood.get_or_insert_with(|| stands.clone());
+                    assert_eq!(*stood, stands, "{what}");
+                }
+            }
         }
     }
 
@@ -21916,6 +22052,18 @@ pub(crate) mod tests {
             (bench, file, codes, row)
         }
 
+        /// The button that goes on from the current code of the open `row`: `go`, "next" or
+        /// "previous"; its command and its middle.
+        fn turn_at(bench: &Bench, row: &Invocation, go: &str) -> (Invocation, Point) {
+            let mut run = row.clone();
+            run.settings["go"] = json!(go);
+            let button = bench.state.bound.iter().find_map(|(_, id, bound)| {
+                matches!(bound, Bound::Run(own) if *own == run).then_some(*id)
+            });
+            let at = rect(bench, button.expect("a button under the open row")).center();
+            (run, at)
+        }
+
         /// The frame of View's own, the last mark of all, on the window; `None` where there is none.
         fn own_frame(bench: &Bench) -> Option<Rect> {
             let overlay = bench.shell.shown(bench.window).overlay;
@@ -21940,10 +22088,9 @@ pub(crate) mod tests {
             assert!(same, "{a:?}, not {b:?}");
         }
 
-        /// quick presses of Next, which runs what the open row does, are each a step
-        /// to the next code, the zoom unmoved: none is the second press of a double click on the row,
-        /// though a click on the row came before them. Defect: the second press brings the code nearer
-        /// and goes nowhere.
+        /// quick presses of Next are each a step to the next code, the zoom unmoved:
+        /// none is the second press of a double click on the row, though a click on the row came before
+        /// them. Defect: the second press brings the code nearer and goes nowhere.
         #[test]
         fn quick_presses_of_next_are_steps() {
             let (mut bench, _file, codes, row) = two_equal_codes();
@@ -21955,20 +22102,126 @@ pub(crate) mod tests {
             pump(&mut bench);
             super::ran(&mut bench);
             for (count, code) in [(1, codes[1]), (2, codes[0]), (3, codes[1])] {
-                let next = bench.state.bound.iter().find_map(|(_, id, bound)| {
-                    matches!(bound, Bound::Run(run) if *run == row).then_some(*id)
-                });
-                let at = rect(&bench, next.expect("Next")).center();
+                let (next, at) = turn_at(&bench, &row, "next");
                 press_counted(&mut bench, at, primary, false, count);
                 pump(&mut bench);
-                assert_eq!(
-                    super::ran(&mut bench),
-                    std::slice::from_ref(&row),
-                    "press {count}"
-                );
+                assert_eq!(super::ran(&mut bench), [next], "press {count}");
                 assert_eq!(scale(&bench), fit, "press {count}");
                 let framed = own_frame(&bench).expect("a code framed");
                 at_code(&bench, framed, code);
+            }
+        }
+
+        /// The zoom button under the open row and the name a screen reader hears.
+        fn zoom_button(bench: &mut Bench) -> (WidgetId, String) {
+            use masonry::accesskit::{NodeId, TreeId};
+            let place = ifpdf_view_commands::ZOOM_PLACE.as_str();
+            let button = (bench.state.bound.iter()).find_map(|(_, id, bound)| {
+                matches!(bound, Bound::Run(run) if run.id == place).then_some(*id)
+            });
+            let button = button.expect("the zoom button");
+            bench.harness.redraw();
+            let tree = bench.harness.access_tree();
+            let node = (tree.state()).node_by_tree_local_id(NodeId::from(button), TreeId::ROOT);
+            let name = node.and_then(|node| node.label()).expect("a name");
+            (button, name)
+        }
+
+
+
+
+
+
+        #[test]
+        fn the_zoom_button_goes_in_and_back() {
+            let (mut bench, _file, _, row) = two_equal_codes();
+            let at = row_at(&bench, &row).1;
+            press_at(&mut bench, at, PointerButton::Primary, false);
+            pump(&mut bench);
+            let zoom = |bench: &Bench| {
+                let view = bench.shell.session().view(bench.window).expect("a view");
+                (view.zoom(), view.scale(), view.origin())
+            };
+            let (into, back) = ("Zoom In on This Place", "Back to the Zoom Before");
+            let fit = zoom(&bench);
+            assert_eq!(fit.0, Zoom::Fit);
+            let (button, name) = zoom_button(&mut bench);
+            assert_eq!(name, into);
+            super::ran(&mut bench);
+            press(&mut bench, button);
+            press(&mut bench, button);
+            pump(&mut bench);
+            let ran = super::ran(&mut bench);
+            assert!(
+                ran.len() == 2 && ran[0] == ran[1],
+                "both in one round: {ran:?}"
+            );
+            assert_eq!(
+                (zoom(&bench).0, zoom(&bench).1),
+                (fit.0, fit.1),
+                "in and out"
+            );
+
+            for (name, next, nearer) in [(into, back, true), (back, into, false)] {
+                let (button, now) = zoom_button(&mut bench);
+                assert_eq!(now, name);
+                click(&mut bench, button);
+                assert_eq!(zoom_button(&mut bench).1, next);
+                let now = zoom(&bench);
+                assert_eq!(now.1 > fit.1 * 1.5, nearer, "{name}: {now:?}");
+                assert_eq!(now.0 == Zoom::Fit, !nearer, "{name}: {now:?}");
+            }
+
+            run(&mut bench, "view.zoom.set", json!({ "scale": 3.0 }));
+            run(
+                &mut bench,
+                "view.pan",
+                json!({ "dx": -5000.0, "dy": -5000.0 }),
+            );
+            let from = zoom(&bench);
+            let (button, _) = zoom_button(&mut bench);
+            click(&mut bench, button);
+            assert_ne!(zoom(&bench), from);
+            run(&mut bench, "view.place.previous", json!({}));
+            assert_eq!(zoom(&bench), from, "one step");
+        }
+
+        /// the buttons under an open row by where they stand: of several places and
+        /// of one, in Russian at the panel's least width and in English, the zoom button both ways.
+        #[test]
+        fn the_buttons_under_an_open_row() {
+            let (mut bench, _file, _, row) = two_equal_codes();
+            let one = (bench.state.bound.iter())
+                .filter_map(|(_, _, bound)| match bound {
+                    Bound::Row { run: Some(run), .. } if run.id == row.id => Some(run.clone()),
+                    _ => None,
+                })
+                .find(|run| *run != row)
+                .expect("the row of one code");
+            for (picture, language, width, row, near) in [
+                ("places_1_several_russian", "ru", 200.0, &row, false),
+                ("places_2_several_near", "en", 280.0, &row, true),
+                ("places_3_one", "en", 280.0, &one, false),
+                ("places_4_one_russian", "ru", 200.0, &one, false),
+            ] {
+                run(&mut bench, "app.language", json!({ "language": language }));
+                let side = json!({ "place": "side", "width": width });
+                run(&mut bench, WINDOW_WIDTH.as_str(), side);
+                run(&mut bench, ZOOM_FIT.as_str(), json!({}));
+                run(&mut bench, BARCODES_SHOW.as_str(), json!({}));
+                run(&mut bench, &row.id, row.settings.clone());
+                pump(&mut bench);
+                if near {
+                    let (zoom, _) = zoom_button(&mut bench);
+                    click(&mut bench, zoom);
+                }
+                inside_the_panel(&bench);
+                // The frame round the code goes by the clock: none in the picture.
+                let window = bench.window;
+                bench.shell.session_mut().forget_brought(window);
+                bench.harness.mouse_move(DOCUMENT);
+                pump(&mut bench);
+                assert_render_snapshot!(bench.harness, picture);
             }
         }
 
@@ -22025,10 +22278,11 @@ pub(crate) mod tests {
         /// a click on a row leaves the page where it is and frames its first code, over the
         /// frames of the extension; the second press of a double click brings that code to the middle,
         /// larger, though the list was made anew, and does not go to the next equal one; a slow second
-        /// click does, the zoom unmoved; a press on the page takes the frame away.
+        /// click stays at it, the zoom unmoved; a press on the page takes the frame away. After Next both
+        /// are about the second code. Defect: the first press of the two goes on.
         #[test]
         fn a_double_click_on_a_row_brings_its_place_nearer() {
-            for quick in [true, false] {
+            for (quick, after) in [(true, false), (false, false), (true, true), (false, true)] {
                 let (mut bench, _file, codes, row) = two_equal_codes();
                 let scale = |bench: &Bench| {
                     (bench.shell.session().view(bench.window).expect("a view")).scale()
@@ -22038,12 +22292,21 @@ pub(crate) mod tests {
                     rect(&bench, bench.harness.get_widget(crate::view::SURFACE).id()),
                 );
                 let primary = PointerButton::Primary;
+                if after {
+                    let at = row_at(&bench, &row).1;
+                    press_counted(&mut bench, at, primary, false, 1);
+                    pump(&mut bench);
+                    let at = turn_at(&bench, &row, "next").1;
+                    press_counted(&mut bench, at, primary, false, 1);
+                    pump(&mut bench);
+                }
+                let code = codes[usize::from(after)];
                 let at = row_at(&bench, &row).1;
                 press_counted(&mut bench, at, primary, false, 1);
                 pump(&mut bench);
                 assert_eq!(scale(&bench), fit, "a click keeps the zoom");
-                let framed = own_frame(&bench).expect("the first code framed");
-                at_code(&bench, framed, codes[0]);
+                let framed = own_frame(&bench).expect("a code framed");
+                at_code(&bench, framed, code);
 
                 let at = row_at(&bench, &row).1;
                 press_counted(&mut bench, at, primary, false, if quick { 2 } else { 1 });
@@ -22055,11 +22318,13 @@ pub(crate) mod tests {
                     assert!(off.hypot() < 1.0, "in the middle: {off:?}");
                     let part = framed.size() / surface.size().height;
                     assert!(part.width > 0.4, "{part:?}");
-                    at_code(&bench, framed, codes[0]);
                 } else {
                     assert_eq!(scale(&bench), fit, "a slow click keeps the zoom");
-                    at_code(&bench, framed, codes[1]);
                 }
+                at_code(&bench, framed, code);
+                let count = if after { "2 of 2" } else { "1 of 2" };
+                let lines = lines(&bench);
+                assert!(lines.iter().any(|line| line == count), "{lines:?}");
                 press_at(&mut bench, surface.center(), primary, false);
                 assert_eq!(own_frame(&bench), None, "a press on the page");
             }
@@ -22126,10 +22391,8 @@ pub(crate) mod tests {
                 assert!(tabs < 100, "Tab never comes to the row");
             }
             super::ran(&mut bench);
-            for (key, code) in [NamedKey::Enter.into(), Logical::Character(" ".into())]
-                .into_iter()
-                .zip(codes)
-            {
+            // The second one stays at the code of the first: Next alone goes on.
+            for key in [NamedKey::Enter.into(), Logical::Character(" ".into())] {
                 for state in [KeyState::Down, KeyState::Up] {
                     let event = KeyboardEvent {
                         state,
@@ -22145,7 +22408,7 @@ pub(crate) mod tests {
                     "{key:?}"
                 );
                 let framed = own_frame(&bench).expect("a code framed").center();
-                let code = on_page(&bench, code, 1.0).center();
+                let code = on_page(&bench, codes[0], 1.0).center();
                 assert!((framed - code).hypot() < 1.0, "{key:?}");
                 let focused = bench.harness.focused_widget().map(|widget| widget.id());
                 assert_eq!(focused, Some(row_at(&bench, &row).0), "{key:?}");

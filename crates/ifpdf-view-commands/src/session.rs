@@ -2879,6 +2879,7 @@ impl Session {
         };
         view.page = page;
         view.brought = None;
+        view.zoomed_in = None;
         view.boxes = boxes;
         view.shown = None;
         view.shown_key = None;
@@ -3102,6 +3103,7 @@ impl Session {
     /// and the switch of the repeat; a resize and a new frame lead by
     /// [`Session::sized_anew`].
     pub(crate) fn moved_from(&mut self, window: WindowId, from: Option<Spot>) {
+        self.end_zoomed_in(window);
         self.note_move(window, from);
         self.lead_from(window, from);
     }

@@ -58,8 +58,8 @@ pub const BARCODE_ICON: &str = "M3 7V3H7M17 3H21V7M21 17V21H17M7 21H3V17M7.5 7V1
 pub struct CodeCopySettings {
     /// The row, from 1.
     pub row: usize,
-    /// The code of the row, from 1, as "Next (k of n)" counts them; by default the one shown of
-    /// the open row, the first of another.
+    /// The code of the row, from 1, as the "k of n" under the open row counts them; by default the
+    /// one shown of the open row, the first of another.
     #[serde(default)]
     pub code: Option<usize>,
     /// The page of the row, from 1; the window's by default.
@@ -252,7 +252,7 @@ impl FrameGuest {
                 };
                 let page = sight.page_of(of.page)?;
                 let found = self.list(&sight, page);
-                self.frames.show(window, (page, row), &found)
+                self.frames.show(window, (page, row), of.go, &found)
             }
             BARCODES_ROWS => {
                 let of: CodeRowsSettings = settings(id, value)?;

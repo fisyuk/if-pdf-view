@@ -160,6 +160,155 @@ fn a_second_press_brings_the_place_nearer() {
     assert!(!bench.session.bring_nearer(w, &row(1)), "taken away");
 }
 
+/// The window at Fit on `page`, its place `near` brought nearer by the zoom button.
+fn nearer(bench: &mut Bench, near: PageRect) {
+    let w = bench.window;
+    start(bench, near.page, 1.0);
+    bench.session.set_zoom(w, Zoom::Fit, None);
+    bench.session.zoom_place(w, near);
+    assert!(bench.session.zoomed_in(w) && bench.view().zoom() != Zoom::Fit);
+}
+
+/// what keeps the way back of the zoom button, where the next press gives the
+/// first zoom, and what ends it, where the next press zooms in. Defects: the zoom before lost on the
+/// way; an old one returned later.
+#[test]
+fn the_way_back_of_the_zoom_button() {
+    type Act = fn(&mut Bench, &Folder);
+    fn made(bench: &mut Bench, folder: &Folder) {
+        let path = folder.file("two.pdf", &pdf(&[[595, 842], [595, 842]]));
+        let of = ifpdf_view_document::MadeOf {
+            id: "drawing".to_string(),
+            format: "Drawing".to_string(),
+            bytes: 1,
+            hash: [7; 32],
+            hash_time: Duration::ZERO,
+            time: Duration::ZERO,
+            lines: false,
+        };
+        let bytes = std::fs::read(&path).expect("the file");
+        let document = ifpdf_view_document::Document::open_made(bytes, of).expect("a PDF");
+        let w = bench.window;
+        let view = bench.session.views.get_mut(&w).expect("a view");
+        view.opening_generation += 1;
+        let generation = view.opening_generation;
+        let anew = view.document.is_some() && view.zoomed_in.is_some();
+        if anew {
+            bench.session.remaking.insert(w, (generation, None));
+        }
+        let opened = Box::new(super::Opened {
+            document,
+            ..*super::opened(&path, "two")
+        });
+        assert!(bench.session.apply_opening(w, generation, Ok(opened)));
+    }
+
+    let folder = Folder::new("brought-way-back");
+    let near = place(1, [100.0, 600.0, 200.0, 650.0]);
+    let acts: [(&str, bool, Act); 15] = [
+        ("nothing", true, |_, _| {}),
+        ("a click on a row", true, |b, _| {
+            let other = place(1, [300.0, 40.0, 400.0, 90.0]);
+            b.session.show_place(b.window, None, other, row(2));
+        }),
+        ("on one of another page", true, |b, _| {
+            let other = place(2, [300.0, 40.0, 400.0, 90.0]);
+            b.session.show_place(b.window, None, other, row(2));
+            assert_eq!(b.view().page(), 2);
+        }),
+        ("on one of a place larger than the window", true, |b, _| {
+            let (other, was) = (place(1, [50.0, 300.0, 550.0, 800.0]), b.view().scale());
+            b.session.show_place(b.window, None, other, row(2));
+            assert!(b.view().scale() < was, "farther");
+        }),
+        ("a double click on another row", true, |b, _| {
+            let other = place(1, [300.0, 40.0, 320.0, 50.0]);
+            b.session.show_place(b.window, None, other, row(2));
+            assert!(b.session.bring_nearer(b.window, &row(2)));
+        }),
+        ("a turned page", true, |b, _| {
+            b.run("view.turn.clockwise", json!({}));
+        }),
+        ("another size of the window", true, |b, _| {
+            b.session.set_area(b.window, 700.0, 500.0, 1.0);
+        }),
+        ("a reload", true, |b, folder| {
+            let mut version = pdf(&[[595, 842], [595, 842]]);
+            version.extend_from_slice(b"% another version\n");
+            folder.file("two.pdf", &version);
+            let was = b.view().document();
+            b.run("file.reload", json!({}));
+            b.session.settle(&b.jobs);
+            assert_ne!(b.view().document(), was);
+        }),
+        ("the wheel", false, |b, _| b.session.zoom_by(b.window, 0.5)),
+        ("the field", false, |b, _| {
+            b.run("view.zoom.set", json!({ "scale": 1.5 }));
+        }),
+        ("Fit", false, |b, _| {
+            b.run("view.zoom.fit", json!({}));
+        }),
+        ("Back", false, |b, _| {
+            b.run("view.place.previous", json!({}));
+        }),
+        ("another page by hand", false, |b, _| {
+            b.run("view.page.next", json!({}));
+            assert_eq!(b.view().page(), 2);
+        }),
+        ("another document", false, |b, folder| {
+            b.open(&folder.file("other.pdf", &pdf(&[[595, 842], [595, 842]])));
+            b.session.settle(&b.jobs);
+        }),
+        ("the file made anew", true, |b, folder| made(b, folder)),
+    ];
+    for (what, keeps, act) in acts {
+        let mut bench = bench(&folder);
+        let w = bench.window;
+        if what == "the file made anew" {
+            made(&mut bench, &folder);
+        }
+        nearer(&mut bench, near);
+        act(&mut bench, &folder);
+        assert_eq!(bench.session.zoomed_in(w), keeps, "{what}");
+        bench.session.zoom_place(w, near);
+        assert_eq!(
+            bench.view().zoom() == Zoom::Fit,
+            keeps,
+            "{what}: the next press"
+        );
+        if !keeps {
+            let [x0, y0, x1, y1] = in_area(&bench, near);
+            let part = ((x1 - x0) / 800.0).max((y1 - y0) / 600.0);
+            assert!((part - 0.5).abs() < 1e-6, "{what}: {part} of the area");
+        }
+    }
+
+    // It begins at a double click too, and not where nothing gets larger.
+    let mut bench = bench(&folder);
+    let w = bench.window;
+    bench.session.set_zoom(w, Zoom::Fit, None);
+    bench.session.show_place(w, None, near, row(1));
+    assert!(!bench.session.zoomed_in(w), "a click");
+    assert!(bench.session.bring_nearer(w, &row(1)));
+    assert!(bench.session.zoomed_in(w), "a double click");
+    bench.session.zoom_place(w, near);
+    assert_eq!(bench.view().zoom(), Zoom::Fit);
+    let small = place(1, [300.0, 500.0, 300.01, 500.01]);
+    for (what, scale, near) in [("larger than half", 5.0, near), ("the limit", 1e9, small)] {
+        start(&mut bench, 1, scale);
+        let scale = bench.view().scale();
+        bench.session.zoom_place(w, near);
+        assert!(!bench.session.zoomed_in(w), "{what}");
+        assert!((bench.view().scale() - scale).abs() < 1e-9, "{what}");
+        let [x0, y0, x1, y1] = in_area(&bench, near);
+        let middle = [(x0 + x1) / 2.0, (y0 + y1) / 2.0];
+        assert!(
+            (middle[0] - 400.0).abs() < 1.0 && (middle[1] - 300.0).abs() < 1.0,
+            "{what}: {middle:?}"
+        );
+    }
+}
+
 /// Point 1: while a document waits, nothing is shown and nothing blinks.
 #[test]
 fn a_waiting_document_shows_no_place() {

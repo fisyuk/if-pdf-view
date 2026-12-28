@@ -572,7 +572,7 @@ impl FoundCode {
         if !self.turn.is_multiple_of(90) {
             return self.page;
         }
-        let [x0, y0, x1, y1] = around(&self.page);
+        let [x0, y0, x1, y1] = self.bounds();
         let near = |v: f64, a: f64, b: f64| if (v - a).abs() <= (v - b).abs() { a } else { b };
         let snapped = (self.page).map(|[x, y]| [near(x, x0, x1), near(y, y0, y1)]);
         let whole = [[x0, y0], [x0, y1], [x1, y0], [x1, y1]];
@@ -580,6 +580,11 @@ impl FoundCode {
             true => snapped,
             false => upright([x0, y0, x1, y1]),
         }
+    }
+
+    /// Its place on the page: left, bottom, right, top.
+    pub fn bounds(&self) -> [f64; 4] {
+        around(&self.page)
     }
 
     pub fn key(&self) -> RowKey {

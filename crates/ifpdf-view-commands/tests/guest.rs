@@ -4674,6 +4674,64 @@ fn rows_out_of_place_stop_the_guest() {
     }
 }
 
+/// the buttons under an open row take a turn that is one of its count and a place
+/// of finite sides, in a panel; anything else stops the guest. Defect: "0 of 3" on the screen.
+#[test]
+fn a_place_that_is_none_stops_the_guest() {
+    let run = || wire::Invocation {
+        id: "probe.run".to_string(),
+        settings: json!({}),
+    };
+    let places = |turn: Option<(u32, u32)>, top: f64| wire::Content::Places {
+        depth: 1,
+        turn: turn.map(|(at, count)| wire::Turn {
+            at,
+            count,
+            previous: run(),
+            next: run(),
+        }),
+        page: 1,
+        rect: [10.0, 20.0, 30.0, top],
+        right: Vec::new(),
+    };
+    let place = json!({ "page": 1, "left": 10.0, "bottom": 20.0, "right": 30.0, "top": 40.0 });
+    for (content, stops) in [
+        (places(None, 40.0), false),
+        (places(Some((1, 3)), 40.0), false),
+        (places(Some((3, 3)), 40.0), false),
+        (places(Some((0, 3)), 40.0), true),
+        (places(Some((4, 3)), 40.0), true),
+        (places(Some((0, 0)), 40.0), true),
+        (places(None, f64::NAN), true),
+        (places(None, f64::INFINITY), true),
+    ] {
+        let mut r = view();
+        let what = format!("{content:?}");
+        let guest = Listing {
+            place: wire::PanelPlace::Side,
+            content,
+            rows: Vec::new(),
+        };
+        register(&mut r, Origin::BuiltIn, Box::new(guest)).expect("the guest registers");
+        let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+        r.give_points(&mut session).expect("the points hold");
+        let window = session.open_window();
+        let panel = r.find_panel("probe.tree").expect("the panel");
+        let shown = panel.content(&PanelView::new(&session, window));
+        assert_eq!(stopped(&r, "probe").is_some(), stops, "{what}");
+        match shown {
+            Content::Places { zoom, near, .. } => {
+                assert_eq!(
+                    (zoom.id.as_str(), &zoom.settings),
+                    ("view.zoom.place", &place)
+                );
+                assert!(!near && !stops, "{what}");
+            }
+            shown => assert!(stops && shown == Content::List(Vec::new()), "{what}"),
+        }
+    }
+}
+
 /// `Whole` gives the lists View's command
 /// `view.info.whole` shows whole in the window, each list by its own name; none for a window that
 /// does not exist.

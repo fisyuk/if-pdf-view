@@ -739,6 +739,17 @@ pub enum Content {
         first: (Text, Invocation),
         second: Option<(Text, Invocation)>,
     },
+    /// The buttons under an open row that leads to places, `depth`
+    /// steps of 16 in: icon buttons at the left, the worded ones of `right` at the right edge.
+    Places {
+        depth: u8,
+        turn: Option<PlaceTurn>,
+        /// `view.zoom.place` of the place the row is at.
+        zoom: Invocation,
+        /// The next press gives the zoom before back: the window's state, not the row's.
+        near: bool,
+        right: Vec<(Text, Invocation)>,
+    },
     /// The eye: a framed cell with an eye in it while `on`, empty else; a 24 × 24 hit box whose
     /// left click runs `run`; `label` is its accessible name. Not `enabled`: at half opacity, no
     /// click, accessible as disabled.
@@ -1057,6 +1068,37 @@ impl SettingNote {
                 text
             }
         }
+    }
+}
+
+/// The place of its row a [`Content::Places`] is at: `at`, from 1, of `count`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlaceTurn {
+    pub at: u32,
+    pub count: u32,
+    pub previous: Invocation,
+    pub next: Invocation,
+}
+
+impl PlaceTurn {
+    /// "2 of 5".
+    pub fn note(&self) -> Text {
+        place_at(&self.at.to_string(), &self.count.to_string())
+    }
+
+    /// The notes no other of the row's is wider than: a digit's width is the font's.
+    pub fn widest(&self) -> Vec<Text> {
+        let count = self.count.to_string();
+        let widest = |digit: char| place_at(&digit.to_string().repeat(count.len()), &count);
+        ('0'..='9').map(widest).collect()
+    }
+}
+
+/// The turn of an open row, `at` of `count`.
+pub(crate) fn place_at(at: &str, count: &str) -> Text {
+    Text::Message {
+        key: TextKey::message("place-at"),
+        args: vec![("at", at.to_string()), ("count", count.to_string())],
     }
 }
 

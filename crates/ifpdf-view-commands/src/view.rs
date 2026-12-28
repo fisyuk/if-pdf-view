@@ -990,6 +990,8 @@ pub struct View {
     pub(crate) omitted: crate::session::omitted::OmittedShown,
     /// The place an extension's command showed last: of this page and this tool.
     pub(crate) brought: Option<crate::session::places::Brought>,
+    /// The way back from the zoom a list of places made.
+    pub(crate) zoomed_in: Option<crate::session::places::ZoomedIn>,
     /// The own frame's sides in the hand, from a press to its release or Escape.
     ///
     pub(crate) sides: Option<crate::session::repeat::SideHold>,
@@ -1024,6 +1026,7 @@ impl View {
             origin: old.origin,
             kept: old.kept,
             history: old.history.clone(),
+            zoomed_in: old.zoomed_in,
             layers: old.layers.clone(),
             profiles: old.profiles,
             inks: self.inks.set_as(&old.inks),
@@ -1069,6 +1072,7 @@ impl View {
             origin,
             kept,
             history,
+            zoomed_in,
             profiles,
             inks,
             substrate,
@@ -1168,6 +1172,7 @@ impl View {
             origin: *origin,
             kept: *kept,
             history: history.within(crossing.pages),
+            zoomed_in: *zoomed_in,
             layers: crossing.layers,
             profiles: *profiles,
             inks,
@@ -1264,6 +1269,7 @@ impl Default for View {
             held_frame: crate::session::held_frame::FrameHeld::default(),
             omitted: crate::session::omitted::OmittedShown::default(),
             brought: None,
+            zoomed_in: None,
             sides: None,
             die: None,
             die_generation: 0,
