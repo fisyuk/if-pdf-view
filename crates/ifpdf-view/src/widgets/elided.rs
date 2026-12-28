@@ -6,6 +6,8 @@
 //! shows the longest start of the text that fits with "…" after it.
 
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
@@ -107,6 +109,21 @@ pub(crate) fn widest(
     widths.fold(0.0, f64::max)
 }
 
+/// A label of one text whose whole another one tells ([`Elided::says`], [`Elided::tells`]).
+#[derive(Clone)]
+pub(crate) struct Hint {
+    text: String,
+    /// Whether it is cut, by its last layout.
+    cut: Arc<AtomicBool>,
+}
+
+impl Hint {
+    pub(crate) fn new(text: String) -> Hint {
+        let cut = Arc::new(AtomicBool::new(false));
+        Hint { text, cut }
+    }
+}
+
 pub(crate) struct Elided {
     text: ArcStr,
     styles: StyleSet,
@@ -120,6 +137,10 @@ pub(crate) struct Elided {
     tip: Option<String>,
     /// The text a resting pointer shows is its own whole one, while it is cut.
     told: bool,
+    /// It tells at each layout whether it is cut.
+    says: Option<Arc<AtomicBool>>,
+    /// Those of them that are cut a resting pointer shows whole.
+    tells: Vec<Hint>,
     /// Cut in its middle: its end stays.
     middle: bool,
     color: Color,
@@ -139,6 +160,8 @@ impl Elided {
             shown: None,
             tip: None,
             told: false,
+            says: None,
+            tells: Vec::new(),
             middle: false,
             color: theme::TEXT_COLOR,
             part: None,
@@ -170,6 +193,21 @@ impl Elided {
     /// this label.
     pub(crate) fn tip(mut self, tip: Option<String>) -> Elided {
         self.tip = tip;
+        self
+    }
+
+    /// The label of `hint`, transparent to the pointer: while it is cut, another one tells it whole.
+    pub(crate) fn says(hint: &Hint) -> Elided {
+        Elided {
+            says: Some(Arc::clone(&hint.cut)),
+            ..Elided::new(hint.text.clone())
+        }
+    }
+
+    /// Under a resting pointer it shows those of `hints` that are cut, each on its line, and nothing
+    /// while all of them are whole.
+    pub(crate) fn tells(mut self, hints: Vec<Hint>) -> Elided {
+        self.tells = hints;
         self
     }
 
@@ -248,11 +286,11 @@ impl Widget for Elided {
     type Action = ();
 
     fn accepts_pointer_interaction(&self) -> bool {
-        self.told || self.tip.is_some()
+        self.told || self.tip.is_some() || !self.tells.is_empty()
     }
 
     fn accepts_tooltips(&self) -> bool {
-        self.told || self.tip.is_some()
+        self.accepts_pointer_interaction()
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
@@ -263,6 +301,15 @@ impl Widget for Elided {
             tip::show(ctx, &self.text, *at);
         } else if let Some(tip) = &self.tip {
             tip::show(ctx, tip, *at);
+        } else {
+            let cut = self
+                .tells
+                .iter()
+                .filter(|hint| hint.cut.load(Ordering::Relaxed));
+            let cut = Vec::from_iter(cut.map(|hint| hint.text.as_str()));
+            if !cut.is_empty() {
+                tip::show(ctx, &cut.join("\n"), *at);
+            }
         }
     }
 
@@ -331,6 +378,9 @@ impl Widget for Elided {
                 }
             }
             self.shown = Some((width, best));
+        }
+        if let Some(cut) = &self.says {
+            cut.store(self.shown.is_some(), Ordering::Relaxed);
         }
         let shown = self.shown.as_ref().map(|(_, shown)| shown);
         if let Some(line) = shown.or(self.whole.as_ref()).and_then(|l| l.get(0)) {

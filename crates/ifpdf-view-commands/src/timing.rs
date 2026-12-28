@@ -2511,6 +2511,7 @@ impl Command for SaveLog {
 
     fn spec(&self) -> Spec {
         Spec::new(LOG_SAVE)
+            .application()
             .mcp()
             .menu(MenuPlace::new(MenuId::Help, 1, 1))
             .chord(Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::L))

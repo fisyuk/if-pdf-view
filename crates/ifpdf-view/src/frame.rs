@@ -29,9 +29,9 @@ use std::time::Instant;
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::{
     Chord, Content, DRAWER_WIDTH, Graph, HELP_SHOW, Hands, INK_PICKER, Invocation, Key, KeyEvent,
-    MARK_PICKER, Mods, Navigator, NavigatorAct, PAGE_GO, PanelPicture, PanelRows, SECTION_FOLD,
-    SECTION_FULL, SIDE_WIDTH, SUBSTRATE_PICKER, SettingNote, Shortcuts, Takes, Texts, Thumbnails,
-    ToolbarPlace, WINDOW_SECTION, WINDOW_WIDTH, ZOOM_SET,
+    MARK_PICKER, Mods, Navigator, NavigatorAct, PAGE_GO, PanelPicture, PanelRows, QUIT,
+    SECTION_FOLD, SECTION_FULL, SIDE_WIDTH, SUBSTRATE_PICKER, SettingNote, Shortcuts, Takes, Texts,
+    Thumbnails, ToolbarPlace, WINDOW_SECTION, WINDOW_WIDTH, ZOOM_SET,
 };
 use masonry::accesskit::{Action, ActionRequest, Node, Role, TreeId};
 use masonry::app::RenderRoot;
@@ -62,7 +62,7 @@ use crate::shell::{
 };
 use crate::view::{self, Tree};
 use crate::widgets::amount::{Amount, AmountAct, Typed};
-use crate::widgets::elided::Elided;
+use crate::widgets::elided::{Elided, Hint};
 use crate::widgets::graph::{GraphAct, GraphView};
 use crate::widgets::handle::{Dragged, Handle};
 use crate::widgets::icon::{IconButton, Keys, Pressed};
@@ -1180,8 +1180,8 @@ pub(crate) fn typed_into(tree: &impl Tree, id: WidgetId) -> bool {
     busy == Some(true)
 }
 
-/// Whether the bar's menu, a tool's menu or a field's list is open in the window: it has all keys, and
-/// what it does not use does nothing.
+/// Whether the bar's menu, a tool's menu or a field's list is open in the window: it has all keys but
+/// Quit's ([`fate`]), and what it does not use does nothing.
 pub(crate) fn lists(tree: &impl Tree, state: &FrameState) -> bool {
     let bar = |id: WidgetId| {
         tree.look(id, |bar| {
@@ -1731,7 +1731,26 @@ pub(crate) fn refresh(
         state.bound.retain(|(part, _, _)| *part != Part::Options);
         let mut bound = Vec::new();
         tree.edit(OPTIONS_ROW, |mut row| {
-            let name = NewWidget::new(Label::new(shown.tool.clone())).erased();
+            // The words of a plate that takes no press let the pointer through to the page: while
+            // they are cut, the tool's name tells them whole.
+            let under = match &shown.options {
+                Some(Content::Bar { under, .. }) => under.as_slice(),
+                _ => &[],
+            };
+            let hint = |item: &Content| match item {
+                Content::Label(label) => Some(Hint::new(content::text(texts, label))),
+                _ => None,
+            };
+            let hints: Option<Vec<Hint>> = under.iter().map(hint).collect();
+            let takes = hints.is_none();
+            let hints = hints.unwrap_or_default();
+            let name = match hints.is_empty() {
+                true => NewWidget::new(Label::new(shown.tool.clone())).erased(),
+                false => {
+                    let name = Elided::new(shown.tool.clone()).tells(hints.clone());
+                    NewWidget::new(name).erased()
+                }
+            };
             let _titled = content::titled(&shown.tool);
             let item = |gap: f64, whole: NewWidget<dyn Widget>| Item {
                 gap,
@@ -1758,15 +1777,11 @@ pub(crate) fn refresh(
                 Some(Content::List(items)) if !items.iter().any(is_row) => Some(items.as_slice()),
                 _ => None,
             };
-            let (needed, last, under) = match &shown.options {
-                Some(Content::List(items)) if list.is_some() => (items.as_slice(), None, &[][..]),
-                Some(Content::Bar {
-                    needed,
-                    last,
-                    under,
-                }) => (needed.as_slice(), last.as_deref(), under.as_slice()),
-                Some(other) => (&[][..], Some(other), &[][..]),
-                None => (&[][..], None, &[][..]),
+            let (needed, last) = match &shown.options {
+                Some(Content::List(items)) if list.is_some() => (items.as_slice(), None),
+                Some(Content::Bar { needed, last, .. }) => (needed.as_slice(), last.as_deref()),
+                Some(other) => (&[][..], Some(other)),
+                None => (&[][..], None),
             };
             // The plate hangs from the field of a length, not from the field of degrees.
             let mut field = None;
@@ -1814,16 +1829,13 @@ pub(crate) fn refresh(
                     });
                 }
             }
-            let takes = !under.iter().all(|item| matches!(item, Content::Label(_)));
-            // The words of a plate that takes no press let the pointer through to the page, so they are
-            // not told whole.
-            let on_plate = |item: &Content| match item {
-                Content::Label(label) if !takes => {
-                    NewWidget::new(Elided::new(content::text(texts, label))).erased()
+            let plate = match takes {
+                true => under.iter().map(|item| build(item, &mut bound)).collect(),
+                false => {
+                    let said = |hint| NewWidget::new(Elided::says(hint)).erased();
+                    hints.iter().map(said).collect()
                 }
-                _ => build(item, &mut bound),
             };
-            let plate = under.iter().map(on_plate).collect();
             let tip = content::text(texts, &ifpdf_view_commands::Text::Key(key("frame-help")));
             let help = IconButton::new(section::HELP, &tip, false, 20.0, 14.0).tip(Side::Under);
             let help = NewWidget::new(help.keys(Keys::Stop));
@@ -2860,7 +2872,7 @@ fn listed(
 /// A content that is no list: its widget, its bindings as one item.
 fn whole(texts: &Texts, content: &Content, bound: &mut SectionBound) -> NewWidget<dyn Widget> {
     let mut item_bound = Vec::new();
-    let widget = content::build(texts, content, false, &mut item_bound);
+    let widget = content::build_in_panel(texts, content, &mut item_bound);
     bound.items.push(item_bound);
     widget
 }
@@ -3085,16 +3097,7 @@ fn section_item(
             let text = content::text(texts, label);
             content::toggle(&text, (*on, *enabled), run, LineBreaking::WordWrap, bound)
         }
-        Content::Button {
-            label,
-            run,
-            enabled,
-            tip,
-        } if !stands.rows => {
-            let press = content::Press::new(texts, label, run, *enabled, tip.as_ref());
-            content::wrapped_button(press, bound)
-        }
-        _ => content::build(texts, item, false, bound),
+        _ => content::build_in_panel(texts, item, bound),
     };
     // What it is to the list around it: a wrapper hides it.
     let kind = content::kind(item, widget.id());
@@ -3132,20 +3135,19 @@ fn seated(
     {
         return widget;
     }
-    // A button at its own width under the toggle's text.
-    let (widget, left) = match item {
-        Content::Button { .. } => (
-            NewWidget::new(Flex::row().with_fixed(widget)).erased(),
-            32.0,
-        ),
-        _ => (widget, 4.0),
+    // A button from under the toggle's text, it and a segmented control
+    // to where a row's last mark ends.
+    let (left, right) = match item {
+        Content::Button { .. } => (32.0, 8.0),
+        Content::Choice { .. } => (4.0, 8.0),
+        _ => (4.0, 0.0),
     };
     NewWidget::new(SizedBox::new(widget))
         .with_props(Padding {
             top: 8.0.px(),
             bottom: 0.0.px(),
             left: left.px(),
-            right: 0.0.px(),
+            right: right.px(),
         })
         .erased()
 }
@@ -3609,6 +3611,49 @@ pub(crate) fn not_typed(
     (chord.is_some() || crate::keys::types_nothing(event, platform)).then_some(chord)
 }
 
+/// What becomes of a key that no field in use gave away ([`fate`]).
+pub(crate) enum Fate {
+    /// Its chord runs, before any widget sees it.
+    Runs(Chord, KeyEvent),
+    Dropped,
+    Widgets,
+}
+
+/// The fate of a key that no field in use gave away, in a window of any kind; `command` is what its
+/// chord runs ([`command_of`]). Where a text field has the keys (`in_text`, asked only where the
+/// answer hangs on it) [`not_typed`] alone says it. Elsewhere the widgets get it, and with them an
+/// open menu or list, which keeps every key but Quit's: Quit acts on nothing
+/// behind the menu. Its chord is of [`crate::windows::is_chord`]: a plain letter stays the menu's.
+pub(crate) fn fate(
+    event: &KeyboardEvent,
+    command: Option<&str>,
+    platform: Platform,
+    in_text: impl FnOnce() -> bool,
+) -> Fate {
+    let of_text = not_typed(event, |_| command.is_some(), platform);
+    let quit = (crate::keys::of(event))
+        .filter(|(chord, _)| command == Some(QUIT.as_str()) && crate::windows::is_chord(*chord));
+    if of_text.is_none() && quit.is_none() {
+        return Fate::Widgets;
+    }
+    let taken = match in_text() {
+        true => of_text,
+        false => quit.map(Some),
+    };
+    match taken {
+        Some(Some((chord, key))) => Fate::Runs(chord, key),
+        Some(None) => Fate::Dropped,
+        None => Fate::Widgets,
+    }
+}
+
+/// Whether an open menu or list holds back a native menu's item: one called by its key equivalent
+/// (`by_key`), but not Quit, as in [`fate`]; a choice from the menu never.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) fn held_back(by_key: bool, command: &str) -> bool {
+    by_key && command != QUIT.as_str()
+}
+
 /// The field in use where it is one that may have a list.
 fn list_field(state: &FrameState) -> Option<WidgetId> {
     let id = state.field.get()?;
@@ -3719,6 +3764,13 @@ pub(crate) fn step_in<'a>(
 /// Whether a row offered now holds a chord.
 pub(crate) fn bound_chord(shell: &Shell, chord: Chord) -> bool {
     shell.session().shortcuts().run_of(chord).is_some()
+}
+
+/// The command the chord of a key runs, for [`fate`].
+pub(crate) fn command_of(shell: &Shell, event: &KeyboardEvent) -> Option<String> {
+    let (chord, _) = crate::keys::of(event)?;
+    let run = shell.session().shortcuts().run_of(chord)?;
+    Some(run.id.clone())
 }
 
 /// A chord [`takes_key`] took from the field in use: the field's edit taken as its leaving takes
@@ -4944,6 +4996,9 @@ pub(crate) mod tests {
         let tag = |part: Part| if part == Part::Drawer { DRAWER } else { SIDE };
         let top =
             |bench: &Bench, part: Part| rect(bench, bench.harness.get_widget(tag(part)).id()).y0;
+        // Wide enough for every value beside its label: the lines of each page are as high.
+        let wide = json!({ "place": "drawer", "width": 280 });
+        run(&mut bench, WINDOW_WIDTH.as_str(), wide);
         // Every page in one row, whole in view: following the page shown moves nothing.
         let size = json!({ "size": 48 });
         run(&mut bench, THUMBNAILS_SIZE.as_str(), size);
@@ -12865,6 +12920,21 @@ pub(crate) mod tests {
         key(&mut bench, Code::Escape);
         assert!(tool_menu(&bench).is_none(), "closed");
         assert!(ran(&mut bench).is_empty(), "nothing run");
+
+        // The open menu has every key but Quit's.
+        right_menu(&mut bench, at);
+        ran(&mut bench);
+        assert!(tool_menu(&bench).is_some(), "open again");
+        chord(&mut bench, Code::KeyQ, "q", primary());
+        assert_eq!(ran(&mut bench), [Invocation::bare(QUIT.as_str())]);
+    }
+
+    /// an open menu or list holds back a native menu's item called by its key, but not Quit.
+    #[test]
+    fn a_native_item_behind_an_open_menu() {
+        assert!(super::held_back(true, ZOOM_IN.as_str()));
+        assert!(!super::held_back(true, QUIT.as_str()));
+        assert!(!super::held_back(false, ZOOM_IN.as_str()));
     }
 
     /// The tool menu opened by a right click at `at`: its columns.
@@ -13128,6 +13198,27 @@ pub(crate) mod tests {
         click_at(bench, (beside.x, beside.y));
         let ids: Vec<String> = ran(bench).into_iter().map(|run| run.id).collect();
         assert_eq!(ids, ["gauge.set"], "4 beside the plate");
+    }
+
+    /// a hint cut at the page's edge lets the pointer through, so the tool's name
+    /// tells it whole, and nothing where the hint is in sight whole. Defects: a cut hint told by
+    /// nothing; a tooltip that repeats what stands under it.
+    #[test]
+    fn the_tools_name_tells_a_cut_hint() {
+        for (width, cut) in [(least().0, true), (1200, false)] {
+            let mut bench = bench(Arc::new(Stub), width, 464);
+            let gauge = json!({ "id": "view.gauge" });
+            run(&mut bench, TOOL_PICK.as_str(), gauge);
+            let (name, _) = laid(&bench).items[0];
+            let hints = under::<Elided>(&bench, laid(&bench).plate[0].0);
+            let hint = bench.harness.get_widget_with_id(hints[0]);
+            let hint = hint.downcast::<Elided>().expect("the hint's words");
+            let whole = hint.inner().text().to_string();
+            assert_eq!(hint.inner().drawn_width() < hint.inner().whole_width(), cut);
+            rest_on(&mut bench, name);
+            let told = tooltip(&mut bench, name).map(|(text, _)| text);
+            assert_eq!(told, cut.then_some(whole), "{width}");
+        }
     }
 
     /// the gauge's two fields: what Enter and Tab run, a row of the list, a chord taken from
@@ -21472,6 +21563,40 @@ pub(crate) mod tests {
                     }
                 }
                 assert_render_snapshot!(bench.harness, &format!("barcode_6_{picture}_russian"));
+                if picture == "digit" {
+                    // in a section where the least column leaves the longest value
+                    // whole and one as wide as the name does not, the name has its line first.
+                    let section = quality_section(&bench).0;
+                    let lines = of_type(&bench, section, "Detail");
+                    let said = Vec::from_iter(lines.iter().map(|at| labels_under(&bench, *at)));
+                    let digit = said.iter().position(|said| said[0].starts_with("Контр."));
+                    let digit = digit.expect("the check digit's line");
+                    let named = |bench: &Bench| {
+                        let line = of_type(bench, quality_section(bench).0, "Detail")[digit];
+                        let labels = of_type(bench, line, "Label");
+                        let [name, value] = [0, 1].map(|at| rect(bench, labels[at]));
+                        (rect(bench, line), name, value)
+                    };
+                    let (line, name, value) = named(&bench);
+                    let around = line.width() - name.width() - value.width();
+                    let one = name.height();
+                    let longest = said.iter().map(|said| whole_width(&said[1]));
+                    let longest = longest.fold(0.0, f64::max);
+                    let column = f64::midpoint(crate::content::NAME, whole_width(&said[digit][0]));
+                    let [usual, ..] = ifpdf_view_commands::SIDE_WIDTH;
+                    let side = |bench: &mut Bench, width: f64| {
+                        let place = json!({ "place": "side", "width": width.round() });
+                        run(bench, WINDOW_WIDTH.as_str(), place);
+                        pump(bench);
+                    };
+                    side(&mut bench, usual + around + column + longest - line.width());
+                    let (line, name, _) = named(&bench);
+                    let room = line.width() - around - longest;
+                    assert!(room > crate::content::NAME, "{room}: the value fits");
+                    assert!(room < whole_width(&said[digit][0]), "{room}: not both");
+                    assert_eq!(name.height(), one, "the name in one line");
+                    side(&mut bench, usual);
+                }
             }
         }
 
@@ -25386,10 +25511,77 @@ pub(crate) mod tests {
             }
         }
 
-        /// a button on a line of its own is as wide as its place where its words take two lines, and
-        /// as they where they take one.
+        /// a value stands beside its label where both fit whole, else under it, in a list
+        /// of a list too; the label too is cut and told where the line is short of it, and nothing goes
+        /// past the drawer's edge or over the next line.
         #[test]
-        fn a_wrapped_button_fills_its_place() {
+        fn a_value_goes_under_its_label() {
+            const SPACES: &str = "Цветовые пространства";
+            const LONG: &str = "DeviceN, Separation";
+            const UNDER: &str = "297.04 × 209.90 mm";
+            let content = || {
+                let value = |label: &str, value: &str| Content::Value {
+                    label: plain(label),
+                    value: plain(value),
+                };
+                Content::List(vec![
+                    value(SPACES, LONG),
+                    value("Pages", "3"),
+                    Content::List(vec![value("Trimmed page size", UNDER)]),
+                    Content::Label(plain("The end")),
+                    Content::Field {
+                        label: plain(""),
+                        value: json!("0123456789".repeat(8)),
+                        run: count(),
+                        key: "value".to_string(),
+                    },
+                ])
+            };
+            let mut bench = drawn(content, 480);
+            for width in [480, 240, 160] {
+                wide(&mut bench, width);
+                let edge = rect(&bench, bench.harness.get_widget(DRAWER_SCROLL).id()).x1;
+                let labels = drawer_labels(&bench, &|_| true);
+                for (text, at) in &labels {
+                    assert!(at.x1 <= edge, "{width}: {text} at {at:?} to {edge}");
+                }
+                let drawer = bench.harness.get_widget(DRAWER).id();
+                let frame = under::<crate::widgets::text_edit::TextBox>(&bench, drawer)[0];
+                let frame = rect(&bench, frame);
+                assert!(frame.x1 <= edge, "{width}: a field at {frame:?} to {edge}");
+                let of = |text: &str| {
+                    let found = labels.iter().find(|(own, _)| own == text);
+                    found.unwrap_or_else(|| panic!("{text}")).1
+                };
+                for (label, value) in [(SPACES, LONG), ("Trimmed page size", UNDER)] {
+                    let (name, own) = (of(label), of(value));
+                    let under = own.y0 >= name.y1;
+                    assert_eq!(under, width < 480, "{width}: {own:?} by {name:?}");
+                    let id = label_id(&bench, DRAWER, value);
+                    assert_eq!(told(&mut bench, id), None, "{width}: {value} is whole");
+                    assert_eq!(own.x0 == name.x0, under, "{width}: {own:?} by {name:?}");
+                }
+                let short = [of("Pages"), of("3")];
+                assert_eq!(short[0].y0, short[1].y0, "{width}: one line");
+                let lines = [SPACES, LONG, "Pages", "Trimmed page size", UNDER, "The end"];
+                for pair in lines.windows(2) {
+                    let (one, next) = (of(pair[0]), of(pair[1]));
+                    assert!(
+                        next.y0 >= one.y1 || next.y0 == one.y0,
+                        "{width}: {pair:?} at {one:?}, {next:?}"
+                    );
+                }
+                let label = label_id(&bench, DRAWER, SPACES);
+                let said = told(&mut bench, label);
+                assert_eq!(said.as_deref(), (width == 160).then_some(SPACES), "{width}");
+            }
+        }
+
+        /// a button on a line of its own, of one line or of two, and in a list in the list, fills the
+        /// line, and a choice ends where they do; a choice wider than the line
+        /// takes no button past the drawer's edge.
+        #[test]
+        fn a_button_fills_its_line() {
             const LONG: &str = "Show the numbers of every sheet in the list";
             let content = || {
                 let button = |label: &str| Content::Button {
@@ -25398,29 +25590,47 @@ pub(crate) mod tests {
                     enabled: true,
                     tip: None,
                 };
+                let choice = |options: &[&str]| Content::Choice {
+                    label: plain("Size"),
+                    options: options.iter().map(|name| (plain(name), count())).collect(),
+                    chosen: Some(0),
+                };
                 Content::List(vec![
                     button(LONG),
                     button("Clear"),
+                    Content::List(vec![button("Units")]),
+                    choice(&["Off", "On"]),
                     row(vec![Content::Label(plain("Row"))]),
+                    choice(&["Automatic", "Middle", "Largest"]),
                 ])
             };
-            let bench = drawn(content, 240);
-            let places: Vec<Rect> = (bench.state.bound.iter())
-                .filter(|(_, _, bound)| matches!(bound, Bound::Run(run) if *run == count()))
-                .map(|(_, id, _)| rect(&bench, *id))
-                .collect();
-            let [long, short] = places[..] else {
-                panic!("two buttons: {places:?}")
-            };
-            let place = drawer_row(&bench, "Row");
-            assert_eq!((long.x0, long.x1), (place.x0, place.x1));
-            assert!(long.height() > short.height(), "{long:?}: two lines");
-            let word = rect(&bench, label_id(&bench, DRAWER, "Clear"));
-            let air = (word.x0 - short.x0, short.x1 - word.x1);
-            assert!(
-                air.0 < 20.0 && (air.0 - air.1).abs() <= 1.0,
-                "{short:?} for {word:?}"
-            );
+            let mut bench = drawn(content, 240);
+            for width in [240, 160] {
+                wide(&mut bench, width);
+                let labels = [LONG, "Clear", "Units"].map(|text| label_id(&bench, DRAWER, text));
+                let drawer = bench.harness.get_widget(DRAWER).id();
+                let buttons = under::<masonry::widgets::Button>(&bench, drawer);
+                let [long, short, nested] = labels.map(|label| {
+                    let word = rect(&bench, label);
+                    let mut places = buttons.iter().map(|id| rect(&bench, *id));
+                    let place = places.find(|place| place.contains_rect(word));
+                    place.unwrap_or_else(|| panic!("{width}: the button of {word:?}"))
+                });
+                let place = drawer_row(&bench, "Row");
+                let edge = rect(&bench, bench.harness.get_widget(DRAWER_SCROLL).id()).x1;
+                assert!(place.x1 <= edge, "{width}: {place:?} to {edge}");
+                for button in [long, short, nested] {
+                    assert_eq!((button.x0, button.x1), (place.x0, place.x1), "{width}");
+                }
+                assert!(long.height() > short.height(), "{long:?}: more lines");
+                let choices = under::<crate::widgets::choice::Choice>(&bench, drawer);
+                let [fits, wider] = [0, 1].map(|at| {
+                    let segments = bench.harness.get_widget_with_id(choices[at]).children();
+                    rect(&bench, segments.last().expect("a segment").id())
+                });
+                assert_eq!(fits.x1, place.x1, "{width}");
+                assert!(width == 240 || wider.x1 > edge, "{wider:?} to {edge}");
+            }
         }
 
         /// The name of the row with the focus.

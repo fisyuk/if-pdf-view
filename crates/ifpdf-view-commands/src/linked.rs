@@ -590,9 +590,28 @@ impl Session {
             }
             if pair.is_some() {
                 session.move_by(other, true);
+            } else {
+                session.note_missing(window);
+                session.note_missing(other);
             }
         });
         true
+    }
+
+    /// Notes whether `window` has the page the last leader stands at, and moves nothing: a window
+    /// linked with a follower off that page follows the leader all the same.
+    fn note_missing(&mut self, window: WindowId) {
+        let links = &self.linked.links;
+        let leader = (links.leader(window)).filter(|leader| *leader != window);
+        let missing = leader.and_then(|leader| {
+            let stand = links.between(window, leader)?;
+            let (own, lead) = (self.views.get(&window)?, self.views.get(&leader)?);
+            match follow(&lead.place()?, &stand, &own.place()?, own.pages) {
+                Follow::NoPage(page) => Some(page),
+                Follow::To { .. } => None,
+            }
+        });
+        self.linked.links.set_missing(window, missing);
     }
 
     /// Takes `window` out of the linked ones; nothing where it is not linked.

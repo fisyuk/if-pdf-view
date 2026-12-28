@@ -1396,6 +1396,7 @@ pdf-why-large = it is too large or too complex to open
 pdf-why-bomb-advice = If you trust the file, turn the protection off (Settings › { settings-tab-log } › { command-app-debug }, then the { panel-view-debug } drawer), open the file again, then turn the protection back on.
 error-structure-read = The page could not be read: { $reason }.
 error-file-reveal = The file manager did not show the file. The file: { $path }
+error-window-closed = The document was closed, so nothing was done with “{ $name }”.
 error-page-picture = The page's picture cannot be drawn: { $reason }.
 error-save-open = Not saved: { $name } is open in ifPDF View. Choose another name.
 error-open-empty = The document “{ $name }” has no pages.

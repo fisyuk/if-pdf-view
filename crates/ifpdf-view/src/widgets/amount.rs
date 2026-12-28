@@ -8,7 +8,7 @@
 //! ([`Amount::take`]); Escape alone drops it. Each shows the value in effect again; Enter and Escape
 //! give the focus up. In a second form, the number of a row,
 //! the field comes first, its words are whatever was typed, and its unit is cut with "…" where the
-//! row has no room. A field of a form ([`Typed`], `Content::Field`) edits the same way.
+//! row has no room. A field of a form ([`Typed`], `Content::Field`) looks and edits the same way.
 
 use masonry::TextAlign;
 use masonry::accesskit::{Node, Role};
@@ -220,13 +220,13 @@ pub(crate) struct Amount {
     edit: Option<String>,
 }
 
-/// A field named `name` with `given` in it, and its text area.
-fn input(name: &str, given: &str) -> (NewWidget<TextBox>, WidgetId) {
+/// A field named `name` with `given` in it at its `side`, and its text area.
+fn input(name: &str, given: &str, side: TextAlign) -> (NewWidget<TextBox>, WidgetId) {
     let area = NewWidget::new(
         TextEdit::new(given)
             .named(name)
             .with_word_wrap(false)
-            .with_text_alignment(TextAlign::End),
+            .with_text_alignment(side),
     );
     let id = area.id();
     let input = TextBox::new(area).padded(Padding {
@@ -250,7 +250,7 @@ impl Amount {
         enabled: bool,
     ) -> Amount {
         let given = shown(value, decimals);
-        let (input, area) = input(&name, &given);
+        let (input, area) = input(&name, &given, TextAlign::End);
         let label = Elided::new(name.clone());
         let label = NewWidget::new(if enabled {
             label
@@ -292,7 +292,7 @@ impl Amount {
 
     /// A row's number: the field `name` showing `given`, `unit` after it.
     pub(crate) fn count(name: String, given: String, unit: String) -> Amount {
-        let (input, area) = input(&name, &given);
+        let (input, area) = input(&name, &given, TextAlign::End);
         Amount {
             label: None,
             tip: None,
@@ -525,10 +525,13 @@ impl Widget for Amount {
     }
 }
 
-/// A field of a form: its text area, edited as an [`Amount`]'s is, and the
-/// value in effect. It draws nothing of its own.
+/// A field of a form: framed and edited as an [`Amount`]'s is, at the left of
+/// its place, as wide as its text, no narrower than [`COUNT`] and no wider than the place;
+/// and the value in effect.
 pub(crate) struct Typed {
-    area: WidgetPod<TextEdit>,
+    input: WidgetPod<TextBox>,
+    /// The input's text area.
+    area: WidgetId,
     given: String,
     edit: Option<String>,
 }
@@ -536,9 +539,10 @@ pub(crate) struct Typed {
 impl Typed {
     /// A field named `name` showing `given`.
     pub(crate) fn new(name: &str, given: String) -> Typed {
-        let area = TextEdit::new(&given).named(name).with_word_wrap(false);
+        let (input, area) = input(name, &given, TextAlign::Start);
         Typed {
-            area: NewWidget::new(area).to_pod(),
+            input: input.to_pod(),
+            area,
             given,
             edit: None,
         }
@@ -546,7 +550,13 @@ impl Typed {
 
     /// The text area.
     pub(crate) fn area(&self) -> WidgetId {
-        self.area.id()
+        self.area
+    }
+
+    /// Shows `text`, no edit of the person's.
+    fn show(this: &mut WidgetMut<'_, Self>, text: &str) {
+        let mut input = this.ctx.get_mut(&mut this.widget.input);
+        TextEdit::reset_text(&mut TextBox::text_mut(&mut input), text);
     }
 
     /// A text is being typed: changed since the focus came, and neither entered nor dropped.
@@ -561,8 +571,7 @@ impl Typed {
         if this.widget.typing() {
             return;
         }
-        let mut area = this.ctx.get_mut(&mut this.widget.area);
-        TextEdit::reset_text(&mut area, given);
+        Self::show(this, given);
     }
 
     /// The edit, as [`Amount::take`]: the typed text unless it is the given one, which is shown
@@ -570,10 +579,18 @@ impl Typed {
     pub(crate) fn take(this: &mut WidgetMut<'_, Self>) -> Option<String> {
         let edit = taken(&mut this.widget.edit, &this.widget.given);
         let given = this.widget.given.clone();
-        let mut area = this.ctx.get_mut(&mut this.widget.area);
-        TextEdit::reset_text(&mut area, &given);
+        Self::show(this, &given);
         edit
     }
+}
+
+/// The width of the box of a [`Typed`] with its text on one line, never under the least one.
+macro_rules! whole {
+    ($typed:expr, $ctx:expr) => {{
+        let (whole, none) = (LenDef::MaxContent, LayoutSize::NONE);
+        let whole = $ctx.compute_length(&mut $typed.input, whole, none, Axis::Horizontal, None);
+        whole.get().ceil().max(COUNT)
+    }};
 }
 
 impl Widget for Typed {
@@ -592,12 +609,11 @@ impl Widget for Typed {
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
-        let area = self.area.id();
-        focus_moved((&mut self.edit, &self.given), area, ctx, event);
+        focus_moved((&mut self.edit, &self.given), self.area, ctx, event);
     }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
-        ctx.register_child(&mut self.area);
+        ctx.register_child(&mut self.input);
     }
 
     fn measure(
@@ -605,16 +621,23 @@ impl Widget for Typed {
         ctx: &mut MeasureCtx<'_>,
         _props: &PropertiesRef<'_>,
         axis: Axis,
-        _len_req: LenReq,
-        cross_length: Option<Length>,
+        len_req: LenReq,
+        _cross_length: Option<Length>,
     ) -> Length {
-        ctx.redirect_measurement(&mut self.area, axis, cross_length)
+        match (axis, len_req) {
+            (Axis::Vertical, _) => HEIGHT.px(),
+            // A long value widens no list the field stands in.
+            (Axis::Horizontal, LenReq::MinContent) => COUNT.px(),
+            (Axis::Horizontal, LenReq::MaxContent) => whole!(self, ctx).px(),
+            (Axis::Horizontal, LenReq::FitContent(space)) => space,
+        }
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
-        ctx.run_layout(&mut self.area, size);
-        ctx.place_child(&mut self.area, Point::ORIGIN);
-        ctx.derive_baselines(&self.area);
+        let wide = whole!(self, ctx).min(size.width);
+        ctx.run_layout(&mut self.input, Size::new(wide, size.height));
+        ctx.place_child(&mut self.input, Point::ORIGIN);
+        ctx.derive_baselines(&self.input);
     }
 
     fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
@@ -626,7 +649,7 @@ impl Widget for Typed {
     fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
 
     fn children_ids(&self) -> ChildrenIds {
-        ChildrenIds::from_slice(&[self.area.id()])
+        ChildrenIds::from_slice(&[self.input.id()])
     }
 
     fn make_trace_span(&self, id: WidgetId) -> Span {

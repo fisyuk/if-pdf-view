@@ -123,7 +123,13 @@ fn answer(
             if let Some(settings) = invocation.settings.as_object_mut() {
                 settings.insert(key.to_string(), serde_json::Value::from(path));
             }
-            send(&proxy, window, Signal::Run(invocation));
+            let asked = window;
+            let signal = Signal::Run {
+                invocation,
+                key,
+                asked,
+            };
+            send(&proxy, window, signal);
         });
     if let Err(error) = spawned {
         tracing::warn!(%error, "the file dialog's thread did not start");

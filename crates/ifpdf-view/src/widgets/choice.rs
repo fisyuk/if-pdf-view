@@ -227,7 +227,7 @@ pub(crate) enum Fill {
     Text,
     /// Equal parts of the room.
     Equal,
-    /// Each as wide as its text, the last one the rest of the room.
+    /// Each as wide as its text, the last one the rest of the room, never less than its text.
     Last,
 }
 
@@ -327,8 +327,13 @@ impl Widget for Choice {
                         .compute_length(segment, auto, context, axis, cross_length)
                         .get();
                 }
-                match len_req {
-                    LenReq::FitContent(space) if self.fill != Fill::Text => space,
+                // Adjoining borders take a pixel from each segment after the first.
+                let words = (width - self.segments.len().saturating_sub(1) as f64).px();
+                match (len_req, self.fill) {
+                    // It widens no list it stands in.
+                    (LenReq::MinContent, Fill::Last) => Length::ZERO,
+                    (LenReq::FitContent(space), Fill::Last) => space.max(words),
+                    (LenReq::FitContent(space), Fill::Equal) => space,
                     _ => width.px(),
                 }
             }
@@ -341,14 +346,16 @@ impl Widget for Choice {
         let mut x = 0.0;
         for (at, segment) in self.segments.iter_mut().enumerate() {
             // Adjoining borders take a pixel from each segment after the first.
-            let wide = match fill {
+            let mut wide = match fill {
                 Fill::Equal => (size.width + count as f64 - 1.0) / count as f64,
-                Fill::Last if at + 1 == count => size.width - x,
                 Fill::Text | Fill::Last => {
                     ctx.compute_size(segment, SizeDef::fit(size), size.into())
                         .width
                 }
             };
+            if fill == Fill::Last && at + 1 == count {
+                wide = wide.max(size.width - x);
+            }
             ctx.run_layout(segment, Size::new(wide.max(0.0), size.height));
             // Adjoining: each segment's left border over the last one's right.
             ctx.place_child(segment, Point::new(x, 0.0));

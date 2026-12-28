@@ -669,11 +669,10 @@ impl Bench {
             return self.settle();
         }
         let repeat = event.repeat;
-        let platform = self.shell.session().shortcuts().platform();
         let bound = |chord| frame::bound_chord(&self.shell, chord);
         let taken = frame::takes_key(&self.state, &event, bound);
         let moves = frame::moves_focus(&event).then(|| self.harness.focused_widget_id());
-        let taken = taken.or_else(|| give(&mut self.harness, event, bound, platform));
+        let taken = taken.or_else(|| give(&mut self.harness, event, &self.shell));
         if let Some((chord, key)) = taken {
             frame::run_taken(
                 &mut self.harness,
@@ -864,10 +863,9 @@ impl PanelBench<'_> {
             return self.settle();
         }
         let shell = &mut self.bench.shell;
-        let platform = shell.session().shortcuts().platform();
         let bound = |chord| frame::bound_chord(shell, chord);
         let taken = panel_window::gives_key(&own.state, &event, bound);
-        let taken = taken.or_else(|| give(&mut own.harness, event, bound, platform));
+        let taken = taken.or_else(|| give(&mut own.harness, event, shell));
         let Some((chord, key)) = taken else {
             let left = left_over(&mut own.harness);
             if self.bench.app_keys(self.kind(), left) {
@@ -1035,10 +1033,9 @@ impl SettingsBench<'_> {
             }
             return self.settle();
         }
-        let platform = shell.session().shortcuts().platform();
         let bound = |chord| frame::bound_chord(shell, chord);
         let taken = settings_window::gives_key(&own.state, &event, bound);
-        let taken = taken.or_else(|| give(&mut own.harness, event, bound, platform));
+        let taken = taken.or_else(|| give(&mut own.harness, event, shell));
         let Some((chord, key)) = taken else {
             let left = left_over(&mut own.harness);
             if self.bench.app_keys(Kind::App(AppWindow::Settings), left) {
@@ -1154,20 +1151,23 @@ fn passes<R: Widget>(
     passes
 }
 
-/// A key no field in use gave away, by the application's road (`app.rs`, `window_event`): what of it
-/// in a text field is a chord to run ([`frame::not_typed`]); the rest goes to the widgets.
+/// A key no field in use gave away, by the application's road (`app.rs`, `window_event`): the chord
+/// of it to run ([`frame::fate`]), or it goes to the widgets.
 fn give<R: Widget>(
     harness: &mut TestHarness<R>,
     event: KeyboardEvent,
-    bound: impl Fn(Chord) -> bool,
-    platform: Platform,
+    shell: &Shell,
 ) -> Option<(Chord, KeyEvent)> {
-    if let Some(chord) = frame::not_typed(&event, bound, platform)
-        && crate::keys::in_text(harness.render_root())
-    {
-        return chord;
+    let command = frame::command_of(shell, &event);
+    let platform = shell.session().shortcuts().platform();
+    let in_text = || crate::keys::in_text(harness.render_root());
+    match frame::fate(&event, command.as_deref(), platform, in_text) {
+        frame::Fate::Runs(chord, key) => return Some((chord, key)),
+        frame::Fate::Dropped => {}
+        frame::Fate::Widgets => {
+            harness.process_text_event(TextEvent::Keyboard(event));
+        }
     }
-    harness.process_text_event(TextEvent::Keyboard(event));
     None
 }
 

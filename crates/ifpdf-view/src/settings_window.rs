@@ -2437,6 +2437,130 @@ mod tests {
         assert_eq!(bench.shell.take_requests(), [help]);
     }
 
+    /// An extension with a page of settings behind its button for each title.
+    struct Titled(Own, &'static [&'static str]);
+
+    impl wire::Guest for Titled {
+        fn declare(&self) -> wire::Declaration {
+            let Titled(own, titles) = self;
+            let mut declaration = own.declare();
+            for (at, title) in titles.iter().enumerate() {
+                let id = own.0;
+                declaration.texts[0].ftl += &format!("{id}-tab-{at} = {title}\n");
+                declaration.settings_tabs.push(wire::SettingsTabDecl {
+                    id: format!("{id}.settings{at}"),
+                    title: format!("{id}-tab-{at}"),
+                    own_tab: false,
+                });
+            }
+            declaration
+        }
+
+        fn handle(
+            &mut self,
+            _: &mut dyn wire::Reach,
+            _: wire::Request,
+        ) -> Result<wire::Response, wire::Failure> {
+            Ok(wire::Response::Content(None))
+        }
+    }
+
+    /// a name that does not fit beside its button has it on the next line, a longer one
+    /// wraps, and so do two buttons that do not fit beside each other; a short name stands beside its
+    /// button at the right edge. Defects: a name cut with nothing that tells the rest; a second button
+    /// past the edge.
+    #[test]
+    fn long_names_of_extensions_are_read_whole() {
+        const FITS: &str =
+            "Dots with a Rather Long Name That Fits the Line but Not Beside Its Button";
+        const LONGER: &str = "Dots with a Name That Is Longer than a Whole Line of the Extensions \
+                              Tab and So Goes On in the Next One, However Wide the Window Is";
+        const PAGE: &str = "The Settings of These Dots";
+        const TWO: [&str; 2] = [
+            "The First Page of Settings with a Title of Nearly a Line",
+            "The Second Page of Settings with a Title of Nearly a Line",
+        ];
+        let mut registrar = Registrar::new();
+        (registrar.add(&ViewExtension)).expect("View's extension registers");
+        let extensions: [(_, _, &'static [&'static str]); 4] = [
+            ("fits", FITS, &[PAGE]),
+            ("longer", LONGER, &[PAGE]),
+            ("two", "Two Pages", &TWO),
+            ("short", "Short Dots", &[PAGE]),
+        ];
+        for (id, name, titles) in extensions {
+            let make: GuestMaker = Arc::new(move || Box::new(Titled(Own(id, name), titles)));
+            (registrar.guest_module(make)).expect("the module's registers");
+        }
+        let mut bench = bench_of(registrar, None);
+        (bench.shell).run(bench.window, run("app.extensions", json!({})));
+        round(&mut bench);
+
+        fn within(widget: WidgetRef<'_, dyn Widget>, out: &mut Vec<(String, WidgetId)>) {
+            if let Some(label) = widget.downcast::<Label>() {
+                out.push((label.text().to_string(), widget.id()));
+            }
+            for child in widget.children() {
+                within(child, out);
+            }
+        }
+        // The row of a switch: its box, the place of its name (the author after it), its buttons'.
+        let row = |name: &str, id: &str, pages: usize| {
+            let row = (bench.state.bound.iter())
+                .filter(|(_, bound)| matches!(bound, Bound::Row { .. }))
+                .map(|(row, _)| *row)
+                .find(|row| {
+                    let mut said = Vec::new();
+                    within(bench.harness.get_widget_with_id(*row), &mut said);
+                    said.iter().any(|(text, _)| text.starts_with(name))
+                })
+                .expect("the extension's row");
+            let mut said = Vec::new();
+            within(bench.harness.get_widget_with_id(row), &mut said);
+            let (_, words) =
+                (said.iter().find(|(text, _)| text.starts_with(name))).expect("its name");
+            let buttons: Vec<_> = (0..pages)
+                .map(|at| page_button(&bench, &format!("{id}.settings{at}")).expect("its button"))
+                .map(|button| placed(&bench, button))
+                .collect();
+            let (row, words) = (placed(&bench, row), placed(&bench, *words));
+            for (at, place) in [&words].into_iter().chain(&buttons).enumerate() {
+                assert!(
+                    place.x1 <= row.x1 + 0.01,
+                    "{name}, {at}: {place:?} in {row:?}"
+                );
+                assert!(
+                    place.y1 <= row.y1 + 0.01,
+                    "{name}, {at}: {place:?} in {row:?}"
+                );
+            }
+            for (at, button) in buttons.iter().enumerate() {
+                let over = [&words].into_iter().chain(&buttons[..at]);
+                for one in over {
+                    let meet = one.intersect(*button);
+                    assert!(meet.area() <= 0.0, "{name}: {one:?} and {button:?}");
+                }
+            }
+            (row, words, buttons)
+        };
+        let (_, one, _) = row("Short Dots", "short", 1);
+        let (fits, words, buttons) = row(FITS, "fits", 1);
+        assert_eq!(words.height(), one.height(), "one line");
+        assert!(buttons[0].y0 >= words.y1, "{buttons:?} under {words:?}");
+        let (longer, words, buttons) = row(LONGER, "longer", 1);
+        assert!(words.height() > 1.5 * one.height(), "{words:?}: more lines");
+        assert!(buttons[0].y0 >= words.y1, "{buttons:?} under {words:?}");
+        let (two, _, buttons) = row("Two Pages", "two", 2);
+        assert!(buttons[1].y0 >= buttons[0].y1, "{buttons:?}");
+        let (short, words, buttons) = row("Short Dots", "short", 1);
+        assert_eq!(buttons[0].center().y, short.center().y);
+        assert!((words.center().y - short.center().y).abs() <= 1.0);
+        assert_eq!(buttons[0].x1, short.x1, "at the right edge");
+        for pair in [fits, longer, two, short].windows(2) {
+            assert!(pair[1].y0 >= pair[0].y1, "{pair:?}");
+        }
+    }
+
     /// The text button that says `label`.
     fn button_of(bench: &Bench, label: &str) -> WidgetId {
         fn find(widget: WidgetRef<'_, dyn Widget>, text: &str) -> Option<WidgetId> {
@@ -4825,6 +4949,14 @@ mod tests {
             settings.settle_all();
         }
         assert_eq!(bench.ran(), []);
+
+        // The open list has every key but Quit's.
+        let mut settings = bench.settings().expect("it is open");
+        let (harness, _) = settings.parts();
+        ask(harness, choice, Action::Expand);
+        assert!(state(harness, choice).0);
+        settings.key_event(acme::primary(Code::KeyQ, "q"));
+        assert_eq!(bench.ran(), [Invocation::bare("app.quit")]);
     }
     /// The two parts of the tab Controls, Keyboard and Mouse, and the switch over them.
     mod parts {

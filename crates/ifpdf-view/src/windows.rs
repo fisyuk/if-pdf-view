@@ -302,6 +302,7 @@ impl<W: Copy + Eq> Windows<W> {
     /// (`Driver::open_files`).
     /// A wake and the memory pressure are the whole application's, sent to the first window, a wake
     /// also to an event's own: they go to `id` while it is open, then to the front document window.
+    /// So does the answer of a file dialog whose window was closed meanwhile.
     /// `None` with none open. Any other signal is its window's alone.
     pub(crate) fn live(&self, id: W, signal: &Signal) -> Option<W> {
         match signal {
@@ -309,6 +310,10 @@ impl<W: Copy + Eq> Windows<W> {
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             Signal::Given(..) => self.front(),
             Signal::Wake | Signal::Pressure(_) if self.kind(id).is_none() => self.front(),
+            Signal::Run { .. } if self.kind(id).is_none() => self.front(),
+            Signal::Paths(came) if came.from == OpenFrom::Dialog && self.kind(id).is_none() => {
+                self.front()
+            }
             _ => Some(id),
         }
     }
@@ -443,8 +448,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use ifpdf_view_commands::{
-        AppWindow, Chord, Hands, HelpTextStep, Key, Mods, Offer, Platform, Pressure, Registrar,
-        Session, SettingsTab, Shortcuts, ViewExtension,
+        AppWindow, Chord, Hands, HelpTextStep, Invocation, Key, Mods, Offer, Platform, Pressure,
+        Registrar, Session, SettingsTab, Shortcuts, ViewExtension,
     };
 
     use super::{Closed, Fields, KeyRoute, Kind, Route, Show, Windows, settled};
@@ -637,6 +642,12 @@ mod tests {
             Signal::Wake,
             Signal::Pressure(Pressure::Warning),
             Signal::Paths(Came::new(Vec::new(), OpenFrom::OpenUrls)),
+            Signal::Paths(Came::new(Vec::new(), OpenFrom::Dialog)),
+            Signal::Run {
+                invocation: Invocation::bare("log.save"),
+                key: "path",
+                asked: masonry_winit::app::WindowId::next(),
+            },
         ];
         let own = [
             Signal::Paths(Came::new(Vec::new(), OpenFrom::Drop)),
@@ -645,12 +656,12 @@ mod tests {
         let live = |windows: &Windows<u32>, signals: &[Signal]| -> Vec<Option<u32>> {
             signals.iter().map(|s| windows.live(d1, s)).collect()
         };
-        assert_eq!(live(&windows, &applications), [Some(d1); 3]);
+        assert_eq!(live(&windows, &applications), [Some(d1); 5]);
         windows.remove(d1);
-        assert_eq!(live(&windows, &applications), [Some(d2); 3]);
+        assert_eq!(live(&windows, &applications), [Some(d2); 5]);
         assert_eq!(live(&windows, &own), [Some(d1); 2]);
         windows.remove(d2);
-        assert_eq!(live(&windows, &applications), [None; 3]);
+        assert_eq!(live(&windows, &applications), [None; 5]);
     }
 
 

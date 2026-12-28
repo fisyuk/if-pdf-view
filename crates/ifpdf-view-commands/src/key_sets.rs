@@ -633,7 +633,7 @@ impl Command for Export {
     type Output = NoOutput;
 
     fn spec(&self) -> Spec {
-        Spec::new(KEYS_EXPORT)
+        Spec::new(KEYS_EXPORT).application()
     }
 
     fn run(&self, cx: &mut RunContext<'_>, with: KeysExportSettings) -> Result<NoOutput, Error> {
@@ -665,7 +665,7 @@ impl Command for Import {
     type Output = NoOutput;
 
     fn spec(&self) -> Spec {
-        Spec::new(KEYS_IMPORT)
+        Spec::new(KEYS_IMPORT).application()
     }
 
     fn run(&self, cx: &mut RunContext<'_>, with: KeysImportSettings) -> Result<NoOutput, Error> {

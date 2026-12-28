@@ -225,6 +225,9 @@ pub struct Kept {
     walks: Option<Arc<Walks<Painted>>>,
     /// The holder is another store's, which counts its bytes.
     shares: bool,
+    /// The renders' `limits.memory`, a tight one in place of the engine's own.
+    #[cfg(test)]
+    memory: Option<u64>,
 }
 
 /// The walk of a page as a window holds it: while it lives, every taker of the page finds it.
@@ -285,6 +288,8 @@ impl Kept {
             cut_page_bytes,
             walks: Some(Arc::new(Walks::new())),
             shares: false,
+            #[cfg(test)]
+            memory: None,
         }
     }
 
@@ -1326,6 +1331,10 @@ fn preview_options(
     if let Some(kept) = kept {
         render.kept = kept.store.clone();
         render.limits.cut_page_bytes = kept.cut_page_bytes;
+        #[cfg(test)]
+        if let Some(memory) = kept.memory {
+            render.limits.memory = memory;
+        }
     }
     render.cancel = cancel.clone();
     render.threads = threads;
@@ -1483,6 +1492,86 @@ mod tests {
         assert_eq!(bound(&window), 0, "a window's store");
         let search = Kept::new(&document, KEPT_BYTES);
         assert_eq!(bound(&search), u64::MAX, "`Kept::new`");
+    }
+
+    /// A page of one gray image of `side` × `side` samples, a multiple of 64, in a progressive JPEG
+    /// (ISO/IEC 10918-1, G): its decoder holds every coefficient, two bytes a sample. The one scan
+    /// gives each block the difference 0 by a code of one bit.
+    fn progressive_pdf(side: u16) -> Vec<u8> {
+        let [high, low] = side.to_be_bytes();
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+        jpeg.extend([1; 64]);
+        jpeg.extend([0xFF, 0xC2, 0, 11, 8, high, low, high, low, 1, 1, 0x11, 0]);
+        jpeg.extend([0xFF, 0xC4, 0, 20, 0, 1]);
+        jpeg.extend([0; 16]); // no longer code, then the symbol 0
+        jpeg.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 0, 0]);
+        jpeg.extend(vec![0; usize::from(side / 8) * usize::from(side / 8) / 8]);
+        jpeg.extend([0xFF, 0xD9]);
+        let dict = format!(
+            "/Type /XObject /Subtype /Image /Width {side} /Height {side} /ColorSpace /DeviceGray \
+             /BitsPerComponent 8 /Filter /DCTDecode"
+        );
+        let image = ifpdf_view_document::testing::stream(&dict, &jpeg);
+        let resources = String::from("<< /XObject << /I 3 0 R >> >>");
+        let content = String::from("q 180 0 0 80 10 10 cm /I Do Q");
+        let page = [String::new(), resources, content];
+        ifpdf_view_document::testing::objects_pages_pdf("", vec![image], &[page])
+    }
+
+    /// under any memory limit a window whose image the store holds gives the
+    /// tiles, or the refusal and its words, that it gives with nothing stored, and gives them again.
+    /// Defect: an engine that serves the image without its decoder's memory, so
+    /// that what a page draws or refuses depends on what was drawn before.
+    #[test]
+    fn a_store_changes_no_answer_to_a_tight_memory_limit() {
+        let document = Document::open(progressive_pdf(2048)).expect("the page opens");
+        let draw = |kept: &Kept, memory: Option<u64>| {
+            let kept = Kept {
+                memory,
+                ..kept.clone()
+            };
+            let request = PlatesRequest {
+                region: Region {
+                    x: 0,
+                    y: 0,
+                    width: 200,
+                    height: 100,
+                },
+                kept: Some(kept),
+                ..crate::tiles::tests::need(0, 0, 1, 1)
+            };
+            let tiles = EngineRender.plates(&document, &request);
+            tiles.map_err(|error| error.to_string())
+        };
+        // The samples stay out of a failure's message.
+        let same = |got: &Result<Vec<Tile>, String>, wanted: &Result<Vec<Tile>, String>, at| {
+            let told = |answer: &Result<Vec<Tile>, String>| match answer {
+                Ok(tiles) => format!("{} tiles", tiles.len()),
+                Err(error) => error.clone(),
+            };
+            let (left, right) = (told(got), told(wanted));
+            assert!(got == wanted, "{at}: {left}, in place of {right}");
+        };
+        let store = || Kept::with_cut_pages(&document, KEPT_BYTES, CUT_PAGE_BYTES);
+        let full = draw(&store(), None);
+        let error = full.as_ref().err();
+        assert!(full.is_ok(), "the engine's own limit: {error:?}");
+        let (mut drawn, mut refused) = (0, 0);
+        for memory in (20..27).map(|power| 1 << power) {
+            let at = |what| format!("{memory} bytes, {what}");
+            let (cold, warm) = (store(), store());
+            let first = draw(&cold, Some(memory));
+            same(&draw(&cold, Some(memory)), &first, at("drawn again"));
+            draw(&warm, None).expect("the image goes into the store");
+            same(&draw(&warm, Some(memory)), &first, at("the image stored"));
+            if first.is_ok() {
+                same(&first, &full, at("the engine's own limit"));
+                drawn += 1;
+            } else {
+                refused += 1;
+            }
+        }
+        assert!(drawn > 0 && refused > 0, "{drawn} drawn, {refused} refused");
     }
 
 

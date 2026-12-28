@@ -102,7 +102,8 @@ Linked document windows move, zoom, turn and change pages together, so you can c
 - To change the width of a drawer or of the side panel, drag its edge next to the page: the edge follows the pointer and stops at the least and the greatest width. Press {key:Escape} while the mouse button is still held to get the former width back.
 - The arrangement of the panels and their widths is kept between launches.
 - A status line too long for the window ends in "…": rest the pointer on it to read the whole line.
-- In a panel, a line of text, a value, a name in a row or a title cut short with "…" shows whole when the pointer rests on it.
+- In a narrow panel, a value that does not fit beside its name stands under it. A line of text, a value, a name in a row or a title cut short with "…" shows whole when the pointer rests on it.
+- In a narrow window the hint over the page may be cut short with "…": rest the pointer on the tool's name in the options bar to read it whole.
 - The "?" button on a section header, a drawer's title line and, where there is room, the options bar opens its help page.
 - A choice from a list in the side panel, a drawer or the options bar also works from the keyboard. {key:Tab} comes to it; {key:Space}, {key:Enter}, {key:Down} or {key:Up} opens the list; {key:Down} and {key:Up} mark a row, {key:Enter} picks it and {key:Escape} closes the list. {key:Escape} on the closed choice leaves it.
 - {key:Tab} also comes to buttons and color swatches. {key:Space} or {key:Enter} presses a button; on a swatch it opens the color picker. A white ring shows which control has the keys, and a panel scrolls to a control that {key:Tab} or an arrow key reaches out of view.
@@ -112,11 +113,11 @@ Linked document windows move, zoom, turn and change pages together, so you can c
 - A screen reader says each row of a list or a tree by its name, and in a tree its level too. A row of a tree whose eye is off is also told as **Hidden**.
 - A screen reader also says the rows of an open list and which one is in effect, the names of groups of icon buttons and of text fields, and in the color picker the sliders **Hue**, **Saturation** and **Value**, which it can set.
 - In a text field, Cmd or Ctrl with {key:Z} takes back what you typed, a step at a time, and with Shift as well brings it again; on Windows, Ctrl with {key:Y} brings it again too. On macOS, **Undo** and **Redo** of the **Edit** menu do the same. A long text scrolls so that the cursor stays in view.
-- When a field does not take what you typed, such as a letter in a number field or a page the document does not have, the status line says why, until your next command in that window.
+- When View refuses a command, or a field does not take what you typed, such as a letter in a number field or a page the document does not have, the reason stands first in the status line, until your next command in that window.
 - After {key:Tab} or an arrow key has taken you to a control, {key:Escape} gives the keys back to the page; the next {key:Escape} acts on the page.
 - An open list stays inside the window: near the right edge it moves left, and where it does not fit under its field it opens over it if there is more room there, and scrolls if it is still too long.
 - A tool's settings that do not fit into one row of the options bar go on in the next row.
-- While a menu or a field's list is open, the keys it does not use do nothing: nothing runs on the page behind it.
+- While a menu or a field's list is open, the keys it does not use do nothing: nothing runs on the page behind it. The one exception is {cmd:app.quit}: its hot key, with Cmd or Ctrl or on a function key, quits View from there too.
 - While the color picker is open, {key:Escape} closes it, and of the other keys only hot keys with Cmd or Ctrl or with a function key run.
 - Holding a hot key repeats only these commands: {cmd:view.page.previous}, {cmd:view.page.next}, {cmd:view.zoom.in}, {cmd:view.zoom.out}, {cmd:view.place.previous}, {cmd:view.place.next}, {cmd:ink.alone.next} and {cmd:ink.alone.previous}. Any other command runs once a press.
 - On Linux, Alt with the first letter of a menu's name opens that menu, from a text field too.

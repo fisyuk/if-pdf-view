@@ -2576,6 +2576,14 @@ impl Session {
         }
     }
 
+    /// Whether the window's message is the word of a refused command, which [`Session::drop_refusal`]
+    /// will end.
+    pub fn command_refused(&self, window: WindowId) -> bool {
+        (self.refused.get(&window)).is_some_and(|refused| {
+            (self.views.get(&window)).is_some_and(|view| view.message() == Some(refused))
+        })
+    }
+
     /// As [`Session::refuse`], for files opened together whose openings each lacked `permission`
     /// ([`Session::lacked`]): the window keeps it with the message, as with the failure of its own
     /// opening.

@@ -170,12 +170,28 @@ pub(crate) struct MenuShown {
     pub opening: u64,
 }
 
+/// An opening by a path until its page is on the screen ([`Shell::log`]).
+struct ToScreen {
+    file: String,
+    at: Instant,
+    /// The tiles read from the disk before it.
+    reads: u64,
+    /// The document its window showed as it began.
+    over: Option<DocumentId>,
+}
+
 /// An open tool menu and what it was opened over: it closes once the tool, the page or the
 /// document is another.
 struct OpenMenu {
     shown: MenuShown,
     tool: Option<String>,
     page: Option<usize>,
+}
+
+/// Whether a picker of this form ends with the document it was opened over: a mark's and the
+/// substrate's; an ink's ends with its trial.
+fn ends_with_document(form: &Form) -> bool {
+    matches!(form, Form::Mark(_) | Form::Substrate(_))
 }
 
 /// Whether the command `id` is on in `window`: the check of its menu item and the highlight of
@@ -577,7 +593,7 @@ pub(crate) struct Shell {
     tiles: Option<TileStore>,
     /// Openings whose "page on screen" line is still to come: file name, start, the store's
     /// reads at the start.
-    to_screen: HashMap<WindowId, (String, Instant, u64)>,
+    to_screen: HashMap<WindowId, ToScreen>,
     requests: Vec<WindowRequest>,
     /// The files opened together whose openings are not over, and the windows made for one that
     /// failed, to be closed ([`record`]).
@@ -597,6 +613,9 @@ pub(crate) struct Shell {
     picker_openings: u64,
     /// The open tool menu per window and the count of openings.
     menus: HashMap<WindowId, OpenMenu>,
+    /// The document a picker or a tool menu was opened over while the PDF of another file is made
+    /// in its window ([`Shell::remember_over`]).
+    opened_over: HashMap<WindowId, Option<DocumentId>>,
     menu_openings: u64,
     /// The lent Hand per window.
     lent: HashMap<WindowId, Lent>,
@@ -757,6 +776,7 @@ impl Shell {
             pickers: HashMap::new(),
             picker_openings: 0,
             menus: HashMap::new(),
+            opened_over: HashMap::new(),
             menu_openings: 0,
             lent: HashMap::new(),
             woke: None,
@@ -1123,18 +1143,52 @@ impl Shell {
         }
     }
 
+    /// Whether the document of `window` is not worked with: another file is being read in its place,
+    /// or the window waits for its level. While the other's PDF is made it is.
+    fn stands(session: &Session, window: WindowId) -> bool {
+        (session.view(window)).is_some_and(|view| view.stands_still()) || session.waiting(window)
+    }
+
+    /// A picker or a tool menu opens in `window`: while a PDF is made there it is remembered over
+    /// which document, for the making ends in another one without a reading of its own
+    /// ([`Shell::close_over_another`]).
+    fn remember_over(&mut self, window: WindowId) {
+        if let Some(view) = self.session.view(window).filter(|view| view.being_opened()) {
+            self.opened_over.insert(window, view.document());
+        }
+    }
+
+    /// Closes what was opened over a document while the PDF of another was made, once the window
+    /// shows another. Then the document is forgotten if nothing is made any more: a making that
+    /// failed leaves it and what is open over it.
+    fn close_over_another(&mut self) {
+        let (session, pickers, menus) = (&self.session, &mut self.pickers, &mut self.menus);
+        self.opened_over.retain(|window, over| {
+            let view = session.view(*window);
+            if view.is_some_and(|view| view.document() == *over) {
+                return view.is_some_and(|view| view.being_opened());
+            }
+            menus.remove(window);
+            let of_document = |picker: &PickerState| ends_with_document(picker.form());
+            if pickers.get(window).is_some_and(of_document) {
+                pickers.remove(window);
+            }
+            false
+        });
+    }
+
     /// Closes what an opening or another tool ends: a mark's picker and the substrate's close at an
     /// opening as Cancel; a tool menu closes when another tool is picked, at another
     /// page or at an opening.
     fn close_stale(&mut self) {
         let session = &self.session;
         self.pickers.retain(|window, picker| {
-            let opening = session.view(*window).is_some_and(|view| view.opening());
-            !(opening && matches!(picker.form(), Form::Mark(_) | Form::Substrate(_)))
+            !(Shell::stands(session, *window) && ends_with_document(picker.form()))
         });
         self.menus.retain(|window, menu| {
             let view = session.view(*window);
-            view.is_some_and(|view| !view.opening() && Some(view.page()) == menu.page)
+            !Shell::stands(session, *window)
+                && view.is_some_and(|view| Some(view.page()) == menu.page)
                 && session.tool(*window).map(str::to_string) == menu.tool
         });
     }
@@ -1146,6 +1200,7 @@ impl Shell {
     /// session's `wake_at` brings at once. Before the log, so that the refusal of a file stands in
     /// the line of its opening. Whether any ran.
     fn after_poll(&mut self) -> bool {
+        self.close_over_another();
         self.follow_tools();
         let mut cx = RunContext::new(&mut self.session, None, &self.jobs)
             .with_texts(self.registrar.text_tables());
@@ -1264,6 +1319,20 @@ impl Shell {
         let _ = self.try_run(window, invocation);
     }
 
+    /// The answer of a file dialog whose window was closed meanwhile, the path its setting `key`:
+    /// a command of the application runs in the front window `front`; one of a
+    /// document runs on no other document, and `front` says that it was closed.
+    pub(crate) fn run_left(&mut self, front: WindowId, invocation: Invocation, key: &str) {
+        if self.registrar.registry().of_application(&invocation.id) {
+            return self.run(front, invocation);
+        }
+        tracing::info!(command = %invocation.id, "its window was closed before the file dialog's answer: not run");
+        let path = invocation.settings.get(key).and_then(|path| path.as_str());
+        let name = path.and_then(|path| Path::new(path).file_name());
+        let name = name.unwrap_or_default().to_string_lossy().into_owned();
+        self.refuse(front, Error::new("window.closed").arg("name", name));
+    }
+
     /// As [`Shell::run`], giving the refusal back too: a help scene stops at it (`scene.rs`).
     pub(crate) fn try_run(
         &mut self,
@@ -1353,8 +1422,13 @@ impl Shell {
         match path.to_str() {
             Some(text) => {
                 let reads = self.tiles.as_ref().map_or(0, TileStore::reads);
-                self.to_screen
-                    .insert(window, (name.clone(), Instant::now(), reads));
+                let opening = ToScreen {
+                    file: name.clone(),
+                    at: Instant::now(),
+                    reads,
+                    over: self.session.view(window).and_then(|view| view.document()),
+                };
+                self.to_screen.insert(window, opening);
                 self.openings.insert(window, (from, name, Instant::now()));
                 let invocation = match onto_document {
                     true => Invocation::open_onto_document(text),
@@ -2422,6 +2496,7 @@ impl Shell {
             page: view.map(|view| view.page()),
         };
         self.menus.insert(window, open);
+        self.remember_over(window);
     }
 
     /// The color picker's input: an opening starts the window's trial; OK runs its
@@ -2437,6 +2512,7 @@ impl Shell {
                     PickerState::open_substrate(&self.session, window, *top, opening)
                 {
                     self.pickers.insert(window, picker);
+                    self.remember_over(window);
                 }
             }
             self.poll();
@@ -2458,6 +2534,7 @@ impl Shell {
                     PickerState::open_mark(&self.session, window, command, at, opening)
                 {
                     self.pickers.insert(window, picker);
+                    self.remember_over(window);
                 }
             }
             self.poll();
@@ -2575,7 +2652,8 @@ impl Shell {
                     .trial(*window)
                     .is_some_and(|(ink, _)| ink == picker.ink()),
                 Form::Substrate(_) => {
-                    view.is_some_and(|view| !view.opening() && view.document().is_some())
+                    !Shell::stands(session, *window)
+                        && view.is_some_and(|view| view.document().is_some())
                 }
                 Form::Mark(pick) => {
                     let own = picker.shown().own.as_ref();
@@ -2695,18 +2773,25 @@ impl Shell {
             if !view.being_opened() && view.message().is_some() && view.document().is_none() {
                 self.to_screen.remove(&window);
             }
+            // Refused or stopped, the opening leaves the document of before: no page of its file.
+            if !view.being_opened()
+                && let Some(document) = view.document()
+            {
+                self.to_screen
+                    .retain(|of, opening| *of != window || opening.over != Some(document));
+            }
             if !view.being_opened()
                 && self.session.on_screen(window)
                 && let Some(picture) = view.shown()
-                && let Some((file, at, reads)) = self.to_screen.remove(&window)
+                && let Some(opening) = self.to_screen.remove(&window)
             {
-                let disk = self.tiles.as_ref().map_or(0, TileStore::reads) - reads;
+                let disk = self.tiles.as_ref().map_or(0, TileStore::reads) - opening.reads;
                 tracing::info!(
-                    file = %file,
+                    file = %opening.file,
                     page = picture.page,
                     ppi = picture.ppi,
                     k = view.shown_k(),
-                    ms = at.elapsed().as_millis(),
+                    ms = opening.at.elapsed().as_millis(),
                     disk,
                     "page on screen"
                 );
@@ -3194,6 +3279,12 @@ impl Shell {
         // The yellow parts, which stand side by side: one range from the first to the last.
         let mut warned: Option<Range<usize>> = None;
         if document {
+            // Why a command was refused, first of all: a narrow window cuts the line from its end,
+            // and the person's next command ends it.
+            let refused = self.session.command_refused(window);
+            if refused && !message.is_empty() {
+                status.push(message.clone());
+            }
             status.push(text(
                 "status-page",
                 &[
@@ -3223,10 +3314,10 @@ impl Shell {
             if let Some(part) = self.session.comments_status(window) {
                 status.push(crate::content::text_in(texts, &language, &part));
             }
-            // What was refused, before what may be long, a check's words above all: past the
-            // window's edge nobody reads it. It stands until another message comes, so what the
-            // file itself has to say keeps its place before it.
-            if !message.is_empty() {
+            // Any other message, before what may be long, a check's words above all: past the
+            // window's edge nobody reads it. No command of the person's ends it, so what the file
+            // itself has to say keeps its place before it.
+            if !refused && !message.is_empty() {
                 status.push(message.clone());
             }
             status.extend(saved.take());
@@ -3734,6 +3825,86 @@ mod tests {
         assert!(!view.opening() && view.document().is_some(), "it is over");
         assert!(!shell.pickers.contains_key(&window), "it is closed");
         assert_eq!(shell.ran, [Invocation::open_path(path)]);
+    }
+
+    /// while a PDF is made and the former document shows, the substrate's picker and a tool's
+    /// menu stay open; the document the making ends in closes them.
+    #[test]
+    fn a_making_leaves_the_picker_and_the_menu() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::time::Duration;
+
+        use ifpdf_view_commands::{Invocation, Origin, Registrar, ViewExtension};
+
+        use super::{Input, MenuAt, Shell};
+        use crate::picker::PickerInput;
+        use crate::testing::{bench_at, wrapped};
+        use crate::view::tests::{File, Stub, three_pages};
+
+        let pdf = three_pages();
+        let first = File::new("making", &pdf);
+        let next = first.path().with_extension("wrapped");
+        std::fs::write(&next, wrapped::wrap(&pdf)).expect("the wrapped file");
+        let (switches, may_end) = (
+            Arc::<wrapped::Switches>::default(),
+            Arc::<AtomicBool>::default(),
+        );
+        let ends = Arc::clone(&may_end);
+        switches.makes(move |reach| {
+            while !ends.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            wrapped::give(reach, &pdf, Vec::new())
+        });
+        let mut registrar = Registrar::new();
+        (registrar.add(&ViewExtension)).expect("View's extension registers");
+        (registrar.guest_made(Origin::Module, wrapped::maker(&switches))).expect("the format");
+        let mut bench = bench_at("View", registrar, Arc::new(Stub), (1200, 750), 1.0, None);
+        bench.open(first.path());
+        let (window, shell) = (bench.window(), &mut bench.shell);
+        let until = |shell: &mut Shell, what: &str, done: &dyn Fn(&Shell) -> bool| {
+            let start = crate::hang_tests::start();
+            while !done(shell) {
+                shell.poll();
+                start.check(what);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let open = |shell: &Shell| (shell.pickers.len(), shell.menus.len());
+        let document = |shell: &Shell| shell.session.view(window).and_then(|view| view.document());
+        let former = document(shell);
+
+        shell.run(
+            window,
+            Invocation::open_path(next.to_str().expect("a Unicode path")),
+        );
+        until(shell, "the making", &|_| switches.made.load(SeqCst) == 1);
+        until(shell, "the former document in use", &|shell| {
+            shell
+                .session
+                .view(window)
+                .is_some_and(|view| !view.stands_still())
+        });
+        shell.input(
+            window,
+            Input::Picker(PickerInput::OpenSubstrate { top: 40.0 }),
+        );
+        shell.open_menu(window, MenuAt::Surface([10.0; 2]), Vec::new());
+        shell.poll();
+        shell.poll();
+        assert_eq!(
+            (open(shell), document(shell)),
+            ((1, 1), former),
+            "they stay"
+        );
+
+        may_end.store(true, SeqCst);
+        until(shell, "the new document", &|shell| {
+            document(shell) != former
+        });
+        assert_eq!(open(shell), (0, 0), "they went with the former document");
+        std::fs::remove_file(&next).expect("the file goes");
     }
 
     /// "Prepare on Open": the opening's line is told with the document there and the page's line with
@@ -4497,6 +4668,123 @@ mod tests {
     use super::{Input, OpenFrom, Shell, Turn};
     use crate::view::tests::{File, Stub, three_pages};
 
+    /// a file refused over a document has no line "page on screen", for the page on the screen
+    /// is the other's; the next good file has its own.
+    #[test]
+    fn a_refused_file_is_on_no_screen() {
+        /// What the log's lines "page on screen" name.
+        #[derive(Clone, Default)]
+        struct OnScreen(Arc<std::sync::Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for OnScreen {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                #[derive(Default)]
+                struct Line(String, String);
+                impl tracing::field::Visit for Line {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        match field.name() {
+                            "message" => self.0 = format!("{value:?}"),
+                            "file" => self.1 = format!("{value:?}"),
+                            _ => {}
+                        }
+                    }
+                }
+                let mut line = Line::default();
+                event.record(&mut line);
+                if line.0 == "page on screen" {
+                    self.0.lock().expect("the lines").push(line.1);
+                }
+            }
+        }
+
+        // A second one alive: with one alone, tracing asks the thread that comes to a line first who
+        // listens to it, here also one of another test, and keeps the answer (tracing-core 0.1.37,
+        // `callsite.rs`, `has_just_one`).
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let lines = OnScreen::default();
+        let below = tracing_subscriber::registry();
+        let subscriber = tracing_subscriber::layer::SubscriberExt::with(below, lines.clone());
+        let [good, broken, next] = [
+            ("screen-good", three_pages()),
+            ("screen-broken", b"no PDF".to_vec()),
+            ("screen-next", three_pages()),
+        ]
+        .map(|(name, bytes)| File::new(name, &bytes));
+        tracing::subscriber::with_default(subscriber, || {
+            let mut registrar = Registrar::new();
+            registrar.add(&ViewExtension).expect("View's extension");
+            let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+                .expect("the shell starts");
+            let window = shell.open_window();
+            shell.session.set_area(window, 520.0, 520.0, 1.0);
+            for file in [&good, &broken, &next] {
+                shell.open_path(window, file.path(), OpenFrom::Drop);
+                shell.settle();
+            }
+        });
+        let name = |file: &File| {
+            file.path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let said = lines.0.lock().expect("the lines").clone();
+        assert_eq!(said, [name(&good), name(&next)]);
+    }
+
+    /// a file dialog's answer after its window was closed. The application's command runs in
+    /// the window left; a document's does not, and that window names the file.
+    #[test]
+    fn a_dialogs_answer_outlives_its_window() {
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View's extension");
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let (asked, left) = (shell.open_window(), shell.open_window());
+        let given =
+            json!({ "row": { "command": "view.turn.clockwise" }, "keys": "Primary+Shift+F7" });
+        let given = Invocation {
+            id: "app.keys.give".to_string(),
+            settings: given,
+        };
+        shell.run(asked, given);
+        shell.close_window(asked);
+        shell.ran.clear();
+        let folder = std::env::temp_dir().join(format!(
+            "ifpdf-view-shell-dialog-left-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&folder).expect("a folder");
+        let answer = |id: &str, name: &str| Invocation {
+            id: id.to_string(),
+            settings: json!({ "path": folder.join(name) }),
+        };
+
+        let message = |shell: &Shell| shell.session().view(left).unwrap().message().cloned();
+        let keys = answer("app.keys.export", "keys.json");
+        shell.run_left(left, keys.clone(), "path");
+        assert_eq!(std::mem::take(&mut shell.ran), [keys]);
+        shell.settle();
+        assert_eq!(message(&shell), None);
+
+        shell.run_left(left, answer("log.report", "report.zip"), "path");
+        shell.settle();
+        assert_eq!(shell.ran, []);
+        let closed = ifpdf_view_commands::Error::new("window.closed").arg("name", "report.zip");
+        assert_eq!(message(&shell), Some(closed));
+        let written = std::fs::read_dir(&folder).expect("the folder").count();
+        std::fs::remove_dir_all(&folder).expect("the folder goes");
+        assert_eq!(written, 1, "the keys' file alone");
+    }
+
     /// A shell with the three pages open in a window of 800 × 600 at display scale 1.
     fn real_size_shell(
         name: &str,
@@ -5016,9 +5304,10 @@ mod tests {
         assert!(!after_zoom(4, 4.0).contains("smoothing"), "as chosen");
     }
 
-    /// a refused command is said right after the remarks about the
-    /// file, before a check's long words, and the yellow range stays on the profiles' warning.
-    /// Defects: the refusal past the window's edge; the range moved by the new part.
+    /// A refused command is said first of all, and the yellow range stays on the profiles' warning; the
+    /// same words as no command's refusal, which nothing ends, stand behind the page's number and the
+    /// remarks about the file. Defects: the refusal behind what a narrow window cuts; a message without
+    /// an end in the first place for good; the range moved by the new part.
     #[test]
     fn the_status_says_a_refusal_before_what_is_long() {
         use ifpdf_view_document::testing::{cmyk_profile, fields_pdf};
@@ -5042,6 +5331,7 @@ mod tests {
             json!({ "id": "test.unknown" }),
         );
 
+        let page = "Page 1 of 1";
         let shown = shell.shown(window);
         let texts = shell.registrar().text_tables();
         let english = ifpdf_view_commands::Language::ENGLISH;
@@ -5053,12 +5343,17 @@ mod tests {
         let parts: Vec<&str> = shown.status.split("   ").collect();
         let at = |of: &str| parts.iter().position(|part| *part == of);
         assert!(!shown.message.is_empty(), "the command is refused");
-        let refused = at(&shown.message).expect("the refusal");
-        assert_eq!(at(&remarks), Some(refused - 1), "{}", shown.status);
-        assert!(parts[refused + 1].ends_with(" %"), "{}", shown.status);
-        assert!(at(&check) > Some(refused), "{}", shown.status);
+        assert_eq!(parts[..3], [shown.message.as_str(), page, &remarks]);
+        assert!(at(&check) > Some(2), "{}", shown.status);
         let warned = shown.status_warning.expect("the profiles' warning");
         assert_eq!(&shown.status[warned], "Embedded CMYK profiles ignored");
+
+        let error = shell.session().view(window).and_then(|view| view.message());
+        let error = error.expect("the refusal").clone();
+        shell.session_mut().refuse(window, error);
+        let shown = shell.shown(window);
+        let parts: Vec<&str> = shown.status.split("   ").collect();
+        assert_eq!(parts[..3], [page, &remarks, &shown.message]);
     }
 
     /// The word of a refused command stands while nothing is asked, over polls and a pointer moving,

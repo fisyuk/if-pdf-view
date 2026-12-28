@@ -171,6 +171,8 @@ pub struct Spec {
     pub(crate) hint: Option<&'static str>,
     /// Its held chord runs it again: only what steps does.
     pub(crate) repeats: bool,
+    /// Acts on no document: [`Spec::application`].
+    application: bool,
 }
 
 impl Spec {
@@ -189,7 +191,16 @@ impl Spec {
             refused_waiting: false,
             hint: None,
             repeats: false,
+            application: false,
         }
+    }
+
+    /// The command is the application's, whatever window it runs in, and acts on no document. Where it
+    /// asks for a file and its window is closed before the dialog's answer, it runs in the front
+    /// window; one without this mark, a document's, does not run then, and the front window says so.
+    pub fn application(mut self) -> Spec {
+        self.application = true;
+        self
     }
 
     /// The command steps: a held chord runs it at every repeat.
@@ -421,6 +432,11 @@ impl Registry {
     /// Whether a held chord runs the command `id` again: [`Spec::repeats`].
     pub fn repeats(&self, id: &str) -> bool {
         self.entry(id).is_some_and(|entry| entry.spec.repeats)
+    }
+
+    /// Whether the command `id` is the application's: [`Spec::application`].
+    pub fn of_application(&self, id: &str) -> bool {
+        self.entry(id).is_some_and(|entry| entry.spec.application)
     }
 
     /// Who added the command `id`: an extension's name or [`APPLICATION`].

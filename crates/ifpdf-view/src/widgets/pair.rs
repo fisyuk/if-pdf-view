@@ -17,7 +17,8 @@ use tracing::{Span, trace_span};
 
 /// Between the two, across and down.
 pub(crate) const GAP: f64 = 4.0;
-/// Between the two of a close pair on one line: a button and the words about it.
+/// Between the two of a close pair on one line: a button and the words about it, a label and
+/// its value.
 const CLOSE: f64 = 12.0;
 
 pub(crate) struct Pair {

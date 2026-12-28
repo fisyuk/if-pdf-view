@@ -1637,7 +1637,8 @@ impl View {
 
     /// Whether an opening of the window is in flight, or the window waits for its level ahead:
     /// it reads as not yet open. The
-    /// document it still shows is drawn, read and searched while the PDF of the other is made.
+    /// document it still shows is drawn, read and searched while the PDF of the other is made: what
+    /// only needs that document asks [`View::stands_still`].
     pub fn opening(&self) -> bool {
         self.comes() || self.prepare.waits.is_some()
     }
@@ -1648,8 +1649,9 @@ impl View {
     }
 
     /// Whether the document shown asks for nothing: a file is being read in its place, by the
-    /// workers that draw.
-    pub(crate) fn stands_still(&self) -> bool {
+    /// workers that draw. `being_opened() && !stands_still()`: the PDF of the other file is being
+    /// made, up to a minute, and the document shown is worked with.
+    pub fn stands_still(&self) -> bool {
         self.coming == Coming::Reads
     }
 

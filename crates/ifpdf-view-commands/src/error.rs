@@ -56,7 +56,7 @@ impl std::error::Error for Error {}
 
 /// Every error code of this crate; each has the message `error-<code, '.' replaced by '-'>` in
 /// English and Russian.
-pub const ERROR_CODES: [&str; 153] = [
+pub const ERROR_CODES: [&str; 154] = [
     "command.id",
     "command.taken",
     "command.chord",
@@ -106,6 +106,7 @@ pub const ERROR_CODES: [&str; 153] = [
     "open.pdf",
     "structure.read",
     "file.reveal",
+    "window.closed",
     "page.picture",
     "save.open",
     "open.empty",

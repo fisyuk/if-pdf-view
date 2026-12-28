@@ -399,7 +399,7 @@ impl Command for LoadCurve {
     type Output = NoOutput;
 
     fn spec(&self) -> Spec {
-        Spec::new(FLEXO_CURVE)
+        Spec::new(FLEXO_CURVE).application()
     }
 
     fn run(&self, cx: &mut RunContext<'_>, settings: CurveSettings) -> Result<NoOutput, Error> {

@@ -1,6 +1,6 @@
 # The Objects drawer: the grid open, a copy selected, its box on the page.
 sample sheet
-window 800 800
+window 800 900
 run window.side {"shown":false}
 run window.drawer {"id":"view.objects","open":true}
 run objects.fold {"form":[5,0],"placement":0,"folded":false}

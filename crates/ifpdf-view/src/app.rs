@@ -53,7 +53,7 @@ use masonry_winit::winit::window::{
 };
 use tracing::Level;
 
-use crate::frame::{self, Focus};
+use crate::frame::{self, Fate, Focus};
 use crate::menu::Platform;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::menu::layer::Called;
@@ -152,10 +152,19 @@ pub(crate) enum Signal {
     /// Have every widget describe itself again to the assistive programs (`Application::tell`).
     #[cfg(target_os = "windows")]
     Describe,
-    /// A command to run in the window: a save dialog's answer.
-    Run(ifpdf_view_commands::Invocation),
+    /// A command to run in the window that `asked`: a file dialog's answer,
+    /// the chosen path its setting `key`. With that window closed it comes to the front one
+    /// ([`Windows::live`], [`Shell::run_left`]).
+    Run {
+        invocation: ifpdf_view_commands::Invocation,
+        key: &'static str,
+        asked: WindowId,
+    },
     /// The system's memory pressure changed.
     Pressure(ifpdf_view_commands::Pressure),
+    /// The application ends: every window left goes from the screen and is closed ([`Driver::leave`]).
+    #[cfg(not(target_os = "macos"))]
+    Leave,
     /// Close the window: sent by an event of its own, so that the event's round ends
     /// first: masonry_winit 0.5.0 asks a redraw of every window its round noted, and panics for
     /// one closed in it.
@@ -637,6 +646,8 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         reopen,
         ready: false,
         failed: None,
+        #[cfg(not(target_os = "macos"))]
+        left: None,
         early: Vec::new(),
         drops: Vec::new(),
         arguments,
@@ -819,6 +830,9 @@ struct Application {
     /// Why the windows could not be made: the toolkit's state is half made, so nothing goes to it any
     /// more and the loop ends.
     failed: Option<RunError>,
+    /// The turns the loop made since the windows went at the end (`about_to_wait`).
+    #[cfg(not(target_os = "macos"))]
+    left: Option<u8>,
     /// The windows to make for those of the run that ended for an update, until the first signals.
     reopen: Option<Again>,
     early: Vec<MasonryUserEvent>,
@@ -837,6 +851,12 @@ struct Application {
 }
 
 impl Application {
+    /// Whether no event goes to the toolkit any more: its windows were not made, or the application
+    /// ends and they go. On macOS winit closes them itself.
+    fn over(&self) -> bool {
+        self.failed.is_some() || cfg!(not(target_os = "macos")) && self.driver.exit
+    }
+
     /// A signal for a window, handled at once, after the event that came before it.
     fn signal(&mut self, event_loop: &ActiveEventLoop, id: WindowId, signal: Signal) {
         let event = MasonryUserEvent::AsyncAction(id, Box::new(signal));
@@ -1121,7 +1141,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         handle: HandleId,
         mut event: WindowEvent,
     ) {
-        if self.failed.is_some() {
+        if self.over() {
             return;
         }
         // The toolkit draws nothing into a window of no size and leaves its marks standing, so every
@@ -1323,18 +1343,20 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             }
             // A chord nobody took runs from any text field or types nothing there:
             // the text area would type its letter.
-            let bound = |chord| frame::bound_chord(&self.driver.shell, chord);
-            if let Some(chord) =
-                frame::not_typed(&pressed, bound, ifpdf_view_commands::Platform::current())
-                && self.in_text(event_loop, handle)
-            {
-                if let Some((chord, key)) = chord
-                    && let Some(&id) = self.driver.handles.get(&handle)
-                {
-                    self.signal(event_loop, id, Signal::Key(chord, key, pressed.repeat));
-                    self.followed(event_loop, handle, before);
+            // Quit runs from behind an open menu or list too.
+            let command = frame::command_of(&self.driver.shell, &pressed);
+            let platform = ifpdf_view_commands::Platform::current();
+            let in_text = || self.in_text(event_loop, handle);
+            match frame::fate(&pressed, command.as_deref(), platform, in_text) {
+                Fate::Runs(chord, key) => {
+                    if let Some(&id) = self.driver.handles.get(&handle) {
+                        self.signal(event_loop, id, Signal::Key(chord, key, pressed.repeat));
+                        self.followed(event_loop, handle, before);
+                    }
+                    return;
                 }
-                return;
+                Fate::Dropped => return,
+                Fate::Widgets => {}
             }
         }
         // Whose hands count, before those of this very event are told.
@@ -1473,7 +1495,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: MasonryUserEvent) {
-        if self.failed.is_some() {
+        if self.over() {
             return;
         }
         if !self.ready && matches!(event, MasonryUserEvent::AsyncAction(..)) {
@@ -1536,6 +1558,16 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         if self.failed.is_some() {
             return;
         }
+        // The windows are closed. On Wayland one turn destroys their surfaces and the start of the
+        // next sends that; on Windows a turn takes the posted message that destroys a window.
+        #[cfg(not(target_os = "macos"))]
+        if let Some(turns) = &mut self.left {
+            *turns += 1;
+            if *turns == 2 {
+                event_loop.exit();
+            }
+            return;
+        }
         let mut groups: Vec<(HandleId, Vec<PathBuf>)> = Vec::new();
         for (handle, path) in take(&mut self.drops) {
             match groups.iter_mut().find(|(other, _)| *other == handle) {
@@ -1560,8 +1592,20 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         self.owed_round(event_loop, Turn::Idle);
         // masonry_winit 0.5.0 ends the loop on `DriverCtx::exit` only after a window event; a
         // Quit or a Close Window from a native menu comes as a user event.
+        #[cfg(target_os = "macos")]
         if self.driver.exit {
             event_loop.exit();
+            return;
+        }
+        // The windows go before `exiting` waits for the disk, then the loop turns twice more.
+        #[cfg(not(target_os = "macos"))]
+        if self.driver.exit {
+            let any = self.driver.handles.values().next().copied();
+            if let Some(id) = any {
+                self.signal(event_loop, id, Signal::Leave);
+            }
+            self.left = Some(0);
+            event_loop.set_control_flow(ControlFlow::Poll);
             return;
         }
         let wakes = [
@@ -2601,7 +2645,8 @@ impl Driver {
         }
     }
 
-    /// Whether a document window's menu or list is open, which has all keys ([`frame::lists`]).
+    /// Whether a document window's menu or list is open, which has all keys but Quit's
+    /// ([`frame::lists`], [`frame::fate`]).
     fn lists(&self, id: WindowId, ctx: &mut DriverCtx<'_>) -> bool {
         let state = self.frames.get(&id);
         state.is_some_and(|state| frame::lists(ctx.render_root(id), state))
@@ -3597,6 +3642,12 @@ impl Driver {
             ran |= self.close_panel(panel, ctx);
         }
         let closed = self.kinds.remove(id);
+        // With the last window the application ends: off the screen here, for on X11 winit sends
+        // the closing of a window only with a later request.
+        #[cfg(not(target_os = "macos"))]
+        if closed.end {
+            self.hide_all(ctx);
+        }
         self.frames.remove(&id);
         self.seen.remove(&id);
         self.pending.remove(&id);
@@ -4056,11 +4107,43 @@ impl Driver {
         }
     }
 
-    /// The application ends: the session's windows closed, the toolkit and the handler told.
+    /// The application ends: the session's windows closed, the handler told, and on macOS the toolkit;
+    /// elsewhere the handler ends the loop once the windows went ([`Self::leave`]).
     fn end(&mut self, ctx: &mut DriverCtx<'_>) {
         self.shell.quit();
-        ctx.exit();
+        if cfg!(target_os = "macos") {
+            ctx.exit();
+        }
         self.exit = true;
+    }
+
+    /// Every window there is goes from the screen; on Wayland only its closing does that.
+    #[cfg(not(target_os = "macos"))]
+    fn hide_all(&self, ctx: &mut DriverCtx<'_>) {
+        for &id in self.handles.values() {
+            ctx.window(id).handle().set_visible(false);
+        }
+    }
+
+    /// The windows left at the end go from the screen, then each is closed: in an event of its own, as
+    /// [`Self::close`] says.
+    #[cfg(not(target_os = "macos"))]
+    fn leave(&mut self, ctx: &mut DriverCtx<'_>) {
+        self.hide_all(ctx);
+        for id in take(&mut self.handles).into_values() {
+            #[cfg(target_os = "windows")]
+            {
+                if let Some(&window) = self.windows.get(&id) {
+                    self.menus.close(window);
+                }
+                self.own.closed(id);
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(drops) = &self.drops {
+                drops.unbind(id);
+            }
+            ctx.close_window(id);
+        }
     }
 }
 
@@ -4657,6 +4740,11 @@ impl AppDriver for Driver {
                 Signal::Pressure(level) => {
                     self.shell.on_pressure(level);
                 }
+                #[cfg(not(target_os = "macos"))]
+                Signal::Leave => {
+                    self.leave(ctx);
+                    return;
+                }
                 Signal::Close => self.close(id, ctx),
                 Signal::CloseFailed(number) => {
                     if let Some(&window) = self.windows.get(&id)
@@ -4862,11 +4950,15 @@ impl AppDriver for Driver {
                     self.open_files(id, came, request.token, ctx);
                 }
                 Signal::Paths(came) => self.open_files(id, came, None, ctx),
-                Signal::Run(invocation) => {
-                    if let Some(&window) = self.windows.get(&id) {
-                        self.shell.run(window, invocation);
-                    }
-                }
+                Signal::Run {
+                    invocation,
+                    key,
+                    asked,
+                } => match (self.windows.get(&asked), self.windows.get(&id)) {
+                    (Some(&window), _) => self.shell.run(window, invocation),
+                    (None, Some(&front)) => self.shell.run_left(front, invocation, key),
+                    (None, None) => {}
+                },
                 Signal::Key(chord, key, repeat) => match self.kinds.fields(id) {
                     Fields::Document => {
                         if let (Some(&window), Some(state)) =
@@ -4933,7 +5025,9 @@ impl AppDriver for Driver {
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 Signal::Menu(item, called) => match self.menus.resolve(&item) {
                     // Resolved all the same: the system has turned the item's check.
-                    Some(_) if called != Called::Choice && self.lists(id, ctx) => {}
+                    Some((_, run))
+                        if frame::held_back(called != Called::Choice, &run.id)
+                            && self.lists(id, ctx) => {}
                     // The system calls the item for each repeat of a held key, too.
                     Some((_, run)) if called == Called::Held && !self.shell.steps(&run.id) => {}
                     Some((window, run)) if self.windows.contains_key(&id) => {

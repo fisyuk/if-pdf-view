@@ -11797,4 +11797,34 @@ mod linked {
         );
         pair.bench.drain(&stub);
     }
+
+    /// a window linked with a follower that has not the last leader's page says at once that
+    /// it has none either, and nothing moves; one that has the page is linked as any.
+    #[test]
+    fn a_window_linked_with_a_follower_off_the_leaders_page() {
+        for (pages, says) in [(7, "status-linked-no-page"), (8, "status-linked-many")] {
+            let mut pair = Pair::plain(&format!("linked-late-{pages}"));
+            let third = pair.bench.session.open_window();
+            pair.bench.session.set_area(third, ONE[0], ONE[1], 1.0);
+            let path = pair.folder.file("c.pdf", &pdf(&[[595, 842]; 8][..pages]));
+            pair.run(third, "file.open", json!({ "path": path }));
+            pair.bench.drain(&pair.stub);
+            pair.link();
+            pair.run(pair.one, "view.page.go", json!({ "page": 8 }));
+            let windows = [pair.one, pair.two, third];
+            let stood = windows.map(|window| pair.spot(window));
+            assert_eq!(stood.each_ref().map(|spot| spot.page), [8, 1, 1]);
+
+            pair.run(pair.two, "view.link", json!({ "window": third.0 }));
+            let status = pair.bench.session.linked_status(third, &[]);
+            let Some(crate::Text::Message { key, args }) = status else {
+                panic!("a status: {status:?}");
+            };
+            assert_eq!(key.id, says);
+            if pages == 7 {
+                assert_eq!(args, [("page", "8".to_string())]);
+            }
+            assert_eq!(windows.map(|window| pair.spot(window)), stood, "none moved");
+        }
+    }
 }

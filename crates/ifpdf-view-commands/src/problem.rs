@@ -1472,7 +1472,7 @@ impl Command for AddPicture {
     type Output = NoOutput;
 
     fn spec(&self) -> Spec {
-        Spec::new(REPORT_PICTURE)
+        Spec::new(REPORT_PICTURE).application()
     }
 
     fn run(&self, cx: &mut RunContext<'_>, settings: PathSettings) -> Result<NoOutput, Error> {
@@ -1510,7 +1510,7 @@ impl Command for SaveReport {
     type Output = NoOutput;
 
     fn spec(&self) -> Spec {
-        Spec::new(REPORT_SAVE)
+        Spec::new(REPORT_SAVE).application()
     }
 
     fn run(&self, cx: &mut RunContext<'_>, settings: PathSettings) -> Result<NoOutput, Error> {

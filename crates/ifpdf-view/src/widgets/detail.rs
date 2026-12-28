@@ -28,12 +28,16 @@ const PAD: f64 = 1.0;
 const MOST: f64 = 120.0;
 
 /// The lines of one list, for the column of their names: as wide as the widest name, from `least`
-/// to [`MOST`], but never so wide that it breaks a value that stands whole beside `least`.
+/// or the widest word of the names, for a name goes on in the next line between words alone,
+/// to [`MOST`], but never so wide that it breaks a value that stands whole beside the
+/// narrowest.
 pub(crate) struct Lines {
     texts: Vec<[String; 2]>,
     least: f64,
     /// The widths of the names and the values on one line, once measured.
     widths: OnceLock<Vec<[f64; 2]>>,
+    /// The width of the widest word of the names, once measured.
+    word: OnceLock<f64>,
 }
 
 impl Lines {
@@ -42,7 +46,22 @@ impl Lines {
             texts,
             least,
             widths: OnceLock::new(),
+            word: OnceLock::new(),
         })
+    }
+
+    /// The narrowest column of the names.
+    fn least(&self, font: &mut FontContext, layout: &mut LayoutContext<BrushIndex>) -> f64 {
+        let word = self.word.get_or_init(|| {
+            // At a plain space: a no-break one, white space too, parts no words.
+            let words = (self.texts.iter()).flat_map(|[name, _]| name.split(' '));
+            let styles = styles();
+            words
+                .map(|word| f64::from(lay_text(font, layout, &styles, word, None).width()))
+                .fold(0.0, f64::max)
+                .ceil()
+        });
+        word.min(MOST).max(self.least)
     }
 
     /// The column of the names in lines `width` wide.
@@ -51,9 +70,9 @@ impl Lines {
         (font, layout): (&mut FontContext, &mut LayoutContext<BrushIndex>),
         width: f64,
     ) -> f64 {
+        let least = self.least(font, layout);
         let widths = self.widths.get_or_init(|| {
-            let mut styles = StyleSet::new(theme::TEXT_SIZE_NORMAL);
-            theme::default_text_styles(&mut styles);
+            let styles = styles();
             let mut wide =
                 |text: &String| f64::from(lay_text(font, layout, &styles, text, None).width());
             (self.texts.iter())
@@ -63,11 +82,18 @@ impl Lines {
         let names = widths.iter().map(|[name, _]| *name);
         let room = width - INDENT - GAP;
         let whole = widths.iter().map(|[_, value]| *value);
-        let whole = whole.filter(|value| self.least + value <= room);
-        (names.fold(self.least, f64::max).min(MOST))
+        let whole = whole.filter(|value| least + value <= room);
+        (names.fold(least, f64::max).min(MOST))
             .min(room - whole.fold(0.0, f64::max))
-            .max(self.least)
+            .max(least)
     }
+}
+
+/// The styles of a masonry `Label`.
+fn styles() -> StyleSet {
+    let mut styles = StyleSet::new(theme::TEXT_SIZE_NORMAL);
+    theme::default_text_styles(&mut styles);
+    styles
 }
 
 pub(crate) struct Detail {
@@ -135,7 +161,10 @@ impl Widget for Detail {
                 (name.height.max(value.height) + 2.0 * PAD).px()
             }
             (Axis::Horizontal, LenReq::FitContent(space)) => space,
-            (Axis::Horizontal, LenReq::MinContent) => (INDENT + self.lines.least + GAP).px(),
+            (Axis::Horizontal, LenReq::MinContent) => {
+                let (font, layout) = ctx.text_contexts();
+                (INDENT + self.lines.least(font, layout) + GAP).px()
+            }
             (Axis::Horizontal, LenReq::MaxContent) => self.whole(ctx).px(),
         }
     }
