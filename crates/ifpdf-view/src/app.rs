@@ -5161,6 +5161,8 @@ impl AppDriver for Driver {
                 Signal::Pasted(field, text) => {
                     let root = ctx.render_root(id);
                     if root.focused_widget() == Some(field) {
+                        // Asked for before a menu took the field's keys: it goes in, the menu closes.
+                        crate::keys::take_back(root);
                         root.handle_text_event(TextEvent::ClipboardPaste(text));
                     }
                 }

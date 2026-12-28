@@ -923,6 +923,9 @@ impl Widget for TextEdit {
                 }
             }
             TextEvent::Ime(ime) => self.compose(ctx, ime),
+            // The paste key, which the toolkit turns into this before a key could be lent: with the text's
+            // menu open it is not the text's, as any other key.
+            TextEvent::ClipboardPaste(_) if self.lent.is_some() => ctx.set_handled(),
             TextEvent::ClipboardPaste(text) => {
                 // An empty one deletes the selection: Cut of the window's own under Wayland (`app.rs`).
                 self.edit(ctx, Made::Whole, |driver| {
@@ -1951,6 +1954,13 @@ mod tests {
             bench.run(&Do::Compose(Ime::Disabled));
             bench.run(&Do::Compose(Ime::Enabled));
             assert!(open(&bench).is_some(), "{close}: an input method");
+            // The paste key, and as it comes under Wayland, where the toolkit has no clipboard.
+            for text in ["x", ""] {
+                let paste = TextEvent::ClipboardPaste(text.to_string());
+                bench.harness.process_text_event(paste);
+                assert!(open(&bench).is_some(), "{close}: the paste key {text:?}");
+                assert_eq!(now(&bench), selected, "{close}: the paste key {text:?}");
+            }
             match close {
                 "pick" => {
                     for key in [ArrowDown, ArrowDown, Enter] {
