@@ -25,9 +25,9 @@ use ifpdf_view_drawing::{
     Substrate, TILE_SIDE, Tile, TileCache, TileKey, TrialLevels, ViewImage, WideColor,
     apply_levels, apply_trial, area_layer, area_planes, cells_area, center_out, cover,
     even_covered, fade_over, faults, fetch, finer, ground_ppi, in_memory, lines_over, lookup,
-    mark_over, most_spots, moved, on_substrate, outline_over, part, picked_tints, print, printed,
-    printed_cells, quick_first, render_around, render_level, render_map, render_missing, simulate,
-    tile_cells, tile_region, trial_levels, trial_split,
+    mark_over, most_spots, moved, next_window, on_substrate, outline_over, part, picked_tints,
+    print, printed, printed_cells, quick_first, render_around, render_level, render_map,
+    render_missing, simulate, tile_cells, tile_region, trial_levels, trial_split,
     work::{Budget, Strips, with_call_want, with_strips},
 };
 
@@ -615,6 +615,11 @@ impl Session {
     /// Starts the held pass's next call: its remaining cells sorted center-out from
     /// the visible region now, the split rule's count of them. A full pass's call beside a level
     /// call of its window asks its share of the threads, any other all of them.
+    ///
+    /// The job of a pass above k 1 narrows the call to the window of its cells that the engine
+    /// draws in one pass: the others stay the held pass's, and
+    /// its next call follows. Such a window with no cell in sight is a margin strip, so that the
+    /// screen never waits for it.
     pub(super) fn start_next(&mut self, window: WindowId, visible: Region, jobs: &Jobs) {
         let (rule, strips) = (self.call_rule, self.strips);
         let shared = (self.prepare_flying(Some(window)) > 0).then(|| self.prepare_beside().1);
@@ -655,7 +660,12 @@ impl Session {
             1
         };
         let (cells, probe, raster) = (next.cells, next.probe, need.field.sheet);
-        view.flight_call = Arc::new(Mutex::new(Some((cells.clone(), next.strip))));
+        let flight = Arc::new(Mutex::new(Some((cells.clone(), next.strip))));
+        view.flight_call = Arc::clone(&flight);
+        // The k the pass is drawn at, by the tiles it has: a page the engine draws at k 1 is not cut.
+        let k = (held.tiles.iter().map(|tile| tile.key.k)).max();
+        let k = k.unwrap_or(need.max_k).min(need.max_k);
+        let in_sight = need.cells_of(visible);
         let mut request = plates_request(
             need.page,
             need.ppi,
@@ -691,6 +701,21 @@ impl Session {
             let cancel = request.cancel.clone();
             stop.on_stop(move || cancel.cancel());
             let started = Instant::now();
+            let cells = if k >= 2 {
+                let window = next_window(&cells, raster, |region| {
+                    let asked = PlatesRequest {
+                        region,
+                        max_k: k,
+                        ..request.clone()
+                    };
+                    render.one_pass(&document, &asked)
+                });
+                let strip = next.strip || !window.iter().any(|cell| in_sight.contains(cell));
+                *flight.lock().unwrap_or_else(|e| e.into_inner()) = Some((window.clone(), strip));
+                window
+            } else {
+                cells
+            };
             // The kept store's counts for the log alone: none with the log off.
             let stats = || {
                 request

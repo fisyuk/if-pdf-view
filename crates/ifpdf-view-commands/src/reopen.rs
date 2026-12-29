@@ -129,7 +129,9 @@ impl Reopen {
         for spot in reopen.windows.iter_mut().filter_map(|w| w.spot.as_mut()) {
             // The file is anybody's text: a turn and a scale of the view's own.
             spot.orientation = spot.orientation.turned(0);
-            if matches!(spot.zoom, Zoom::Scale(by) | Zoom::Pixels(by) if by <= 0.0) {
+            if let Zoom::Scale(by) | Zoom::Near(by) | Zoom::Pixels(by) = spot.zoom
+                && by <= 0.0
+            {
                 spot.zoom = Zoom::Fit;
             }
         }

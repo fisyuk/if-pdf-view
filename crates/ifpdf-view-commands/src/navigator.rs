@@ -84,12 +84,19 @@ impl NavigatorAct {
     /// The command the act runs on the view as it is now; none when it changes nothing.
     pub fn invocation(self, view: &View) -> Option<Invocation> {
         let (sides, [left, top]) = stage(view)?;
-        let scale = view.scale();
+        let (scale, aim) = (view.scale(), view.aim());
         let run = |id: crate::CommandId, settings| {
             Some(Invocation {
                 id: id.as_str().to_string(),
                 settings,
             })
+        };
+        // By the way from where the steps before came to, not from the scale shown.
+        let zoom = |to: f64| {
+            if view.aims_at(to) {
+                return None;
+            }
+            run(ZOOM_SET, json!({ "factor": to / aim }))
         };
         match self {
             NavigatorAct::Center([x, y]) => {
@@ -117,8 +124,8 @@ impl NavigatorAct {
                 run(ZOOM_RECT, rect)
             }
             NavigatorAct::Wheel(by) => {
-                let to = view.scale_of(Zoom::Scale(scale * WHEEL_ZOOM.powf(by)))?;
-                (to != scale).then(|| run(ZOOM_SET, json!({ "scale": to })))?
+                let to = view.scale_of(Zoom::Scale(aim * WHEEL_ZOOM.powf(by)))?;
+                zoom(to)
             }
             NavigatorAct::Slide(to) => {
                 let [low, high] = slider(view)?;
@@ -126,8 +133,7 @@ impl NavigatorAct {
                     let fits = view.zoom() == Zoom::Fit;
                     return (!fits).then(|| run(ZOOM_FIT, json!({})))?;
                 }
-                let to = low * (high / low).powf(to.min(1.0));
-                (to != scale).then(|| run(ZOOM_SET, json!({ "scale": to })))?
+                zoom(low * (high / low).powf(to.min(1.0)))
             }
         }
     }

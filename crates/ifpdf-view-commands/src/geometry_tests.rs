@@ -4,7 +4,7 @@
 //! alone.
 //!
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ifpdf_view_document::testing::{
@@ -14,7 +14,7 @@ use ifpdf_view_document::testing::{
     edges_turn, overhang_pdf, pages_pdf, seamless_pdf, snaps_pdf, staggered_pdf,
 };
 use ifpdf_view_document::{Document, MadeOf};
-use ifpdf_view_drawing::{CUT_PAGE_BYTES, EngineRender, KEPT_BYTES, Kept, PageBoxes};
+use ifpdf_view_drawing::{CUT_PAGE_BYTES, EngineRender, KEPT_BYTES, Kept, PageBoxes, Painted};
 use ifpdf_view_qc::{Apart, BUDGET, SHOWN_EPSILON};
 use serde_json::json;
 
@@ -56,6 +56,11 @@ fn pixel(bench: &Bench) -> f64 {
 /// The place caught across a level line through `at` (shown points).
 fn level(bench: &Bench, at: [f64; 2]) -> Option<f64> {
     bench.session.gauge_edge(bench.window, at, 0.0)
+}
+
+/// The thread that frees the walk this one let go of since the last look.
+fn freed() -> Option<std::thread::JoinHandle<()>> {
+    crate::session::geometry::FREED.take()
 }
 
 /// The shown point of a point of default user space.
@@ -270,6 +275,62 @@ fn edges_of_the_copies() {
     let cut = bench.view().repetition().and_then(|repeat| repeat.cut);
     assert!(cut.is_some(), "the cut in effect");
     assert_eq!(level(&bench, foot), None, "a staggered cut");
+}
+
+/// the last hold of a walk that a window lets go of is freed on a thread of its own, when
+/// its page is turned and when its answer comes too late; a walk another window holds stays. Defect:
+/// a page's paths freed on the thread that draws the window.
+#[test]
+fn a_walk_let_go_is_freed_elsewhere() {
+    let folder = Folder::new("walk-let-go");
+    let page = |place: u32| {
+        let content = format!("{place} 10 m 60 40 l S").into_bytes();
+        (String::from("<< >>"), content)
+    };
+    let pdf = pages_pdf(72.0, 72.0, &[page(10), page(20), page(30)]);
+    let mut bench = opened(&folder, &pdf);
+    let walk = |bench: &Bench, window| {
+        let view = bench.session.view(window).expect("a view");
+        let walk = bench.session.walk_held(view).expect("the walk is in");
+        walk.as_ref().expect("walked").clone()
+    };
+    let gone = |walked: Weak<Painted>, what: &str| {
+        let thread = freed().unwrap_or_else(|| panic!("{what}: freed elsewhere"));
+        thread.join().expect("the thread ends");
+        assert!(walked.upgrade().is_none(), "{what}: freed");
+    };
+    let window = bench.window;
+    assert!(freed().is_none(), "nothing let go of yet");
+
+    let walked = Arc::downgrade(walk(&bench, window).painted());
+    bench.run("view.page.next", json!({}));
+    bench.session.poll(&bench.jobs);
+    gone(walked, "the page turned");
+    settle(&mut bench);
+
+    // An answer of the generation before this page's.
+    let late = walk(&bench, window);
+    let generation = bench.view().geometry.generation;
+    bench.run("view.page.next", json!({}));
+    bench.session.poll(&bench.jobs);
+    assert!(freed().is_none(), "the answer holds it");
+    let walked = Arc::downgrade(late.painted());
+    (bench.session).apply_geometry(window, generation, Ok(Box::new(late)));
+    gone(walked, "a late answer");
+    settle(&mut bench);
+
+    // A second window on the page.
+    let second = bench.session.open_window();
+    let view = bench.session.views[&window].clone();
+    bench.session.views.insert(second, view);
+    let held = Arc::downgrade(walk(&bench, second).painted());
+    bench.run("view.page.previous", json!({}));
+    bench.session.poll(&bench.jobs);
+    settle(&mut bench);
+    assert!(freed().is_none(), "the other window holds it");
+    let stands = walk(&bench, second);
+    let held = held.upgrade().expect("nobody freed it");
+    assert!(Arc::ptr_eq(stands.painted(), &held), "and it stands");
 }
 
 /// a refusal is held for its key, asked as none; no poll starts its walk again. The

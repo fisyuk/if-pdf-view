@@ -32,7 +32,8 @@ pub const NAVIGATE: u16 = 1;
 /// would zoom about a hundred times.
 const CLICK: f64 = 10.0;
 
-/// The zoom of a click: the scale times this, or divided by it for a right click.
+/// The zoom of a click: by this factor, a right click's by 1 over it. View goes on from where its own
+/// steps came to, so that a click there and back is the same zoom again.
 const FACTOR: f64 = 2.0;
 
 const ZOOM_FIT: &str = "view.zoom.fit";
@@ -113,15 +114,15 @@ impl Window {
                 let Some(shows) = shows else {
                     return Reply::Handled;
                 };
-                let zoom = |scale: f64| {
+                let zoom = |factor: f64| {
                     invocation(
                         ZOOM_SET,
-                        json!({ "scale": scale, "at": { "x": press[0], "y": press[1] } }),
+                        json!({ "factor": factor, "at": { "x": press[0], "y": press[1] } }),
                     )
                 };
                 match button {
-                    PointerButton::Secondary => zoom(shows.scale / FACTOR),
-                    _ if click(press, at) => zoom(shows.scale * FACTOR),
+                    PointerButton::Secondary => zoom(1.0 / FACTOR),
+                    _ if click(press, at) => zoom(FACTOR),
                     _ => {
                         let [left, top, right, bottom] = rectangle(press, at, shows.area);
                         invocation(

@@ -1,10 +1,13 @@
-# Simulate Misregistration at 1 mm on the label: the inks of the rich black patch parted at its lower edge.
-sample label
+# Simulate Misregistration at 0.2 mm near two squares, the left with a trap, the right without.
+# The seed is chosen for the bytes of trap.pdf: after any change of the file choose it again and look.
+sample trap
 window 1000 640
 run check.pick {"id":"view.misregistration","on":true}
-run misregistration.apart {"apart":1,"units":"mm"}
+run misregistration.apart {"apart":0.2,"units":"mm"}
+run misregistration.again {"seed":1}
+run view.zoom.place {"page":1,"left":64,"bottom":69,"right":89,"top":81}
 crop window
 callout 1 check view.misregistration
-callout 2 page 246.6 48.2
-alt en Simulate Misregistration is on (1): the inks of the rich black patch have parted, and color fringes show at its edges (2).
-alt ru Включена «Имитация неприводки» (1): краски плашки составного чёрного разошлись, по её краям видны цветные каймы (2).
+callout 2 page 80.8 75
+alt en Simulate Misregistration is on (1): a white gap has opened at the right square, which has no trap (2), and none at the left one, which has.
+alt ru Включена «Имитация неприводки» (1): у правого квадрата, где треппинга нет, появился белый просвет (2), у левого, с треппингом, просвета нет.

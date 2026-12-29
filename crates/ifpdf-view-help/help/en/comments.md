@@ -7,14 +7,16 @@ words: comments, annotations, markup, proof corrections, remarks, notes, sticky 
 
 The {panel:view.comments} drawer lists the comments in a PDF, and View shows them on the page with their numbers.
 
+{scene:comments}
+
 ## How to use
 
-1. Open {panel:view.comments} from the left edge. While View reads the file, the drawer says **Reading comments…**.
+1. Open {panel:view.comments} (1) from the left edge. While View reads the file, the drawer says **Reading comments…**.
 2. Read the lines over the list: how many comments are set to print, and whether some could not be read.
-3. Click a comment or its text: the page shows its place with a frame round it, and its replies open under it.
+3. Click a comment or its text: the page shows its place with a frame round it (2), and its replies open under it.
 4. Double-click a comment to bring it nearer: a single click never zooms in.
 5. To go through the comments one by one, choose {menu:comments.show}; after the last comes the first.
-6. To hide the comments, their numbers and the frame, clear **Comments on the Page** in the drawer, or choose {menu:comments.on.page}.
+6. To hide the comments, their numbers and the frame, clear **Comments on the Page** (3) in the drawer, or choose {menu:comments.on.page}.
 
 ## Settings
 

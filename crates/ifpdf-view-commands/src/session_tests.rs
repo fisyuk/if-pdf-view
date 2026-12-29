@@ -26,7 +26,7 @@ use crate::folder_tests::Folder;
 use crate::info::InfoState;
 use crate::jobs::{JobError, JobStop, Jobs};
 use crate::navigator::NAVIGATOR;
-use crate::view::{Coming, DrawState, MAX_LEVEL, Orientation, View, Zoom};
+use crate::view::{Coming, DrawState, MAX_LEVEL, MIN_LEVEL, Orientation, View, Zoom};
 use crate::{Registrar, RunContext, SettingNote, ViewExtension};
 
 /// A PDF of pages with the media boxes `pages`: header, body, cross-reference table and trailer
@@ -133,6 +133,7 @@ struct Composed {
 
 
 
+
 struct Stub {
     size: [f64; 2],
     /// Page 1's boxes.
@@ -145,6 +146,8 @@ struct Stub {
     mode: AtomicU8,
     refused: AtomicU32,
     lower: AtomicU8,
+    rows: AtomicU32,
+    questions: Mutex<Vec<u8>>,
     calls: Mutex<Vec<Call>>,
     numbers: Mutex<std::collections::HashMap<TileKey, u8>>,
     composed: Mutex<Vec<Composed>>,
@@ -169,6 +172,8 @@ impl Stub {
             mode: AtomicU8::new(0),
             refused: AtomicU32::new(0),
             lower: AtomicU8::new(0),
+            rows: AtomicU32::new(0),
+            questions: Mutex::new(Vec::new()),
             calls: Mutex::new(Vec::new()),
             numbers: Mutex::new(std::collections::HashMap::new()),
             composed: Mutex::new(Vec::new()),
@@ -306,6 +311,12 @@ impl Stub {
 }
 
 impl Render for Stub {
+    fn one_pass(&self, _: &Document, request: &PlatesRequest) -> bool {
+        self.questions.lock().unwrap().push(request.max_k);
+        let most = self.rows.load(Ordering::SeqCst);
+        most == 0 || request.region.height <= most * TILE_SIDE
+    }
+
     fn plates(&self, document: &Document, request: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
         if self.mode.load(Ordering::SeqCst) == 2 {
             panic!("the stub panics");
@@ -863,6 +874,273 @@ fn fit_is_of_a_whole_ppi() {
         }
     }
     assert!(whole > 0 && small > 0);
+}
+
+/// One zoom by `factor` about `at`, as the wheel tells it.
+fn zoom_factor(bench: &mut Bench, factor: f64, [x, y]: [f64; 2]) {
+    let settings = json!({ "factor": factor, "at": { "x": x, "y": y } });
+    bench.run("view.zoom.set", settings);
+}
+
+/// a step of zoom from 24 ppi up ends where its picture stands pixel for pixel,
+/// and a step back gives the first ppi and place; parts of a step come to where the whole one does.
+/// Defects: the scale rounded in place of the level; where the steps came to lost, or kept past the
+/// limits; a level that sticks; a typed percent rounded.
+#[test]
+fn a_step_of_zoom_ends_whole_and_comes_back() {
+    const AREA: [f64; 2] = [800.0, 600.0];
+    const AT: [f64; 2] = [310.0, 170.0];
+    // Here a rounded scale and a rounded level differ.
+    const DISPLAY: f64 = 1.5;
+    let folder = Folder::new("zoom-step");
+    let stub = Stub::new(A4, false);
+    let mut bench = Bench::new(stub.clone(), 2);
+    let w = bench.window;
+    bench.session.set_area(w, AREA[0], AREA[1], DISPLAY);
+    bench.open(&folder.file("a4.pdf", &pdf(&[[595, 842]])));
+    bench.drain(&stub);
+    let notch = 1.005_f64.powi(40);
+    let ppi = |bench: &Bench| 72.0 * bench.view().level();
+    // The page's middle in the area's, at a ppi told exactly.
+    let start = |bench: &mut Bench, ppi: f64| {
+        bench.session.set_zoom(w, Zoom::Fit, None);
+        let scale = ppi / 72.0 / DISPLAY;
+        bench.session.set_zoom(w, Zoom::Scale(scale), None);
+    };
+    let covers = |[x, y]: [f64; 2], scale: f64| {
+        let [right, bottom] = [x + A4[0] * scale, y + A4[1] * scale];
+        x <= 0.0 && y <= 0.0 && right >= AREA[0] && bottom >= AREA[1]
+    };
+
+    // While the page covers the area about the point, with no pan limit at work, the point stays.
+    let mut held = 0;
+    let mut step = |bench: &mut Bench, factor: f64, covered: bool, what: &str| {
+        let point = bench.view().page_point(AT).expect("a page");
+        zoom_factor(bench, factor, AT);
+        let (view, now) = (bench.view(), ppi(bench));
+        if now > 24.0 - 1e-6 {
+            assert!((now - now.round()).abs() < 1e-6, "{what}: {now} ppi");
+            assert_eq!(f64::from(view.ppi()), now.round(), "{what}");
+        }
+        let origin = [0, 1].map(|axis: usize| AT[axis] - point[axis] * view.scale());
+        let covered = covered && covers(origin, view.scale());
+        if covered {
+            let [x, y] = view.area_point(point).expect("a page");
+            let near = (x - AT[0]).abs() < 1e-6 && (y - AT[1]).abs() < 1e-6;
+            assert!(near, "{what}: the point at {x}, {y}");
+            held += 1;
+        }
+        covered
+    };
+    let (out, back) = ([1.0 / notch; 3], [notch; 3]);
+    for first in 24..=240_u32 {
+        for (name, out, back) in [
+            ("by 2", &[0.5][..], &[2.0][..]),
+            ("a notch", &out[..1], &back[..1]),
+            ("three notches", &out[..], &back[..]),
+        ] {
+            let what = format!("{name} from {first} ppi");
+            start(&mut bench, f64::from(first));
+            let (origin, scale) = (bench.view().origin(), bench.view().scale());
+            let mut covered = covers(origin, scale);
+            for factor in out.iter().chain(back) {
+                covered = step(&mut bench, *factor, covered, &what);
+            }
+            assert_eq!(bench.view().ppi(), first, "{what}: back");
+            let [x, y] = bench.view().origin();
+            let near = (x - origin[0]).abs() < 1e-6 && (y - origin[1]).abs() < 1e-6;
+            assert!(near, "{what}: back at {x}, {y}, not {origin:?}");
+        }
+    }
+    // A step out from an odd ppi comes to the half way between two.
+    for first in (49..=479_u32).step_by(2) {
+        let what = format!("half of {first} ppi");
+        start(&mut bench, f64::from(first));
+        step(&mut bench, 0.5, false, &what);
+        let half = bench.view().ppi();
+        step(&mut bench, notch, false, &what);
+        step(&mut bench, 1.0 / notch, false, &what);
+        assert_eq!(bench.view().ppi(), half, "{what}: a notch there and back");
+    }
+    assert!(held > 0, "a page that covers the area");
+
+    // Parts of a notch, each at rest before the next one.
+    for first in [100.0, 10.0] {
+        start(&mut bench, first);
+        zoom_factor(&mut bench, notch, AT);
+        let whole = ppi(&bench);
+        start(&mut bench, first);
+        for _ in 0..120 {
+            zoom_factor(&mut bench, notch.powf(1.0 / 120.0), AT);
+            bench.session.poll(&bench.jobs);
+        }
+        let parts = ppi(&bench);
+        assert!(
+            (parts - whole).abs() < 1e-6,
+            "{first}: {parts}, not {whole}"
+        );
+    }
+    bench.drain(&stub);
+
+    // Notches past a limit gather nothing: the first one back leaves it.
+    for (limit, outward) in [(MAX_LEVEL, notch), (MIN_LEVEL, 1.0 / notch)] {
+        let limit = 72.0 * limit;
+        start(&mut bench, limit);
+        for _ in 0..3 {
+            zoom_factor(&mut bench, outward, AT);
+            assert!((ppi(&bench) - limit).abs() < 1e-6, "held at {limit}");
+        }
+        zoom_factor(&mut bench, 1.0 / outward, AT);
+        let asked = limit / outward;
+        let asked = if asked < 24.0 { asked } else { asked.round() };
+        let now = ppi(&bench);
+        assert!((now - asked).abs() < 1e-6, "{now} back from {limit}");
+    }
+    // Nor does a limit that came nearer with a display of another scale.
+    let most = 72.0 * MAX_LEVEL;
+    start(&mut bench, most / 2.0);
+    zoom_factor(&mut bench, 2.0, AT);
+    let set_display = |bench: &mut Bench, display: f64| {
+        bench.session.set_area(w, AREA[0], AREA[1], display);
+    };
+    set_display(&mut bench, 2.0 * DISPLAY);
+    assert!((ppi(&bench) - most).abs() < 1e-6, "the limit there");
+    zoom_factor(&mut bench, 0.5, AT);
+    assert!((ppi(&bench) - most / 2.0).abs() < 1e-6, "the first out");
+    set_display(&mut bench, DISPLAY);
+
+    // What a person typed stays, at rest too.
+    bench.run("view.zoom.set", json!({ "percent": 114.0 }));
+    bench.drain(&stub);
+    assert!(close(bench.view().percent(), 114.0));
+    bench.run("view.zoom.set", json!({ "scale": 1.3 }));
+    bench.drain(&stub);
+    assert_eq!(bench.view().scale(), 1.3);
+}
+
+/// a movement of zoom is exact until the view rests; then the page goes over to the
+/// whole ppi its picture is drawn at, and that is no move. Defects: a landing taken for a move, so
+/// that the sharp picture comes a rest later; a window never waked; a picture drawn twice; a stopped
+/// drawing begun again; a zoom in that begins by shrinking the page; a page landed beside the ppi its
+/// picture is drawn at.
+#[test]
+fn a_movement_of_zoom_lands_at_rest() {
+    const REST: Duration = Duration::from_secs(30);
+    let folder = Folder::new("zoom-movement");
+    let path = folder.file("a4.pdf", &pdf(&[[595, 842]]));
+    // The area, the pointer, the ppi the movement comes to and the one it lands at, whether the page is
+    // of lines alone and whether the drawing is stopped. In the second the page fits in width where it
+    // lands and at the event before the last, and there the pointer is over the gray beside it.
+    for (name, area, at, comes, lands, lines, stopped) in [
+        (
+            "up",
+            [800.0, 600.0],
+            [310.0, 170.0],
+            150.7,
+            151,
+            false,
+            false,
+        ),
+        ("down", [794.0, 600.0], [4.0, 170.0], 96.3, 96, false, false),
+        (
+            "lines",
+            [800.0, 600.0],
+            [310.0, 170.0],
+            150.7,
+            150,
+            true,
+            false,
+        ),
+        (
+            "stopped",
+            [800.0, 600.0],
+            [310.0, 170.0],
+            150.7,
+            151,
+            false,
+            true,
+        ),
+    ] {
+        let stub = Stub::new(A4, false);
+        let mut bench = Bench::new(stub.clone(), 2);
+        let w = bench.window;
+        bench.session.set_around(crate::Around::Off);
+        bench.session.set_area(w, area[0], area[1], 1.0);
+        bench.open(&path);
+        bench.drain(&stub);
+        bench.session.with_view(w, |view| view.lines = lines);
+        let aim = comes / 72.0;
+        let start = aim / 1.02_f64.powi(10);
+        bench.session.set_zoom(w, Zoom::Scale(start), None);
+        bench.drain(&stub);
+
+        bench.session.set_rest(REST);
+        for _ in 0..10 {
+            zoom_factor(&mut bench, 1.02, at);
+            bench.session.poll(&bench.jobs);
+        }
+        bench.drain(&stub);
+        let scale = bench.view().scale();
+        assert!(close(scale, aim), "{name}: {scale} in movement, not {aim}");
+        if stopped {
+            bench.run("view.draw.stop", json!({}));
+        }
+        let moved = |bench: &Bench| bench.view().moved.as_ref().expect("a move").1;
+        let last = moved(&bench);
+        let wake = bench.session.wake_at_but_map().expect("a wake");
+        assert!(wake >= last + REST, "{name}: waked before the rest");
+
+        // The landing.
+        let (ppi, calls) = (bench.view().ppi(), stub.calls());
+        let point = bench.view().page_point(at).expect("a page");
+        bench.session.set_rest(Duration::ZERO);
+        assert!(bench.session.poll(&bench.jobs), "{name}: the scale changed");
+        let view = bench.view();
+        let scale = view.scale();
+        assert!(close(scale, f64::from(lands) / 72.0), "{name}: {scale}");
+        assert_eq!((view.ppi(), ppi), (lands, lands), "{name}");
+        let (origin, now) = (view.origin(), view.area_point(point).expect("a page"));
+        for axis in [0, 1] {
+            let gray = area[axis] - A4[axis] * scale;
+            let (is, should) = if gray < 0.0 {
+                (now[axis], at[axis])
+            } else {
+                (origin[axis], gray / 2.0)
+            };
+            assert!((is - should).abs() < 1e-6, "{name}: {is}, not {should}");
+        }
+        let still = matches!(view.state(), DrawState::Stopped);
+        assert_eq!(still, stopped, "{name}: the drawing");
+        bench.drain(&stub);
+        assert_eq!(moved(&bench), last, "{name}: no move");
+        for call in calls..stub.calls() {
+            let again = stub.call(call).1 == ppi && stub.max_k(call) == 1;
+            assert!(!again, "{name}: the quick picture asked again");
+        }
+
+        // The next movement never begins against the hand.
+        let wake = bench.session.wake_at_but_map();
+        zoom_factor(&mut bench, 1.0, at);
+        assert_eq!(bench.view().scale(), scale, "{name}: no zoom");
+        assert_eq!(bench.session.wake_at_but_map(), wake, "{name}: no zoom");
+        zoom_factor(&mut bench, 1.001, at);
+        assert!(bench.view().scale() >= scale, "{name}: in begins by out");
+        bench.drain(&stub);
+        assert!(close(bench.view().scale(), scale), "{name}: landed again");
+        zoom_factor(&mut bench, 1.0 / 1.001, at);
+        assert!(bench.view().scale() <= scale, "{name}: out begins by in");
+        bench.drain(&stub);
+
+        // A notch goes on from the place shown.
+        if name == "down" {
+            let point = bench.view().page_point(at).expect("a page");
+            zoom_factor(&mut bench, 1.005_f64.powi(40), at);
+            let [x, y] = bench.view().area_point(point).expect("a page");
+            let near = (x - at[0]).abs() < 1e-6 && (y - at[1]).abs() < 1e-6;
+            assert!(near, "a notch after it: {x}, {y}, not {at:?}");
+        }
+        bench.drain(&stub);
+    }
 }
 
 /// a zoom out and a wider window add no gray where the page's near or far corner stood in
@@ -3371,8 +3649,8 @@ mod magnifier {
     }
 
     /// The page point under `from` before, the scale before; runs the rectangle; checks the
-    /// scale is `factor` times the old one (the level's limit aside, `level` given) and the
-    /// point is under the area's center.
+    /// scale is `factor` times the old one (the level's limit aside, `level` given), its ppi
+    /// rounded down to a whole one, and the point is under the area's center.
     fn check_zoom(bench: &mut Bench, r: [f64; 4], factor: f64, level: Option<f64>) {
         let view = bench.view();
         let (old, display) = (view.scale(), view.level() / view.scale());
@@ -3380,16 +3658,17 @@ mod magnifier {
         let point = view.page_point(from).expect("a page point");
         bench.run(ZOOM_RECT.as_str(), rect(r[0], r[1], r[2], r[3]));
         let view = bench.view();
-        let scale = level.map_or(old * factor, |level| level / display);
+        let asked = 72.0 * level.unwrap_or(old * factor * display);
+        let scale = (asked + 1e-6).floor() / 72.0 / display;
         assert!(
             close(view.scale(), scale),
             "{} against {scale}",
             view.scale()
         );
-        assert_eq!(
-            view.zoom(),
-            Zoom::Scale(old * factor),
-            "the asked scale is kept"
+        assert!(
+            matches!(view.zoom(), Zoom::Near(aim) if close(aim, scale)),
+            "the next step goes on from there: {:?}",
+            view.zoom()
         );
         let center = view.page_point([400.0, 300.0]).expect("a page point");
         for axis in 0..2 {
@@ -3413,6 +3692,12 @@ mod magnifier {
         let (mut bench, _folder) = fit_bench("t-z1", 1.0);
         let factor = (800.0_f64 / 200.0).min(600.0 / 100.0);
         check_zoom(&mut bench, [250.0, 100.0, 450.0, 200.0], factor, None);
+
+        // 214.74 ppi: rounded to the nearest, the window's edge would cut the rectangle.
+        let (mut bench, _folder) = fit_bench("t-z1-down", 1.0);
+        let factor = (800.0_f64 / 190.0).min(600.0 / 100.0);
+        check_zoom(&mut bench, [305.0, 100.0, 495.0, 200.0], factor, None);
+        assert_eq!(bench.view().ppi(), 214);
 
         let (mut bench, _folder) = fit_bench("t-z1-flat", 1.0);
         check_zoom(
@@ -3483,10 +3768,10 @@ mod magnifier {
         })
     }
 
-    fn zoom_set(scale: f64, [x, y]: [f64; 2]) -> Reply {
+    fn zoom_set(factor: f64, [x, y]: [f64; 2]) -> Reply {
         run(
             ZOOM_SET.as_str(),
-            json!({ "scale": scale, "at": { "x": x, "y": y } }),
+            json!({ "factor": factor, "at": { "x": x, "y": y } }),
         )
     }
 
@@ -3504,7 +3789,6 @@ mod magnifier {
         let b = &bench;
         let mut tool = bench.registrar.make_tool(MAGNIFIER).expect("the Magnifier");
         let t = tool.as_mut();
-        let scale = bench.view().scale();
         let (left, right) = (Button::Primary, Button::Secondary);
 
         assert_eq!(down(b, t, left, [100.0, 100.0]), Reply::Handled);
@@ -3537,18 +3821,15 @@ mod magnifier {
         // A hand that slips in a click is still a click.
         moved(b, t, [109.0, 91.0]);
         assert_eq!(overlay(b, t), [], "nor does one that slips");
-        assert_eq!(up(b, t, left, [109.0, 91.0]), zoom_set(scale * 2.0, press));
+        assert_eq!(up(b, t, left, [109.0, 91.0]), zoom_set(2.0, press));
         let past = run(ZOOM_RECT.as_str(), rect(100.0, 100.0, 111.0, 100.0));
         assert_eq!(drag(b, t, press, [111.0, 100.0]), past, "past a click");
         down(b, t, right, press);
-        assert_eq!(up(b, t, right, [109.0, 91.0]), zoom_set(scale / 2.0, press));
+        assert_eq!(up(b, t, right, [109.0, 91.0]), zoom_set(0.5, press));
         down(b, t, right, press);
         moved(b, t, [200.0, 100.0]);
         assert_eq!(overlay(b, t), [], "a right drag draws nothing");
-        assert_eq!(
-            up(b, t, right, [200.0, 100.0]),
-            zoom_set(scale / 2.0, press)
-        );
+        assert_eq!(up(b, t, right, [200.0, 100.0]), zoom_set(0.5, press));
 
         let escape = KeyEvent {
             key: Key::Escape,
@@ -3571,7 +3852,7 @@ mod magnifier {
         down(b, t, right, press);
         assert_eq!(down(b, t, left, [150.0, 150.0]), Reply::Ignored);
         assert_eq!(up(b, t, left, [150.0, 150.0]), Reply::Ignored);
-        assert_eq!(up(b, t, right, press), zoom_set(scale / 2.0, press));
+        assert_eq!(up(b, t, right, press), zoom_set(0.5, press));
 
         let wheel = event(
             PointerKind::Wheel {
@@ -5045,6 +5326,121 @@ fn the_screen_comes_before_the_margin() {
     for (_, _, cells) in at_ppi {
         assert_eq!(sorted(cells.clone()), sorted(need.clone()), "over the need");
     }
+}
+
+/// a sharp pass whose call the engine would draw in several goes in windows that each
+/// fit, the middle of what is seen first, every cell once. A pan inside the held need to a missing
+/// cell lets a window in sight go on and stops a band of the margin alone. A page that fell to k 1 is
+/// asked nothing and goes whole. Defects: the cells left out never asked, or asked again; the screen
+/// waiting for a margin band; a call started anew at every pan; a page at k 1 cut at every pan.
+#[test]
+fn a_sharp_pass_goes_in_windows() {
+    let sorted = |mut cells: Cells| {
+        cells.sort_unstable();
+        cells
+    };
+    let rows = |cells: &[(u32, u32)]| {
+        let of = cells.iter().map(|cell| cell.1);
+        of.clone().max().unwrap() - of.min().unwrap() + 1
+    };
+    // The estimates ask the pass in one call, which has no flag of a margin strip. With a rough
+    // first picture a pan to a missing cell is a new need, which stops any call.
+    let windowed = |name: &str, most: Option<u32>| {
+        let (mut bench, stub, folder, ppi) = split_bench(name, TWENTY);
+        bench.session.set_rough(false);
+        let most = most.unwrap_or_else(|| rows(&screen_and_need(&bench).0));
+        stub.rows.store(most, Ordering::SeqCst);
+        (bench, stub, folder, ppi, most)
+    };
+    let sharp = |ppi: u32| move |stub: &Stub, i: usize| stub.call(i).1 == ppi && stub.max_k(i) > 1;
+    // Pans up or down inside the held need until the window shows a cell of it neither held nor in
+    // call `index`.
+    let uncover = |bench: &mut Bench, stub: &Stub, index: usize| {
+        let ppi = bench.view().ppi();
+        let call = call_cells(stub, index);
+        for dy in [64.0, -64.0] {
+            for step in 0..5 {
+                bench.run("view.pan", json!({ "dy": dy }));
+                let held = bench.view().held.as_ref().expect("a held pass");
+                let visible = bench.view().visible(&held.need.field, ppi).unwrap();
+                assert!(crate::view::contains(held.need.region, visible), "inside");
+                let has = |cell: &(u32, u32)| {
+                    (held.tiles.iter()).any(|tile| (tile.key.column, tile.key.row) == *cell)
+                };
+                let shown = held.need.cells_of(visible);
+                if shown.iter().any(|cell| !call.contains(cell) && !has(cell)) {
+                    return;
+                }
+                if step == 4 {
+                    bench.run("view.pan", json!({ "dy": -5.0 * dy }));
+                }
+            }
+        }
+        panic!("no missing cell comes in sight");
+    };
+    let polled = |bench: &mut Bench| {
+        for _ in 0..20 {
+            bench.session.poll(&bench.jobs);
+        }
+    };
+
+    // The whole pass, call by call.
+    let (mut bench, stub, _folder, ppi, most) = windowed("windows-of-a-pass", None);
+    let (screen, need) = screen_and_need(&bench);
+    let first = release_in_turn(&mut bench, &stub, stub.calls(), sharp(ppi));
+    bench.drain(&stub);
+    let calls: Vec<Cells> = (first..stub.calls())
+        .filter(|&index| sharp(ppi)(&stub, index))
+        .map(|index| call_cells(&stub, index))
+        .collect();
+    assert!(calls.len() > 1, "the pass is cut");
+    assert!(calls.iter().all(|call| rows(call) <= most), "{calls:?}");
+    // The bound is the rows of the screen.
+    let first = |cell| calls[0].contains(cell);
+    assert!(screen.iter().all(first), "the screen first: {calls:?}");
+    assert_eq!(sorted(calls.concat()), sorted(need), "every cell once");
+    assert!(bench.view().held.as_ref().unwrap().complete());
+    assert!(!bench.view().drawing(), "the pass ends");
+    assert!(stub.questions.lock().unwrap().iter().all(|&k| k > 1));
+
+    // A window with cells in sight.
+    let (mut bench, stub, _folder, ppi, _) = windowed("windows-in-sight", None);
+    let gated = release_in_turn(&mut bench, &stub, stub.calls(), sharp(ppi));
+    uncover(&mut bench, &stub, gated);
+    polled(&mut bench);
+    assert!(!stub.canceled(gated), "a window in sight goes on");
+    bench.drain(&stub);
+
+    // A band of the margin.
+    let (mut bench, stub, _folder, ppi, _) = windowed("windows-of-the-margin", None);
+    let (screen, _) = screen_and_need(&bench);
+    let gated = release_in_turn(&mut bench, &stub, stub.calls(), |stub, index| {
+        let cells = call_cells(stub, index);
+        sharp(ppi)(stub, index) && !cells.iter().any(|cell| screen.contains(cell))
+    });
+    uncover(&mut bench, &stub, gated);
+    polled(&mut bench);
+    assert!(stub.canceled(gated), "a band of the margin stops");
+    bench.drain(&stub);
+
+    // A page the engine draws at k 1: by the first tile held the pass is known not to be cut.
+    let (mut bench, stub, _folder, ppi, _) = windowed("windows-at-k-1", Some(1));
+    stub.lower.store(1, Ordering::SeqCst);
+    let first = release_in_turn(&mut bench, &stub, stub.calls(), sharp(ppi));
+    let asked = |stub: &Stub| stub.questions.lock().unwrap().len();
+    let (questions, cut) = (asked(&stub), call_cells(&stub, first));
+    assert_eq!(rows(&cut), 1, "nothing held: the first call is cut");
+    bench.drain(&stub);
+    // The tiles' record of the page's k asks these at 1.
+    let next = (first + 1..stub.calls()).find(|&index| stub.call(index).1 == ppi);
+    assert!(rows(&call_cells(&stub, next.expect("a call"))) > 1, "whole");
+    let calls = stub.calls();
+    bench.run("view.pan", json!({ "dy": 64.0 }));
+    bench.run("view.pan", json!({ "dy": 536.0 }));
+    bench.drain(&stub);
+    let next = (calls..stub.calls()).find(|&index| stub.call(index).1 == ppi);
+    assert!(rows(&call_cells(&stub, next.expect("the pan's call"))) > 1);
+    assert_eq!(asked(&stub), questions, "no question at k 1");
 }
 
 /// a move stops the ground's call while a whole-page picture stands; with none
@@ -11268,7 +11664,6 @@ mod linked {
     use crate::history::Spot;
     use crate::link::{Follow, Place, Stand, follow};
     use crate::session::places::{Opened as Row, Places, Which};
-    use crate::view::MIN_LEVEL;
     use crate::{Invocation, RepeatBox};
 
     const ONE: [f64; 2] = [800.0, 600.0];
@@ -11980,6 +12375,45 @@ mod linked {
             assert!(matches!(half.zoom(), Zoom::Scale(_)), "{:?}", half.zoom());
             assert!(near(half.scale(), whole.scale() / 2.0));
         }
+    }
+
+    /// the end of a movement of the zoom leads the linked window to the same whole ppi,
+    /// and is no move of it. Defects: two compared pages left at two scales; a drawing the person
+    /// stopped begun again.
+    #[test]
+    fn linked_windows_land_together() {
+        let mut pair = Pair::new("linked-land", Stub::new(A4, false), [ONE; 2]);
+        let (one, two) = (pair.one, pair.two);
+        let stub = pair.stub.clone();
+        let aim = 150.7 / 72.0;
+        for window in [one, two] {
+            pair.stand(window, aim / 1.02_f64.powi(10), [280.0, 400.0]);
+        }
+        pair.link();
+        pair.bench.drain(&stub);
+        pair.bench.session.set_rest(Duration::from_secs(30));
+        for _ in 0..10 {
+            let settings = json!({ "factor": 1.02, "at": { "x": 310.0, "y": 170.0 } });
+            pair.run(one, "view.zoom.set", settings);
+            pair.bench.session.poll(&pair.bench.jobs);
+        }
+        pair.bench.drain(&stub);
+        pair.run(two, "view.draw.stop", json!({}));
+        let scales = |pair: &Pair| [one, two].map(|window| pair.view(window).scale());
+        let now = scales(&pair);
+        assert!(now.iter().all(|scale| near(*scale, aim)), "{now:?}");
+        let moved = |pair: &Pair| pair.view(two).moved.as_ref().expect("a move").1;
+        let last = moved(&pair);
+
+        pair.bench.session.set_rest(Duration::ZERO);
+        pair.bench.session.poll(&pair.bench.jobs);
+        let now = scales(&pair);
+        let whole = 151.0 / 72.0;
+        assert!(now.iter().all(|scale| near(*scale, whole)), "{now:?}");
+        assert_eq!(pair.view(two).state(), &DrawState::Stopped);
+        pair.bench.session.poll(&pair.bench.jobs);
+        assert_eq!(moved(&pair), last, "no move of the one led");
+        pair.bench.drain(&stub);
     }
 
     /// Whether a view has work under way.

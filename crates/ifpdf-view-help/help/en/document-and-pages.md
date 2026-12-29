@@ -16,10 +16,12 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 3. Open {panel:view.pages} (1): the page's size, rotation and user unit, its **Media**, **Crop**, **Bleed**, **Trim** and **Art** boxes with their sizes, and the bleed margins.
 4. Turn on **Show boxes on the page** (2) to draw the boxes over the page, each in its color: {cmd:view.boxes}.
 5. Point at a line of any box (3) to read the sizes of the boxes on the page itself.
-6. To see the bleed and the marks outside the crop box, choose {menu:view.media}: the window draws the whole media box, and a thin frame shows the crop box where it is smaller.
+6. To see the bleed and the marks outside the crop box, choose {menu:view.media}: the window draws the whole media box, and a thin frame shows the crop box where it is smaller. The first picture below shows one page cut at its crop box, at the left, and with the whole media box, at the right.
 7. Under **All pages**, click a page's picture to go to it.
 8. Drag the slider beside **All pages**, {cmd:view.thumbnails.size}, to make the pictures smaller or larger; a row holds as many as fit.
-9. To take the ink values of CMYK objects as the file has them, turn off the checkbox **Use embedded profiles of CMYK objects** under **Profiles of objects** in {panel:view.document}, or use {menu:profiles.used}. In the picture below the checkbox is on, and the profile under it is marked **Converted**.
+9. To take the ink values of CMYK objects as the file has them, turn off the checkbox **Use embedded profiles of CMYK objects** under **Profiles of objects** in {panel:view.document}, or use {menu:profiles.used}. In the second picture below the checkbox is on, and the profile under it is marked **Converted**.
+
+{scene:media-box}
 
 {scene:document}
 

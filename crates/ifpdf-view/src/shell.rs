@@ -3224,7 +3224,7 @@ impl Shell {
                 continue;
             }
             let title = zoom_text(texts, &language, percent);
-            let checked = matches!(zoom, Zoom::Scale(_)) && title == text;
+            let checked = matches!(zoom, Zoom::Scale(_) | Zoom::Near(_)) && title == text;
             list.push(Item::Run {
                 title,
                 run: Invocation {

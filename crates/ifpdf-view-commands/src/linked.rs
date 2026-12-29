@@ -3,8 +3,9 @@
 //! stand, moves those that follow, and ends a link with its window or its document.
 //!
 //! A window leads by a person's move of its own ([`Session::moved_from`], [`Session::step_view`]),
-//! and by a resize or a new frame of the repeat that changes its scale. While followers are moved,
-//! and while one step goes on by several moves ([`Session::in_one_step`]), nothing leads.
+//! and by a resize, a new frame of the repeat or the end of a movement of the zoom that changes its
+//! scale. While followers are moved, and while one step goes on by several moves
+//! ([`Session::in_one_step`]), nothing leads.
 
 use ifpdf_view_extension as wire;
 use schemars::JsonSchema;
@@ -421,10 +422,10 @@ impl Session {
         }
     }
 
-    /// `window` has another area, or shows another stage, and had `scale` before. Another
-    /// scale now is a zoom, and it leads; else it takes the place the last leader asks of it again,
-    /// for it has other limits. A window other than the last leader does not lead where that would
-    /// take another one off its page ([`Session::pulls_off`]). No step of any history.
+    /// `window` has another area, shows another stage, or its zoom landed, and had `scale` before.
+    /// Another scale now is a zoom, and it leads; else it takes the place the last leader asks
+    /// of it again, for it has other limits. A window other than the last leader does not lead where
+    /// that would take another one off its page ([`Session::pulls_off`]). No step of any history.
     pub(crate) fn sized_anew(&mut self, window: WindowId, scale: f64) {
         if !self.may_lead(window) {
             return;

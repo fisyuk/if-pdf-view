@@ -50,8 +50,8 @@ use crate::split::{CallRule, Estimate, Marks};
 use crate::texts::Texts;
 use crate::units::Units;
 use crate::view::{
-    Coming, DocumentId, DrawState, Ground, Held, Keep, Need, Orientation, Overview, View, Zoom,
-    asked, contains,
+    Coming, DocumentId, DrawState, Ground, Held, Keep, Loose, Need, Orientation, Overview, View,
+    Zoom, asked, contains,
 };
 
 /// The commands the registry refuses while their window waits for its level, beside the
@@ -1495,6 +1495,11 @@ impl Session {
             .chain(level)
             .chain(mark)
             .chain(self.deeper_wakes(now))
+            // The end of a movement of the zoom, due or not: no other poll is sure to come.
+            .chain(self.windows.iter().filter_map(|window| {
+                let view = self.views.get(window)?;
+                view.lands_at(self.rest)
+            }))
             .chain(search)
             .chain(self.check_wake(now))
             .chain(self.thumbnails_wake(now))
@@ -1554,6 +1559,66 @@ impl Session {
             self.stop_searches();
             self.stop_thumbnails(|_, _| true);
         }
+    }
+
+    /// The views whose movement of the zoom is over at `now` land ([`View::land`]), and one whose
+    /// scale changed leads the windows linked with it as a resize does. It is no move: where the ppi
+    /// stays, a view keeps the instant of its last move, and a window led its state too, stopped or
+    /// refused. A window led to another ppi has moved. Whether a scale changed.
+    fn land(&mut self, now: std::time::Instant) -> bool {
+        let rest = self.rest;
+        let mut landed = false;
+        for window in self.windows.clone() {
+            let Some(view) = self.views.get_mut(&window) else {
+                continue;
+            };
+            if view.lands_at(rest).is_none_or(|at| at > now) {
+                continue;
+            }
+            let (scale, drawn) = (view.scale, (view.page, view.ppi()));
+            view.land();
+            if view.scale == scale {
+                continue;
+            }
+            landed = true;
+            let led: Vec<_> = self
+                .linked_with(window)
+                .into_iter()
+                .filter_map(|led| {
+                    let view = self.views.get(&led)?;
+                    Some((led, (view.page, view.ppi()), view.state.clone()))
+                })
+                .collect();
+            self.sized_anew(window, scale);
+            self.keep_move(window, drawn);
+            for (led, drawn, state) in led {
+                if self.keep_move(led, drawn)
+                    && let Some(view) = self.views.get_mut(&led)
+                {
+                    view.state = state;
+                }
+            }
+        }
+        if landed {
+            self.stamp_moves(now);
+        }
+        landed
+    }
+
+    /// The region a view shows changed by no move: while its page and ppi are those of `drawn`, the
+    /// instant of its last move stays. Whether they are.
+    fn keep_move(&mut self, window: WindowId, drawn: (usize, u32)) -> bool {
+        let stays = |view: &View| (view.page, view.ppi()) == drawn;
+        if !self.views.get(&window).is_some_and(stays) {
+            return false;
+        }
+        if let Some(key) = self.move_key(window)
+            && let Some(view) = self.views.get_mut(&window)
+            && let Some((last, _)) = &mut view.moved
+        {
+            *last = key;
+        }
+        true
     }
 
     /// A view's (page, ppi, layers, ceiling, region read) now, if it shows a page: the visible
@@ -3022,6 +3087,17 @@ impl Session {
     /// center by default); near an edge of the page the zoom moves that point rather than add gray,
     /// and a zoom back about it gives the place back (`View::stand`).
     pub fn set_zoom(&mut self, window: WindowId, zoom: Zoom, at: Option<[f64; 2]>) {
+        self.zoom_to(window, at, |_| Some((zoom, None)));
+    }
+
+    /// Gives the view the zoom `to` makes of it, with its movement where it is a part of one
+    /// ([`Session::set_zoom`]); where `to` gives none, nothing changes.
+    fn zoom_to(
+        &mut self,
+        window: WindowId,
+        at: Option<[f64; 2]>,
+        to: impl FnOnce(&View) -> Option<(Zoom, Option<Loose>)>,
+    ) {
         if self.refused_waiting(window) {
             return;
         }
@@ -3032,7 +3108,11 @@ impl Session {
         if view.document.is_none() {
             return;
         }
+        let Some((zoom, loose)) = to(view) else {
+            return;
+        };
         view.zoom = zoom;
+        view.loose = loose;
         let at = at.unwrap_or_else(|| view.center());
         view.relayout(Keep::Zoom(at));
         resume(view);
@@ -3041,7 +3121,8 @@ impl Session {
 
     /// Zooms so the rectangle `[left, top, right, bottom]` (logical pixels of the area) fills
     /// the area: the scale times the smaller ratio of the area's side to the
-    /// rectangle's, a side of zero length left out, within the level's limits; the rectangle's
+    /// rectangle's, a side of zero length left out, within the level's limits and of a whole ppi,
+    /// rounded down as Fit's, so that the whole rectangle stays in the window; the rectangle's
     /// center goes to the area's, then the pan limits hold. With no document, or a rectangle
     /// with no side, nothing.
     pub fn zoom_rect(&mut self, window: WindowId, [left, top, right, bottom]: [f64; 4]) {
@@ -3065,7 +3146,11 @@ impl Session {
         if !(factor.is_finite() && factor > 0.0) {
             return;
         }
-        view.zoom = Zoom::Scale(view.scale * factor);
+        let Some(zoom) = view.zoom_filling(factor) else {
+            return;
+        };
+        view.zoom = zoom;
+        view.loose = None;
         let from = [(left + right) / 2.0, (top + bottom) / 2.0];
         let to = view.center();
         view.relayout(Keep::Move { from, to });
@@ -3123,15 +3208,17 @@ impl Session {
         self.copied.take()
     }
 
-    /// Zooms by `factor` from the current scale, keeping the area's center.
+    /// Zooms by `factor`, keeping the area's center ([`Session::zoom_about`]).
     pub fn zoom_by(&mut self, window: WindowId, factor: f64) {
-        if self.refused_waiting(window) {
-            return;
-        }
-        if let Some(view) = self.views.get(&window) {
-            let scale = view.scale * factor;
-            self.set_zoom(window, Zoom::Scale(scale), None);
-        }
+        self.zoom_about(window, factor, None);
+    }
+
+    /// Zooms by `factor` from where the steps before came to, keeping the page point at `at`
+    /// (logical pixels of the area; the center by default). A step is shown at the whole ppi beside
+    /// at once, a part of a movement exact until the view rests ([`View::zoomed_by`]); a factor
+    /// that changes no zoom changes nothing.
+    pub(crate) fn zoom_about(&mut self, window: WindowId, factor: f64, at: Option<[f64; 2]>) {
+        self.zoom_to(window, at, |view| view.zoomed_by(factor));
     }
 
     /// Changes how the window shows its page by `f`, keeping the page point under the
@@ -3193,8 +3280,8 @@ impl Session {
 
     /// Tells the window's history that its view may have moved from `from`, and moves the windows
     /// linked with it. The five functions above are all that move a view after its opening,
-    /// and the switch of the repeat; a resize and a new frame lead by
-    /// [`Session::sized_anew`].
+    /// and the switch of the repeat; a resize, a new frame and the end of a movement of
+    /// the zoom lead by [`Session::sized_anew`].
     pub(crate) fn moved_from(&mut self, window: WindowId, from: Option<Spot>) {
         self.end_zoomed_in(window);
         self.note_move(window, from);
@@ -3346,6 +3433,7 @@ impl Session {
         }
         let applied = std::time::Instant::now();
         self.stamp_moves(applied);
+        changed |= self.land(applied);
         // Before the treatments are made: no later poll is sure to come.
         self.settle_check();
         let running = self.running.len();

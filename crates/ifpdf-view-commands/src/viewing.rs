@@ -176,7 +176,7 @@ pub struct AreaPoint {
     pub y: f64,
 }
 
-/// The settings of `view.zoom.set`: exactly one of `scale` and `percent`.
+/// The settings of `view.zoom.set`: exactly one of `scale`, `percent` and `factor`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ZoomSetSettings {
@@ -187,6 +187,10 @@ pub struct ZoomSetSettings {
     ///
     #[serde(default)]
     pub percent: Option<f64>,
+    /// Times the zoom as it stands; the window then shows the nearest scale at which its picture
+    /// stands pixel for pixel.
+    #[serde(default)]
+    pub factor: Option<f64>,
     /// The point of the area kept on the same page point; the area's center by default.
     #[serde(default)]
     pub at: Option<AreaPoint>,
@@ -357,13 +361,18 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     })?;
     r.command(Checked::<ZoomSetSettings> {
         spec: Spec::new(ZOOM_SET),
-        check: |s| match (s.scale, s.percent) {
-            (Some(scale), None) => positive("scale", scale),
-            (None, Some(percent)) => positive("percent", percent),
-            _ => Err("one of “scale” and “percent”".to_string()),
+        check: |s| match (s.scale, s.percent, s.factor) {
+            (Some(scale), None, None) => positive("scale", scale),
+            (None, Some(percent), None) => positive("percent", percent),
+            (None, None, Some(factor)) => positive("factor", factor),
+            _ => Err("one of “scale”, “percent” and “factor”".to_string()),
         },
         act: |s, w, settings| {
             let at = settings.at.map(|at| [at.x, at.y]);
+            if let Some(factor) = settings.factor {
+                s.zoom_about(w, factor, at);
+                return;
+            }
             let zoom = match (settings.scale, settings.percent) {
                 (Some(scale), _) => Zoom::Scale(scale),
                 (None, Some(100.0)) => Zoom::Natural(None),
@@ -660,6 +669,7 @@ fn invocation(id: CommandId, settings: serde_json::Value) -> Reply {
 
 
 
+
 pub(crate) fn wheel(cx: &ToolContext<'_>, e: &PointerEvent) -> Reply {
     wheel_on(cx, e, cfg!(target_os = "macos"))
 }
@@ -670,13 +680,13 @@ pub(crate) fn wheel_on(cx: &ToolContext<'_>, e: &PointerEvent, mac: bool) -> Rep
         return Reply::Ignored;
     };
     let zoom = |power: f64| {
-        let Some(view) = cx.session().view(cx.window()) else {
+        if cx.session().view(cx.window()).is_none() {
             return Reply::Ignored;
-        };
-        let scale = view.scale() * WHEEL_ZOOM.powf(power);
+        }
+        let factor = WHEEL_ZOOM.powf(power);
         invocation(
             ZOOM_SET,
-            json!({ "scale": scale, "at": { "x": e.surface.x, "y": e.surface.y } }),
+            json!({ "factor": factor, "at": { "x": e.surface.x, "y": e.surface.y } }),
         )
     };
     if !lines {

@@ -1,0 +1,11 @@
+# The loupe of the Tape Measure at the trapped edge of the left square.
+sample trap
+window 1000 640
+run tool.pick {"id":"view.tape"}
+run tool.deeper {"on":true}
+pointer 72.3 75
+crop window
+callout 1 control tool.deeper
+callout 2 page 72.3 75
+alt en The Deeper Zoom button is on in the options bar of the Tape Measure (1), and a loupe beside the pointer (2) shows the trap at a square's edge enlarged.
+alt ru В строке параметров «Рулетки» включена лупа (1): рядом с курсором (2) в ней крупно видна линия треппинга у края квадрата.

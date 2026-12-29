@@ -1880,7 +1880,10 @@ fn a_place_is_brought_by_as_little_as_shows_it() {
             }
             Then::Moves => before.0,
             Then::Zooms([width, height], part) => {
-                part * (view.area().width / width).min(view.area().height / height)
+                // Of a whole ppi, rounded down: the place stays whole in the window.
+                let whole = 72.0 * view.area().scale;
+                let scale = part * (view.area().width / width).min(view.area().height / height);
+                (whole * scale).floor() / whole
             }
         };
         assert!(near(after.0, scale), "{what}: {} for {scale}", after.0);

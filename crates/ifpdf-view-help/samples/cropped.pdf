@@ -1,0 +1,65 @@
+%PDF-1.6
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 240] /CropBox [60 50 260 190] /TrimBox [60 50 260 190] /BleedBox [51 41 269 199] /Resources << /ColorSpace << /Spot [/Separation /Orange /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.6 1 0] /N 1 >>] >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<<  /Length 430 >>
+stream
+0.7 0.2 0 0 k 51 41 218 158 re f
+/Spot cs 1 scn 51 41 218 58 re f
+0 0 0 0 k 84 124 90 44 re f
+0 0 0 1 k 92 150 60 6 re f 92 136 46 6 re f
+0 0 0 1 K 0.5 w
+60 38 m 60 23 l S 60 202 m 60 217 l S
+260 38 m 260 23 l S 260 202 m 260 217 l S
+48 50 m 33 50 l S 272 50 m 287 50 l S
+48 190 m 33 190 l S 272 190 m 287 190 l S
+1 0 0 0 k 110 204 12 12 re f
+0 1 0 0 k 124 204 12 12 re f
+0 0 1 0 k 138 204 12 12 re f
+0 0 0 1 k 152 204 12 12 re f
+
+endstream
+endobj
+5 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 240] /CropBox [40 30 240 170] /TrimBox [40 30 240 170] /BleedBox [31 21 249 179] /Resources << /ColorSpace << /Spot [/Separation /Orange /DeviceCMYK << /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 0.6 1 0] /N 1 >>] >> >> /Contents 6 0 R >>
+endobj
+6 0 obj
+<<  /Length 427 >>
+stream
+0.7 0.2 0 0 k 31 21 218 158 re f
+/Spot cs 1 scn 31 21 218 58 re f
+0 0 0 0 k 64 104 90 44 re f
+0 0 0 1 k 72 130 60 6 re f 72 116 46 6 re f
+0 0 0 1 K 0.5 w
+40 18 m 40 3 l S 40 182 m 40 197 l S
+240 18 m 240 3 l S 240 182 m 240 197 l S
+28 30 m 13 30 l S 252 30 m 267 30 l S
+28 170 m 13 170 l S 252 170 m 267 170 l S
+1 0 0 0 k 90 184 12 12 re f
+0 1 0 0 k 104 184 12 12 re f
+0 0 1 0 k 118 184 12 12 re f
+0 0 0 1 k 132 184 12 12 re f
+
+endstream
+endobj
+xref
+0 7
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000121 00000 n 
+0000000430 00000 n 
+0000000912 00000 n 
+0000001221 00000 n 
+trailer
+<< /Size 7 /Root 1 0 R >>
+startxref
+1700
+%%EOF

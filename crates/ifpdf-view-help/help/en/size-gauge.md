@@ -14,7 +14,7 @@ words: caliper, gauge, type size, x-height, cap height, snap to edges, page box,
 1. Pick {tool:view.gauge} (1). In its options bar, the first button sets **Height** or **Width**, and a click turns it to the other (from an angle, back to **Height**). For a band at a slant, type the degrees in the field beside ∠, or press ∠ to take the angle from the artwork with the next clicks.
 2. Click twice on the page or drag: a band appears between two lines (2). For text at a slant, press ∠, click twice along the baseline, then once at the top of the letters.
 3. Under **Size**, type a size, choose **Free** to leave it open, or choose a size from the **Sizes** list. The star saves the size in the list.
-4. Drag the band or one of its lines onto the next text. To measure the other way once, hold Shift while you click or drag a new band: the width instead of the height, or the height instead of the width.
+4. Drag the band or one of its lines onto the next text. In the picture the band is 1.2 mm high: the small letters of the left words fill it, those of the right words end below its upper line, so their x-height is smaller. To measure the other way once, hold Shift while you click or drag a new band: the width instead of the height, or the height instead of the width.
 5. To change the color of the lines, click the color swatch left of **Fading**: click a ready color, or type or pick any other and press **OK**. Type the **Fading** in percent beside it. Right-click the band for **Save**, {cmd:gauge.snap}, {cmd:gauge.estimate} and {cmd:gauge.reset}.
 6. Press {key:Escape} to clear the band.
 

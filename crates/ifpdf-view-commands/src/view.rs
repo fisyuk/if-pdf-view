@@ -6,11 +6,12 @@
 //! Units: the area is in logical pixels, with `Area::scale` device pixels per logical pixel; the
 //! view's scale is in logical pixels per point; its level, the scale times the display's scale,
 //! is in device pixels per point. A picture is drawn at `ppi = max(1, round(72 · level))`; from
-//! 24 ppi up Fit's level is of a whole one ([`whole_ppi`]).
+//! 24 ppi up the level of Fit ([`whole_ppi`]) and of a step of zoom at rest ([`Zoom::Near`]) is of a
+//! whole one.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ifpdf_view_drawing::{
     Composite, Drawn, Field, ImageFilter, InkKind, Look, ObjectProfiles, Offsets, Overlay,
@@ -45,10 +46,13 @@ use crate::units::Units;
 /// The least and the greatest level, device pixels per point.
 pub const MIN_LEVEL: f64 = 1.0 / 64.0;
 pub const MAX_LEVEL: f64 = 64.0;
-/// The least ppi Fit rounds down to a whole one ([`whole_ppi`]).
+/// The least ppi Fit ([`whole_ppi`]) and a step of zoom ([`Zoom::Near`]) make a whole one.
 const LEAST_WHOLE: f64 = 24.0;
 /// How far off a whole ppi a level's own rounding can leave it.
 const GRAIN: f64 = 1e-6;
+/// The factor from which on a zoom is a step, shown at its whole ppi at once; a smaller one is a part
+/// of a movement ([`Loose`]).
+const STEP: f64 = 1.1;
 /// The margin around the visible region a picture covers, and the grid its sides round out to,
 /// in device pixels.
 pub const MARGIN: u32 = 256;
@@ -215,8 +219,9 @@ fn inverse(m: [f64; 6]) -> [f64; 6] {
 }
 
 /// A view's zoom mode. `Natural` and `Pixels` are recomputed from their ppi, the display's
-/// and the area's display scale whenever one changes; zoom in, out and `view.zoom.set` give
-/// `Scale`, but for 100 %.
+/// and the area's display scale whenever one changes. `view.zoom.set` gives `Scale` for a scale and a
+/// percent, but for 100 %; every zoom by a factor and the zoom to a
+/// rectangle give `Near`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Zoom {
     /// The whole page inside the area.
@@ -228,6 +233,23 @@ pub enum Zoom {
     Pixels(f64),
     /// Logical pixels per point.
     Scale(f64),
+    /// The scale the steps of zoom came to, logical pixels per point: the aim. Shown is the scale of
+    /// the whole ppi its picture is drawn at, so that the picture stands pixel for pixel; under
+    /// [`LEAST_WHOLE`] the aim itself. The next step goes on from the aim ([`View::aim`]), so that a
+    /// step back gives the first scale again.
+    Near(f64),
+}
+
+/// A movement of the zoom, by steps under [`STEP`]: it is shown exact until the view rests, and then
+/// lands at the whole ppi beside ([`View::land`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Loose {
+    /// When its last event came.
+    at: Instant,
+    /// The aim it is at: of a zoom set beside it the mark says nothing.
+    aim: f64,
+    /// The scale it shows.
+    scale: f64,
 }
 
 /// The document area of a window, as the Window reports it.
@@ -836,6 +858,8 @@ pub struct View {
     pub(crate) size: Option<[f64; 2]>,
     pub(crate) zoom: Zoom,
     pub(crate) scale: f64,
+    /// The movement of the zoom that has not landed yet.
+    pub(crate) loose: Option<Loose>,
     pub(crate) orientation: Orientation,
     /// The top left corner of the box the page shows as (`orientation.sides(size)`), in the
     /// area, logical pixels.
@@ -1046,6 +1070,7 @@ impl View {
             page: old.page,
             zoom: old.zoom,
             scale: old.scale,
+            loose: old.loose,
             orientation: old.orientation,
             origin: old.origin,
             kept: old.kept,
@@ -1092,6 +1117,7 @@ impl View {
             // Kept.
             zoom,
             scale,
+            loose,
             orientation,
             origin,
             kept,
@@ -1197,6 +1223,7 @@ impl View {
             page: crossing.page,
             zoom: *zoom,
             scale: *scale,
+            loose: *loose,
             orientation: *orientation,
             origin: *origin,
             kept: *kept,
@@ -1224,6 +1251,7 @@ impl Default for View {
             size: None,
             zoom: Zoom::Fit,
             scale: 1.0,
+            loose: None,
             orientation: Orientation::default(),
             origin: [0.0, 0.0],
             kept: Kept::default(),
@@ -1950,8 +1978,93 @@ impl View {
             Zoom::Natural(ppi) => ppi.unwrap_or(self.display_ppi) / 72.0,
             Zoom::Pixels(ppi) => ppi / 72.0 / display,
             Zoom::Scale(scale) => scale,
+            Zoom::Near(aim) => match self.loose.filter(|loose| loose.aim == aim) {
+                Some(loose) => loose.scale,
+                None => return self.landed(aim),
+            },
         };
         self.within_levels(scale)
+    }
+
+    /// The scale [`Zoom::Near`] shows at rest: of the ppi the picture of `aim` is drawn at, which is a
+    /// whole one; under [`LEAST_WHOLE`], where the loss would be seen, `aim` itself.
+    fn landed(&self, aim: f64) -> Option<f64> {
+        let (scale, display) = (self.within_levels(aim)?, self.area.scale);
+        let level = scale * display;
+        if 72.0 * level < LEAST_WHOLE {
+            return Some(scale);
+        }
+        Some(f64::from(ppi_of(level, self.lines)) / 72.0 / display)
+    }
+
+    /// The scale the next zoom by a factor goes on from: the aim of the steps before it
+    /// ([`Zoom::Near`]), within the levels of the display the window is on now, else the scale shown.
+    pub(crate) fn aim(&self) -> f64 {
+        match self.zoom {
+            Zoom::Near(aim) => self.within_levels(aim).unwrap_or(self.scale),
+            _ => self.scale,
+        }
+    }
+
+    /// Whether `scale` is the aim but for its rounding: a zoom there changes nothing.
+    pub(crate) fn aims_at(&self, scale: f64) -> bool {
+        let aim = self.aim();
+        (scale - aim).abs() <= 1e-12 * aim
+    }
+
+    /// The zoom `factor` times this one, its aim within the levels; `None` where that is this one: by a
+    /// factor of 1, or past a limit. From [`STEP`] on, either way, it lands at once; a smaller factor
+    /// is a part of a movement, which never goes against the hand: the aim can lie on the other side
+    /// of the scale shown than the hand goes to, and there that scale stays until the aim has come by.
+    pub(crate) fn zoomed_by(&self, factor: f64) -> Option<(Zoom, Option<Loose>)> {
+        let aim = self.within_levels(self.aim() * factor)?;
+        if self.aims_at(aim) {
+            return None;
+        }
+        let step = factor >= STEP || factor <= 1.0 / STEP;
+        let loose = (!step).then(|| Loose {
+            at: Instant::now(),
+            aim,
+            scale: if factor > 1.0 {
+                self.scale.max(aim)
+            } else {
+                self.scale.min(aim)
+            },
+        });
+        Some((Zoom::Near(aim), loose))
+    }
+
+    /// The zoom at which a part `factor` times smaller than the area fills it: of a whole ppi, rounded
+    /// down as Fit's is, so that all of the part stays in the area.
+    pub(crate) fn zoom_filling(&self, factor: f64) -> Option<Zoom> {
+        let scale = self.within_levels(self.scale * factor)?;
+        Some(Zoom::Near(whole_ppi(scale, self.area.scale)))
+    }
+
+    /// When the movement of the zoom lands: `rest` after its last event and after the last poll that
+    /// saw the view move, which comes later; `None` with no movement.
+    pub(crate) fn lands_at(&self, rest: Duration) -> Option<Instant> {
+        let at = self.loose?.at;
+        let moved = self.moved.as_ref().map_or(at, |(_, moved)| at.max(*moved));
+        Some(moved + rest)
+    }
+
+    /// Ends the movement of the zoom: the view goes over to the scale its picture stands pixel for
+    /// pixel at, about the point of the last zoom. No move of the person's: what is stopped stays
+    /// stopped, and the next zoom goes on from the place shown now.
+    pub(crate) fn land(&mut self) {
+        let Some(loose) = self.loose.take() else {
+            return;
+        };
+        let before = self.scale;
+        if self.zoom != Zoom::Near(loose.aim) || self.zoom_scale() == Some(before) {
+            return;
+        }
+        let ([x, y], [middle, level]) = (apply(self.turn(), self.kept.about), self.center());
+        self.relayout(Keep::Zoom([middle + x, level + y]));
+        if self.kept.deepest == before {
+            self.kept.deepest = self.scale;
+        }
     }
 
     /// The scale `Zoom::Fit` would give a page of `size` points in this window:
@@ -2278,14 +2391,11 @@ fn whole_ppi(scale: f64, display: f64) -> f64 {
 
 /// The ppi of a level: `max(1, round(72 · level))`; of a page of `lines` alone rounded down, so that
 /// the window never shrinks its picture, and a row with a line in it never falls out. The grain keeps
-/// a whole ppi that the level's own rounding left a little under itself.
+/// a whole ppi that the level's own rounding left a little under itself, and a level half way between
+/// two of them, where steps of zoom there and back come to it a little off, at the upper one.
 pub(crate) fn ppi_of(level: f64, lines: bool) -> u32 {
-    let ppi = 72.0 * level;
-    let ppi = if lines {
-        (ppi + GRAIN).floor()
-    } else {
-        ppi.round()
-    };
+    let ppi = 72.0 * level + GRAIN;
+    let ppi = if lines { ppi.floor() } else { ppi.round() };
     ppi.clamp(1.0, f64::from(u32::MAX)) as u32
 }
 

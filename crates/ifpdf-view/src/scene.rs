@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use ifpdf_view_commands::{
-    Display, Error, Extension, Invocation, Language, Registrar, TILE_MEMORY_MIB, ViewExtension,
-    WindowId,
+    Display, Error, Extension, Invocation, Language, Mods, PointerEvent, PointerKind, Registrar,
+    SurfacePoint, TILE_MEMORY_MIB, ViewExtension, WindowId,
 };
 use ifpdf_view_drawing::Render;
 use ifpdf_view_help::{Anchor, Callout, Crop, SAMPLE_PATH, Scene};
@@ -43,7 +43,7 @@ use crate::help_window::{Badge, LEAST_COLUMN, paint_badges};
 use crate::menu::Platform;
 use crate::renderer::Processor;
 use crate::settings_window;
-use crate::shell::Shell;
+use crate::shell::{Input, Shell};
 use crate::view;
 
 /// The rounds of refresh and widget actions a settle may take before the scene is refused: the
@@ -164,6 +164,8 @@ pub enum SceneError {
     Unsettled,
     /// The crop is not shown.
     Crop(String),
+    /// The point of the `pointer` is not in the document area.
+    Pointer(f64, f64),
     /// The states of the scene make a row of this width, over [`WIDEST`].
     Wide(f64),
     /// A callout's anchor is not shown or lies outside the crop, or its badge has no place.
@@ -182,6 +184,12 @@ impl fmt::Display for SceneError {
             SceneError::Command { id, error } => write!(f, "`run {id}` was refused: {error}"),
             SceneError::Unsettled => write!(f, "the view did not settle"),
             SceneError::Crop(what) => write!(f, "the crop `{what}` is not shown"),
+            SceneError::Pointer(x, y) => {
+                write!(
+                    f,
+                    "`pointer {x} {y}`: the point is not in the document area"
+                )
+            }
             SceneError::Wide(width) => write!(
                 f,
                 "the states in a row are {width:.0} logical pixels wide, the limit is {WIDEST}"
@@ -285,6 +293,10 @@ pub fn draw_scene(
     }
     if canceled() {
         return Err(SceneError::Canceled);
+    }
+    if let Some((x, y)) = scene.pointer {
+        run.rest(x, y)?;
+        run.pump(&canceled)?;
     }
     if !states.is_empty() {
         return in_a_row(&states, look.scale);
@@ -465,6 +477,30 @@ impl Run {
         Err(SceneError::Unsettled)
     }
 
+    /// Rests the pointer over a point of the current page, in points of its user space.
+    fn rest(&mut self, x: f64, y: f64) -> Result<(), SceneError> {
+        let at = (self.area_point(x, y)).ok_or(SceneError::Pointer(x, y))?;
+        let moved = PointerEvent {
+            kind: PointerKind::Move,
+            button: None,
+            mods: Mods::NONE,
+            surface: SurfacePoint { x: at.x, y: at.y },
+            page: None,
+        };
+        self.shell.input(self.window, Input::Pointer(moved));
+        Ok(())
+    }
+
+    /// The point of the document area, from its corner, over a point of the current page; none
+    /// outside the area.
+    fn area_point(&self, x: f64, y: f64) -> Option<Point> {
+        let view = self.shell.session().view(self.window)?;
+        let [x, y] = view.area_point(view.shown_point(x, y)?)?;
+        let area = frame::spot_rect(&self.root, &self.state, Spot::Document)?;
+        let point = Point::new(x, y);
+        area.size().to_rect().contains(point).then_some(point)
+    }
+
     /// The window's last message.
     fn message(&self) -> Option<Error> {
         let view = self.shell.session().view(self.window)?;
@@ -515,14 +551,9 @@ impl Run {
             Anchor::Options => Spot::Options,
             Anchor::Status => Spot::Status,
             Anchor::Page(x, y) => {
-                let view = self.shell.session().view(self.window)?;
-                let shown = view.shown_point(*x, *y)?;
-                let [ax, ay] = view.area_point(shown)?;
                 let area = frame::spot_rect(&self.root, &self.state, Spot::Document)?;
-                let point = Point::new(area.x0 + ax, area.y0 + ay);
-                return area
-                    .contains(point)
-                    .then(|| Rect::from_points(point, point));
+                let point = area.origin() + self.area_point(*x, *y)?.to_vec2();
+                return Some(Rect::from_points(point, point));
             }
         };
         self.target(spot)
@@ -916,6 +947,26 @@ mod tests {
         for (y, (line, (left, right))) in row.rgba.chunks_exact(4 * across).zip(rows).enumerate() {
             assert!(line == [left, &base[..], right].concat(), "the row {y}");
         }
+    }
+
+    /// The pointer rests over the point its statement names, before the picture is taken: the loupe of
+    /// the tool shows there. The stub draws page 1 as 300 × 400 points while the label's own box is
+    /// 249.4 high, so its lower edge on the screen is at y = -150.6 of user space; the point stands
+    /// nearer to it than the bars over the document area are high, so a point counted from the window's
+    /// corner falls off the page and opens no loupe. One off the area is refused.
+    #[test]
+    fn pointer() {
+        let scene = |on: bool, point: &str| {
+            let text = format!(
+                "sample label\nwindow 640 400\nrun tool.pick {{\"id\":\"view.tape\"}}\n\
+                 run tool.deeper {{\"on\":{on}}}\npointer {point}\ncrop document\n"
+            );
+            drawn(&text, 1.0)
+        };
+        let of_page = |on| scene(on, "150 -145").expect("a point of the page");
+        assert!(of_page(true).rgba != of_page(false).rgba, "no loupe");
+        let refused = scene(true, "150 -2000").expect_err("a point off the area");
+        assert_eq!(refused, SceneError::Pointer(150.0, -2000.0), "{refused}");
     }
 
     /// The Settings window opens on the tab the scene's run asks for, the question about a file where

@@ -73,6 +73,10 @@ pub const SAMPLES: &[(&str, &[u8])] = samples![
     "leaflet.pdf",
     "sheet.pdf",
     "defects.pdf",
+    "trap.pdf",
+    "check-digit.pdf",
+    "comments.pdf",
+    "cropped.pdf",
     "drawing.dxf",
     "plate.acv",
 ];

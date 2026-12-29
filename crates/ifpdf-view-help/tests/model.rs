@@ -1737,7 +1737,31 @@ fn scene_rules() {
         Crop::Settings,
         "the Settings window"
     );
+    let taken = scene("run view.mirror\npointer 150 -14.5\ncrop document\n");
+    let taken = parse_scene(&taken).expect("a pointer");
+    assert_eq!(taken.pointer, Some((150.0, -14.5)));
     let rows = [
+        (
+            &*scene("pointer 1 2\npointer 1 2\ncrop window\n"),
+            4,
+            "`pointer` twice",
+        ),
+        (
+            &scene("pointer 1 2\nrun view.mirror\ncrop window\n"),
+            4,
+            "after the `pointer`",
+        ),
+        (
+            &scene("state\nstate\npointer 1 2\ncrop window\n"),
+            5,
+            "no `pointer` with",
+        ),
+        (
+            &scene("pointer 1 2\ncrop question\n"),
+            3,
+            "no `pointer` with",
+        ),
+        (&scene("pointer 1\ncrop window\n"), 3, "`pointer <x> <y>`"),
         ("sample poster.dxf\n", 1, "no sample `poster.dxf`"),
         (
             &scene("run flexo.curve {\"path\":\"sample:poster.acv\"}\ncrop window\n"),

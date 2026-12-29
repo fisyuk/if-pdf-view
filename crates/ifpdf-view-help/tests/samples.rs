@@ -8,9 +8,9 @@ use std::path::Path;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_barcodes::Type;
-use ifpdf_view_barcodes::testing::{Modules, codes};
+use ifpdf_view_barcodes::testing::{Modules, codes, ean};
 use ifpdf_view_document::testing::{
-    boxed_pages_pdf, cmyk_profile, icc_stream, made_acv, mm, separation,
+    boxed_pages_pdf, cmyk_profile, icc_stream, made_acv, marked_sheet_pdf, mm, separation,
 };
 use ifpdf_view_document::{Document, inks};
 
@@ -686,6 +686,356 @@ fn drawing() -> Vec<u8> {
     out.into_bytes()
 }
 
+/// The letters of "mix well" as polygons of straight strokes, in units of the x-height from the left
+/// end of the baseline: the letter's width, then its polygons. Flat tops stand on the x-height, feet on
+/// the baseline; the dot of the i and the l stand higher. All polygons turn one way but the counter of
+/// the e, which is a hole.
+type Letter = (f32, &'static [&'static [[f32; 2]]]);
+const M: Letter = (
+    1.4,
+    &[&[
+        [0.0, 0.0],
+        [0.2, 0.0],
+        [0.2, 0.8],
+        [0.6, 0.8],
+        [0.6, 0.0],
+        [0.8, 0.0],
+        [0.8, 0.8],
+        [1.2, 0.8],
+        [1.2, 0.0],
+        [1.4, 0.0],
+        [1.4, 1.0],
+        [0.0, 1.0],
+    ]],
+);
+const I: Letter = (
+    0.2,
+    &[
+        &[[0.0, 0.0], [0.2, 0.0], [0.2, 1.0], [0.0, 1.0]],
+        &[[0.0, 1.25], [0.2, 1.25], [0.2, 1.45], [0.0, 1.45]],
+    ],
+);
+const X: Letter = (
+    0.9,
+    &[
+        &[[0.0, 0.0], [0.25, 0.0], [0.9, 1.0], [0.65, 1.0]],
+        &[[0.65, 0.0], [0.9, 0.0], [0.25, 1.0], [0.0, 1.0]],
+    ],
+);
+const W: Letter = (
+    1.4,
+    &[&[
+        [0.32, 0.0],
+        [0.52, 0.0],
+        [0.7, 0.6],
+        [0.88, 0.0],
+        [1.08, 0.0],
+        [1.4, 1.0],
+        [1.18, 1.0],
+        [0.98, 0.36],
+        [0.8, 1.0],
+        [0.6, 1.0],
+        [0.42, 0.36],
+        [0.22, 1.0],
+        [0.0, 1.0],
+    ]],
+);
+const E: Letter = (
+    0.9,
+    &[
+        &[
+            [0.0, 0.0],
+            [0.9, 0.0],
+            [0.9, 0.2],
+            [0.2, 0.2],
+            [0.2, 0.4],
+            [0.9, 0.4],
+            [0.9, 1.0],
+            [0.0, 1.0],
+        ],
+        &[[0.2, 0.6], [0.2, 0.8], [0.7, 0.8], [0.7, 0.6]],
+    ],
+);
+const L: Letter = (0.2, &[&[[0.0, 0.0], [0.2, 0.0], [0.2, 1.45], [0.0, 1.45]]]);
+
+/// "mix well" filled in the color set, its baseline from `[x, y]`, the small letters `tall` high, mm.
+fn mix_well(c: &mut String, [x, y]: [f32; 2], tall: f32) {
+    let mut left = x;
+    for letter in [
+        Some(M),
+        Some(I),
+        Some(X),
+        None,
+        Some(W),
+        Some(E),
+        Some(L),
+        Some(L),
+    ] {
+        let Some((width, polygons)) = letter else {
+            left += 0.45 * tall;
+            continue;
+        };
+        for polygon in polygons {
+            path(c, polygon, [left, y], tall);
+        }
+        c.push_str("f\n");
+        left += (width + 0.25) * tall;
+    }
+}
+
+/// A closed path through `points`, in units of `unit` mm from `[x, y]` mm.
+fn path(c: &mut String, points: &[[f32; 2]], [x, y]: [f32; 2], unit: f32) {
+    for (i, [px, py]) in points.iter().enumerate() {
+        let op = if i == 0 { "m" } else { "l" };
+        c.push_str(&format!(
+            "{} {} {op} ",
+            mm(x + px * unit),
+            mm(y + py * unit)
+        ));
+    }
+    c.push_str("h\n");
+}
+
+/// A label of 36 × 24 mm, its ground the spot "Label Orange". Above, two squares of 6 mm in the spot
+/// "Label Green", each knocking the ground out: the left with a trap, a stroke of 0.4 mm centered on its
+/// edge that overprints, so 0.2 mm of it lie over the ground; the right with none. Below, the words
+/// "mix well" twice on one baseline in overprinting Black, their small letters 1.2 and 0.9 mm high.
+///
+///
+/// The seed in the help's scene of Simulate Misregistration is chosen for these bytes: the tool takes
+/// each ink's direction from the file's hash. After any change of this file choose the seed again and
+/// look at the picture: no test sees that its gap is gone.
+fn trap() -> Vec<u8> {
+    let at = 9.0;
+    let r = |x: f32, y: f32, w: f32, h: f32| re([at + x, at + y, w, h]);
+    let trapped = r(10.5, 14.5, 6.0, 6.0);
+    let mut c = format!("/O cs 1 scn {} f\n", r(-3.0, -3.0, 42.0, 30.0));
+    c.push_str(&format!(
+        "/G cs 1 scn {trapped} f\n{} f\n",
+        r(19.5, 14.5, 6.0, 6.0)
+    ));
+    c.push_str(&format!("/OP1 gs /G CS 1 SCN {} w {trapped} S\n", mm(0.4)));
+    c.push_str("0 0 0 1 k\n");
+    mix_well(&mut c, [at + 6.0, at + 5.0], 1.2);
+    mix_well(&mut c, [at + 20.0, at + 5.0], 0.9);
+    let resources = format!(
+        "<< /ColorSpace << /O {} /G {} >> /ExtGState << {OVERPRINT} >> >>",
+        separation("Label#20Orange", [0.0, 0.6, 1.0, 0.0]),
+        separation("Label#20Green", [0.8, 0.0, 0.9, 0.1]),
+    );
+    boxed_pages_pdf(&[(boxes([36.0, 24.0], 3.0, 6.0), resources, c.into_bytes())])
+}
+
+/// Two EAN-13 in Black, one above the other, bars 15 mm high, 10 mm apart: the upper with its check
+/// digit right, the lower with a wrong one. GS1 Prefix 952 is for demonstrations and examples, so
+/// neither is a product's (GS1 Identification Standard, the table of GS1 Prefixes:
+/// https://ref.gs1.org/standards/genspecs/gscn/2024/GSCN-24-181-ID-Standard.pdf).
+fn check_digit() -> Vec<u8> {
+    let (module, bar, side) = (0.33f32, 15.0f32, 15.0f32);
+    let mut c = String::from("0 0 0 1 k\n");
+    let mut right = 0.0f32;
+    for (text, y) in [("9521234567899", 35.0f32), ("9521234567894", 10.0)] {
+        let Modules::Bars(bars) = ean(Type::Ean13, text).modules else {
+            panic!("an EAN-13 is linear");
+        };
+        let mut x = side;
+        for (i, element) in bars.iter().enumerate() {
+            let w = *element as f32 * module;
+            if i % 2 == 0 {
+                c.push_str(&format!("{}\n", re([x, y, w, bar])));
+            }
+            x += w;
+        }
+        c.push_str("f\n");
+        right = right.max(x);
+    }
+    let page = format!("/MediaBox [0 0 {} {}]", mm(right + side), mm(60.0));
+    boxed_pages_pdf(&[(page, "<< >>".to_string(), c.into_bytes())])
+}
+
+/// A page of 100 × 70 mm, a headline, lines of text and a picture's place, with six comments whose
+/// authors are roles: a note with a reply and a status, a highlight without words, a rectangle, a line
+/// with an arrow, a pencil loop and a stamp. The highlight, the rectangle and the stamp print. Each
+/// one shown has an appearance of its own, without letters of a font.
+fn comments() -> Vec<u8> {
+    let at = 9.0;
+    let r = |x: f32, y: f32, w: f32, h: f32| re([at + x, at + y, w, h]);
+    // `x y` of a point of the page.
+    let p = |x: f32, y: f32| format!("{} {}", mm(at + x), mm(at + y));
+    let mut art = format!("0.05 0 0.12 0 k {} f\n", r(-3.0, -3.0, 106.0, 76.0));
+    art.push_str(&format!(
+        "0.75 0.25 0 0 k {} f\n",
+        r(-3.0, 50.0, 106.0, 23.0)
+    ));
+    art.push_str(&format!("0 0 0 0 k {} f\n", r(8.0, 57.0, 42.0, 6.0)));
+    art.push_str(&format!("0 0.45 0.8 0 k {} f\n", r(62.0, 14.0, 30.0, 28.0)));
+    art.push_str(&format!("0 0.1 0.6 0 k {} f\n", r(69.0, 20.0, 16.0, 16.0)));
+    art.push_str(&format!("0.6 0 0.8 0 k {} f\n", r(12.0, 8.0, 12.0, 8.0)));
+    let text = [44.0, 46.0, 45.0, 28.0];
+    lines(&mut art, "0 0 0 1 k", [at + 8.0, at + 43.0], 2.5, &text);
+
+    // An appearance drawn in the page's own points: its box is the comment's `/Rect`.
+    let look = |[x, y, w, h]: [f32; 4], state: &str, content: &str| {
+        let dict = format!(
+            "/Type /XObject /Subtype /Form /BBox [{} {}] /Resources << {state} >>",
+            p(x, y),
+            p(x + w, y + h)
+        );
+        stream(&dict, content.as_bytes())
+    };
+    let annot = |[x, y, w, h]: [f32; 4], body: &str| {
+        format!(
+            "<< /Type /Annot /Rect [{} {}] {body} >>",
+            p(x, y),
+            p(x + w, y + h)
+        )
+        .into_bytes()
+    };
+    let (note, marked) = ([53.0, 56.5, 7.0, 7.0], [7.0, 34.5, 48.0, 4.5]);
+    let (frame, arrow) = ([60.5, 12.5, 33.0, 31.0], [40.0, -0.5, 6.0, 12.0]);
+    let (pencil, stamp) = ([8.0, 4.5, 20.0, 15.0], [72.0, 54.0, 22.0, 13.0]);
+
+    let mut noted = format!(
+        "0 0.1 0.8 0 k 0 0 0 0.8 K 0.7 w {} B\n0 0 0 0.8 k\n",
+        r(53.3, 56.8, 6.4, 6.4)
+    );
+    for y in [61.0, 59.6, 58.2] {
+        noted.push_str(&format!("{} f\n", r(54.6, y, 3.8, 0.6)));
+    }
+    let highlighted = format!("/M gs 0 0 0.9 0 k {} f", r(7.0, 34.5, 48.0, 4.5));
+    let framed = format!("0 1 1 0 K 2 w {} S", r(61.0, 13.0, 32.0, 30.0));
+    let mut pointed = format!(
+        "0 1 1 0 K 0 1 1 0 k 1.5 w {} m {} l S\n",
+        p(43.0, 11.0),
+        p(43.0, 2.5)
+    );
+    path(
+        &mut pointed,
+        &[[0.0, 0.0], [1.5, 3.0], [-1.5, 3.0]],
+        [at + 43.0, at],
+        1.0,
+    );
+    pointed.push('f');
+    let circled = format!(
+        "0.9 0.6 0 0 K 1.8 w 1 J {} m {} {} {} c {} {} {} c S",
+        p(18.0, 18.6),
+        p(5.0, 19.5),
+        p(6.5, 5.5),
+        p(18.0, 5.4),
+        p(30.5, 5.5),
+        p(29.0, 18.5),
+        p(16.0, 17.6)
+    );
+    let mut stamped = format!(
+        "0 0 0 0 k 0.8 0 1 0.2 K 2.5 w {} B\n0.8 0 1 0.2 k\n",
+        r(72.6, 54.6, 20.8, 11.8)
+    );
+    let o: &[&[[f32; 2]]] = &[
+        &[[0.0, 0.0], [5.0, 0.0], [5.0, 7.0], [0.0, 7.0]],
+        &[[1.5, 1.5], [1.5, 5.5], [3.5, 5.5], [3.5, 1.5]],
+    ];
+    let k: &[&[[f32; 2]]] = &[
+        &[[0.0, 0.0], [1.5, 0.0], [1.5, 7.0], [0.0, 7.0]],
+        &[
+            [1.5, 3.0],
+            [3.5, 0.0],
+            [5.4, 0.0],
+            [2.8, 3.8],
+            [5.2, 7.0],
+            [3.4, 7.0],
+            [1.5, 4.4],
+        ],
+    ];
+    for (letter, x) in [(o, 77.0), (k, 84.0)] {
+        for polygon in letter {
+            path(&mut stamped, polygon, [at + x, at + 57.0], 1.0);
+        }
+        stamped.push_str("f\n");
+    }
+
+    // Objects 5 to 12 are the annotations, 13 to 18 the appearances. `/F` 4 is Print, 24 No Zoom and
+    // No Rotate, 30 these three and Hidden (ISO 32000-2:2020, 12.5.3).
+    assembled(&[
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R {} /Resources << >> /Contents 4 0 R \
+             /Annots [5 0 R 6 0 R 7 0 R 8 0 R 9 0 R 10 0 R 11 0 R 12 0 R] >>",
+            boxes([100.0, 70.0], 3.0, 6.0)
+        )
+        .into_bytes(),
+        stream("", art.as_bytes()),
+        annot(
+            note,
+            "/Subtype /Text /Name /Note /F 24 /T (Prepress) /NM (note-1) \
+             /Contents (Is this headline final?) /M (D:20261012091500+02'00') /AP << /N 13 0 R >>",
+        ),
+        annot(
+            note,
+            "/Subtype /Text /F 24 /T (Design) /NM (reply-1) /IRT 5 0 R /RT /R \
+             /Contents (Yes, it is final.) /M (D:20261012104000+02'00')",
+        ),
+        annot(
+            note,
+            "/Subtype /Text /F 30 /T (Prepress) /IRT 5 0 R /StateModel (Review) \
+             /State (Accepted) /Contents (Accepted set by Prepress) /M (D:20261012110500+02'00')",
+        ),
+        annot(
+            marked,
+            &format!(
+                "/Subtype /Highlight /F 4 /T (Prepress) /M (D:20261012092000+02'00') \
+                 /QuadPoints [{} {} {} {}] /AP << /N 14 0 R >>",
+                p(7.0, 39.0),
+                p(55.0, 39.0),
+                p(7.0, 34.5),
+                p(55.0, 34.5)
+            ),
+        ),
+        annot(
+            frame,
+            "/Subtype /Square /F 4 /T (Design) /Contents (Replace this picture.) \
+             /M (D:20261012105000+02'00') /AP << /N 15 0 R >>",
+        ),
+        annot(
+            arrow,
+            &format!(
+                "/Subtype /Line /F 0 /T (Prepress) /Contents (Keep 3 mm free here.) \
+                 /L [{} {}] /LE [/None /ClosedArrow] /M (D:20261012093000+02'00') \
+                 /AP << /N 16 0 R >>",
+                p(43.0, 11.0),
+                p(43.0, 0.0)
+            ),
+        ),
+        annot(
+            pencil,
+            &format!(
+                "/Subtype /Ink /F 0 /T (Design) /Contents (Move this up.) \
+                 /InkList [[{} {} {} {} {}]] /M (D:20261012105500+02'00') /AP << /N 17 0 R >>",
+                p(18.0, 18.6),
+                p(8.6, 12.0),
+                p(18.0, 5.4),
+                p(27.4, 12.0),
+                p(16.0, 17.6)
+            ),
+        ),
+        annot(
+            stamp,
+            "/Subtype /Stamp /F 4 /T (Printing) /Contents (Proof approved.) \
+             /M (D:20261013140000+02'00') /AP << /N 18 0 R >>",
+        ),
+        look(note, "", &noted),
+        look(
+            marked,
+            "/ExtGState << /M << /BM /Multiply >> >>",
+            &highlighted,
+        ),
+        look(frame, "", &framed),
+        look(arrow, "", &pointed),
+        look(pencil, "", &circled),
+        look(stamp, "", &stamped),
+    ])
+}
+
 /// the generator is deterministic, the committed samples are its output and every file of
 /// `samples/`; each PDF opens with its pages and holds the inks named. The other formats are opened
 /// by the scenes of `ifpdf-view`'s own tests.
@@ -693,7 +1043,7 @@ fn drawing() -> Vec<u8> {
 fn samples() {
     // The pages and the inks of a PDF.
     type Holds = Option<(usize, &'static [&'static str])>;
-    let samples: [(&str, Vec<u8>, Holds); 10] = [
+    let samples: [(&str, Vec<u8>, Holds); 14] = [
         (
             "label.pdf",
             label(),
@@ -735,6 +1085,22 @@ fn samples() {
             "defects.pdf",
             defects(),
             Some((1, &["Label Orange", "Cyan", "Black"])),
+        ),
+        (
+            "trap.pdf",
+            trap(),
+            Some((1, &["Label Orange", "Label Green", "Black"])),
+        ),
+        ("check-digit.pdf", check_digit(), Some((1, &["Black"]))),
+        (
+            "comments.pdf",
+            comments(),
+            Some((1, &["Cyan", "Magenta", "Yellow", "Black"])),
+        ),
+        (
+            "cropped.pdf",
+            marked_sheet_pdf(),
+            Some((2, &["Orange", "Cyan", "Magenta", "Yellow", "Black"])),
         ),
         ("drawing.dxf", drawing(), None),
         ("plate.acv", made_acv(4), None),

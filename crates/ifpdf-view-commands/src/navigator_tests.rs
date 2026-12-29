@@ -97,6 +97,8 @@ fn the_acts_move_the_view() {
     let before = bench.view().scale();
     assert!(act(&mut bench, Wheel(40.0)));
     assert!(bench.view().scale() > before, "up is in");
+    let ppi = 72.0 * bench.view().level();
+    assert!((ppi - ppi.round()).abs() < 1e-6, "a whole ppi: {ppi}");
     near(&middle(&bench), &[200.0, 300.0], "the middle stays");
     act(&mut bench, Wheel(-40.0));
     near(&[bench.view().scale()], &[before], "back");

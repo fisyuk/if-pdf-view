@@ -106,6 +106,8 @@ pub struct Scene {
     pub window: (u32, u32),
     /// The commands in order, with their settings (an empty object when none is written).
     pub runs: Vec<(String, Value)>,
+    /// Where the pointer rests after the runs: a point of the current page in points, PDF user space.
+    pub pointer: Option<(f64, f64)>,
     /// For each `state` the number of runs before it; empty for a scene of one picture.
     pub states: Vec<usize>,
     pub crop: Crop,
@@ -125,8 +127,10 @@ pub fn parse_scene(text: &str) -> Result<Scene, ParseError> {
     let mut crop = None;
     let mut callouts = Vec::new();
     let mut states = Vec::new();
-    // The lines of the last run, the last state, the last callout and the crop.
+    let mut pointer = None;
+    // The lines of the last run, the last state, the last callout, the crop and the pointer.
     let (mut run_at, mut state_at, mut callout_at, mut crop_at) = (0, 0, 0, 0);
+    let mut pointer_at = 0;
     let (mut alt_en, mut alt_ru) = (None, None);
     for (i, line) in lines(text)?.into_iter().enumerate() {
         let number = i + 1;
@@ -209,6 +213,13 @@ pub fn parse_scene(text: &str) -> Result<Scene, ParseError> {
                 state_at = number;
                 states.push(runs.len());
             }
+            "pointer" if pointer.is_some() => return Err(fail(number, "`pointer` twice".into())),
+            "pointer" => {
+                pointer_at = number;
+                let point = point_of(rest)
+                    .ok_or_else(|| fail(number, "`pointer <x> <y>`: a point of the page".into()))?;
+                pointer = Some(point);
+            }
             "crop" if crop.is_some() => return Err(fail(number, "one `crop`".into())),
             "crop" => {
                 let (kind, id) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -259,7 +270,7 @@ pub fn parse_scene(text: &str) -> Result<Scene, ParseError> {
                     number,
                     format!(
                         "unknown statement `{line}`: `sample`, `window`, `run`, `state`, \
-                         `crop`, `callout`, `alt`"
+                         `pointer`, `crop`, `callout`, `alt`"
                     ),
                 ));
             }
@@ -275,6 +286,15 @@ pub fn parse_scene(text: &str) -> Result<Scene, ParseError> {
     }
     if states.last().is_some_and(|before| *before < runs.len()) {
         return Err(fail(run_at, "no `run` after the last `state`".into()));
+    }
+    if pointer.is_some() && run_at > pointer_at {
+        return Err(fail(run_at, "no `run` after the `pointer`".into()));
+    }
+    if pointer.is_some() && (crop.own_window() || !states.is_empty()) {
+        return Err(fail(
+            pointer_at,
+            format!("no `pointer` with a `state`, {OWN_WINDOWS}"),
+        ));
     }
     if !states.is_empty() && crop.own_window() {
         return Err(fail(state_at, format!("no `state` with {OWN_WINDOWS}")));
@@ -305,6 +325,7 @@ pub fn parse_scene(text: &str) -> Result<Scene, ParseError> {
         sample: opened.ok_or_else(|| fail(1, "no `sample <name>`".into()))?,
         window: window.ok_or_else(|| fail(last, "no `window <width> <height>`".into()))?,
         runs,
+        pointer,
         states,
         crop,
         callouts,
@@ -387,11 +408,14 @@ fn anchor_of(text: &str) -> Option<Anchor> {
         "control" => id().map(Anchor::Control),
         "options" if rest.is_empty() => Some(Anchor::Options),
         "status" if rest.is_empty() => Some(Anchor::Status),
-        "page" => {
-            let (x, y) = rest.split_once(' ')?;
-            let (x, y) = (x.parse::<f64>().ok()?, y.parse::<f64>().ok()?);
-            (x.is_finite() && y.is_finite()).then_some(Anchor::Page(x, y))
-        }
+        "page" => point_of(rest).map(|(x, y)| Anchor::Page(x, y)),
         _ => None,
     }
+}
+
+/// `<x> <y>`: a point of the page, two finite numbers.
+fn point_of(text: &str) -> Option<(f64, f64)> {
+    let (x, y) = text.split_once(' ')?;
+    let (x, y) = (x.parse::<f64>().ok()?, y.parse::<f64>().ok()?);
+    (x.is_finite() && y.is_finite()).then_some((x, y))
 }

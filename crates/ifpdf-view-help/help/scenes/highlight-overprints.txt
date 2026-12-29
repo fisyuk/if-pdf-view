@@ -1,9 +1,10 @@
-# Highlight Overprints on the label: its inks over the white underprint.
-sample label
+# Highlight Overprints near two squares, the left with a trap, the right without; the words overprint.
+sample trap
 window 1000 640
 run check.pick {"id":"view.overlap","on":true}
+run view.zoom.place {"page":1,"left":50,"bottom":46,"right":103,"top":80}
 crop window
 callout 1 check view.overlap
-callout 2 page 90.7 90.7
-alt en Highlight Overprints is on (1): the whole label is marked red (2), where its inks lie over the white underprint.
-alt ru Включена проверка «Оверпринт» (1): вся этикетка отмечена красным (2), потому что её краски лежат поверх белил.
+callout 2 page 55.3 79
+alt en Highlight Overprints is on (1): a red outline marks the trap around the left square (2), and the small words are marked too; the right square has no mark.
+alt ru Включена проверка «Оверпринт» (1): красным отмечены треппинг вокруг левого квадрата (2) и мелкий текст, у правого квадрата отметки нет.

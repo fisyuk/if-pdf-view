@@ -7,11 +7,13 @@ words: loupe, magnifier, zoom lens, reticle, crosshair, chevron, type size, prec
 
 {cmd:tool.deeper} shows the place under the pointer magnified in a round loupe while you work with {tool:view.meter}, {tool:view.tape} or {tool:view.gauge}.
 
+{scene:deeper-zoom}
+
 ## How to use
 
 1. Pick {tool:view.meter}, {tool:view.tape} or {tool:view.gauge}.
-2. Hold Alt, or turn on the **Deeper Zoom** button in the options bar to keep the loupe on.
-3. Move the pointer: the loupe shows the place 2, 4 or 8 times closer than the view, with a reticle at the point.
+2. Hold Alt, or turn on the **Deeper Zoom** button (1) in the options bar to keep the loupe on.
+3. Move the pointer (2): the loupe shows the place 2, 4 or 8 times closer than the view, with a reticle at the point. In the picture it shows the trap at the edge of a square.
 4. To move the point more finely, press the arrow keys: each press moves it by one pixel of the loupe, and the mouse pointer stays where it is.
 5. Click as usual: the point is taken where the reticle is.
 

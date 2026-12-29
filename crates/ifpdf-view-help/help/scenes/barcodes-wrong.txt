@@ -1,0 +1,8 @@
+# Two EAN-13 in one frame, the check digit of the lower wrong.
+sample check-digit
+window 1000 700
+run tool.pick {"id":"view.barcode"}
+run barcodes.frame {"page":1,"left":10,"bottom":10,"right":163,"top":160}
+crop window
+alt en Two barcodes in one frame: the lower is outlined in red, a short pop-up under it gives its wrong check digit, and its row stands first in the list.
+alt ru Два штрихкода в одной рамке: нижний обведён красным, в подписи под ним указана неверная контрольная цифра, его строка стоит в списке первой.

@@ -84,6 +84,7 @@ mod light;
 mod lines;
 mod notes;
 mod overview;
+mod passes;
 mod print;
 mod screen;
 mod shift;
@@ -127,6 +128,7 @@ pub use notes::{
     Reason, Repair, RepairReason,
 };
 pub use overview::{OVERVIEW, overview};
+pub use passes::next_window;
 pub use print::{Print, Table, print};
 #[cfg(any(test, feature = "testing"))]
 pub use screen::screen_testing;
@@ -480,6 +482,12 @@ pub trait Render: Send + Sync {
         self.plates(document, request)
             .map(|tiles| (tiles, PageNotes::default()))
     }
+    /// Whether a [`Self::plates`] call over the request's region at its `max_k` goes over the page's
+    /// content once: one that does not leaves nothing prepared for
+    /// the next. `true` where that is not known, for the call is then made as it is.
+    fn one_pass(&self, _: &Document, _: &PlatesRequest) -> bool {
+        true
+    }
     /// A tile's composite of the shown inks.
     fn composite(
         &self,
@@ -799,11 +807,14 @@ impl Render for EngineRender {
             let tiles = format::plates(document, file.as_ref(), request)?;
             return Ok((tiles, PageNotes::default()));
         }
-        // The pages whose census ceiling the engine refused, by the document's hash: rare.
-        static REFUSED: Mutex<Vec<([u8; 32], usize)>> = Mutex::new(Vec::new());
         spot_tries(&REFUSED, document.hash(), request, |request| {
             self.plates_at(document, request, None)
         })
+    }
+
+    /// The engine's own plan of the call ([`passes`]).
+    fn one_pass(&self, document: &Document, request: &PlatesRequest) -> bool {
+        passes::one_pass(self, document, request)
     }
 
     fn composite(
@@ -955,6 +966,20 @@ pub fn most_spots(ppi: u32) -> usize {
     ColorLimits::for_ppi(ppi).spots
 }
 
+/// The pages whose census ceiling the engine refused, by the document's hash: rare.
+static REFUSED: Refused = Mutex::new(Vec::new());
+
+/// Pairs of a document's hash and a page.
+type Refused = Mutex<Vec<([u8; 32], usize)>>;
+
+/// The census's count of the request's page where a call is made under it: below the engine's own
+/// ceiling, the page not among the `refused` ([`spot_tries`]).
+fn tried_spots(refused: &Refused, hash: [u8; 32], request: &PlatesRequest) -> Option<usize> {
+    let page = (hash, request.page);
+    let refused = || refused.lock().unwrap_or_else(PoisonError::into_inner);
+    (request.spots).filter(|&spots| spots < most_spots(request.ppi) && !refused().contains(&page))
+}
+
 /// A plates call under the census's spot ceiling.
 /// `call` is one engine call at its request's ceiling; `refused` holds the (document
 /// `hash`, page) pairs whose census ceiling the engine refused.
@@ -971,22 +996,18 @@ pub fn most_spots(ppi: u32) -> usize {
 /// near the memory limit the ceiling can change the k taken or a memory refusal.
 ///
 fn spot_tries<T>(
-    refused: &Mutex<Vec<([u8; 32], usize)>>,
+    refused: &Refused,
     hash: [u8; 32],
     request: &PlatesRequest,
     call: impl Fn(&PlatesRequest) -> Result<T, Failure>,
 ) -> Result<T, DrawError> {
     let page = (hash, request.page);
-    let refused = || refused.lock().unwrap_or_else(PoisonError::into_inner);
-    let engine = most_spots(request.ppi);
-    let tried = request
-        .spots
-        .filter(|&spots| spots < engine && !refused().contains(&page));
+    let tried = tried_spots(refused, hash, request);
     if tried.is_some() {
         match call(request) {
             Err(Failure::Spots(error)) => {
                 let first = {
-                    let mut refused = refused();
+                    let mut refused = refused.lock().unwrap_or_else(PoisonError::into_inner);
                     let first = !refused.contains(&page);
                     if first {
                         refused.push(page);
@@ -1141,12 +1162,7 @@ impl EngineRender {
         threads: usize,
     ) -> Result<(Vec<Tile>, PageNotes), Failure> {
         let cells = tile_cells(region, raster)?;
-        let lined = walk.map(|_| request.drawn.lines.margin());
-        let ringed = (request.max_k >= 2).then_some(tiles::RING);
-        let region = match lined.max(ringed) {
-            Some(margin) => grown(region, margin, raster),
-            None => region,
-        };
+        let region = asked_region(request, walk.is_some(), region, raster);
         let colors = colors(document)?;
         let options = request_options(document, request, region, &colors.profiles, threads)?;
         let preview = ifpdf_preview::preview_plates_max_k(
@@ -1263,11 +1279,33 @@ fn free(dependence: &ifpdf_render::OutputDependence, profiles: ObjectProfiles) -
     same && !dependence.plates
 }
 
+/// What the engine is asked for `region` of `request`: grown by the tiles' rings where the call may
+/// smooth, or by the margin of a page of lines alone, whose call is `walked`.
+fn asked_region(
+    request: &PlatesRequest,
+    walked: bool,
+    region: Region,
+    raster: (u32, u32),
+) -> Region {
+    let lined = walked.then(|| request.drawn.lines.margin());
+    let ringed = (request.max_k >= 2).then_some(tiles::RING);
+    match lined.max(ringed) {
+        Some(margin) => grown(region, margin, raster),
+        None => region,
+    }
+}
+
+/// Whether a call of `request` has the walk of its page ([`walk_of`]).
+fn has_walk(document: &Document, request: &PlatesRequest) -> bool {
+    document.made().is_some_and(|made| made.lines)
+        && (request.kept.as_ref()).is_none_or(|kept| kept.walks.is_some())
+}
+
 /// The walk of the request's page where its document is of lines alone:
 /// of the store's holder, or the call's own without a store; none for a store
 /// that has no holder.
 fn walk_of(document: &Document, request: &PlatesRequest) -> Option<Arc<Walk<Painted>>> {
-    if !document.made().is_some_and(|made| made.lines) {
+    if !has_walk(document, request) {
         return None;
     }
     let key = walk_key(document, request.page, &request.drawn.layers);

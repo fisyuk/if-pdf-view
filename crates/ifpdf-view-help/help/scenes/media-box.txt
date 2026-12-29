@@ -1,0 +1,9 @@
+# Show Whole Media Box off and on.
+sample cropped
+window 640 400
+crop document
+state
+run view.media {"shown":true}
+state
+alt en One page twice: cut at its crop box, and whole, with its bleed, marks and patches of ink around a thin frame of the crop box.
+alt ru Одна страница дважды: слева по CropBox, справа целиком, с вылетами, метками и плашками красок вокруг тонкой рамки CropBox.

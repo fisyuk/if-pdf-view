@@ -72,6 +72,31 @@ impl Geometry {
     }
 }
 
+/// Lets go of a walk and the widths of its strokes. The last hold of what was walked is freed on a
+/// thread of its own, not on the caller's, which draws the window: a page's paths took 43 ms beside
+/// other work, more than two frames. The thread has no
+/// [`PageWalk`], so the walk is found and counted no more. The workers' heaps are left alone, unlike
+/// [`Session::drop_and_reclaim`]: a page turned is being drawn by them.
+fn let_go(walk: PageWalk, widths: Option<Arc<Widths>>) {
+    let Some(painted) = Arc::into_inner(walk.into_painted()) else {
+        return;
+    };
+    let thread = std::thread::Builder::new().name("walk freed".to_string());
+    // With no thread to be had they are freed here.
+    let freed = thread.spawn(move || drop((painted, widths)));
+    #[cfg(test)]
+    FREED.set(freed.ok());
+    #[cfg(not(test))]
+    drop(freed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The thread of the last walk that this one let go of ([`let_go`]).
+    pub(super) static FREED: std::cell::Cell<Option<std::thread::JoinHandle<()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl Session {
     /// The key of the page `view` shows, with its document open.
     fn geometry_key(&self, view: &View) -> Option<GeometryKey> {
@@ -161,8 +186,14 @@ impl Session {
             if view.geometry.key.is_some() && view.geometry.key != now {
                 self.stop_jobs(window, Some(Kind::Geometry));
                 self.stop_jobs(window, Some(Kind::Widths));
-                if let Some(view) = self.views.get_mut(&window) {
-                    view.geometry.reset();
+                let old = (self.views.get_mut(&window)).map(|view| view.geometry.reset());
+                if let Some(Geometry {
+                    held: Some(Ok(walk)),
+                    widths,
+                    ..
+                }) = old
+                {
+                    let_go(walk, widths.flatten());
                 }
             }
             let (Some(view), Some(key)) = (self.views.get(&window), now) else {
@@ -299,12 +330,16 @@ impl Session {
         generation: u64,
         result: JobResult,
     ) -> bool {
-        let Some(view) = self.views.get_mut(&window) else {
+        let view = self.views.get_mut(&window);
+        let Some(view) = view.filter(|view| view.geometry.generation == generation) else {
+            // A walk that came late, which nothing else may hold.
+            if let Ok(walk) = result.map(|value| value.downcast::<PageWalk>())
+                && let Ok(walk) = walk
+            {
+                let_go(*walk, None);
+            }
             return false;
         };
-        if generation != view.geometry.generation {
-            return false;
-        }
         match result {
             Ok(value) => {
                 if let Ok(walk) = value.downcast::<PageWalk>() {
