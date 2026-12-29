@@ -5361,12 +5361,12 @@ mod tests {
     use ifpdf_view_commands::{
         Invocation, Language, QUIT, Registrar, TextKey, ViewExtension, WindowId,
     };
-    use masonry::theme::default_property_set;
     use masonry::widgets::Flex;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
     use super::{look, refresh_view, take_requests};
     use crate::shell::{OpenFrom, Shell};
+    use crate::testing::default_property_set;
     use crate::view::tests::{File, Stub, three_pages};
     use crate::view::{self, OPEN_BUTTON};
 

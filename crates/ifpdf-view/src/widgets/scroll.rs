@@ -575,10 +575,10 @@ mod tests {
     use masonry::imaging::Painter;
     use masonry::kurbo::{Axis, Size};
     use masonry::layout::{AsUnit, LenReq, Length};
-    use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
     use super::{ROOM, Scroll};
+    use crate::testing::default_property_set;
 
     /// A row that wraps: `tall` high at `wide` or more across, `taller` below, counting its
     /// layouts.

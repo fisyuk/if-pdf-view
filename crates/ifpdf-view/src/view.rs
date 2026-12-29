@@ -260,7 +260,6 @@ pub(crate) mod tests {
         KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetMut, WidgetTag,
     };
     use masonry::kurbo::Point;
-    use masonry::theme::default_property_set;
     use masonry::widgets::Flex;
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::json;
@@ -269,6 +268,7 @@ pub(crate) mod tests {
     use super::set_center;
     use super::{OPEN_BUTTON, SURFACE, Tree, center, input_of, refresh, text_event};
     use crate::shell::Shell;
+    use crate::testing::default_property_set;
     #[cfg(unix)]
     use crate::widgets::told::COPY_BUTTON;
 

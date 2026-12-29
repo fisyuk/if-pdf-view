@@ -259,6 +259,8 @@ fn the_last_wish_stands() {
         bench.session.poll(&bench.jobs);
         assert!(before.is_some() && picture(&bench) == before, "{stop}");
         assert_eq!(whole(&bench), !on, "{stop}");
+        // Held to the end of the round: a new picture may take the address of one that is gone.
+        let _kept = bench.view().shown().cloned();
         if stop {
             bench.session.stop_drawing(window);
         }

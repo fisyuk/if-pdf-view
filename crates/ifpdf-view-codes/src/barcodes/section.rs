@@ -350,7 +350,7 @@ pub struct Rows<'a> {
     /// selected while no row is open.
     pub just: Option<RowKey>,
     pub all: bool,
-    /// The open row of a page's list.
+    /// The open row of a page's list: in the list past its first rows too, and selected.
     pub open: &'a dyn Fn(usize, &Found) -> Open,
     /// The guest's lines of a page's code by its index.
     pub further: &'a dyn Fn(usize, usize) -> Further,
@@ -369,7 +369,8 @@ pub fn just_read(found: &Found) -> Option<RowKey> {
 pub fn rows(of: &Rows<'_>) -> Vec<Content> {
     let mut out = Vec::new();
     let parted = of.pages.iter().any(|(page, _)| *page != of.page);
-    // The first rows are counted over the whole list; the row just read stands after them.
+    // The first rows are counted over the whole list; the open row and the one just read stand
+    // after them.
     let (mut shown, mut count) = (0, 0);
     // The buttons are the open row's, so it alone looks selected.
     let opened = (of.pages.iter()).any(|(page, found)| (of.open)(*page, found).is_some());
@@ -383,11 +384,11 @@ pub fn rows(of: &Rows<'_>) -> Vec<Content> {
                 .collect();
             let Some(first) = codes.first() else { continue };
             let just = *page == of.page && of.just.as_ref() == Some(&first.1.key());
-            if !(of.all || shown < ROWS || just) {
+            let at = open.filter(|(row, _)| *row == index).map(|(_, at)| at);
+            if !(of.all || shown < ROWS || just || at.is_some()) {
                 continue;
             }
             shown += 1;
-            let at = open.filter(|(row, _)| *row == index).map(|(_, at)| at);
             let row = index + 1;
             let (open, selected) = (at.is_some(), at.is_some() || just && !opened);
             items.push(code_row(*page, row, first.1, codes.len(), open, selected));

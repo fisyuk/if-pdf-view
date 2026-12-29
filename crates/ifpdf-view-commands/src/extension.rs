@@ -674,7 +674,7 @@ pub enum Content {
         text: Text,
     },
     Tree(Vec<TreeNode>),
-    /// A long list of a drawer, its rows made as it scrolls, set in
+    /// A long list of a panel, its rows made as it scrolls, set in
     /// place.
     Rows(crate::PanelRows),
     /// A 16 × 16 square of `color` with a hairline border, then the label; `None`: an empty

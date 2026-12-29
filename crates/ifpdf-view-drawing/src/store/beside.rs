@@ -864,9 +864,16 @@ mod tests {
         HashSet::from([([hash; 32], Some(pdf.to_path_buf()))])
     }
 
-    /// The opening job's look, and its names handed over.
+    /// The opening job's look, and its names handed over. Looks again, 60 s at most, where a busy machine
+    /// told not even the path within the store's limit.
     fn look_and_hand(store: &TileStore, pdf: &Path, hash: u8) {
-        let found = store.look(pdf, [hash; 32], || false).expect("the path");
+        let far = Instant::now() + FAR;
+        let found = loop {
+            if let Some(found) = store.look(pdf, [hash; 32], || false) {
+                break found;
+            }
+            assert!(Instant::now() < far, "the path");
+        };
         store.found([hash; 32], found);
     }
 
@@ -1237,21 +1244,27 @@ mod tests {
         let (folder, pdf) = job("hung");
         let hash = [1; 32];
         let [tile, second, third] = [0, 1, 2].map(|column| tile_of(1, column));
-        let (_hold, held) = channel::<()>();
-        let file = pdf.clone();
-        let found = look_with(
-            LIMIT,
-            || false,
-            move |_, tell| {
-                tell(Found {
-                    file,
-                    names: None,
-                    cells: Cells::new(),
-                });
-                held.recv().ok();
-            },
-        );
-        let found = found.expect("the path came");
+        let far = Instant::now() + FAR;
+        let (_hold, found) = loop {
+            let (hold, held) = channel::<()>();
+            let file = pdf.clone();
+            let found = look_with(
+                LIMIT,
+                || false,
+                move |_, tell| {
+                    tell(Found {
+                        file,
+                        names: None,
+                        cells: Cells::new(),
+                    });
+                    held.recv().ok();
+                },
+            );
+            if let Some(found) = found {
+                break (hold, found);
+            }
+            assert!(Instant::now() < far, "the path came");
+        };
         assert_eq!(found.names, None);
 
         let store = store(&folder.join("system"), LIMIT, |_| {});

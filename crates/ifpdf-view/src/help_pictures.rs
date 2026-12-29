@@ -340,6 +340,8 @@ mod tests {
             Ok("b"),
             "a2's job is dropped unseen"
         );
+        // The guard alone: the runner draws on a thread of its own, with no session whose jobs or
+        // wake could show that nothing comes any more.
         let start = crate::hang_tests::start();
         let taken = loop {
             let taken = runner.take();

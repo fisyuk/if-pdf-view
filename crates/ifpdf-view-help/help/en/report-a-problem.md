@@ -43,7 +43,10 @@ Send a bug, a wish for a feature or a question from View, with a snapshot of the
 
 ## Good to know
 
-- Every report also holds View's version, your system, the timing log of this session and the program log, without the path of your home folder or your user name. The program log records View's starts, ends and faults, so it shows what happened before a crash. The window links to the page **How reports are kept**.
+- Every report also holds View's version, your system, the zoom and size of the window, the timing log since View started and the program log with its lines from earlier launches, without the path of your home folder or your user name. The program log records View's starts, ends and faults, so it shows what happened before a crash. The window links to the page **How reports are kept**.
+- With a file open in the window, the report also holds the file's size, its numbers of pages, inks and layers, and a number made from its contents, by which the same file can be recognized.
+- The timing log since View started also names, for each file opened in the window, its size, its number of pages and the number made from its contents; if the window the report is about has been closed, it names them for every file opened in any window.
+- While {cmd:log.keep} is on, the timing log of this file from earlier launches goes too or, with no file open, the timing log that belongs to no file.
 - View sends a report through the proxy your system is set to use, and also trusts the certificates your system trusts, such as your company's own. It does not ask for a proxy's name and password. When the proxy or a certificate stops the sending, the window says so: save a zip and upload it in your browser.
 - {cmd:report.send} needs a title, of up to 200 characters, and a description, of up to 20,000.
 - A report takes up to 5 pictures, PNG or JPEG, each up to 10 MB. A saved zip is at most 20 MB: remove a picture or the snapshot if View says it is larger.

@@ -7,6 +7,7 @@ use std::fs::{File, TryLockError};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use ifpdf_view_drawing::PictureProfile;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
@@ -336,6 +337,24 @@ impl Session {
             let host = self.source_path(document).is_none();
             let layers = self.layers_of(*window).and_then(Result::ok);
             let configuration = layers.and_then(|layers| view.layers.picked(layers));
+            // An extension's own: the profile it gave, which View stores nowhere. One the same as
+            // the file's replaces nothing, and nothing is lost with it.
+            let given = matches!(
+                self.picture_profile(document),
+                Some(PictureProfile::Given { .. })
+            );
+            let profile = view.given().filter(|_| given).map(|gift| {
+                let name = crate::remarks::named(&gift.profile.name).unwrap_or_default();
+                let giver = self.guest(gift.by).map_or_else(
+                    || plain(gift.by),
+                    |guest| Text::Key(TextKey::message(&guest.about().name)),
+                );
+                let given = Text::Message {
+                    key: TextKey::message("update-lost-profile"),
+                    args: vec![("profile", name)],
+                };
+                Text::Join(vec![given, plain(" "), giver])
+            });
             let lost = [
                 count("update-lost-kinds", inks.own_values()),
                 count("update-lost-hidden", inks.hidden_count()),
@@ -345,6 +364,7 @@ impl Session {
                 }),
                 count("update-lost-layers", view.layers.changes.len()),
                 substrate.then(|| Text::Key(TextKey::message("update-lost-substrate"))),
+                profile,
                 count("update-lost-points", view.meter.points().len()),
                 host.then(|| Text::Key(TextKey::message("update-lost-host"))),
             ];
@@ -379,6 +399,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::fs::{File, TryLockError};
     use std::io;
     use std::sync::{Arc, Barrier};
@@ -407,14 +428,16 @@ mod tests {
             }],
         };
         let now = 1000 + KEPT;
-        let emptied = || {
+        // What stands in the folder, by name and length: a red run tells it.
+        let stood = || {
             let files = std::fs::read_dir(&folder)
                 .unwrap()
                 .map(|file| file.unwrap());
             let files = files.map(|file| (file.file_name(), file.metadata().unwrap().len()));
-            files.eq([(super::FILE.into(), 0)])
+            files.collect::<Vec<(OsString, u64)>>()
         };
-        for _ in 0..200 {
+        let emptied: [(OsString, u64); 1] = [(super::FILE.into(), 0)];
+        for round in 0..200 {
             kept.write(&folder).unwrap();
             let start = Arc::new(Barrier::new(4));
             let readers = [(); 4].map(|()| {
@@ -425,15 +448,16 @@ mod tests {
                 })
             });
             let read = readers.map(|reader| reader.join().unwrap());
-            assert_eq!(read.iter().flatten().collect::<Vec<_>>(), [&kept]);
-            assert!(emptied());
+            let read: Vec<_> = read.iter().flatten().collect();
+            assert_eq!(read, [&kept], "round {round}: {:?} stood", stood());
+            assert_eq!(stood(), emptied, "round {round}");
         }
 
         kept.write(&folder).unwrap();
         assert_eq!(Reopen::claim(&folder, now + 1), None);
         std::fs::write(folder.join(super::FILE), b"{\"version\":1,").unwrap();
         assert_eq!(Reopen::claim(&folder, now), None);
-        assert!(emptied());
+        assert_eq!(stood(), emptied, "after a broken list");
 
         // A folder without locks: the list once all the same.
         kept.write(&folder).unwrap();

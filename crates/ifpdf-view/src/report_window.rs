@@ -1119,8 +1119,10 @@ fn lower(
     rows.push(row(name, NewWidget::new(pictures)).erased());
     rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
 
-    // What else goes, the privacy page, the upload line.
-    rows.push(label(say("report-note", &[]), SECONDARY).erased());
+    // What else goes, the privacy page, the upload line. A sent report's lines come over them, in
+    // sight at once in the window as it opens: the line of what goes is long.
+    let over = rows.len();
+    let mut told: Rows = Vec::new();
     rows.push(linked(
         say("report-privacy", &[]),
         PRIVACY.to_string(),
@@ -1141,6 +1143,8 @@ fn lower(
         }
         upload => rows.extend(upload),
     }
+    // The long line last: the short links over it stay in sight.
+    rows.push(label(say("report-note", &[]), SECONDARY).erased());
     rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
 
     // The report Stop came too late for stays in sight whatever comes after it.
@@ -1183,10 +1187,10 @@ fn lower(
             opens,
         } => {
             let line = say("report-sent", &[("number", number.to_string())]);
-            rows.push(label(line, TEXT_COLOR).erased());
+            told.push(label(line, TEXT_COLOR).erased());
             let after = (model.lines.after.as_ref(), 0.0);
-            rows.push(program_line((texts, language), after, &mut kept.after));
-            rows.push(status((link, *opens), texts, language, (bound, kept)));
+            told.push(program_line((texts, language), after, &mut kept.after));
+            told.push(status((link, *opens), texts, language, (bound, kept)));
             let (line, buttons): (Option<String>, Vec<(&str, &str)>) = match &model.pdf {
                 Pdf::None => (None, Vec::new()),
                 Pdf::Uploading { part, parts } => {
@@ -1229,9 +1233,14 @@ fn lower(
                         bound,
                     );
                 }
-                rows.push(NewWidget::new(pdf).erased());
+                told.push(NewWidget::new(pdf).erased());
             }
         }
+    }
+
+    if !told.is_empty() {
+        told.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
+        rows.splice(over..over, told);
     }
 
     // The last save, under the state's line: it says nothing of the sending. A refusal of a picture
@@ -1426,7 +1435,6 @@ mod tests {
     };
     use masonry::kurbo::{Rect, Vec2};
     use masonry::peniko::ImageData;
-    use masonry::theme::default_property_set;
     use masonry::widgets::{Button, Label};
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::{Value, json};
@@ -1436,7 +1444,7 @@ mod tests {
         MIN_SIZE, Model, NAME_IDS, ROOT, Root, SIZE, State, TITLE_AREA, act, root, show, thumbnail,
     };
     use crate::settings_window::WINDOW;
-    use crate::testing::texts_named;
+    use crate::testing::{default_property_set, texts_named};
     use crate::widgets::link::Link;
     use crate::widgets::scroll::clear_of_bar;
     use crate::widgets::text_edit::TextEdit;
@@ -1820,6 +1828,49 @@ mod tests {
                 "sent"
             );
             assert!(found.iter().any(|(label, _)| *label == long("After")));
+        }
+    }
+
+    /// the line that names all that goes stands whole at the window's least size, in both
+    /// languages: wrapped within the column, with no row over its end.
+    #[test]
+    fn the_note_of_what_goes_stands_whole() {
+        let shot = picture();
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        for language in [Language::ENGLISH, Language::RUSSIAN] {
+            let note = super::say(texts, &language, "report-note", &[]);
+            let bench = high(full(language, &shot), Some(&shot), MIN_SIZE);
+            let found = labels(&bench);
+            let (_, place) = (found.iter().find(|(label, _)| *label == note)).expect("the line");
+            let title = bench.harness.get_widget(super::TITLE).id();
+            let column = box_of(&bench, title).x1;
+            assert!(place.x1 <= column, "{place} passes the column at {column}");
+            let lines = place.height() / f64::from(super::TEXT_SIZE);
+            assert!(lines > 3.0, "{place} holds {lines} lines");
+            crate::testing::rows_apart(&bench.harness, super::LOWER);
+        }
+    }
+
+    /// the number of a sent report, its link and its Copy Link are in sight whole in the
+    /// window as it opens, with the fullest rows over them, however long the line of what goes is.
+    #[test]
+    fn a_sent_report_is_told_in_sight() {
+        let shot = picture();
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        for language in [Language::ENGLISH, Language::RUSSIAN] {
+            let bench = bench(sent(language.clone(), &shot, true), Some(&shot));
+            let edge = bench.harness.get_widget(ROOT).ctx().bounding_box().y1;
+            let number = [("number", "1003".to_string())];
+            let line = super::say(texts, &language, "report-sent", &number);
+            let copy = super::say(texts, &language, "report-copy-link", &[]);
+            let found = labels(&bench);
+            for text in [line, copy] {
+                let place = found.iter().find(|(label, _)| *label == text);
+                let (_, place) = place.unwrap_or_else(|| panic!("no {text}: {found:?}"));
+                assert!(place.y1 <= edge, "{text}: {place} is under {edge}");
+            }
         }
     }
 

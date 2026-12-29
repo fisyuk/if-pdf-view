@@ -895,7 +895,7 @@ mod tests {
         params.scale_factor = scale;
         params.background_color = masonry::peniko::Color::WHITE;
         let root = masonry::core::NewWidget::new(Blocks(blocks));
-        let properties = masonry::theme::default_property_set();
+        let properties = crate::testing::default_property_set();
         masonry_testing::TestHarness::create_with(properties, root, params)
     }
 

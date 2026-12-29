@@ -16,7 +16,6 @@ The {panel:view.objects} drawer lists the page's Form XObjects (parts kept in th
 3. Click a row to select it. Its box (2) stays outlined while {panel:view.objects} is open and the pointer is on no other row, and its properties show under the tree. In the picture the copy **10 of 12** is selected.
 4. Fold or unfold an object's row by its arrow or by a double click on the row. A group opens at first, unless it is a grid of copies; every other object with objects inside starts folded.
 5. Under the properties, click {cmd:objects.show} (3): the box of the selected object fills the window.
-6. When a list is longer than 50 rows, click **… and N more** to show it whole.
 
 ## Good to know
 

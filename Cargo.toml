@@ -81,7 +81,7 @@ tiny-skia = "0.12"
 smithay-client-toolkit = { version = "0.19.2", default-features = false }
 tar = { version = "0.4", default-features = false }
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["env-filter", "fmt", "std"] }
 ui-events-winit = "0.3.0"
 # Without TLS of its own. `crates/ifpdf-view-net` stands on its `unversioned` module, which may change with a minor
 # version.

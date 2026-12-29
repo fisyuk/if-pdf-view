@@ -3706,7 +3706,7 @@ mod tests {
             };
             let row = super::build(registrar.text_tables(), &row, false, &mut Vec::new());
             let row = NewWidget::new(Align::left(row));
-            let theme = masonry::theme::default_property_set();
+            let theme = crate::testing::default_property_set();
             let mut harness = TestHarness::create_with_size(theme, row, (100, 24));
             let picture = harness.render();
             let places = (0..24).flat_map(|y| (0..24).map(move |x| (x, y)));

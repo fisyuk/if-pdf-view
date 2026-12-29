@@ -2752,7 +2752,6 @@ mod tests {
     };
     use masonry::kurbo::{Point, Rect, Size, Vec2};
     use masonry::parley::{Affinity, Cursor, Layout, Selection};
-    use masonry::theme::default_property_set;
     use masonry::widgets::ButtonPress;
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::{Value, json};
@@ -2770,7 +2769,8 @@ mod tests {
     use crate::settings_window::WINDOW;
     use crate::shell::Shell;
     use crate::testing::{
-        down_at, give, nodes_of, press_at, reader, rect_in, text_menu, texts_named, up_at,
+        default_property_set, down_at, give, nodes_of, press_at, reader, rect_in, text_menu,
+        texts_named, up_at,
     };
     use crate::view::tests::Stub;
     use crate::widgets::icon::{IconButton, Pressed};

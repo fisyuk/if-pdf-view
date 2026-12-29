@@ -174,10 +174,10 @@ pub(crate) fn became(seen: &[Seen], waited: bool) -> Option<Became> {
 mod tests {
     use masonry::core::keyboard::{Code, Key, KeyState};
     use masonry::core::{KeyboardEvent, Modifiers, NewWidget, TextEvent};
-    use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
     use super::{Asked, Asker, Became, Holds, Seen, Takes, asked, became, takes};
+    use crate::testing::default_property_set;
     use crate::widgets::text_edit::TextEdit;
 
     /// Copy, Cut and Paste go by the character, and by the key's place where the character is

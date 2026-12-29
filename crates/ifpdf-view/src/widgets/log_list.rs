@@ -533,10 +533,10 @@ mod tests {
 
     use ifpdf_view_commands::timing::{Event, Value};
     use ifpdf_view_commands::{Key, Language, Registrar, ViewExtension};
-    use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
     use super::{LogList, ROW};
+    use crate::testing::default_property_set;
 
     /// Action rows (`refused`, no window) numbered from `from`.
     fn rows(from: u64, count: u64) -> Vec<Arc<Event>> {

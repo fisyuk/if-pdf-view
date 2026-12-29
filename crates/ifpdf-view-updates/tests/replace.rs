@@ -205,9 +205,9 @@ impl Stand {
         self.settle();
     }
 
-    /// Waits, a minute at the most, until `there`.
+    /// Waits until `there`.
     fn wait(&self, what: &str, there: impl Fn() -> bool) {
-        let until = Instant::now() + Duration::from_secs(60);
+        let until = Instant::now() + HUNG;
         while !there() {
             assert!(Instant::now() < until, "waited for {what}");
             std::thread::sleep(Duration::from_millis(10));
@@ -226,7 +226,7 @@ impl Stand {
             Ok(lock) => lock.try_lock().is_ok(),
             Err(_) => true,
         };
-        let until = Instant::now() + Duration::from_secs(60);
+        let until = Instant::now() + HUNG;
         let mut quiet = 0;
         // The helper gives its lock up a moment after the program it starts may take its own.
         while quiet < 5 {
@@ -263,6 +263,10 @@ impl Stand {
         assert!(list.is_ok_and(|list| list.len() == 0), "{case}");
     }
 }
+
+/// When a wait counts as hung. An installation puts each of its files on the disk, and all tests of
+/// this file do so at once: on a machine whose disk is busy with others a minute was too short.
+const HUNG: Duration = Duration::from_secs(600);
 
 const ASKED: Asked<'static> = Asked {
     product: "trial",

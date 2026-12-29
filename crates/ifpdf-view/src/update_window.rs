@@ -826,11 +826,11 @@ pub(crate) mod tests;
 mod width_tests {
     use std::time::Instant;
 
-    use masonry::theme::default_property_set;
     use masonry::widgets::Flex;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
     use super::{BODY, CONTENT, Line, Model, SCROLL, SIZE, root, show};
+    use crate::testing::default_property_set;
 
     /// The window `times` as wide as at first, showing `lines`.
     fn window(times: f64, lines: Vec<Line>) -> TestHarness<Flex> {

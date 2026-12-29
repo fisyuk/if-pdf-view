@@ -244,7 +244,7 @@ fn the_print_of_a_page() {
 /// and the plates go on.
 fn job_held(bench: &mut Bench, stub: &Stub) {
     let ppi = bench.view().ppi();
-    let start = crate::hang_tests::start();
+    let mut start = crate::hang_tests::start();
     loop {
         bench.session.poll(&bench.jobs);
         (0..stub.calls()).for_each(|index| stub.open(index));
@@ -257,7 +257,7 @@ fn job_held(bench: &mut Bench, stub: &Stub) {
             call.gate.1.notify_all();
         }
         drop(calls);
-        start.check("a composite job starts");
+        start.polled(&bench.session, "a composite job starts");
         std::thread::sleep(Duration::from_millis(1));
     }
 }

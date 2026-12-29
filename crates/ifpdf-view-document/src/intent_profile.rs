@@ -57,6 +57,9 @@ pub enum NotUsed {
     Space(String),
     /// The profile is larger than the engine takes.
     TooLarge,
+    /// The file has more profiles than the engine reads of one, and this one is past them: the
+    /// intent's own entry says so ([`MANY_PROFILES`]).
+    TooMany,
     /// The profile does not decode, is no whole profile, or gives no link.
     Damaged,
 }
@@ -125,8 +128,9 @@ fn refused(
     match (&data.profile, intent.profile) {
         // Shorter than a header, it has no space.
         (Some(profile), _) => (profile.space.clone()).map_or(NotUsed::Damaged, NotUsed::Space),
-        // The report has no profile for a failed decoding of any kind: the stream tells which.
-        (None, Some(id)) => (decoded(engine, id, PROFILE_BYTES).err()).unwrap_or(NotUsed::Damaged),
+        // The report has no profile for a failed decoding of any kind: the stream tells which. One
+        // that decodes was left out by the engine's bound alone.
+        (None, Some(id)) => (decoded(engine, id, PROFILE_BYTES).err()).unwrap_or(NotUsed::TooMany),
         (None, None) if data.profile_ref => NotUsed::External,
         (None, None) => NotUsed::NoProfile,
     }
@@ -241,7 +245,7 @@ fn refusal(engine: &ifpdf_model::Document, id: ObjId) -> Option<Refused> {
     }
 }
 
-/// The bytes of the profile's stream, `most` at most.
+/// The bytes of the profile's stream, `most` at most; an image is no profile.
 fn decoded(engine: &ifpdf_model::Document, id: ObjId, most: usize) -> Result<Vec<u8>, NotUsed> {
     let value = engine.value(id).ok().flatten().ok_or(NotUsed::Damaged)?;
     let stream = value.stream().ok_or(NotUsed::Damaged)?;
@@ -250,6 +254,7 @@ fn decoded(engine: &ifpdf_model::Document, id: ObjId, most: usize) -> Result<Vec
     match engine.decode(stream, most, &mut work, |block| {
         bytes.extend_from_slice(block);
     }) {
+        Ok(read) if read.image.is_some() => Err(NotUsed::Damaged),
         Ok(_) => Ok(bytes),
         Err(error) if error.kind == ifpdf_model::ErrorKind::Limit => Err(NotUsed::TooLarge),
         Err(_) => Err(NotUsed::Damaged),
@@ -325,6 +330,7 @@ mod tests {
     fn the_profile_of_the_printing_condition_or_the_reason() {
         let cmyk = |name: &str| profile_of(name, b"CMYK");
         let whole = |profile: Vec<u8>| Embedded::Profile(profile);
+        let rgb = |name: &str| whole(profile_of(name, b"RGB "));
         let half = {
             let whole = cmyk("Half");
             whole[..whole.len() / 2 + 32].to_vec()
@@ -378,6 +384,19 @@ mod tests {
                 "a stream that does not decode",
                 vec![("GTS_PDFX", Embedded::Undecodable)],
                 Err(NotUsed::Damaged),
+            ),
+            (
+                "an image",
+                vec![("GTS_PDFX", Embedded::Image)],
+                Err(NotUsed::Damaged),
+            ),
+            (
+                "past the engine's bound: first in its order, last in the engine's",
+                (1..=super::REASONS)
+                    .map(|n| ("GTS_PDFA1", rgb(&format!("Screen {n}"))))
+                    .chain([("GTS_PDFX", rgb("Press"))])
+                    .collect(),
+                Err(NotUsed::TooMany),
             ),
             (
                 "cut to half",

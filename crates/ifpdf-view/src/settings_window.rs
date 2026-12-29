@@ -1709,7 +1709,6 @@ mod tests {
     };
     use masonry::dpi::PhysicalSize;
     use masonry::kurbo::{Point, Vec2};
-    use masonry::theme::default_property_set;
     use masonry::widgets::{Checkbox, Label};
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::json;
@@ -1722,7 +1721,7 @@ mod tests {
     use crate::frame::tests::{Dye, kept_methods};
     use crate::shell::Shell;
     use crate::shortcuts_page::Page;
-    use crate::testing::{options, reader};
+    use crate::testing::{default_property_set, options, reader};
     use crate::view::tests::{File, Stub};
     use crate::widgets::amount::{Amount, Typed};
     use crate::widgets::choice::Segment;

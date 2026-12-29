@@ -37,6 +37,16 @@ pub(crate) struct Passes {
     /// The reading last begun: one runs at a time, whoever's it is. None once its pass is let go:
     /// what its job still gives is dropped.
     reading: Option<Reading>,
+    /// The page of the piece last begun in each window's search, a block or the extension's own: one
+    /// that fails gives no page. None of a piece whose page was in no pass.
+    pieces: HashMap<WindowId, PieceOf>,
+}
+
+/// The page of a pass a piece in flight is of.
+struct PieceOf {
+    of: (DocumentId, Finder),
+    how: Drawn,
+    page: usize,
 }
 
 /// The reading of a pass that runs, or ran last.
@@ -984,6 +994,7 @@ impl Session {
         };
         let document = open.document.clone();
         let kept = (open.codes).own_store(User::Finder(finder), &document, most);
+        self.piece_begun(window, finder, page);
         let handle = jobs.spawn(Job::new(move |stop| {
             let _flies = flies;
             let start = Instant::now();
@@ -1036,28 +1047,50 @@ impl Session {
         true
     }
 
+    /// A piece of a window's search has begun, of `page`: if it fails, that page ends. One of a
+    /// page that is not in work now ends none.
+    pub(super) fn piece_begun(&mut self, window: WindowId, finder: Finder, page: usize) {
+        let works = self.in_work(window, finder) == Some(page);
+        let view = self.views.get(&window).filter(|_| works);
+        let piece = view.and_then(|view| {
+            Some(PieceOf {
+                of: (view.document?, finder),
+                how: view.read_as(),
+                page,
+            })
+        });
+        match piece {
+            Some(piece) => _ = self.passes.pieces.insert(window, piece),
+            None => _ = self.passes.pieces.remove(&window),
+        }
+    }
+
     /// What a piece of a finder's search gave: a block of its pass is handed to the pass, while its
-    /// page is held; an error ends the page in work, but a stop. Any other result is given back.
+    /// page is held. An error, but a stop, ends the piece's own page, which the pass may have left
+    /// for another meanwhile. Any other result is given back, but the error of a piece whose page was
+    /// in no pass where one is in work now: it is no end of that pass.
     pub(crate) fn pass_taken(
         &mut self,
         window: WindowId,
         finder: Finder,
         result: JobResult,
     ) -> Result<JobResult, bool> {
+        let piece = (self.passes.pieces.remove(&window)).filter(|piece| piece.of.1 == finder);
         let value = match result {
             Ok(value) => value,
             Err(error) => {
-                let id = self.views.get(&window).and_then(|view| view.document);
-                let how = self.views.get(&window).map(|view| view.read_as());
-                let (Some(page), Some(id), Some(how)) = (self.in_work(window, finder), id, how)
-                else {
+                if piece.is_none() && self.in_work(window, finder).is_none() {
                     return Ok(Err(error));
-                };
+                }
                 if matches!(error, JobError::Stopped) {
                     return Err(false);
                 }
-                if let Some(of) = self.page_run_mut((id, finder), &how, page) {
-                    of.end = Some(End::Failed(error.to_error()));
+                let error = error.to_error();
+                let of =
+                    piece.and_then(|piece| self.page_run_mut(piece.of, &piece.how, piece.page));
+                match of {
+                    Some(of) => of.end = Some(End::Failed(error)),
+                    None => tracing::warn!(finder = finder.0, %error, "a piece of no page failed"),
                 }
                 return Err(true);
             }
@@ -1262,6 +1295,8 @@ impl Session {
     /// one it left goes, unless another window's search or frame draws through it; the pages of a
     /// document that closed are forgotten.
     pub(super) fn codes_left_behind(&mut self) {
+        let views = &self.views;
+        (self.passes.pieces).retain(|window, _| views.contains_key(window));
         let keys: Vec<(DocumentId, Finder)> = self.passes.runs.keys().copied().collect();
         for (id, finder) in keys {
             let views = &self.views;

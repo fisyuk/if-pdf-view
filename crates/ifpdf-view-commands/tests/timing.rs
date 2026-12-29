@@ -381,12 +381,31 @@ fn disk_logs(logs: &Path) -> Vec<(String, u64)> {
     listed
 }
 
-/// A fresh folder under the system's temporary one.
-fn folder(name: &str) -> PathBuf {
-    let folder = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+/// A fresh folder under the system's temporary one, removed at the test's end, a failed one's too.
+/// Declared before the bench, it outlives what the session has open in it. Its name is one the
+/// sweep of the package's own tests knows (`folder_tests.rs`): what a killed run left goes there.
+struct Folder(PathBuf);
+
+impl std::ops::Deref for Folder {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn folder(name: &str) -> Folder {
+    let name = format!("ifpdf-view-{name}-{}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
     let _ = std::fs::remove_dir_all(&folder);
     std::fs::create_dir_all(&folder).unwrap();
-    folder
+    Folder(folder)
 }
 
 /// The file's lines as JSON objects, each with its top-level keys in the line's order (the
@@ -597,7 +616,6 @@ fn the_saved_log_is_well_formed() {
         }
     }
     eprintln!("t-e1: {:.1} s", started.elapsed().as_secs_f64());
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// no personal data in the saved log, the disk logs and a report made without the file.
@@ -672,10 +690,8 @@ fn the_saved_log_holds_no_personal_data() {
             );
         }
     }
-    let listed: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    let listed: Vec<_> = std::fs::read_dir(&*dir).unwrap().collect();
     assert_eq!(listed.len(), 1, "the PDF's folder lists the PDF alone");
-    let _ = std::fs::remove_dir_all(&dir);
-    let _ = std::fs::remove_dir_all(&out);
 }
 
 /// the setting "Keep Timing Logs of Files": on in a stored arrangement that does not name
@@ -770,14 +786,13 @@ fn the_setting_keeps_the_disk_logs() {
         Some(false),
         "the menu's check off from the start"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// a file's log begun after the adapter is known names it, its kind, the
 /// graphics interface and the renderer in its first line; one begun before has none of them.
 #[test]
 fn the_log_names_what_draws() {
-    let dir = folder("137-t-4");
+    let dir = folder("137-t-4-names");
     let logs = dir.join("logs");
     let mut bench = Bench::new();
     bench.session.set_log_folder(Some(logs.clone()));
@@ -811,7 +826,6 @@ fn the_log_names_what_draws() {
             false => assert_eq!(fields, [None; 4]),
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 
@@ -871,7 +885,6 @@ fn an_open_log_names_the_new_renderer() {
     let later = documents().into_iter().find(|name| *name != first);
     let head = (vec!["processor".to_string()], Vec::new());
     assert_eq!(read(&later.expect("the second file's log")), head);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The names in a folder, sorted.
@@ -1065,7 +1078,6 @@ fn the_report_is_one_zip() {
         "mine"
     );
     assert_eq!(listing(&dir), before, "nothing made");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// a save that succeeds takes back the message of the save that failed before it, the
@@ -1109,7 +1121,6 @@ fn the_last_save_wins() {
     save(&mut bench, &dir.join("three.jsonl"));
     assert_eq!(message(&bench), Some("open.path"), "another's message");
     saved(&bench, "three.jsonl");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The ordinal of the last action of `command` in `window`.

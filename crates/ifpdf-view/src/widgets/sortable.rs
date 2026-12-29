@@ -458,11 +458,11 @@ mod tests {
     use masonry::core::{ErasedAction, NewWidget, PointerButton, TextEvent, WidgetTag};
     use masonry::kurbo::{Point, Vec2};
     use masonry::layout::AsUnit;
-    use masonry::theme::default_property_set;
     use masonry::widgets::{Flex, Label, SizedBox};
     use masonry_testing::{TestHarness, TestHarnessParams};
 
     use super::{Dropped, ROW, Sortable};
+    use crate::testing::default_property_set;
     use crate::widgets::scroll::Scroll;
 
     const BOX: WidgetTag<Scroll<Flex>> = WidgetTag::named("scroll");

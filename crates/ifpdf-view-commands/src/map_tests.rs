@@ -90,7 +90,10 @@ fn rest(bench: &mut Bench, stub: &Stub, at: Option<[f64; 2]>) -> String {
                 true => '?',
             });
         }
-        stub.open_all();
+        // Only those labeled go on: a call that came since the look above stays at its gate, and
+        // its job among the running, until the next one tells whose it is.
+        (0..from + labels.len()).for_each(|index| stub.open(index));
+        stub.open_composites();
         let waits = bench.session.busy() || bench.session.wake_at().is_some();
         quiet = if waits { 0 } else { quiet + 1 };
         start.check(format_args!("the rest comes: {labels}"));

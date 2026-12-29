@@ -201,17 +201,36 @@ fn picture(bench: &Bench) -> (Vec<&'static str>, String) {
     (on, status(bench))
 }
 
-/// The rows of a panel: whether each is highlighted and dimmed, and its tooltip in English.
-fn rows(bench: &Bench, id: &str) -> Vec<(bool, bool, Option<String>)> {
+/// The items of the panel `id`.
+fn items(bench: &Bench, id: &str) -> Vec<Content> {
     let panel = bench.registrar.find_panel(id).expect("the panel");
     let content = panel.content(&crate::PanelView::new(&bench.session, bench.window).of(id));
-    let Content::List(items) = content else {
-        panic!("no list: {content:?}");
-    };
+    match content {
+        Content::List(items) => items,
+        content => panic!("no list: {content:?}"),
+    }
+}
+
+/// The long list of the panel `id`.
+fn list(bench: &Bench, id: &str) -> crate::PanelRows {
+    let list = items(bench, id).into_iter().find_map(|item| match item {
+        Content::Rows(list) => Some(list),
+        _ => None,
+    });
+    list.expect("its long list")
+}
+
+/// The rows of a panel, those of its long list among them: whether each is highlighted and dimmed, and
+/// its tooltip in English.
+fn rows(bench: &Bench, id: &str) -> Vec<(bool, bool, Option<String>)> {
     let say = |tip: Text| {
         crate::panels::lines(bench.registrar.text_tables(), &Content::Label(tip)).concat()
     };
-    let rows = items.into_iter().filter_map(|item| match item {
+    let items = items(bench, id).into_iter().flat_map(|item| match item {
+        Content::Rows(list) => list.rows.into_iter().filter_map(|(_, row)| row).collect(),
+        item => vec![item],
+    });
+    let rows = items.filter_map(|item| match item {
         Content::Row {
             selected,
             dimmed,
@@ -682,6 +701,80 @@ fn the_objects_follow_the_layers() {
     bench.run("layer.all", json!({}));
     assert_eq!(row(&bench), seen, "all layers");
     bench.drain(&stub);
+}
+
+/// a row asked alone is that of the whole list, in Layers on a page and on one where a
+/// layer not painted there stands over one that is, and in Objects; each says its parent, the nearest row
+/// before it one level up.
+#[test]
+fn the_rows_asked_are_those_of_the_whole() {
+    let check = |bench: &mut Bench, panel: &str| -> crate::PanelRows {
+        let window = bench.window;
+        bench.near(window, 0..u32::MAX);
+        let whole = list(bench, panel);
+        let level = |row: &Option<Content>| match row {
+            Some(Content::Row { tree, .. }) => tree.expect("a tree's row"),
+            row => panic!("no row: {row:?}"),
+        };
+        assert_eq!(whole.rows.len(), whole.count as usize, "{panel}");
+        for (index, (at, row)) in whole.rows.iter().enumerate() {
+            assert_eq!(*at as usize, index, "{panel}");
+            let own = level(row);
+            let mut before = whole.rows[..index].iter().rev();
+            let above = before.find(|(_, row)| level(row).level + 1 == own.level);
+            assert_eq!(own.parent, above.map(|(at, _)| *at), "{panel}, {at}");
+            bench.near(window, *at..at + 1);
+            let alone = list(bench, panel);
+            assert_eq!(alone.count, whole.count, "{panel}, {at}");
+            assert_eq!(alone.rows, [(*at, row.clone())], "{panel}, {at}");
+        }
+        whole
+    };
+
+    let folder = Folder::new("rows-asked");
+    let stub = Stub::inks();
+    let mut bench = Bench::new(stub.clone(), 2);
+    bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+    let path = folder.file("configurations.pdf", &configurations_pdf());
+    bench.open(&path);
+    bench.drain(&stub);
+    bench.run("layer.fold", json!({ "node": "0", "folded": true }));
+    let layers = check(&mut bench, crate::panels::LAYERS);
+    assert!(layers.count >= 8, "{}", layers.count);
+    bench.run("layer.configuration", json!({ "configuration": 3 }));
+    bench.run("view.page.next", json!({}));
+    check(&mut bench, crate::panels::LAYERS);
+    bench.near(bench.window, 0..u32::MAX);
+    assert!(!layer_lines(&bench)["Notes"].0, "over Artwork");
+    bench.drain(&stub);
+
+    let path = folder.file("sheet.pdf", &super::layout_sheet().bytes);
+    let mut bench = Bench::new(Stub::new([1000.0, 800.0], false), 2);
+    let points = bench.registrar.give_points(&mut bench.session);
+    points.expect("View's points hold");
+    bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+    bench.open(&path);
+    let objects = json!({ "id": crate::panels::OBJECTS, "open": true });
+    bench.run("window.drawer", objects);
+    bench.session.settle(&bench.jobs);
+    fn opened(node: &ifpdf_view_qc::layout::Node, out: &mut Vec<Value>) {
+        if !node.children.is_empty() {
+            out.push(json!({ "form": node.form, "placement": node.placement, "folded": false }));
+            node.children.iter().for_each(|child| opened(child, out));
+        }
+    }
+    let mut folds = Vec::new();
+    let layout = bench.session.objects_layout(bench.window);
+    let roots = &layout.expect("the page's objects").roots;
+    opened(
+        super::named(roots, "Block one").expect("the block"),
+        &mut folds,
+    );
+    for fold in folds {
+        bench.run("objects.fold", fold);
+    }
+    let objects = check(&mut bench, crate::panels::OBJECTS);
+    assert!(objects.count > 10, "{}", objects.count);
 }
 
 /// The layers' rows in English, by name: whether dimmed, and the tooltip's lines under the name.

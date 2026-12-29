@@ -1,7 +1,7 @@
-//! A long list of an extension's in a drawer: one widget as
-//! high as all its rows, with places for the rows in view alone, one more on each side, and the row
-//! with the focus with its neighbors. The drawer's [`Scroll`](super::scroll::Scroll) tells it of
-//! every scroll and layout ([`Rows::told`]); it tells the frame which places it has
+//! A long list of a panel, an extension's in a drawer, Objects or Layers:
+//! one widget as high as all its rows, with places for the rows in view alone, one more on
+//! each side, and the row with the focus with its neighbors. The [`Scroll`](super::scroll::Scroll) it
+//! stands in tells it of every scroll and layout ([`Rows::told`]); it tells the frame which places it has
 //! ([`RowsNear`]), and the frame brings the rows into them ([`Rows::fill`]).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +16,7 @@ use masonry::core::{
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Rect, Size};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
+use masonry::theme::DEFAULT_GAP;
 use tracing::{Span, trace_span};
 
 /// How much of a row may be out of view for it to count as whole there: the tops stand on whole
@@ -31,14 +32,19 @@ pub(crate) struct Made {
     pub steps: bool,
 }
 
+/// The ranges the frame is told, and as of then the rows Tab may come to ([`Rows::in_view`]).
+type Told = (Vec<Range<u32>>, Option<Range<u32>>);
+
 pub(crate) struct Rows {
     panel: String,
     id: String,
     count: u32,
     height: f64,
+    /// Between two rows.
+    gap: f64,
     places: BTreeMap<u32, (WidgetPod<Place>, Option<Made>)>,
-    /// The ranges the frame was told last.
-    told: Option<Vec<Range<u32>>>,
+    /// What the frame was told last.
+    told: Option<Told>,
     /// The list's top in the view and the view's height, as of the last telling.
     stood: Option<(f64, f64)>,
     /// The place whose row had the focus as it was made anew: kept like the focused one until the
@@ -48,6 +54,11 @@ pub(crate) struct Rows {
     name: String,
 }
 
+/// Between two rows of a list, `apart` or back to back.
+fn gap(apart: bool) -> f64 {
+    if apart { DEFAULT_GAP.get() } else { 0.0 }
+}
+
 impl Rows {
     pub(crate) fn new(shown: &PanelRows, name: String) -> Rows {
         Rows {
@@ -55,6 +66,7 @@ impl Rows {
             id: shown.id.clone(),
             count: shown.count,
             height: shown.height,
+            gap: gap(shown.apart),
             places: BTreeMap::new(),
             told: None,
             stood: None,
@@ -63,13 +75,18 @@ impl Rows {
         }
     }
 
-    /// Brings the same list to its number of rows and their height.
-    pub(crate) fn set(this: &mut WidgetMut<'_, Self>, count: u32, height: f64) {
+    /// Whose list it is, as [`PanelRows::list`].
+    pub(crate) fn list(&self) -> (&str, &str) {
+        (&self.panel, &self.id)
+    }
+
+    /// Brings the same list to its number of rows, their height and whether they stand apart.
+    pub(crate) fn set(this: &mut WidgetMut<'_, Self>, count: u32, (height, apart): (f64, bool)) {
         let w = &mut *this.widget;
-        if (w.count, w.height) == (count, height) {
+        if (w.count, w.height, w.gap) == (count, height, gap(apart)) {
             return;
         }
-        (w.count, w.height) = (count, height);
+        (w.count, w.height, w.gap) = (count, height, gap(apart));
         for (_, (place, _)) in w.places.split_off(&count) {
             this.ctx.remove_child(place);
         }
@@ -77,11 +94,16 @@ impl Rows {
         this.ctx.request_layout();
     }
 
+    /// From the top of a row to that of the next.
+    fn step(&self) -> f64 {
+        self.height + self.gap
+    }
+
     /// The rows from the `from`th pixel of the list to the `to`th, those it cuts too.
     fn rows_in(&self, from: f64, to: f64) -> Range<u32> {
         let count = f64::from(self.count);
-        let first = (from / self.height).floor().clamp(0.0, count);
-        let last = (to / self.height).ceil().clamp(first, count);
+        let first = ((from + self.gap) / self.step()).floor().clamp(0.0, count);
+        let last = (to / self.step()).ceil().clamp(first, count);
         // Whole numbers within a `u32` by the clamps.
         first as u32..last as u32
     }
@@ -142,18 +164,36 @@ impl Rows {
             this.ctx.children_changed();
             this.ctx.request_layout();
         }
-        if w.told.as_ref() != Some(&ranges) {
-            w.told = Some(ranges.clone());
+        // At an end of the list, and beside the focused row, the rows in view change with the ranges
+        // staying: the frame is told then too, for the stop of Tab goes with them.
+        let now = (ranges, w.in_view());
+        if w.told.as_ref() != Some(&now) {
+            let ranges = now.0.clone();
+            w.told = Some(now);
             let (panel, id) = (w.panel.clone(), w.id.clone());
             this.ctx
                 .submit_action::<RowsNear>(RowsNear { panel, id, ranges });
         }
     }
 
-    /// The rows it asks for its view: those in it with one more on each side.
+    /// The rows in view, cut ones too; of a list that is out of view the row next to it, so that Tab
+    /// comes to the list there too.
     pub(crate) fn in_view(&self) -> Option<Range<u32>> {
         let (top, view) = self.stood?;
-        Some(self.beside(&self.rows_in(-top, -top + view)))
+        let seen = self.rows_in(-top, -top + view);
+        Some(if seen.is_empty() {
+            self.beside(&seen)
+        } else {
+            seen
+        })
+    }
+
+    /// The rows made as the list's stop of Tab.
+    #[cfg(test)]
+    pub(crate) fn stops(&self) -> Vec<u32> {
+        let stop = |(_, made): &(_, Option<Made>)| made.as_ref().is_some_and(|made| made.stop);
+        let stops = self.places.iter().filter(|(_, place)| stop(place));
+        stops.map(|(index, _)| *index).collect()
     }
 
     /// Whether there is a place for the row `index`.
@@ -165,6 +205,17 @@ impl Rows {
     pub(crate) fn lacks(&self, index: u32, now: (Option<&Content>, bool, bool)) -> bool {
         let same = |made: &Made| (made.row.as_ref(), made.stop, made.steps) == now;
         (self.places.get(&index)).is_some_and(|(_, was)| !was.as_ref().is_some_and(same))
+    }
+
+    /// Whether the place of the row `index` is there and has had no row yet.
+    pub(crate) fn blank(&self, index: u32) -> bool {
+        (self.places.get(&index)).is_some_and(|(_, was)| was.is_none())
+    }
+
+    /// Has a list just made keep a place for the row `index`, which had the focus in the one before
+    /// it, until the frame has given the focus back ([`Rows::settled`]).
+    pub(crate) fn keep(this: &mut WidgetMut<'_, Self>, index: u32) {
+        this.widget.refilled = Some(index);
     }
 
     /// Puts `row`, made from `made`, into the place of the row `index`.
@@ -199,12 +250,12 @@ impl Rows {
         }
     }
 
-    /// How far the drawer is to be scrolled so that the middle of the row `row`, or of the last one,
+    /// How far its scroll is to go so that the middle of the row `row`, or of the last one,
     /// stands in the middle of the view; none where the row is whole in view or there are no rows.
     pub(crate) fn brings(&self, row: u32) -> Option<f64> {
         let (top, view) = self.stood?;
         let row = row.min(self.count.checked_sub(1)?);
-        let from = top + f64::from(row) * self.height;
+        let from = top + f64::from(row) * self.step();
         let to = from + self.height;
         let whole = from >= -PART && to <= view + PART;
         (!whole).then_some((from + to - view) / 2.0)
@@ -240,14 +291,17 @@ impl Widget for Rows {
         match (axis, len_req) {
             (Axis::Horizontal, LenReq::FitContent(space)) => space,
             (Axis::Horizontal, _) => 0.0.px(),
-            (Axis::Vertical, _) => (f64::from(self.count) * self.height).px(),
+            (Axis::Vertical, _) => (f64::from(self.count) * self.step() - self.gap)
+                .max(0.0)
+                .px(),
         }
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        let step = self.step();
         for (index, (place, _)) in &mut self.places {
             ctx.run_layout(place, Size::new(size.width, self.height));
-            ctx.place_child(place, Point::new(0.0, f64::from(*index) * self.height));
+            ctx.place_child(place, Point::new(0.0, f64::from(*index) * step));
         }
     }
 
@@ -342,13 +396,13 @@ mod tests {
     use masonry::core::keyboard::{Key, NamedKey};
     use masonry::core::{PointerButton, TextEvent, WidgetTag};
     use masonry::kurbo::Vec2;
-    use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
 
     use super::super::icon::Pressed;
     use super::super::scroll::{Scroll, Told};
     use super::*;
     use crate::content::{Bound, long_row};
+    use crate::testing::default_property_set;
 
     const BOX: WidgetTag<Scroll<Rows>> = WidgetTag::named("scroll");
     const ROWS: WidgetTag<Rows> = WidgetTag::named("rows");
@@ -427,6 +481,7 @@ mod tests {
             id: "all".to_string(),
             count,
             height,
+            apart: false,
             show: None,
             rows: Vec::new(),
         };

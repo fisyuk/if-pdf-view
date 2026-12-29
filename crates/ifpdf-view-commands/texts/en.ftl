@@ -356,8 +356,6 @@ command-objects-select = Select a Form XObject
     .description = Select a Form XObject of the Objects tree and show its properties; with no Form XObject, none.
 command-objects-fold = Fold a Form XObject
     .description = Fold or unfold the row of a Form XObject in the Objects tree.
-command-objects-whole = Show a Whole List of Form XObjects
-    .description = Show every row of the list of a Form XObject in the Objects tree, or of its top list with no Form XObject.
 command-objects-show = Show on Page
     .description = Zoom so the box of the Form XObject selected in Objects fills the window.
 objects-reading = Reading the forms…
@@ -2363,7 +2361,7 @@ report-picture = { $name }, { $size }
 report-remove = Remove
 report-add-pictures = Add Pictures…
 report-paste-picture = Paste Picture
-report-note = The report also holds the version, the system, this session's timing log and the program log, without the path of your home folder or your user name.
+report-note = The report also holds the version, the system, the zoom and size of the window, the timing log since the program started and the program log with its lines from earlier launches, without the path of your home folder or your user name. With a file open in the window, it also holds the file's size, its numbers of pages, inks and layers, and a number made from its contents, by which the same file can be recognized. The timing log since the program started also names, for each file opened in the window, its size, its number of pages and the number made from its contents; if the window the report is about has been closed, it names them for every file opened in any window. While Keep Timing Logs of Files is on, the timing log of this file from earlier launches goes too or, with no file open, the timing log that belongs to no file.
 report-privacy = How reports are kept:
 report-upload = To send it, upload the saved zip at
 report-terms-rights = By sending this, you give us a worldwide, perpetual, irrevocable, royalty-free right to use your report and any idea in it, and to build them into our products. This gives you no rights in our products. The files you attach stay yours: send only what you may share. We use them only to work on your report, and delete them after it is closed.
@@ -2539,6 +2537,8 @@ update-lost-layers = { $number ->
    *[other] { $number } layers switched
     }
 update-lost-substrate = the substrate set by hand
+# The name of the extension follows it.
+update-lost-profile = the simulation profile “{ $profile }” of the extension
 update-lost-points = { $number ->
     [one] { $number } measured point
    *[other] { $number } measured points

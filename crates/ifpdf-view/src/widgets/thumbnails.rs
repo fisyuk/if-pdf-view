@@ -780,11 +780,11 @@ impl Widget for Cell {
 mod tests {
     use ifpdf_view_commands::{DocumentId, Shapes};
     use masonry::core::WidgetTag;
-    use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
     use super::super::scroll::{Scroll, Told};
     use super::*;
+    use crate::testing::default_property_set;
 
     const A4: [f64; 2] = [595.0, 842.0];
     const BOX: WidgetTag<Scroll<Grid>> = WidgetTag::named("scroll");

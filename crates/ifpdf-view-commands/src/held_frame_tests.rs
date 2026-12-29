@@ -6,14 +6,15 @@ use std::sync::atomic::AtomicBool;
 
 use ifpdf_view_document::Document;
 use ifpdf_view_drawing::{
-    Composite, DrawError, EngineRender, OwnColor, PageBoxes, PlatesRequest, Render, ShownInks,
-    Tile, WideColor,
+    Composite, DrawError, EngineRender, OwnColor, PageBoxes, PictureProfile, PlatesRequest, Render,
+    ShownInks, Tile, WideColor,
 };
 use serde_json::{Value, json};
 
 use super::*;
 use crate::ViewExtension;
 use crate::extension::Registrar;
+use crate::info::InfoState;
 use crate::session::RunContext;
 
 const STRIPS: Finder = Finder("strips");
@@ -820,6 +821,52 @@ impl Shows {
     }
 }
 
+/// With no census to come a piece of an extension from outside counts the engine's most plates, not the
+/// window's inks: a page may draw inks the window does not know. With the census the same bound takes
+/// the piece.
+#[test]
+fn an_outside_piece_counts_the_most_plates_with_no_census() {
+    for census in [true, false] {
+        let mut shows = Shows::new(Plan {
+            pieces: 1,
+            shows: 1,
+            outside: true,
+            ..Default::default()
+        });
+        let bench = &mut shows.bench;
+        let id = bench.session.shown_document(bench.window).unwrap();
+        bench.until("the census", |bench| {
+            matches!(bench.session.info.get(&id), Some(InfoState::Ready(_)))
+        });
+        let session = &mut bench.session;
+        let document = session.documents[&id].document.clone();
+        let (wide, high) = session.render.raster(&document, 1, 72).unwrap();
+        // The piece's whole tiles: the first one, cut by the page.
+        let tile = u64::from(wide.min(TILE_SIDE)) * u64::from(high.min(TILE_SIDE));
+        session.search_store = tile * plates_at(None, 72) as u64 - 1;
+        if !census {
+            let failed = InfoState::Failed(Error::new("info.read"));
+            session.info.insert(id, failed);
+        }
+        // A frame anew: the first one may have been planned before the census.
+        let rect = json!({ "page": 1, "left": 9.0, "bottom": 9.0, "right": 90.0, "top": 90.0 });
+        bench.run("finds.codes.frame", rect);
+        shows.told.gate.store(usize::MAX, Ordering::SeqCst);
+        shows.bench.until("the frame's end", |bench| {
+            let frame = bench.session.held_frame(bench.window, FINDS).unwrap();
+            matches!(frame.state, FrameState::Read | FrameState::Failed(_))
+        });
+        match &shows.frame().state {
+            FrameState::Read => assert!(census, "read with no census"),
+            FrameState::Failed(error) => {
+                let told = format!("{error:?}");
+                assert!(!census && told.contains("too large to render"), "{told}");
+            }
+            _ => panic!("census {census}: neither read nor refused"),
+        }
+    }
+}
+
 /// before the guest shows, the frame is empty and then says "Reading…"; once it does, its
 /// tags are the guest's after each piece and each command, a later `Done` takes nothing back, tags
 /// equal to those shown are those, and between two pieces nothing is built.
@@ -1168,4 +1215,216 @@ fn a_turn_of_the_area_lets_go_of_what_was_found() {
         none(&bench);
         assert_eq!(bench.told.lock().unwrap().read, read, "{on}");
     }
+}
+
+/// What Reopen does not bring back: the profile an extension gave has a line's part of its own, which
+/// names the extension; taken back, there is none. Nor is there one for the file's own profile given
+/// again: it replaces nothing.
+#[test]
+fn a_profile_an_extension_gave_is_told_as_not_kept() {
+    fn told(texts: &crate::Texts, text: &Text) -> String {
+        let get = |key, args: &[_]| texts.get(&crate::Language::ENGLISH, key, args).unwrap();
+        match text {
+            Text::Key(key) => get(key, &[]),
+            Text::Message { key, args } => get(key, args),
+            Text::Plain(text) => text.clone(),
+            Text::Join(parts) => parts.iter().map(|text| told(texts, text)).collect(),
+        }
+    }
+    let mut bench = Bench::new();
+    let window = bench.window;
+    assert_eq!(bench.session.not_kept(), []);
+    let profile = ifpdf_view_document::testing::cmyk_profile("Paper");
+    (bench.session).give_profile(window, "strips.shop", "Shop".to_string(), profile.into());
+    bench.until("the profile in force", |bench| {
+        bench.session.view(window).unwrap().given().is_some()
+    });
+    let lines = bench.session.not_kept();
+    let [line] = &lines[..] else {
+        panic!("one document: {lines:?}")
+    };
+    let line = told(bench.registrar.text_tables(), line);
+    let given = ": the simulation profile “Shop” of the extension Strips";
+    assert!(line.ends_with(given), "{line}");
+    bench.session.take_back_profile(window, "strips.shop");
+    assert_eq!(bench.session.not_kept(), []);
+
+    let own = ifpdf_view_document::testing::cmyk_profile("Newsprint");
+    let name = format!("ifpdf-own-profile-given-{}.pdf", std::process::id());
+    let path = std::env::temp_dir().join(name);
+    let pdf = ifpdf_view_document::testing::printed_pdf(Some(own.clone()));
+    std::fs::write(&path, pdf).unwrap();
+    bench.run("file.open", json!({ "path": path.to_str().unwrap() }));
+    bench.until("the file with a profile shown", |bench| {
+        let document = bench.session.shown_document(window);
+        let picture = document.and_then(|id| bench.session.picture_profile(id));
+        !bench.session.busy() && matches!(picture, Some(PictureProfile::Own { .. }))
+    });
+    (bench.session).give_profile(window, "strips.shop", "Shop".to_string(), own.into());
+    bench.until("the file's own profile given", |bench| {
+        bench.session.view(window).unwrap().given().is_some()
+    });
+    assert_eq!(bench.session.not_kept(), []);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// The warnings a thread writes to the log, each by its fields.
+#[derive(Default)]
+struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{field} = {value:?}; "));
+            }
+        }
+        let mut fields = Fields(String::new());
+        event.record(&mut fields);
+        self.0.lock().unwrap().push(fields.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Whether a request is news, answered by [`wire::Response::Done`] and nothing else to do. With no
+/// arm for the rest: a request added to the interface is told here, and one that is news stands in
+/// [`every_news`] too.
+fn is_news(request: &wire::Request) -> bool {
+    use wire::Request as R;
+    match request {
+        R::Opened { .. }
+        | R::Page { .. }
+        | R::Linked { .. }
+        | R::Frame { .. }
+        | R::Simulation { .. }
+        | R::SimulationRefused { .. }
+        | R::Closed { .. }
+        | R::Read { .. }
+        | R::Shown { .. }
+        | R::SizeTaken { .. } => true,
+        R::Run { .. }
+        | R::Pointer { .. }
+        | R::Key { .. }
+        | R::Shape { .. }
+        | R::Overlay { .. }
+        | R::Options { .. }
+        | R::Aim { .. }
+        | R::Tags { .. }
+        | R::Popup { .. }
+        | R::CheckSettings { .. }
+        | R::CheckStatus { .. }
+        | R::CheckNote { .. }
+        | R::CheckOverlay { .. }
+        | R::Takes { .. }
+        | R::Treatment { .. }
+        | R::Marks { .. }
+        | R::Panel { .. }
+        | R::Rows { .. }
+        | R::Offered { .. }
+        | R::Window { .. }
+        | R::SettingsTab { .. }
+        | R::Pick { .. }
+        | R::Plan { .. }
+        | R::Work { .. }
+        | R::Found { .. }
+        | R::Reads { .. }
+        | R::Checked { .. }
+        | R::Switch { .. }
+        | R::SwitchStatus { .. }
+        | R::ModeOptions { .. }
+        | R::Sizes
+        | R::InkOpacity { .. }
+        | R::MethodOpacity { .. }
+        | R::Describe { .. }
+        | R::Draw { .. }
+        | R::TakesPdf { .. }
+        | R::Make { .. }
+        | R::Question { .. } => false,
+    }
+}
+
+/// The news of the interface to the extension `id` about `window`, its closing last.
+fn every_news(id: &str, window: u64) -> Vec<wire::Request> {
+    use wire::Request as R;
+    vec![
+        R::Opened {
+            window,
+            again: false,
+        },
+        R::Opened {
+            window,
+            again: true,
+        },
+        R::Page { window },
+        R::Linked { window },
+        R::Frame { window },
+        R::Simulation { window },
+        R::SimulationRefused {
+            window,
+            name: "Shop".to_string(),
+            reason: wire::ProfileRefused::Damaged,
+        },
+        R::Read { window },
+        R::Shown {
+            window,
+            tool: id.to_string(),
+        },
+        R::SizeTaken { window, id: None },
+        R::Closed { window },
+    ]
+}
+
+/// Each extension of View's own answers every news with `Done`, whether it has a use for it or not:
+/// another answer or a refusal is a line of the log that tells of no fault.
+#[test]
+fn views_own_extensions_take_every_news() {
+    let bench = Bench::new();
+    let guests = bench.session.listing.guests.iter();
+    let own = guests.filter(|hosted| hosted.origin() == crate::Origin::BuiltIn);
+    let mut own: Vec<&'static str> = own.map(|hosted| hosted.id()).collect();
+    own.sort_unstable();
+    let mut listed = crate::BUILT_IN.map(|extension| extension.id);
+    listed.sort_unstable();
+    assert_eq!(own, listed);
+
+    // While a process has one subscriber, a warning first given on another thread is kept as off
+    // for all of them.
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let warnings = Warnings::default();
+    let lines = Arc::clone(&warnings.0);
+    let mut failed = Vec::new();
+    tracing::subscriber::with_default(warnings, || {
+        for id in own {
+            for news in every_news(id, bench.window.0) {
+                assert!(is_news(&news), "{news:?}");
+                let told = format!("{news:?}");
+                bench.session.tell_guest(id, news);
+                let lines = std::mem::take(&mut *lines.lock().unwrap());
+                failed.extend(lines.into_iter().map(|line| format!("{told}: {line}")));
+            }
+        }
+        // An answer out of place is seen here: the guest of these tests gives one to a run.
+        let run = wire::Request::Run {
+            window: None,
+            command: "strips.read".to_string(),
+            settings: json!({}),
+        };
+        bench.session.tell_guest("strips.shop", run);
+        let lines = lines.lock().unwrap();
+        let told = lines.iter().any(|line| line.contains("news failed"));
+        assert!(told, "a line of the log: {lines:#?}");
+    });
+    assert!(failed.is_empty(), "{failed:#?}");
 }

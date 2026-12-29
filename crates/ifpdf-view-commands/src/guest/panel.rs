@@ -158,6 +158,7 @@ impl Hosted {
                     id,
                     count,
                     height: fits::row_height(height),
+                    apart: false,
                     show: show.map(|wire::ShowRow { row, request }| ShowRow { row, request }),
                     rows: Vec::new(),
                 };

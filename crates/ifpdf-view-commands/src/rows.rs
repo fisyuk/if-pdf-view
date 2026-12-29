@@ -1,13 +1,16 @@
-//! A long list of an extension's in a drawer:
-//! what it shows, as data alone, and what the list tells back, the rows it has places for
-//! ([`RowsNear`]). The rows are asked at every refresh and kept nowhere here.
+//! A long list of a panel, an extension's in a
+//! drawer or View's own (Objects, Layers): what it shows, as data alone, and what the list tells back,
+//! the rows it has places for ([`RowsNear`]). The rows are asked at every refresh and kept nowhere here.
 
 use std::ops::Range;
 
 use super::Session;
 use crate::{Content, WindowId};
 
-/// A list of a drawer: how many rows, each how high, and those asked.
+/// The height of a row of View's own lists, logical pixels: of its widget too.
+pub const ROW_HEIGHT: f64 = 24.0;
+
+/// A list of a panel: how many rows, each how high, and those asked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelRows {
     pub panel: String,
@@ -16,6 +19,8 @@ pub struct PanelRows {
     pub count: u32,
     /// Logical pixels.
     pub height: f64,
+    /// The rows stand as far apart as the items of a drawer's list, not back to back.
+    pub apart: bool,
     pub show: Option<ShowRow>,
     /// The rows asked, each with its index, in order; none: late.
     pub rows: Vec<(u32, Option<Content>)>,
@@ -46,10 +51,11 @@ pub struct RowsNear {
 }
 
 impl Session {
-    /// What the list of the window's open drawer has places for. Another document leaves it: the
-    /// list tells its places only as they change.
+    /// What the list of a panel of the window has places for. Another document leaves it: the list
+    /// tells its places only as they change.
     pub fn set_rows_near(&mut self, window: WindowId, near: RowsNear) {
-        self.rows_near.insert(window, near);
+        let panels = self.rows_near.entry(window).or_default();
+        panels.insert(near.panel.clone(), near);
     }
 
     /// The ranges to ask of the list `id` of `panel`, now of `count` rows: none empty, none past its
@@ -60,11 +66,84 @@ impl Session {
         (panel, id): (&str, &str),
         count: u32,
     ) -> Vec<Range<u32>> {
-        let near =
-            (self.rows_near.get(&window)).filter(|near| near.panel == panel && near.id == id);
+        let near = (self.rows_near.get(&window))
+            .and_then(|panels| panels.get(panel))
+            .filter(|near| near.id == id);
         (near.into_iter().flat_map(|near| &near.ranges))
             .map(|range| range.start..range.end.min(count))
             .filter(|range| !range.is_empty())
             .collect()
+    }
+}
+
+/// The long list `id` of View's own `panel` as the window shows it now: `walk` goes over all its rows
+/// and makes those asked alone.
+pub(crate) fn own_rows(
+    (session, window): (&Session, WindowId),
+    (panel, id): (&str, &str),
+    apart: bool,
+    walk: impl FnOnce(&mut Walked),
+) -> Content {
+    let mut walked = Walked {
+        asked: session.rows_asked(window, (panel, id), u32::MAX),
+        range: 0,
+        count: 0,
+        rows: Vec::new(),
+    };
+    walk(&mut walked);
+    Content::Rows(PanelRows {
+        panel: panel.to_string(),
+        id: id.to_string(),
+        count: walked.count,
+        height: ROW_HEIGHT,
+        apart,
+        show: None,
+        rows: walked.rows,
+    })
+}
+
+/// The rows of a list of View's own as they are walked: all counted, those asked kept.
+pub(crate) struct Walked {
+    /// In order, and the first of them the walk is not past.
+    asked: Vec<Range<u32>>,
+    range: usize,
+    count: u32,
+    rows: Vec<(u32, Option<Content>)>,
+}
+
+/// A row counted: its index, and where it goes among the rows kept, if it was asked.
+#[derive(Clone, Copy)]
+pub(crate) struct Slot {
+    pub index: u32,
+    place: Option<usize>,
+}
+
+impl Slot {
+    pub(crate) fn asked(self) -> bool {
+        self.place.is_some()
+    }
+}
+
+impl Walked {
+    /// Counts the next row. Its content may be put after the rows that follow it are walked.
+    pub(crate) fn next(&mut self) -> Slot {
+        let index = self.count;
+        self.count = index.saturating_add(1);
+        while (self.asked.get(self.range)).is_some_and(|range| range.end <= index) {
+            self.range += 1;
+        }
+        let asked = (self.asked.get(self.range)).is_some_and(|range| range.contains(&index));
+        let place = asked.then(|| {
+            self.rows.push((index, None));
+            self.rows.len() - 1
+        });
+        Slot { index, place }
+    }
+
+    /// The content of the row at `slot`, where it was asked.
+    pub(crate) fn put(&mut self, slot: Slot, row: Content) {
+        if let Some((_, place)) = slot.place.and_then(|place| self.rows.get_mut(place)) {
+            *place = Some(row);
+        }
     }
 }

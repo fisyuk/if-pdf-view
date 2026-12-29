@@ -448,11 +448,11 @@ mod tests {
     use masonry::accesskit::{ActionRequest, TreeId};
     use masonry::core::{StyleProperty, WidgetTag};
     use masonry::kurbo::Vec2;
-    use masonry::theme::default_property_set;
     use masonry::widgets::{Label, SizedBox};
     use masonry_testing::{TestHarness, TestHarnessParams};
 
     use super::*;
+    use crate::testing::default_property_set;
     use crate::widgets::scroll::Scroll;
 
     const LIST: WidgetTag<Listing> = WidgetTag::named("the list");

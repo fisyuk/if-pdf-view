@@ -4126,11 +4126,11 @@ mod tests {
     };
     use ifpdf_view_drawing::{Region, ViewImage};
     use masonry::core::{NewWidget, PointerButton};
-    use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
     use super::{Placement, Rect, Surface, band_parts, polygon_area, slant_parts};
     use crate::shell::Shown;
+    use crate::testing::default_property_set;
 
     /// A picture of one color over `region` of a raster at `ppi`.
     fn flat(ppi: u32, raster: (u32, u32), region: Region, rgb: [u8; 3]) -> Arc<ViewImage> {

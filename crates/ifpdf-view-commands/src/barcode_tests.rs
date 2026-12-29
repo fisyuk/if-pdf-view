@@ -1393,7 +1393,11 @@ fn reading_a_frame_of_more_calls_tells_its_percent() {
     bench.until("one call made, the next held", |bench| {
         made(bench).is_some_and(|n| n > 0)
     });
-    std::thread::sleep(READING);
+    // The frame tells of its reading once it lasts longer than `READING`; the wake is armed for it.
+    bench.until("the frame reads for long", |bench| {
+        let tags = bench.session.frame_tags(w, Finder::BARCODES);
+        tags.is_some_and(|(_, tags)| !tags.is_empty())
+    });
     let n = made(&bench).expect("more than one call");
     let (_, tags) = bench
         .session

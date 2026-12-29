@@ -10,8 +10,8 @@
 )]
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Once};
 
 use ifpdf_view_commands::{
     AppWindow, Button, Chord, Error, Invocation, Key, KeyEvent, Layout, Registrar, Session,
@@ -27,14 +27,14 @@ use masonry::core::pointer::{
     PointerUpdate,
 };
 use masonry::core::{
-    ErasedAction, FromDynWidget, KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget,
-    WidgetId, WidgetMut, WidgetRef, WidgetTag,
+    DefaultProperties, ErasedAction, FromDynWidget, KeyboardEvent, Modifiers, PointerButton,
+    TextEvent, Widget, WidgetId, WidgetMut, WidgetRef, WidgetTag,
 };
 use masonry::dpi::PhysicalPosition;
 use masonry::kurbo::{Point, Rect, Vec2};
-use masonry::theme::default_property_set;
 use masonry_testing::{PRIMARY_MOUSE, TestHarness, TestHarnessParams};
 use serde_json::Value;
+use tracing::level_filters::LevelFilter;
 
 use crate::App;
 use crate::content::{Bound, Read};
@@ -44,6 +44,7 @@ use crate::frame::{
 use crate::keys::{Presses, TextMenu};
 use crate::menu::Platform;
 use crate::panel_window::{self, PanelRoot};
+use crate::program_log;
 use crate::settings_window::{self, SettingsRoot};
 use crate::shell::groups::Came;
 use crate::shell::{FrameShown, Input, OpenFrom, Shell};
@@ -1113,6 +1114,23 @@ impl Panel {
         let harness = TestHarness::create_with(default_property_set(), root, params);
         Panel { harness, state }
     }
+}
+
+/// The toolkit's theme for a harness, once the process has View's own subscriber: a harness made
+/// with none set sets the toolkit's, which leaves a log in the temporary folder
+/// ([`program_log::to_stderr`]). Every harness of the tests takes its theme here.
+pub(crate) fn default_property_set() -> DefaultProperties {
+    static SUBSCRIBER: Once = Once::new();
+    SUBSCRIBER.call_once(|| {
+        // The level of `masonry::app::try_init_test_tracing`.
+        let (subscriber, fault) = program_log::to_stderr(LevelFilter::WARN);
+        // One set before stays.
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        if let Some(fault) = fault {
+            tracing::error!(error = %fault, "RUST_LOG is not read whole");
+        }
+    });
+    masonry::theme::default_property_set()
 }
 
 /// A document window's frame with no display, made for Linux, `size` logical pixels on a display of

@@ -22,7 +22,6 @@ use ifpdf_view_updates::signed::{Description, News, Package, Program, compose, s
 use ifpdf_view_updates::{Asked as Told, Newest, Source, SourceError, Stop, System, Take, hex};
 use masonry::accesskit::{Action, ActionRequest, TreeId};
 use masonry::core::WidgetId;
-use masonry::theme::default_property_set;
 use masonry::widgets::Flex;
 use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
 use serde_json::json;
@@ -32,6 +31,7 @@ use super::{Asked, BUTTONS, Line, MARGIN, SIZE, State, act, in_bundle, of_flatpa
 use crate::menu::{Item, Platform};
 use crate::settings_window::WINDOW;
 use crate::shell::{Input, OpenFrom, Shell};
+use crate::testing::default_property_set;
 use crate::view::tests::{File, Stub, three_pages};
 
 const BYTES: &[u8] = b"the package of the update";

@@ -461,6 +461,55 @@ fn a_pass_tells_how_a_page_ended() {
     }
 }
 
+/// a block that fails once its pass has gone over to another page ends its own page, and the
+/// other one is read to its end.
+#[test]
+fn a_block_that_fails_late_ends_its_own_page_alone() {
+    let (mut bench, trial) = trial("k4-late");
+    bench.stub.let_through(0);
+    bench.stub.fails.store(1, Ordering::SeqCst);
+    bench.find();
+    held(&mut bench);
+    bench.run("barcodes.read", json!({ "page": 2 }));
+    let work = bench.session.in_work(bench.window, Finder::BARCODES);
+    assert_eq!(work, Some(2), "the pass went on");
+    assert!(flies(&bench), "the block of the first page is not stopped");
+    bench.stub.let_all();
+    bench.settle();
+    let first = bench.stub.calls.lock().unwrap()[0];
+    assert_eq!((first.0, first.3), (1, false), "the call that failed");
+    assert_eq!(ended(&bench, 1), Some(wire::PassEnd::Failed));
+    assert_eq!(ended(&bench, 2), None);
+    assert!(whole(&trial, 2), "the second page to its end");
+}
+
+/// so does a piece of the extension's own, which no command for another page stops.
+#[test]
+fn a_native_piece_that_fails_late_ends_its_own_page_alone() {
+    let (mut bench, trial) = trial("k4-late-own");
+    trial.looks.due.lock().unwrap().push(look(false));
+    bench.stub.let_through(BLOCKS);
+    bench.stub.fails.store(BLOCKS + 1, Ordering::SeqCst);
+    bench.find();
+    held(&mut bench);
+    assert!(whole(&trial, 1), "after the page's blocks");
+    bench.run("barcodes.read", json!({ "page": 2 }));
+    let work = bench.session.in_work(bench.window, Finder::BARCODES);
+    assert_eq!(work, Some(2), "the pass went on");
+    // The piece alone is let through, so its failure is seen before the second page's first block.
+    bench.stub.let_through(1);
+    bench.until("the piece's failure", |bench| {
+        ended(bench, 1).is_some() || ended(bench, 2).is_some()
+    });
+    assert_eq!(calls_at(&bench, look(false).ppi, 0).len(), 1);
+    assert_eq!(ended(&bench, 1), Some(wire::PassEnd::Failed));
+    assert_eq!(ended(&bench, 2), None);
+    bench.stub.let_all();
+    bench.settle();
+    assert_eq!(ended(&bench, 2), None);
+    assert!(whole(&trial, 2), "the second page to its end");
+}
+
 /// once another page is searched, the tiles of one that ended stay for its urgent reading and
 /// go after it; those of one whose reading failed go at once.
 #[test]

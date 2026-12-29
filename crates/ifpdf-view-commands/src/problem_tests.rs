@@ -185,7 +185,8 @@ impl Bench {
             idle = if works { 0 } else { idle + 1 };
             assert!(
                 idle < 2,
-                "the state comes: no job runs and no wake is armed"
+                "the state comes: no job runs and no wake is armed; the report is {:?}",
+                report.draft.state
             );
             std::thread::sleep(Duration::from_millis(1));
         }
@@ -348,7 +349,11 @@ fn t7_the_saved_zip() {
         )
         .expect("file.open");
     let window = bench.window;
-    bench.until(|session| session.shown_document(window).is_some());
+    // With the information gathered, `about.txt` has all it can hold of a file.
+    bench.until(|session| session.ready_info(window).is_some());
+    // The system's name and the commit, which `about.txt` leaves out where none is given.
+    let program = ("A system".to_string(), Some("abc1234".to_string()));
+    bench.session.timing_mut().set_program(program.0, program.1);
     bench
         .run("help.report", serde_json::json!({}))
         .expect("help.report");
@@ -384,6 +389,9 @@ fn t7_the_saved_zip() {
     save(&mut bench, &with);
     assert!(bench.session.report_draft().attach, "attach is on");
     let names = system_list(&with.0);
+    // All that a report holds: these entries, and in `about.txt` the keys below. The line beside
+    // Send, `report-note` in `en.ftl` and `ru.ftl`, names it to the person: what is added here is
+    // added to that line too, and to the help page `report-a-problem`.
     let saved = [
         "report.json",
         "about.txt",
@@ -396,6 +404,34 @@ fn t7_the_saved_zip() {
     ];
     assert_eq!(names, saved);
     let entry = |name: &str| system_unzip(&with.0, name);
+    let about = String::from_utf8(entry("about.txt")).expect("about.txt is text");
+    let about: Vec<&str> = (about.lines())
+        .map(|line| line.split_once(": ").map_or(line, |(key, _)| key))
+        .collect();
+    assert_eq!(
+        about,
+        [
+            "version",
+            "commit",
+            "engine",
+            "system",
+            "system_name",
+            "arch",
+            "cores",
+            "memory_mib",
+            "keep",
+            "scale",
+            "width",
+            "height",
+            "doc",
+            "hash",
+            "bytes",
+            "pages",
+            "inks",
+            "layers",
+            "file-log.jsonl",
+        ]
+    );
     for name in &names {
         assert!(!holds_pdf(&entry(name)), "{name} holds the PDF");
     }
@@ -448,6 +484,33 @@ fn t7_the_saved_zip() {
             "{name} holds the PDF"
         );
     }
+
+    // Another file in the same window: the timing log still holds what names the first one, as
+    // `report-note` in `en.ftl` and `ru.ftl` tells the person.
+    let about_hash = |zip: &Scratch| {
+        let about = String::from_utf8(system_unzip(&zip.0, "about.txt")).expect("about.txt");
+        let hash = about.lines().find_map(|line| line.strip_prefix("hash: "));
+        hash.expect("the hash").to_string()
+    };
+    let first = about_hash(&with);
+    let other = ifpdf_view_document::testing::marked_pdf("TBB");
+    let other = scratch_file("t7-other.pdf", &other);
+    let shown = bench.session.shown_document(window);
+    bench
+        .run(
+            "file.open",
+            serde_json::json!({ "path": other.0.to_str().unwrap() }),
+        )
+        .expect("file.open");
+    bench.until(|session| {
+        session.shown_document(window) != shown && session.ready_info(window).is_some()
+    });
+    let after = Scratch::new("t7-after.zip");
+    save(&mut bench, &after);
+    assert_ne!(about_hash(&after), first, "the window shows the other file");
+    let session_log = system_unzip(&after.0, "session-log.jsonl");
+    let session_log = String::from_utf8(session_log).expect("session-log.jsonl is text");
+    assert!(session_log.contains(&first), "{first}: {session_log}");
 
     // Three more pictures of 7,000,000 bytes: the zip passes 20,000,000 bytes.
     let large = scratch_file("t7-large.png", &picture_bytes(true, 7_000_000));
@@ -1220,6 +1283,7 @@ fn t11_the_report_and_its_pdf() {
     let png = files[1].0.file_name().unwrap().to_str().unwrap();
     let jpg = files[2].0.file_name().unwrap().to_str().unwrap();
     let pdf_name = files[0].0.file_name().unwrap().to_str().unwrap();
+    // What Send holds: what is added here is added to `report-note` too (the line beside Send).
     assert_eq!(
         heads,
         [

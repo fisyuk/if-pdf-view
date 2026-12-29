@@ -16,7 +16,7 @@ use super::barcodes::{BLOCK, Lit, User, bound, tiles_around};
 use super::meter::shown_rect;
 use super::places::Brought;
 use super::quality::key;
-use super::schedule::{census_spots, plates_at, plates_counted, plates_request};
+use super::schedule::{census_spots, plates_at, plates_request};
 use super::{Kind, Pressure, Running, Session, WindowId, draw_error, guarded};
 use crate::extension::Tag;
 use crate::jobs::{Job, JobError, JobResult, Jobs};
@@ -1021,9 +1021,9 @@ impl Session {
             view.held_frame.generation
         };
         let spots = census_spots(self.info.get(&document), piece.page);
-        // The plates the request renders: the page's process inks and its spots by the census,
-        // whatever the piece names.
-        let rendered = plates_counted(spots, view);
+        // The plates the request renders, whatever the piece names: the page's process inks and its
+        // spots by the census; with none the most the page may draw, not the window's inks.
+        let rendered = plates_at(spots, piece.ppi);
         // The red light's composite is the measure's, of the window's inks as they are now.
         let lit = piece.red.then(|| Lit::of(view));
         let open = self
@@ -1076,7 +1076,7 @@ impl Session {
         if native {
             if let Some((_, grid)) = ground {
                 let bits = Bits::most(grid.width, grid.height);
-                let plates = u64::try_from(plates_at(spots, piece.ppi));
+                let plates = u64::try_from(rendered);
                 let bits = bits.saturating_mul(plates.unwrap_or(u64::MAX));
                 over = bits.saturating_add(if piece.red { bytes } else { 0 }) > bound(limit);
             }
@@ -1165,6 +1165,9 @@ impl Session {
         }));
         let kind = if whole { "search" } else { "frame" };
         let log = self.job_spawned(Some(window), kind, vec![("page", page.into())]);
+        if whole {
+            self.piece_begun(window, finder, page);
+        }
         self.with_view(window, |view| {
             if whole {
                 view.search.in_flight = Some(finder);

@@ -1592,7 +1592,6 @@ mod tests {
         WidgetTag,
     };
     use masonry::dpi::PhysicalPosition;
-    use masonry::theme::default_property_set;
     use masonry::widgets::{InsertNewline, TextAction, TextArea, TextInput};
     use masonry_testing::{TestHarness, TestHarnessParams};
 
@@ -1602,6 +1601,7 @@ mod tests {
     use super::{Borrower, State, TextBox, TextEdit};
     use crate::keys::{Edit, TextMenu};
     use crate::menu::open_on_text;
+    use crate::testing::default_property_set;
     use crate::widgets::tool_menu::ToolMenu;
 
     const PRIMARY: Modifiers = if cfg!(target_os = "macos") {

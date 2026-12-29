@@ -34,7 +34,7 @@ use crate::keys::mods;
 use crate::widgets::ring;
 
 /// The row's height, logical pixels.
-pub(crate) const ROW: f64 = 24.0;
+pub(crate) const ROW: f64 = ifpdf_view_commands::ROW_HEIGHT;
 /// The side panel's background, laid at half opacity over a dimmed row's items.
 const DIM: Color = Color::from_rgba8(0x29, 0x29, 0x29, 0x80);
 const HAIRLINE: Color = Color::from_rgb8(0x4a, 0x4a, 0x4a);

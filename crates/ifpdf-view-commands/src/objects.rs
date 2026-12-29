@@ -1,8 +1,8 @@
 //! The tree of the forms placed on a PDF window's page and their layout data, for the Objects
 //! drawer: read in a job of its own while Objects is open, for the page
 //! shown, once the file information is ready; stopped by `view.draw.stop` and by a page change;
-//! its answer kept per document and page. Selection, folds and lists shown whole are per window,
-//! dropped at a page or document change.
+//! its answer kept per document and page. Selection and folds are per window, dropped at a page
+//! or document change.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -24,7 +24,6 @@ use crate::{Error, PageRect, Registrar, RunContext};
 pub(crate) const OBJECTS_HIGHLIGHT: &str = "objects.highlight";
 pub(crate) const OBJECTS_SELECT: &str = "objects.select";
 pub(crate) const OBJECTS_FOLD: &str = "objects.fold";
-pub(crate) const OBJECTS_WHOLE: &str = "objects.whole";
 pub(crate) const OBJECTS_SHOW: &str = "objects.show";
 
 /// The segments of `polys` over page `page` as lines in the measuring look: how a Panels row
@@ -62,8 +61,6 @@ pub(crate) struct TreeState {
     pub(crate) selected: Option<NodeKey>,
     /// The nodes whose fold differs from their start.
     pub(crate) toggled: HashSet<NodeKey>,
-    /// The lists of children shown whole: a node's, or none for the top list.
-    pub(crate) whole: HashSet<Option<NodeKey>>,
 }
 
 impl TreeState {
@@ -375,19 +372,6 @@ impl Session {
         Ok(())
     }
 
-    /// `objects.whole`: shows a node's list of children whole, or the top list with none.
-    fn objects_whole(&mut self, window: WindowId, key: Option<NodeKey>) -> Result<(), Error> {
-        match key {
-            Some(key) => drop(self.objects_node(window, OBJECTS_WHOLE, key)?),
-            None if self.objects_layout(window).is_none() => return Ok(()),
-            None => {}
-        }
-        if let Some(state) = self.objects_state(window) {
-            state.whole.insert(key);
-        }
-        Ok(())
-    }
-
     /// `objects.show`: zooms so the selected node's box fills the area; its page
     /// bounds go through the view's page-to-area mapping first, as a message's object does. With
     /// none selected, nothing.
@@ -520,10 +504,6 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(OnObjects::<FoldSettings> {
         id: OBJECTS_FOLD,
         act: |s, w, of| s.objects_fold(w, (of.form, of.placement), of.folded),
-    })?;
-    r.command(OnObjects::<NodeSettings> {
-        id: OBJECTS_WHOLE,
-        act: |s, w, of| s.objects_whole(w, of.key(OBJECTS_WHOLE)?),
     })?;
     r.command(OnObjects::<NoSettings> {
         id: OBJECTS_SHOW,

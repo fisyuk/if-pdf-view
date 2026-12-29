@@ -30,6 +30,7 @@ use crate::layers::{
     ViewLayers, hidden, name, named, path_text,
 };
 use crate::registry::Icon;
+use crate::session::rows::{Walked, own_rows};
 use crate::shortcuts::{RowId, Shortcuts};
 use crate::texts::TextKey;
 use crate::units;
@@ -45,8 +46,8 @@ pub const FONTS: &str = ifpdf_view_browse::FONTS;
 pub const INKS: &str = "view.inks";
 pub const LAYERS: &str = "view.layers";
 
-/// The most top-level nodes a long list holds; then "… and n more": the Document section's
-/// measured cap (`ifpdf_view_browse::TREE_CAP`).
+/// The most notes under the tree of Objects; then "… and n more": the Document section's measured
+/// cap (`ifpdf_view_browse::TREE_CAP`).
 pub const TREE_CAP: usize = ifpdf_view_browse::TREE_CAP;
 /// The overlay's colors of the boxes Media, Crop, Bleed, Trim, Art,
 /// the Pages drawer's squares the same.
@@ -873,16 +874,18 @@ fn layers(cx: &PanelView<'_>) -> Content {
     let mut rows = Vec::new();
     rows.extend(configuration_line(info, picked));
     rows.extend([printed_row(layers, state, &differs), Content::Rule]);
-    let mut tree = Tree {
-        layers,
-        state,
-        page: view.page(),
-        path: Vec::new(),
-        above: Vec::new(),
-        rows: Vec::new(),
-    };
-    tree.rows(&layers.tree);
-    rows.append(&mut tree.rows);
+    let of = (cx.session(), cx.window());
+    rows.push(own_rows(of, (LAYERS, TREE), false, |walked| {
+        let mut tree = Tree {
+            layers,
+            state,
+            page: view.page(),
+            path: Vec::new(),
+            above: Vec::new(),
+            walked,
+        };
+        tree.rows(&layers.tree, None);
+    }));
     rows.push(Content::Toggle {
         label: key("layers-all"),
         on: state.all(),
@@ -981,7 +984,10 @@ fn printed_row(layers: &Layers, state: &ViewLayers, differs: &[usize]) -> Conten
     }
 }
 
-/// The rows of the layer tree as it is walked once for each refresh.
+/// The name of the one long list of Layers and of that of Objects, whatever page or document.
+pub(crate) const TREE: &str = "tree";
+
+/// The layer tree as it is walked once for each refresh.
 struct Tree<'a> {
     layers: &'a Layers,
     state: &'a ViewLayers,
@@ -990,68 +996,72 @@ struct Tree<'a> {
     /// The place of the nodes walked, and the layers above them, the nearest last.
     path: Vec<usize>,
     above: Vec<usize>,
-    rows: Vec<Content>,
+    walked: &'a mut Walked,
 }
 
 impl Tree<'_> {
-    /// Adds the rows of `nodes`, their folded nodes' descendants left out. Whether a layer of
-    /// them, folded or not, is painted on the page.
-    fn rows(&mut self, nodes: &[Node]) -> bool {
+    /// Walks the rows of `nodes`, the children of the row `parent`, their folded nodes' descendants left
+    /// out, and makes those asked. Whether a layer of them, folded or not, is painted on the page.
+    fn rows(&mut self, nodes: &[Node], parent: Option<u32>) -> bool {
         let mut any = false;
         for (index, node) in nodes.iter().enumerate() {
             self.path.push(index);
-            let depth = u32::try_from(self.path.len() - 1).unwrap_or(u32::MAX);
             let folded = (!node.children().is_empty()).then(|| self.state.folded(&self.path));
-            let fold = Content::Fold {
-                depth,
-                folded,
-                run: folded.map(|folded| {
-                    run(
-                        LAYER_FOLD,
-                        json!({ "node": path_text(&self.path), "folded": !folded }),
-                    )
-                }),
-                label: folded
-                    .map_or_else(|| plain(""), |folded| fold_name(self.layers, node, folded)),
-            };
-            let tree = Some(TreeItem {
-                level: depth + 1,
-                expanded: folded.map(|folded| !folded),
-                parent: None,
-            });
             // A node's row stands before its sublayers' and is made after them.
-            let place = self.rows.len();
-            self.rows.push(empty());
+            let slot = self.walked.next();
             if let Node::Layer { item, .. } = node {
                 self.above.push(*item);
             }
             let below = if folded == Some(true) {
                 self.on_page(node.children())
             } else {
-                self.rows(node.children())
+                self.rows(node.children(), Some(slot.index))
             };
             if let Node::Layer { .. } = node {
                 self.above.pop();
             }
             let here = below || matches!(node, Node::Layer { item, .. } if self.painted(*item));
             any |= here;
-            let row = match node {
-                Node::Layer { item, .. } => {
-                    let absent = self.absent(*item, here);
-                    layer_row(self.layers, self.state, *item, fold, tree, absent)
-                }
-                Node::Label { text, .. } => label_row(plain(text.clone()), fold, tree),
-                Node::Outside { children } => {
-                    let n = children.len().to_string();
-                    label_row(message("layers-outside", vec![("n", n)]), fold, tree)
-                }
-            };
-            if let Some(empty) = self.rows.get_mut(place) {
-                *empty = row;
+            if slot.asked() {
+                let row = self.row(node, folded, parent, here);
+                self.walked.put(slot, row);
             }
             self.path.pop();
         }
         any
+    }
+
+    /// The row of `node`, the one walked, under the row `parent`; `here`: a layer of it is painted on
+    /// the page.
+    fn row(&self, node: &Node, folded: Option<bool>, parent: Option<u32>, here: bool) -> Content {
+        let depth = u32::try_from(self.path.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        let fold = Content::Fold {
+            depth,
+            folded,
+            run: folded.map(|folded| {
+                run(
+                    LAYER_FOLD,
+                    json!({ "node": path_text(&self.path), "folded": !folded }),
+                )
+            }),
+            label: folded.map_or_else(|| plain(""), |folded| fold_name(self.layers, node, folded)),
+        };
+        let tree = Some(TreeItem {
+            level: depth + 1,
+            expanded: folded.map(|folded| !folded),
+            parent,
+        });
+        match node {
+            Node::Layer { item, .. } => {
+                let absent = self.absent(*item, here);
+                layer_row(self.layers, self.state, *item, fold, tree, absent)
+            }
+            Node::Label { text, .. } => label_row(plain(text.clone()), fold, tree),
+            Node::Outside { children } => {
+                let n = children.len().to_string();
+                label_row(message("layers-outside", vec![("n", n)]), fold, tree)
+            }
+        }
     }
 
     fn painted(&self, item: usize) -> bool {
@@ -1281,7 +1291,12 @@ fn objects(cx: &PanelView<'_>) -> Content {
     let listed = report.map_or(&[][..], |report| report.data.layers.as_slice());
     let hides =
         |node: &ifpdf_view_qc::layout::Node| hidden(&node.oc, listed, view.layers().choice());
-    object_rows(&layout.roots, None, 0, state, unit, &hides, &mut rows);
+    if !layout.roots.is_empty() {
+        let list = own_rows((session, window), (OBJECTS, TREE), true, |walked| {
+            object_rows(&layout.roots, None, 0, state, unit, &hides, walked);
+        });
+        rows.push(list);
+    }
     object_notes(&layout.notes, &mut rows);
     let selected = state.and_then(|state| state.selected);
     let node = selected.and_then(|key| crate::session::objects::find(&layout.roots, key));
@@ -1306,108 +1321,97 @@ fn objects_run(id: &str, settings: serde_json::Value) -> Invocation {
     }
 }
 
-/// The rows of `nodes`, the children of `parent` (none: the top list), `depth` in: the first
-/// `TREE_CAP` until the list is shown whole, then "… and N more"; a folded node's children left
-/// out; one whose form the layers shown hide, by `hides`, dimmed, its tooltip saying
-/// so.
+/// Walks the rows of `nodes`, the children of the row `parent` (none: the top list), `depth` in, and
+/// makes those asked; a folded node's children left out; one whose form the layers shown
+/// hide, by `hides`, dimmed, its tooltip saying so.
 fn object_rows(
     nodes: &[ifpdf_view_qc::layout::Node],
-    parent: Option<crate::session::objects::NodeKey>,
+    parent: Option<u32>,
     depth: u32,
     state: Option<&crate::session::objects::TreeState>,
     unit: units::Units,
     hides: &dyn Fn(&ifpdf_view_qc::layout::Node) -> bool,
-    rows: &mut Vec<Content>,
+    walked: &mut Walked,
 ) {
-    use crate::session::objects::{OBJECTS_FOLD, OBJECTS_HIGHLIGHT, OBJECTS_SELECT, OBJECTS_WHOLE};
-    let whole = state.is_some_and(|state| state.whole.contains(&parent));
-    let shown = if whole {
-        nodes.len()
-    } else {
-        nodes.len().min(TREE_CAP)
-    };
-    for (index, node) in nodes.iter().take(shown).enumerate() {
-        let id = (node.form, node.placement);
-        let of = json!({ "form": node.form, "placement": node.placement });
-        let title = object_name(node);
+    for (index, node) in nodes.iter().enumerate() {
         let folded = (!node.children.is_empty())
             .then(|| state.map_or_else(|| default_folded(node), |state| state.folded(node)));
-        let fold = Content::Fold {
-            depth,
-            folded,
-            run: folded.map(|folded| {
-                let settings =
-                    json!({ "form": node.form, "placement": node.placement, "folded": !folded });
-                objects_run(OBJECTS_FOLD, settings)
-            }),
-            label: folded.map_or_else(
-                || plain(""),
-                |folded| {
-                    let text = if folded {
-                        "objects-unfold"
-                    } else {
-                        "objects-fold"
-                    };
-                    Text::Join(vec![key(text), plain(" "), title.clone()])
-                },
-            ),
-        };
-        let dimmed = hides(node);
-        // The name whole where the drawer cuts it.
-        let mut tooltip = vec![title.clone()];
-        if dimmed {
-            tooltip.extend([plain("\n"), key("objects-hidden")]);
-        }
-        rows.push(Content::Row {
-            items: vec![
-                fold,
-                Content::Label(title),
-                Content::Cells {
-                    texts: vec![object_summary(node, (index, nodes.len()), unit)],
-                    original: false,
-                },
-            ],
-            selected: state.is_some_and(|state| state.selected == Some(id)),
-            dimmed,
-            tooltip: Some(Text::Join(tooltip)),
-            run: Some(objects_run(OBJECTS_SELECT, of.clone())),
-            context: None,
-            tree: Some(TreeItem {
+        let slot = walked.next();
+        if slot.asked() {
+            let tree = TreeItem {
                 level: depth + 1,
                 expanded: folded.map(|folded| !folded),
-                parent: None,
-            }),
-            hover: Some(Hover {
-                enter: objects_run(OBJECTS_HIGHLIGHT, of),
-                leave: Invocation::bare(OBJECTS_HIGHLIGHT),
-            }),
-            stop: None,
-        });
+                parent,
+            };
+            let summary = object_summary(node, (index, nodes.len()), unit);
+            let selected =
+                state.is_some_and(|state| state.selected == Some((node.form, node.placement)));
+            walked.put(slot, object_row(node, tree, summary, selected, hides(node)));
+        }
         if folded == Some(false) {
-            object_rows(
-                &node.children,
-                Some(id),
-                depth + 1,
-                state,
-                unit,
-                hides,
-                rows,
-            );
+            let under = Some(slot.index);
+            object_rows(&node.children, under, depth + 1, state, unit, hides, walked);
         }
     }
-    if shown < nodes.len() {
-        let list = parent.map_or_else(
-            || json!({}),
-            |(form, placement)| json!({ "form": form, "placement": placement }),
-        );
-        rows.push(Content::Buttons {
-            depth: u8::try_from(depth + 1).unwrap_or(u8::MAX),
-            first: (
-                message("info-more", vec![("n", (nodes.len() - shown).to_string())]),
-                objects_run(OBJECTS_WHOLE, list),
-            ),
-            second: None,
-        });
+}
+
+/// The row of `node` in the tree of Objects.
+fn object_row(
+    node: &ifpdf_view_qc::layout::Node,
+    tree: TreeItem,
+    summary: Text,
+    selected: bool,
+    dimmed: bool,
+) -> Content {
+    use crate::session::objects::{OBJECTS_FOLD, OBJECTS_HIGHLIGHT, OBJECTS_SELECT};
+    let of = json!({ "form": node.form, "placement": node.placement });
+    let title = object_name(node);
+    let folded = tree.expanded.map(|expanded| !expanded);
+    let fold = Content::Fold {
+        depth: tree.level.saturating_sub(1),
+        folded,
+        run: folded.map(|folded| {
+            let settings =
+                json!({ "form": node.form, "placement": node.placement, "folded": !folded });
+            objects_run(OBJECTS_FOLD, settings)
+        }),
+        label: folded.map_or_else(
+            || plain(""),
+            |folded| {
+                let text = if folded {
+                    "objects-unfold"
+                } else {
+                    "objects-fold"
+                };
+                Text::Join(vec![key(text), plain(" "), title.clone()])
+            },
+        ),
+    };
+    // The name whole where the drawer cuts it.
+    let mut tooltip = vec![title.clone()];
+    if dimmed {
+        tooltip.extend([plain("\n"), key("objects-hidden")]);
+    }
+    Content::Row {
+        items: vec![
+            fold,
+            Content::Label(title),
+            Content::Cells {
+                texts: vec![summary],
+                original: false,
+            },
+        ],
+        selected,
+        dimmed,
+        tooltip: Some(Text::Join(tooltip)),
+        run: Some(objects_run(OBJECTS_SELECT, of.clone())),
+        context: None,
+        tree: Some(tree),
+        hover: Some(Hover {
+            enter: objects_run(OBJECTS_HIGHLIGHT, of),
+            leave: Invocation::bare(OBJECTS_HIGHLIGHT),
+        }),
+        stop: None,
     }
 }
 

@@ -916,8 +916,8 @@ pub struct Session {
     attendance: attend::Attendance,
     /// What the grids of the Pages drawers have in view.
     near: HashMap<WindowId, thumbnails::Near>,
-    /// What the long list of each window's drawer has places for.
-    rows_near: HashMap<WindowId, rows::RowsNear>,
+    /// What the long lists of each window have places for, by their panel.
+    rows_near: HashMap<WindowId, HashMap<String, rows::RowsNear>>,
     /// How the colors of each window's display are seen; none before the system's first answer.
     colors: HashMap<WindowId, crate::display::DisplayColor>,
     /// The drawing of the pages in small.

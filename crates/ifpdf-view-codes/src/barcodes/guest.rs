@@ -557,7 +557,10 @@ impl wire::Guest for FrameGuest {
             Request::Frame { .. }
             | Request::Linked { .. }
             | Request::Read { .. }
-            | Request::Shown { .. } => Response::Done,
+            | Request::Shown { .. }
+            | Request::Simulation { .. }
+            | Request::SimulationRefused { .. }
+            | Request::SizeTaken { .. } => Response::Done,
             Request::Plan { window, frame, .. } => Response::Plan(match frame {
                 Some(home) => self.plan(reach, window, home)?,
                 None => None,

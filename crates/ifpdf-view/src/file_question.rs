@@ -607,13 +607,12 @@ mod tests {
     use ifpdf_view_commands::{FileQuestion, Invocation};
     use masonry::accesskit::Action;
     use masonry::core::{FromDynWidget, PointerButton, Widget, WidgetId, WidgetMut, WidgetTag};
-    use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams};
     use serde_json::json;
 
     use super::{Asked, Root, SIZE, State, act, root, round};
     use crate::frame::{self, Focus};
-    use crate::testing::{Bench, texts_named};
+    use crate::testing::{Bench, default_property_set, texts_named};
     use crate::view::Tree;
     use crate::widgets::amount::Amount;
     use crate::{App, Identity};

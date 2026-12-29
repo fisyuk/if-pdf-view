@@ -1547,11 +1547,12 @@ mod tests {
     use masonry::kurbo::{Axis, Point, Size};
     use masonry::layout::{LenReq, Length};
     use masonry::properties::ContentColor;
-    use masonry::theme::{self, default_property_set};
+    use masonry::theme;
     use masonry::widgets::Label;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
     use super::{ZoomField, parse};
+    use crate::testing::default_property_set;
 
     /// A label at `at` on the ground of a text input, with no clip: the text as it is drawn.
     struct Bare {

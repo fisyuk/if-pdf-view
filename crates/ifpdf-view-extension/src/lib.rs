@@ -3859,9 +3859,9 @@ pub struct FileFacts {
 
 /// The profile a document's pictures are shown through: the file's own, of its output intent;
 /// View's built-in one, ISO Coated v2, with why the file's is not used (none for a file that is not
-/// a PDF); or one an extension gave ([`Effect::SimulationProfile`]), with what is shown without it,
-/// never another `Given`. One given with the very bytes of the file's changes nothing: it is told as
-/// the file's.
+/// a PDF, and where the intent's own entry tells it: more profiles in the file than are read); or one
+/// an extension gave ([`Effect::SimulationProfile`]), with what is shown without it, never another
+/// `Given`. One given with the very bytes of the file's changes nothing: it is told as the file's.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Simulation {

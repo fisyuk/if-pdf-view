@@ -798,13 +798,15 @@ fn simulation(picture: Option<&PictureProfile>) -> wire::Simulation {
         None => None,
     };
     wire::Simulation::BuiltIn {
-        reason: reason.map(|reason| match reason {
-            NotUsed::NoIntent => wire::IntentUnused::NoIntent,
-            NotUsed::NoProfile => wire::IntentUnused::NoProfile,
-            NotUsed::External => wire::IntentUnused::External,
-            NotUsed::Space(space) => wire::IntentUnused::Space(space.clone()),
-            NotUsed::TooLarge => wire::IntentUnused::TooLarge,
-            NotUsed::Damaged => wire::IntentUnused::Damaged,
+        reason: reason.and_then(|reason| match reason {
+            NotUsed::NoIntent => Some(wire::IntentUnused::NoIntent),
+            NotUsed::NoProfile => Some(wire::IntentUnused::NoProfile),
+            NotUsed::External => Some(wire::IntentUnused::External),
+            NotUsed::Space(space) => Some(wire::IntentUnused::Space(space.clone())),
+            NotUsed::TooLarge => Some(wire::IntentUnused::TooLarge),
+            NotUsed::Damaged => Some(wire::IntentUnused::Damaged),
+            // The entry of the intent says "too many profiles".
+            NotUsed::TooMany => None,
         }),
     }
 }

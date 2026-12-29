@@ -87,11 +87,11 @@ mod tests {
     use std::time::Instant;
 
     use ifpdf_view_commands::{Language, Platform};
-    use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams};
 
     use super::{Held, Question, is_asked_of, refresh, root};
     use crate::shell::record::tests::Bench;
+    use crate::testing::default_property_set;
     use crate::update_window::tests::pressed;
     use crate::update_window::{Asked, SIZE};
 

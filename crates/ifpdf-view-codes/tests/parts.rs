@@ -687,7 +687,8 @@ fn an_open_row_with_fewer_codes_shows_its_first() {
 }
 
 /// The buttons are the open row's, so no other looks selected: the row a frame has just read does while
-/// none is open on any page of the list, and stands in the list past its first rows either way.
+/// none is open on any page of the list, and stands in the list past its first rows either way. So does
+/// the open row, once no frame has just read it.
 #[test]
 fn the_open_row_alone_is_selected() {
     let own = |at: usize| {
@@ -709,11 +710,11 @@ fn the_open_row_alone_is_selected() {
     let just = just_read(&own(last));
     let (other, here) = (PAGE, PAGE + 1);
     let pages = [(other, Arc::new(equal(1))), (here, Arc::new(many))];
-    let selected = |open: Option<(usize, usize)>| -> Vec<(bool, bool)> {
+    let listed = |read: bool, open: Option<(usize, usize)>| -> Vec<(bool, bool)> {
         let list = rows(&Rows {
             page: here,
             pages: &pages,
-            just: just.clone(),
+            just: just.clone().filter(|_| read),
             all: false,
             open: &|page, _| open.filter(|(of, _)| *of == page).map(|(_, row)| (row, 0)),
             further: &|_, _| Further::default(),
@@ -732,6 +733,7 @@ fn the_open_row_alone_is_selected() {
         };
         list.iter().filter_map(row).collect()
     };
+    let selected = |open: Option<(usize, usize)>| listed(true, open);
     let none = selected(None);
     let of = |rows: &[(bool, bool)]| rows.iter().filter(|(_, selected)| *selected).count();
     assert_eq!(of(&none), 1, "the row just read");
@@ -740,6 +742,14 @@ fn the_open_row_alone_is_selected() {
         assert_eq!(rows.len(), none.len(), "{open:?}: the same rows");
         assert_eq!(of(&rows), 1, "{open:?}");
         assert!(rows.contains(&(true, true)), "{open:?}: the open one");
+    }
+    let first = listed(false, None);
+    for (at, more) in [(0, 0), (20, 1), (last, 1)] {
+        let rows = listed(false, Some((here, at)));
+        assert_eq!(rows.len(), first.len() + more, "row {at}");
+        let open: Vec<_> = rows.iter().filter(|(open, _)| *open).collect();
+        assert_eq!(open, [&(true, true)], "row {at}: the open one");
+        assert_eq!(of(&rows), 1, "row {at}");
     }
 }
 

@@ -68,19 +68,37 @@ pub(crate) fn files(folder: &Path) -> Vec<PathBuf> {
     [BEFORE, FILE].map(|name| folder.join(name)).to_vec()
 }
 
-/// Sets the process's `tracing` subscriber, the toolkit's own with the log in `folder` over it, the
-/// hand-over of the `log` crate's records and the panic hook. No folder: the subscriber alone.
+/// The subscriber of a debug build and of the tests: the events of `level` and up, or of what
+/// `RUST_LOG` says, to stderr alone, and what of `RUST_LOG` could not be read. The toolkit's own
+/// (`masonry::app::default_tracing_subscriber`) also writes every event into a new
+/// `masonry-*-dense.log` in the temporary folder wherever debug assertions are on, with no way to
+/// turn it off, and nobody deletes those files.
+#[cfg(any(debug_assertions, test, feature = "testing"))]
+pub(crate) fn to_stderr(level: LevelFilter) -> (impl Subscriber, Option<String>) {
+    let filter = tracing_subscriber::EnvFilter::builder()
+        .with_default_directive(level.into())
+        .with_env_var("RUST_LOG");
+    let fault = filter.from_env().err().map(|error| error.to_string());
+    let shown = tracing_subscriber::fmt::layer()
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .with_filter(filter.from_env_lossy());
+    (tracing_subscriber::registry().with(shown), fault)
+}
+
+/// Sets the process's `tracing` subscriber, the toolkit's own (in a debug build [`to_stderr`]) with
+/// the log in `folder` over it, the hand-over of the `log` crate's records and the panic hook. No
+/// folder: the subscriber alone.
 pub(crate) fn install(folder: Option<&Path>) {
     let log = folder.and_then(|folder| {
         let (home, user) = timing::who();
         ProgramLog::open(folder, home, user).map(Arc::new)
     });
-    // The level of `masonry::app::try_init_tracing`.
-    let level = match cfg!(debug_assertions) {
-        true => LevelFilter::DEBUG,
-        false => LevelFilter::INFO,
-    };
-    let (below, fault) = masonry::app::default_tracing_subscriber(level);
+    // The levels of `masonry::app::try_init_tracing`.
+    #[cfg(debug_assertions)]
+    let (below, fault) = to_stderr(LevelFilter::DEBUG);
+    #[cfg(not(debug_assertions))]
+    let (below, fault) = masonry::app::default_tracing_subscriber(LevelFilter::INFO);
     // One set before stays.
     let _ = match &log {
         Some(log) => tracing::subscriber::set_global_default(over(below, log.clone())),

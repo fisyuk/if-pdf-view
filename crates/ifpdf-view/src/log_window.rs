@@ -463,10 +463,10 @@ mod tests {
     use ifpdf_view_commands::timing::{Event, Value};
     use ifpdf_view_commands::{Language, Registrar, ViewExtension};
     use masonry::core::{FromDynWidget, PointerButton, Widget, WidgetId, WidgetMut, WidgetTag};
-    use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
 
     use super::{BarTexts, Item, LIST, LogAct, LogRoot, ROOT, act, format, root};
+    use crate::testing::default_property_set;
     use crate::widgets::log_list::LogList;
 
     impl crate::view::Tree for TestHarness<LogRoot> {

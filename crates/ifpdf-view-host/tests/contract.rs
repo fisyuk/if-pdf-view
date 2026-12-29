@@ -4,8 +4,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -266,12 +266,21 @@ fn append_waits_for_the_file_lock() {
         .open(file.path())
         .expect("the other program opens the file");
     other.lock().expect("the other program locks the file");
+    let (begins, begun) = mpsc::channel();
     let append = thread::spawn({
         let host = Arc::clone(&host);
         let doc = doc.clone();
-        move || host.append(&doc, &base, b"\n% remark\n")
+        move || {
+            begins.send(()).expect("the test listens");
+            host.append(&doc, &base, b"\n% remark\n")
+        }
     });
+    begun.recv().expect("the append begins");
+    // Nothing here tells that a thread stands at the file's lock. An append that did not wait would
+    // end within this time: it is watched, not waited for, and a slow machine sees less but is
+    // never red.
     thread::sleep(Duration::from_millis(200));
+    assert!(!append.is_finished(), "it waits while the lock is held");
     let rewrite = b"%PDF-1.7\nrewritten under the lock\n".to_vec();
     other.set_len(0).expect("the file truncates");
     other.seek(SeekFrom::Start(0)).expect("the file seeks");

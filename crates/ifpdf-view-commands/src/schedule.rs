@@ -371,12 +371,6 @@ pub(crate) fn census_spots(census: Option<&InfoState>, page: usize) -> Option<us
     }
 }
 
-/// The plates of a page counted before any is drawn, for the memory they take: four and its spot
-/// colors where the census has them (`spots`), else the window's inks, at least four.
-pub(super) fn plates_counted(spots: Option<usize>, view: &View) -> usize {
-    spots.map_or(view.inks.every().len().max(4), |spots| 4 + spots)
-}
-
 /// The plates a page may have at `ppi`: four and its spot colors where the census has them
 /// (`spots`), at most the engine's; else the engine's most, for the page may draw inks the window
 /// does not know.

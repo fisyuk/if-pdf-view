@@ -694,8 +694,10 @@ pub(crate) struct FrameState {
     /// The language the frame's texts are in.
     language: ifpdf_view_commands::Language,
     /// What the drawer's scroll tells: the grid of the Pages drawer, or the long list of another;
-    /// and the document and the page the drawer was brought to last.
+    /// the list the side panel's tells; and the document and the page the drawer was brought
+    /// to last.
     pages: Option<WidgetId>,
+    side_list: Option<WidgetId>,
     followed: Option<(ifpdf_view_commands::DocumentId, usize)>,
     /// What is kept of the open drawer's long list.
     long: Option<Long>,
@@ -703,6 +705,9 @@ pub(crate) struct FrameState {
     /// tells a removed widget nothing, so a refresh that leaves the row out runs the `leave`.
     hovered: RefCell<Option<(WidgetId, Invocation)>>,
 }
+
+/// The parts whose scroll may have a long list.
+const LONG: [Part; 2] = [Part::Drawer, Part::Sections];
 
 /// What the frame keeps of a drawer's long list while the drawer is open with it: beside its
 /// widget, which may be made again with the drawer.
@@ -719,11 +724,41 @@ struct Long {
 #[derive(Clone, Copy)]
 enum Going {
     To(WidgetId),
-    /// To the row of this index in the drawer's long list, which may be out of its places yet.
-    Row(u32),
+    /// To the row of this index in the long list of this part, which may be out of its places yet.
+    Row(Part, u32),
 }
 
 impl FrameState {
+    /// The bindings of the panels of `part` that may have a long list.
+    fn listing(&self, part: Part) -> &[SectionBound] {
+        match part {
+            Part::Drawer => std::slice::from_ref(&self.drawer),
+            Part::Sections => &self.sections,
+            _ => &[],
+        }
+    }
+
+    /// Those of the panel of `part` that has one, as of the last refresh: one list a scroll.
+    fn long_in(&self, part: Part) -> Option<&SectionBound> {
+        self.listing(part).iter().find(|panel| panel.list.is_some())
+    }
+
+    /// The widget of the long list `part` has now.
+    fn list_of(&self, part: Part) -> Option<WidgetId> {
+        self.listing(part)
+            .iter()
+            .find_map(SectionBound::rows_widget)
+    }
+
+    /// The row of a long list the widget `id` belongs to: its part, its index and its bindings.
+    fn row_of(&self, id: WidgetId) -> Option<(Part, u32, &RowBound)> {
+        LONG.into_iter().find_map(|part| {
+            let mut rows = self.long_in(part)?.rows.iter();
+            let own = rows.find(|(_, row)| row.own.iter().any(|(own, _)| *own == id));
+            own.map(|(index, row)| (part, *index, row))
+        })
+    }
+
     /// The focus left `field`: it is no longer the one in use. Another field may already be, for
     /// the two fields' messages come in either order.
     fn left(&self, field: WidgetId) {
@@ -855,6 +890,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         given_back: Cell::new(None),
         noted,
         pages: None,
+        side_list: None,
         followed: None,
         long: None,
         hovered: RefCell::new(None),
@@ -1134,22 +1170,32 @@ pub(crate) fn into_view(tree: &mut (impl Tree + Focus), state: &FrameState) {
         Some(Going::To(row)) => {
             tree.focus(row);
         }
-        Some(Going::Row(index)) => match (state.drawer.long_row(index), state.drawer.list) {
-            (Some(row), _) => {
-                tree.focus(row);
-            }
-            // Far out of view: the list comes to it, and the focus once it has a place for the row.
-            (None, Some(list)) => {
-                let by = tree.edit_id(list, |mut rows| {
-                    rows.downcast::<Rows>().widget.brings(index)
-                });
-                if let Some(by) = by.flatten() {
-                    tree.edit(DRAWER_SCROLL, |mut scroll| Scroll::by(&mut scroll, by));
+        Some(Going::Row(part, index)) => {
+            let panel = state.long_in(part);
+            match (
+                panel.and_then(|panel| panel.long_row(index)),
+                panel.and_then(|panel| panel.list),
+            ) {
+                (Some(row), _) => {
+                    tree.focus(row);
                 }
-                state.going.set(Some(Going::Row(index)));
+                // Far out of view: the list comes to it, and the focus once it has a place for the row.
+                (None, Some(list)) => {
+                    let by = tree.edit_id(list, |mut rows| {
+                        rows.downcast::<Rows>().widget.brings(index)
+                    });
+                    if let Some(by) = by.flatten() {
+                        let scroll = match part {
+                            Part::Sections => SIDE_SCROLL,
+                            _ => DRAWER_SCROLL,
+                        };
+                        tree.edit(scroll, |mut scroll| Scroll::by(&mut scroll, by));
+                    }
+                    state.going.set(Some(Going::Row(part, index)));
+                }
+                (None, None) => {}
             }
-            (None, None) => {}
-        },
+        }
         None => {}
     }
     if let Some(widget) = state.focused.take() {
@@ -1285,24 +1331,29 @@ fn scroll_to_heading(tree: &mut impl Tree, drawer: Option<&PanelShown>, heading:
 /// Keeps the place in the list of the pages, an edit after the drawer's own and the
 /// root's, whose passes laid the grid out: where the grid or the rows above it changed, one page
 /// stays where it stood in the view; then the page shown is brought into view where the drawer has
-/// just opened with it or it is another than before. The answer is the widget of the drawer's long
+/// just opened with it or it is another than before. The side panel's scroll is told of its long
 /// list, where it has one.
-fn keep_pages(tree: &mut impl Tree, state: &mut FrameState) -> Option<WidgetId> {
+fn keep_pages(tree: &mut impl Tree, state: &mut FrameState) {
     let pages: scroll::Told = |mut grid, view, offset| {
         Grid::told(&mut grid.downcast::<Grid>(), view, offset);
     };
     let rows: scroll::Told = |mut rows, view, offset| {
         Rows::told(&mut rows.downcast::<Rows>(), view, offset);
     };
-    let mut list = None;
+    let side = state.list_of(Part::Sections);
+    if side != state.side_list {
+        state.side_list = side;
+        tree.edit(SIDE_SCROLL, |mut scroll| {
+            Scroll::tell(&mut scroll, side.map(|id| (id, rows)));
+        });
+    }
+    let list = state.list_of(Part::Drawer).map(|id| (id, rows));
     let mut items = state.drawer.items.iter().flatten();
-    let inside = items.find_map(|(id, bound)| match bound {
-        Bound::Thumbnails(_) => Some((*id, pages)),
-        Bound::Rows => {
-            list = Some(*id);
-            Some((*id, rows))
-        }
-        _ => None,
+    let inside = list.or_else(|| {
+        items.find_map(|(id, bound)| match bound {
+            Bound::Thumbnails(_) => Some((*id, pages)),
+            _ => None,
+        })
     });
     let now = inside.map(|(id, _)| id);
     if now != state.pages {
@@ -1312,10 +1363,9 @@ fn keep_pages(tree: &mut impl Tree, state: &mut FrameState) -> Option<WidgetId> 
             Scroll::tell(&mut scroll, inside);
         });
     }
-    if list.is_some() {
-        return list;
-    }
-    let grid = now?;
+    let Some(grid) = now.filter(|_| list.is_none()) else {
+        return;
+    };
     let scroll = |tree: &mut _, by: f64| {
         if by != 0.0 {
             Tree::edit(tree, DRAWER_SCROLL, |mut scroll| {
@@ -1334,12 +1384,22 @@ fn keep_pages(tree: &mut impl Tree, state: &mut FrameState) -> Option<WidgetId> 
         state.followed = Some(shown);
         scroll(tree, by);
     }
-    None
 }
 
-/// The long list a drawer shows: its content or an item of it.
-fn long_shown(drawer: Option<&PanelShown>) -> Option<&PanelRows> {
-    listed_items(&drawer?.content)
+/// The long list `part` shows: the drawer's, or the one of an unfolded section.
+fn long_of(shown: &FrameShown, part: Part) -> Option<&PanelRows> {
+    match part {
+        Part::Drawer => long_shown(shown.drawer.as_ref()),
+        Part::Sections => (shown.sections.iter())
+            .filter(|section| !section.folded)
+            .find_map(|section| long_shown(Some(section))),
+        _ => None,
+    }
+}
+
+/// The long list a panel shows: its content or an item of it.
+fn long_shown(panel: Option<&PanelShown>) -> Option<&PanelRows> {
+    listed_items(&panel?.content)
         .iter()
         .find_map(|item| match item {
             Content::Rows(list) => Some(list),
@@ -1385,58 +1445,92 @@ fn show_row(
     }
 }
 
-/// Brings the rows of the drawer's long list into its places: each place whose row
+/// The row of `place` handed on to its long list where that was made anew under the same name,
+/// before the scroll is told of it: the list has a place for the row then, in view or not.
+fn hand_on(tree: &mut impl Tree, state: &FrameState, shown: &FrameShown, place: &Place) {
+    let Some(row) = &place.row else { return };
+    let list = state.list_of(place.part);
+    if list == state.long_in(place.part).and_then(|panel| panel.list) {
+        return;
+    }
+    let stays = long_of(shown, place.part)
+        .is_some_and(|list| list.list() == (&row.panel, &row.id) && row.index < list.count);
+    if let Some(list) = list.filter(|_| stays) {
+        tree.edit_id(list, |mut list| {
+            Rows::keep(&mut list.downcast::<Rows>(), row.index);
+        });
+    }
+}
+
+/// Brings the rows of the long list of `part` into its places: each place whose row
 /// differs from the one shown, or is not there, has it made anew, and its bindings alone are
-/// replaced. Whether places wait for theirs: with `held` none is made.
+/// replaced. With `held` a place that has a row keeps it, for it may be the one pressed, and the rows
+/// of another list stay out. Whether places wait for theirs.
 fn bring_rows(
     tree: &mut impl Tree,
     texts: &Texts,
     state: &mut FrameState,
-    (drawer, widget): (Option<&PanelShown>, Option<WidgetId>),
+    (shown, part): (&FrameShown, Part),
     held: bool,
 ) -> bool {
-    let places = |index: u32| {
-        let has = |list: WidgetRef<'_, dyn Widget>| {
-            (list.downcast::<Rows>()).is_some_and(|list| list.inner().has(index))
-        };
-        widget.and_then(|id| tree.look(id, has)) == Some(true)
+    let widget = state.list_of(part);
+    let steps = part == Part::Drawer && state.long.as_ref().is_some_and(|long| long.steps);
+    let panels = match part {
+        Part::Drawer => std::slice::from_mut(&mut state.drawer),
+        Part::Sections => &mut state.sections,
+        _ => return false,
     };
-    // The rows of a list made anew are gone with it, those of a dropped place with that.
-    let other = state.drawer.list != widget;
-    let gone = |index: &u32| other || !places(*index);
-    let gone: Vec<u32> = state.drawer.rows.keys().copied().filter(gone).collect();
-    state.drawer.list = widget;
-    for index in &gone {
-        state.drawer.rows.remove(index);
+    let mut changed = false;
+    for panel in panels.iter_mut() {
+        // The rows of a list made anew are gone with it, those of a dropped place with that.
+        let now = widget.filter(|id| panel.rows_widget() == Some(*id));
+        let had = panel.rows.len();
+        if panel.list != now {
+            panel.rows.clear();
+        } else if let Some(id) = now {
+            tree.look(id, |list| {
+                if let Some(list) = list.downcast::<Rows>() {
+                    panel.rows.retain(|index, _| list.inner().has(*index));
+                }
+            });
+        }
+        panel.list = now;
+        changed |= panel.rows.len() != had;
     }
-    let steps = state.long.as_ref().is_some_and(|long| long.steps);
-    let shown = long_shown(drawer);
-    let lacking: Vec<(u32, Made)> = (widget.zip(shown))
+    let mut waits = false;
+    let lacking: Vec<(u32, Made)> = (widget.zip(long_of(shown, part)))
         .and_then(|(id, shown)| {
             tree.look(id, |list| {
                 let list = list.downcast::<Rows>()?;
-                let first = long_stop(shown, list.inner().in_view());
+                let list = list.inner();
+                let same = list.list() == shown.list();
+                let first = long_stop(shown, list.in_view());
                 // The list has one stop of Tab, and no late row is it.
                 let stands = |index: u32, row: Option<&Content>| match row {
                     Some(_) => (first == Some(index), false),
                     None => (false, steps),
                 };
-                let lacks = |(index, row): &&(u32, Option<Content>)| {
+                let mut lacking = Vec::new();
+                for (index, row) in &shown.rows {
                     let (stop, steps) = stands(*index, row.as_ref());
-                    list.inner().lacks(*index, (row.as_ref(), stop, steps))
-                };
-                let made = |(index, row): &(u32, Option<Content>)| {
-                    let (stop, steps) = stands(*index, row.as_ref());
+                    if !list.lacks(*index, (row.as_ref(), stop, steps)) {
+                        continue;
+                    }
+                    if held && !(same && list.blank(*index)) {
+                        waits = true;
+                        continue;
+                    }
                     let row = row.clone();
-                    (*index, Made { row, stop, steps })
-                };
-                Some(shown.rows.iter().filter(lacks).map(made).collect())
+                    lacking.push((*index, Made { row, stop, steps }));
+                }
+                Some(lacking)
             })?
         })
         .unwrap_or_default();
-    let waits = held && !lacking.is_empty();
-    if let Some(id) = widget.filter(|_| !held && !lacking.is_empty()) {
-        let bound = &mut state.drawer.rows;
+    let panel = panels.iter_mut().find(|panel| panel.list.is_some());
+    if let Some((id, panel)) = widget.zip(panel).filter(|_| !lacking.is_empty()) {
+        changed = true;
+        let bound = &mut panel.rows;
         tree.edit_id(id, |mut list| {
             let mut list = list.downcast::<Rows>();
             for (index, made) in lacking {
@@ -1447,10 +1541,14 @@ fn bring_rows(
                 bound.insert(index, RowBound { late, own });
             }
         });
-    } else if gone.is_empty() {
+    }
+    if !changed {
         return waits;
     }
-    bind_drawer(state);
+    match part {
+        Part::Sections => bind_sections(state),
+        _ => bind_drawer(state),
+    }
     let gone = |id: WidgetId| {
         ![state.zoom, state.page].contains(&id) && !state.bound.iter().any(|(_, b, _)| *b == id)
     };
@@ -1664,7 +1762,7 @@ pub(crate) fn refresh(
                 if let Content::Rows(list) = &new.content {
                     let rows = bound.items.iter().flatten();
                     for (id, _) in rows.filter(|(_, bound)| *bound == Bound::Rows) {
-                        let now = Shows::Rows(list.count, list.height);
+                        let now = Shows::Rows(list.count, list.height, list.apart);
                         column.ctx.mutate_later(*id, |widget| show(widget, now));
                     }
                     rebind_help(bound, &new.help);
@@ -1956,7 +2054,10 @@ pub(crate) fn refresh(
     tree.edit(ROOT, |mut root| {
         FrameRoot::set(&mut root, a.toolbar, drawer, side)
     });
-    let list = keep_pages(tree, state);
+    if let Some(place) = &place {
+        hand_on(tree, state, shown, place);
+    }
+    keep_pages(tree, state);
     if held != Some(Part::Drawer)
         && last
             .as_ref()
@@ -1965,11 +2066,14 @@ pub(crate) fn refresh(
     {
         scroll_to_heading(tree, shown.drawer.as_ref(), heading);
     }
-    let holds = held == Some(Part::Drawer);
-    if !holds {
+    if held != Some(Part::Drawer) {
+        let list = state.list_of(Part::Drawer);
         show_row(tree, state, shown.drawer.as_ref(), list);
     }
-    let late = bring_rows(tree, texts, state, (shown.drawer.as_ref(), list), holds);
+    let mut late = false;
+    for part in LONG {
+        late |= bring_rows(tree, texts, state, (shown, part), held == Some(part));
+    }
     refresh_picker(tree, texts, shown, state);
     // Kept while the picker is open, though a change of the language made it anew.
     if state.picker.widget().is_none()
@@ -2009,25 +2113,27 @@ pub(crate) fn refresh(
             state.noted.set(tree.focused());
         }
     }
-    // A drawer a press holds is yet to be made anew.
-    if !holds {
-        state.folded.set(None);
-    }
+    // A part a press holds is yet to be made anew.
+    let stays = (state.folded.get()).filter(|row| {
+        let own = |(part, id, _): &(Part, WidgetId, Bound)| Some(*part) == held && id == row;
+        state.bound.iter().any(own)
+    });
+    state.folded.set(stays);
     // The row far out of view an arrow leads to, once the list has made its place.
-    if let Some(Going::Row(index)) = state.going.take()
-        && state.drawer.list.is_some()
+    if let Some(Going::Row(part, index)) = state.going.take()
+        && let Some(panel) = state.long_in(part)
     {
-        match state.drawer.long_row(index) {
+        match panel.long_row(index) {
             Some(row) => {
                 tree.focus(row);
             }
-            None if long_shown(shown.drawer.as_ref()).is_some_and(|rows| index < rows.count) => {
-                state.going.set(Some(Going::Row(index)));
+            None if long_of(shown, part).is_some_and(|rows| index < rows.count) => {
+                state.going.set(Some(Going::Row(part, index)));
             }
             None => {}
         }
     }
-    if let Some(list) = list {
+    for list in LONG.into_iter().filter_map(|part| state.list_of(part)) {
         tree.edit_id(list, |mut list| Rows::settled(&mut list.downcast::<Rows>()));
     }
     state.last = Some(kept);
@@ -2084,6 +2190,8 @@ struct Place {
     panel: String,
     widget: WidgetId,
     at: At,
+    /// The row of a long list it is of.
+    row: Option<LongPlace>,
 }
 
 /// What of a panel has the focus.
@@ -2096,32 +2204,31 @@ enum At {
     Choice(Option<String>, usize),
     /// Any other control, a row too.
     Stood(Box<Stood>),
-    /// A row of a long tree with neither a command nor a right click's, by its index: after
-    /// its own key opened or closed it, or where it is the same row, only another stop of Tab. After any
-    /// other change the focus goes: alike rows out of view cannot be counted, and at its index a
-    /// neighbor may stand.
+    /// A row of a long tree with neither a command nor a right click's, by its index, with
+    /// what it showed: after its own key opened or closed it, or where it is the same row, only another
+    /// stop of Tab. After any other change the focus goes: alike rows out of view cannot be counted,
+    /// and at its index a neighbor may stand.
     Index {
-        at: LateRow,
-        row: Option<Box<Content>>,
+        given: Option<Box<Content>>,
         folded: bool,
     },
     /// A late row of a long list, by its index: the row that comes into its place while the list is as
     /// long.
-    Late(LateRow),
+    Late,
 }
 
-/// The place of a late row: the list, its number of rows, the index.
+/// The place of a row of a long list: the list, its number of rows, the index.
 #[derive(PartialEq)]
-struct LateRow {
+struct LongPlace {
     panel: String,
     id: String,
     count: u32,
     index: u32,
 }
 
-impl LateRow {
-    fn of(list: &PanelRows, index: u32) -> LateRow {
-        LateRow {
+impl LongPlace {
+    fn of(list: &PanelRows, index: u32) -> LongPlace {
+        LongPlace {
             panel: list.panel.clone(),
             id: list.id.clone(),
             count: list.count,
@@ -2207,6 +2314,7 @@ fn focused_place(
                 panel,
                 widget: focused,
                 at: At::Area(at),
+                row: None,
             })
         })
 }
@@ -2253,6 +2361,7 @@ fn focused_choice(
         panel,
         widget: focused,
         at,
+        row: None,
     })
 }
 
@@ -2272,17 +2381,13 @@ fn focused_control(
         return None;
     }
     let key = RowKey::of(own);
-    let list = long_shown(last.drawer.as_ref()).filter(|_| part == Part::Drawer);
-    let long = (state.drawer.rows.iter())
-        .find(|(_, row)| row.own.iter().any(|(id, _)| *id == focused))
-        .zip(list);
+    let long = state.row_of(focused).zip(long_of(last, part));
     let at = match (key, long) {
-        (Some(key), Some(((index, _), list))) if key.bare() => At::Index {
-            at: LateRow::of(list, *index),
-            row: given(list, *index).cloned().map(Box::new),
+        (Some(key), Some(((_, index, _), list))) if key.bare() => At::Index {
+            given: given(list, index).cloned().map(Box::new),
             folded: state.folded.get() == Some(focused),
         },
-        (None, Some(((index, row), list))) if row.late => At::Late(LateRow::of(list, *index)),
+        (None, Some(((_, _, row), _))) if row.late => At::Late,
         (_, long) => At::Stood(Box::new(Stood::of(&bound, focused, long.is_some())?)),
     };
     Some(Place {
@@ -2290,6 +2395,7 @@ fn focused_control(
         panel,
         widget: focused,
         at,
+        row: long.map(|((_, index, _), list)| LongPlace::of(list, index)),
     })
 }
 
@@ -2372,24 +2478,21 @@ fn refocus(
                 tree.give(id);
             }
         }
-        At::Late(late) => {
-            let same = |list: &&PanelRows| LateRow::of(list, late.index) == *late;
-            let row = (long_shown(shown.drawer.as_ref()).filter(same))
-                .and_then(|_| state.drawer.long_row(late.index));
-            if let Some(row) = row
-                && tree.focus(row)
-            {
-                state.given_back.set(Some(row));
-            }
-        }
-        At::Index { at, row, folded } => {
+        At::Late | At::Index { .. } => {
+            let Some(at) = &place.row else { return };
             let same = |list: &&PanelRows| {
-                let stays = || LateRow::of(list, at.index) == *at;
-                let stays = || stays() && row.is_some() && given(list, at.index) == row.as_deref();
-                list.list() == (&at.panel, &at.id) && (*folded || stays())
+                let stays = LongPlace::of(list, at.index) == *at;
+                match &place.at {
+                    At::Index { given: was, folded } => {
+                        let stays =
+                            stays && was.is_some() && given(list, at.index) == was.as_deref();
+                        list.list() == (&at.panel, &at.id) && (*folded || stays)
+                    }
+                    _ => stays,
+                }
             };
-            let row = (long_shown(shown.drawer.as_ref()).filter(same))
-                .and_then(|_| state.drawer.long_row(at.index));
+            let row = (long_of(shown, place.part).filter(same))
+                .and_then(|_| state.long_in(place.part)?.long_row(at.index));
             if let Some(row) = row
                 && tree.focus(row)
             {
@@ -2558,7 +2661,7 @@ fn menu_rows(texts: &Texts, entries: &[ifpdf_view_commands::MenuEntry]) -> Vec<R
 pub(crate) struct SectionBound {
     header: Vec<(WidgetId, Bound)>,
     items: Vec<Vec<(WidgetId, Bound)>>,
-    /// The rows of the drawer's long list by their index, and the list they are in.
+    /// The rows of the panel's long list by their index, and the list they are in.
     rows: BTreeMap<u32, RowBound>,
     list: Option<WidgetId>,
 }
@@ -2574,6 +2677,12 @@ impl SectionBound {
         let items = self.items.iter().flatten();
         let rows = self.rows.values().flat_map(|row| &row.own);
         self.header.iter().chain(items).chain(rows).cloned()
+    }
+
+    /// The widget of its long list.
+    fn rows_widget(&self) -> Option<WidgetId> {
+        let mut items = self.items.iter().flatten();
+        items.find_map(|(id, bound)| (*bound == Bound::Rows).then_some(*id))
     }
 
     /// The widget of the row `index` of the long list, late or not: the last its content binds.
@@ -2967,7 +3076,8 @@ fn section_widget(texts: &Texts, panel: &PanelShown) -> (NewWidget<Flex>, Sectio
 /// rows stand back to back across the section's width, the other items 4 in from its left, the
 /// first after a row 8 under it.
 fn holds_rows(content: &Content) -> bool {
-    matches!(content, Content::List(items) if items.iter().any(|item| matches!(item, Content::Row { .. })))
+    let row = |item: &Content| matches!(item, Content::Row { .. } | Content::Rows(_));
+    matches!(content, Content::List(items) if items.iter().any(row))
 }
 
 /// The height of the hairline over the repeat's lines, the line in its middle.
@@ -3152,7 +3262,10 @@ fn seated(
     if !rows
         || matches!(
             item,
-            Content::Row { .. } | Content::Sortable { .. } | Content::SubstrateRow { .. }
+            Content::Row { .. }
+                | Content::Rows(_)
+                | Content::Sortable { .. }
+                | Content::SubstrateRow { .. }
         )
     {
         return widget;
@@ -3413,12 +3526,13 @@ fn asked_of(state: &FrameState, widget: WidgetId, action: ErasedAction) -> Optio
 /// [`into_view`].
 fn stepped_to(state: &FrameState, widget: WidgetId, act: Step) -> Option<Invocation> {
     state.going.set(None);
-    let rows = &state.drawer.rows;
-    let own = (rows.iter()).find(|(_, row)| row.own.iter().any(|(id, _)| *id == widget));
-    let count = (state.last.as_ref())
-        .and_then(|last| long_shown(last.drawer.as_ref()))
-        .map_or(0, |list| list.count);
-    if let Some((own, _)) = own {
+    if let Some((part, own, _)) = state.row_of(widget)
+        && let Some(panel) = state.long_in(part)
+    {
+        let rows = &panel.rows;
+        let count = (state.last.as_ref())
+            .and_then(|last| long_of(last, part))
+            .map_or(0, |list| list.count);
         // By the index: the rows beside it are there though it is out of view, those after them may
         // be far away.
         let beside = |index: u32| {
@@ -3429,9 +3543,9 @@ fn stepped_to(state: &FrameState, widget: WidgetId, act: Step) -> Option<Invocat
                 Some(row) => row.map_or(Beside::Other, Beside::of),
             })
         };
-        return match content::step(act, *own, true, beside)? {
+        return match content::step(act, own, true, beside)? {
             Stepped::To(row) => {
-                state.going.set(Some(Going::Row(row)));
+                state.going.set(Some(Going::Row(part, row)));
                 None
             }
             Stepped::Fold(run) => Some(run),
@@ -3982,7 +4096,7 @@ pub(crate) enum Shows {
     /// An extension's picture and its name.
     Picture(PanelPicture, String),
     /// The number of a long list's rows and their height; the rows come by [`bring_rows`].
-    Rows(u32, f64),
+    Rows(u32, f64, bool),
     /// A graph's line and marks.
     Graph(Graph),
     /// A choice's words and its list's rows.
@@ -4010,7 +4124,9 @@ pub(crate) fn show(mut widget: WidgetMut<'_, dyn Widget>, now: Shows) {
         Shows::Picture(now, name) => {
             PictureView::set(&mut widget.downcast::<PictureView>(), &now, name);
         }
-        Shows::Rows(count, height) => Rows::set(&mut widget.downcast::<Rows>(), count, height),
+        Shows::Rows(count, height, apart) => {
+            Rows::set(&mut widget.downcast::<Rows>(), count, (height, apart));
+        }
         Shows::Graph(now) => GraphView::set(&mut widget.downcast::<GraphView>(), now),
         Shows::Pick(given, rows) => {
             ZoomField::show_chosen(&mut widget.downcast::<ZoomField>(), given, rows);
@@ -4064,7 +4180,7 @@ pub(crate) fn shows(texts: &Texts, item: &Content, out: &mut Vec<Shows>) {
                 content::text(texts, &shown.name),
             ));
         }
-        Content::Rows(list) => out.push(Shows::Rows(list.count, list.height)),
+        Content::Rows(list) => out.push(Shows::Rows(list.count, list.height, list.apart)),
         Content::Stepped { amount, .. } => shows(texts, amount, out),
         Content::Graph(graph) => out.push(Shows::Graph(graph.clone())),
         Content::Pick {
@@ -4156,7 +4272,7 @@ pub(crate) fn blank(item: &Content) -> Content {
         }
         // Its panel and its own name are what the list is.
         Content::Rows(list) => {
-            (list.count, list.height, list.show) = (0, 0.0, None);
+            (list.count, list.height, list.apart, list.show) = (0, 0.0, false, None);
             list.rows.clear();
         }
         Content::Stepped { amount, .. } => **amount = blank(amount),
@@ -4243,7 +4359,7 @@ pub(crate) mod tests {
     use masonry::kurbo::Point;
     use masonry::kurbo::{Rect, Size, Vec2};
     use masonry::peniko::Color;
-    use masonry::theme::{self, default_property_set};
+    use masonry::theme;
     use masonry::widgets::{Checkbox, Label};
     use masonry_testing::{PRIMARY_MOUSE, TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::{Value, json};
@@ -4262,7 +4378,9 @@ pub(crate) mod tests {
     use crate::renderer::{DrawnBy, Processor, WindowRenderer, composed};
     use crate::shell::{Input, PanelShown, Shell, ToolbarEntry};
     use crate::testing::chord_text;
-    use crate::testing::{self, Bench, apply, data, press, pump, rect, round};
+    use crate::testing::{
+        self, Bench, apply, data, default_property_set, press, pump, rect, round,
+    };
     use crate::view::tests::{File, Stub, three_pages};
     use crate::view::{self, Tree};
     use crate::widgets::link::Link;
@@ -14832,6 +14950,9 @@ pub(crate) mod tests {
         let on = json!({ "layer": dieline, "on": true });
         run(&mut bench, "layer.visible", on);
         pump(&mut bench);
+        // The section's list is there with the drawer's: its row has the eye that switches it back.
+        let off = json!({ "layer": dieline, "on": false });
+        bound(&bench, Part::Sections, "layer.visible", off);
         let name = label_id(&bench, DRAWER, "Form");
         rest_on(&mut bench, name);
         assert_eq!(tooltip(&mut bench, name), None);
@@ -18583,7 +18704,7 @@ pub(crate) mod tests {
             let eye = crate::content::build(bench.shell.texts(), &eye, false, &mut bound);
             let id = bound[0].0;
             let root = masonry::core::NewWidget::new(masonry::widgets::Align::left(eye));
-            let theme = masonry::theme::default_property_set();
+            let theme = crate::testing::default_property_set();
             let mut harness = TestHarness::create_with_size(theme, root, (100, 100));
             assert_eq!(testing::acme::told(&mut harness, id).1[2], enabled);
             testing::acme::ask(&mut harness, id, Action::Click);
@@ -18631,7 +18752,7 @@ pub(crate) mod tests {
             let place = masonry::core::NewWidget::new(SizedBox::new(built).width(wide.px()))
                 .with_tag(PLACE);
             let root = masonry::core::NewWidget::new(masonry::widgets::Align::left(place));
-            let theme = masonry::theme::default_property_set();
+            let theme = crate::testing::default_property_set();
             let harness = TestHarness::create_with_size(theme, root, (1200, 200));
             let (field, _) = (bound.iter())
                 .find(|(_, bound)| *bound == Bound::Pick)
@@ -18656,7 +18777,7 @@ pub(crate) mod tests {
             let built = crate::content::build(texts, &label, false, &mut bound);
             let id = built.id();
             let root = masonry::core::NewWidget::new(masonry::widgets::Align::left(built));
-            let theme = masonry::theme::default_property_set();
+            let theme = crate::testing::default_property_set();
             let harness = TestHarness::create_with_size(theme, root, (1200, 200));
             harness.get_widget_with_id(id).ctx().border_box().width()
         };
@@ -18694,7 +18815,7 @@ pub(crate) mod tests {
             let place = masonry::core::NewWidget::new(SizedBox::new(built).width(wide.px()));
             let id = place.id();
             let root = masonry::core::NewWidget::new(Align::left(place));
-            let theme = masonry::theme::default_property_set();
+            let theme = crate::testing::default_property_set();
             let harness = TestHarness::create_with_size(theme, root, (1200, 200));
             let place = Self::at(&harness, id);
             let amount = (bound.iter())
@@ -25900,6 +26021,7 @@ pub(crate) mod tests {
                     id: "long".to_string(),
                     count: 300,
                     height: 24.0,
+                    apart: false,
                     show: None,
                     rows: (0..300).map(row).collect(),
                 })
@@ -26464,6 +26586,277 @@ pub(crate) mod tests {
             }
         }
 
+        /// A file whose first layer has 100 sublayers, "Layer 1" to "Layer 100", with 20 more after
+        /// them under the label "Rest", all painted.
+        fn nested_layers_pdf() -> Vec<u8> {
+            const FIRST: usize = 5;
+            let layers = 0..=120;
+            let ids = |of: std::ops::RangeInclusive<usize>| -> String {
+                of.map(|n| format!("{} 0 R ", FIRST + n)).collect()
+            };
+            let named: String = (layers.clone())
+                .map(|n| format!("/L{n} {} 0 R ", FIRST + n))
+                .collect();
+            let content: String = (layers.clone())
+                .map(|n| format!("/OC /L{n} BDC {} 20 4 4 re f EMC\n", 20 + 4 * n))
+                .collect();
+            let mut objects = vec![
+                format!(
+                    "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{}] /D << /Order \
+                     [{}[{}] [(Rest) {}]] >> >> >>",
+                    ids(layers.clone()),
+                    ids(0..=0),
+                    ids(1..=100),
+                    ids(101..=120)
+                ),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 600] /Contents 4 0 R \
+                     /Resources << /Properties << {named} >> >> >>"
+                ),
+                format!(
+                    "<< /Length {} >>\nstream\n{content}\nendstream",
+                    content.len()
+                ),
+            ];
+            objects.extend(layers.map(|n| format!("<< /Type /OCG /Name (Layer {n}) >>")));
+            let mut pdf = "%PDF-1.6\n".to_string();
+            let mut offsets = String::new();
+            for (index, object) in objects.iter().enumerate() {
+                offsets += &format!("{:010} 00000 n \n", pdf.len());
+                pdf += &format!("{} 0 obj\n{object}\nendobj\n", index + 1);
+            }
+            let (xref, size) = (pdf.len(), objects.len() + 1);
+            pdf += &format!(
+                "xref\n0 {size}\n0000000000 65535 f \n{offsets}trailer\n<< /Size {size} /Root 1 0 R \
+                 >>\nstartxref\n{xref}\n%%EOF\n"
+            );
+            pdf.into_bytes()
+        }
+
+        /// The rows of the long list of `part` that Tab comes to.
+        fn long_stops(bench: &Bench, part: Part) -> Vec<WidgetId> {
+            let (column, panels) = match part {
+                Part::Sections => (
+                    bench.harness.get_widget(SIDE).id(),
+                    &bench.state.sections[..],
+                ),
+                _ => (
+                    bench.harness.get_widget(DRAWER).id(),
+                    std::slice::from_ref(&bench.state.drawer),
+                ),
+            };
+            let list = under::<crate::widgets::rows::Rows>(bench, column);
+            let list = (bench.harness).get_widget_with_id(*list.first().expect("the long list"));
+            let list = list.downcast::<crate::widgets::rows::Rows>().unwrap();
+            let row = |index: u32| panels.iter().find_map(|panel| panel.long_row(index));
+            list.inner().stops().into_iter().filter_map(row).collect()
+        }
+
+        /// The rows of the long list of `part` that are in view, cut ones too: `gap` apart, no place
+        /// among them is without its row, and the list's stop of Tab is one of them.
+        #[track_caller]
+        fn in_view(bench: &Bench, part: Part, gap: f64) -> Vec<(String, WidgetId)> {
+            let (scroll, column) = match part {
+                Part::Sections => (SIDE_SCROLL, bench.harness.get_widget(SIDE).id()),
+                _ => (DRAWER_SCROLL, bench.harness.get_widget(DRAWER).id()),
+            };
+            let view = rect(bench, bench.harness.get_widget(scroll).id());
+            let list = under::<crate::widgets::rows::Rows>(bench, column);
+            let list = rect(bench, *list.first().expect("the long list"));
+            let (top, bottom) = (view.y0.max(list.y0), view.y1.min(list.y1));
+            assert!(top < bottom, "the list is in view");
+            let mut rows = trees(bench, part);
+            rows.retain(|(_, id)| {
+                let row = rect(bench, *id);
+                row.y1 > top && row.y0 < bottom
+            });
+            let mut from = top - gap;
+            for (name, id) in &rows {
+                let row = rect(bench, *id);
+                assert!(row.y0 <= from + gap + 0.5, "none above {name}");
+                from = row.y1;
+            }
+            assert!(from + gap >= bottom - 0.5, "none under the last");
+            let stops = long_stops(bench, part);
+            let stands = rows.iter().any(|(_, id)| stops.contains(id));
+            assert!(stands, "Tab comes to a row in view");
+            rows
+        }
+
+        /// The wheel turned over the column `tag`, what is under it moved by `by`.
+        fn turn(bench: &mut Bench, tag: WidgetTag<Scroll<Flex>>, by: f64) {
+            let view = rect(bench, bench.harness.get_widget(tag).id());
+            bench.harness.mouse_move(view.center());
+            bench.harness.mouse_wheel(Vec2::new(0.0, by));
+            pump(bench);
+        }
+
+        /// The focus given to `row`, as a press of Tab gives it.
+        fn focus(bench: &mut Bench, row: WidgetId) {
+            assert!(bench.harness.render_root().focus_on(Some(row)));
+            pump(bench);
+        }
+
+        /// a long tree of Layers in the side panel has widgets for the rows in view
+        /// alone; none is blank after the wheel under a held button, nor after a section above folds;
+        /// the row with the focus keeps it as the panel is made anew and as its own key folds it.
+        #[test]
+        fn a_long_tree_of_layers() {
+            // Under the last row, "Show all layers".
+            let under_last = |bench: &mut Bench| {
+                turn(bench, SIDE_SCROLL, -1e6);
+                let rows = trees(bench, Part::Sections);
+                let (_, last) = rows.last().expect("a row");
+                let all = bound(bench, Part::Sections, "layer.all", json!({ "on": true }));
+                rect(bench, all).y0 - rect(bench, *last).y1
+            };
+            let (mut short, _short) = layers_bench();
+            let apart = under_last(&mut short);
+            let (mut bench, _file) = layers_bench_of("layers-long", &nested_layers_pdf());
+            let shown = in_view(&bench, Part::Sections, 0.0).len();
+            let made = trees(&bench, Part::Sections).len();
+            assert!(made <= shown + 5, "{made} of {shown} in view");
+
+            let fold = json!({ "node": "0", "folded": true });
+            let triangle = bound(&bench, Part::Sections, "layer.fold", fold);
+            let place = rect(&bench, triangle).center();
+            bench.harness.mouse_move(place);
+            bench
+                .harness
+                .mouse_button_press(Some(PointerButton::Primary));
+            pump(&mut bench);
+            turn(&mut bench, SIDE_SCROLL, -1e6);
+            let rows = in_view(&bench, Part::Sections, 0.0);
+            assert_eq!(rows[rows.len() - 1].0, "Layer 120");
+            bench
+                .harness
+                .mouse_button_release(Some(PointerButton::Primary));
+            pump(&mut bench);
+            assert_eq!(super::ran(&mut bench), [], "let go off the triangle");
+            let last = json!({ "layer": layer_id(&bench, "Layer 120"), "on": false });
+            let eye = bound(&bench, Part::Sections, "layer.visible", last.clone());
+            click(&mut bench, eye);
+            assert_eq!(super::ran(&mut bench), one("layer.visible", last));
+            assert_eq!(under_last(&mut bench), apart);
+
+            turn(&mut bench, SIDE_SCROLL, 1300.0);
+            in_view(&bench, Part::Sections, 0.0);
+            super::fold_navigator(&mut bench);
+            in_view(&bench, Part::Sections, 0.0);
+
+            let quality = |open: bool| json!({ "id": QUALITY, "open": open });
+            super::run(&mut bench, WINDOW_SECTION.as_str(), quality(false));
+            let rows = in_view(&bench, Part::Sections, 0.0);
+            let (name, row) = rows[rows.len() / 2].clone();
+            focus(&mut bench, row);
+            turn(&mut bench, SIDE_SCROLL, -1e6);
+            let seen = in_view(&bench, Part::Sections, 0.0);
+            assert!(!seen.iter().any(|(_, id)| *id == row), "out of view");
+            super::run(&mut bench, WINDOW_SECTION.as_str(), quality(true));
+            assert!(
+                !bench.harness.render_root().has_widget(row),
+                "the panel is made anew"
+            );
+            assert_eq!(at(&bench), Some(name));
+            assert_eq!(goes(&mut bench, Key::Left), "Layer 0", "the parent");
+            let focused = bench.harness.focused_widget_id();
+            let seen = in_view(&bench, Part::Sections, 0.0);
+            assert!(seen.iter().any(|(_, id)| Some(*id) == focused), "in view");
+
+            turn(&mut bench, SIDE_SCROLL, -101.0 * 24.0);
+            let rows = in_view(&bench, Part::Sections, 0.0);
+            let label = rows.iter().find(|(name, _)| name == "Rest");
+            focus(&mut bench, label.expect("the label").1);
+            assert_eq!(goes(&mut bench, Key::Left), "Rest", "closed by its key");
+            let rows = in_view(&bench, Part::Sections, 0.0);
+            assert_eq!(rows[rows.len() - 1].0, "Rest");
+
+            // The list under the end of a low window's panel: Tab comes to it all the same.
+            turn(&mut bench, SIDE_SCROLL, 1e6);
+            let size = PhysicalSize::new(1200, 200);
+            (bench.harness).process_window_event(WindowEvent::Resize(size));
+            pump(&mut bench);
+            let view = rect(&bench, bench.harness.get_widget(SIDE_SCROLL).id());
+            let first = trees(&bench, Part::Sections)[0].1;
+            assert!(rect(&bench, first).y0 >= view.y1, "out of view");
+            assert_eq!(long_stops(&bench, Part::Sections), [first]);
+        }
+
+        /// Objects has every row of a form with 60 in it, the last whole in view at
+        /// the drawer's end; the first keeps the focus out of view, and as its selection makes the
+        /// drawer anew.
+        #[test]
+        fn every_form_in_objects() {
+            let mut bench = bench(Arc::new(Stub), 1200, 750);
+            let pdf = ifpdf_view_document::testing::repeats_pdf(60);
+            let file = File::named("objects-many", "forms.pdf", &pdf);
+            open(&mut bench, &file);
+            super::run(&mut bench, "window.drawer", json!({ "id": "view.objects" }));
+            let closed = bench.state.bound.iter().find_map(|(_, id, bound)| {
+                let Bound::Run(run) = bound else { return None };
+                let opens = run.id == "objects.fold" && run.settings["folded"] == false;
+                opens.then_some(*id)
+            });
+            if let Some(triangle) = closed {
+                click(&mut bench, triangle);
+            }
+            let ran = |bench: &mut Bench| -> Vec<String> {
+                let ran = super::ran(bench).into_iter().map(|run| run.id);
+                // The pointer's coming and going are none of it.
+                ran.filter(|id| id != "objects.highlight").collect()
+            };
+            ran(&mut bench);
+
+            let first = in_view(&bench, Part::Drawer, 10.0)[0].1;
+            assert_eq!(bench.state.drawer.long_row(0), Some(first));
+            // The first row cut to its last pixel, then out of view: the frame is told, though the
+            // rows asked are the same, and Tab comes to the second.
+            let view = rect(&bench, bench.harness.get_widget(DRAWER_SCROLL).id());
+            let cut = rect(&bench, first).y1 - view.y0 - 1.0;
+            turn(&mut bench, DRAWER_SCROLL, -cut);
+            assert_eq!(long_stops(&bench, Part::Drawer), [first]);
+            bench.harness.mouse_wheel(Vec2::new(0.0, -2.0));
+            let acts = std::iter::from_fn(|| bench.harness.pop_action_erased());
+            let near: Vec<_> = acts
+                .filter_map(|(act, _)| act.downcast::<ifpdf_view_commands::RowsNear>().ok())
+                .collect();
+            assert_eq!(near.len(), 1, "the frame is told");
+            pump(&mut bench);
+            let second = bench.state.drawer.long_row(1);
+            assert_eq!(long_stops(&bench, Part::Drawer), [second.expect("a row")]);
+            turn(&mut bench, DRAWER_SCROLL, 1e6);
+            let first = in_view(&bench, Part::Drawer, 10.0)[0].1;
+            focus(&mut bench, first);
+            turn(&mut bench, DRAWER_SCROLL, -1e6);
+            let seen = in_view(&bench, Part::Drawer, 10.0);
+            assert!(!seen.iter().any(|(_, id)| *id == first), "out of view");
+            bench.key(Key::Enter);
+            assert_eq!(ran(&mut bench), ["objects.select"]);
+            assert!(
+                !bench.harness.render_root().has_widget(first),
+                "the drawer is made anew"
+            );
+            let focused = bench.harness.focused_widget_id();
+            assert!(focused.is_some());
+            assert_eq!(focused, bench.state.drawer.long_row(0), "as it was");
+            bench.key(Key::Down);
+            let focused = bench.harness.focused_widget_id();
+            assert_eq!(focused, bench.state.drawer.long_row(1), "the second");
+
+            turn(&mut bench, DRAWER_SCROLL, -1e6);
+            let rows = in_view(&bench, Part::Drawer, 10.0);
+            let (_, last) = rows[rows.len() - 1];
+            assert_eq!(bench.state.drawer.long_row(60), Some(last), "the 61st");
+            let view = rect(&bench, bench.harness.get_widget(DRAWER_SCROLL).id());
+            let row = rect(&bench, last);
+            assert!(row.y0 >= view.y0 && row.y1 <= view.y1, "{row:?}, {view:?}");
+            let more = |text: &String| text.contains("more");
+            assert!(!labels(&bench, DRAWER).iter().any(more));
+            press_at(&mut bench, row.center(), PointerButton::Primary, false);
+            assert_eq!(ran(&mut bench), ["objects.select"]);
+        }
+
         /// An extension whose rows stand in its drawer, in the options of its tool and in its tab.
         struct Rowed;
 
@@ -26711,6 +27104,7 @@ panel-rowed-branches = Branches\ntool-rowed-tool = Rowed Tool\n";
                     id: "long".to_string(),
                     count: 300,
                     height: 24.0,
+                    apart: false,
                     show: None,
                     rows: (0..300).map(row).collect(),
                 })

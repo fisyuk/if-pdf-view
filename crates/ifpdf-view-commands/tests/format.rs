@@ -1070,6 +1070,15 @@ fn what_a_reader_does_not_give_is_gray() {
         bench.open(window, name, &bytes);
     }
     bench.settle();
+    for window in [of_sheet, of_pdf] {
+        let all = 0..u32::MAX;
+        let near = ifpdf_view_commands::RowsNear {
+            panel: "view.layers".to_string(),
+            id: "tree".to_string(),
+            ranges: vec![all],
+        };
+        bench.session.set_rows_near(window, near);
+    }
     let session = &bench.session;
     let content = |window, panel| {
         let panel = bench.registrar.find_panel(panel).expect("the section");

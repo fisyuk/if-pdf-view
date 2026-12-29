@@ -119,6 +119,8 @@ fn want_now(cancel: &Cancel) -> usize {
 struct Composed {
     shown: ShownInks,
     key: TileKey,
+    /// The thread it was made on.
+    thread: std::thread::ThreadId,
     gate: Arc<(Mutex<bool>, Condvar)>,
 }
 
@@ -377,6 +379,7 @@ impl Render for Stub {
         self.composed.lock().unwrap().push(Composed {
             shown: shown.clone(),
             key: tile.key,
+            thread: std::thread::current().id(),
             gate: Arc::clone(&gate),
         });
         let mut open = gate.0.lock().unwrap();
@@ -534,7 +537,20 @@ impl Bench {
             folder: None,
         };
         bench.pool_of(workers);
+        bench.near(window, 0..u32::MAX);
         bench
+    }
+
+    /// The long lists of `window` have places for the rows `rows`: a panel makes those alone.
+    fn near(&mut self, window: WindowId, rows: std::ops::Range<u32>) {
+        for panel in [crate::panels::LAYERS, crate::panels::OBJECTS] {
+            let near = crate::RowsNear {
+                panel: panel.to_string(),
+                id: crate::panels::TREE.to_string(),
+                ranges: vec![rows.clone()],
+            };
+            self.session.set_rows_near(window, near);
+        }
     }
 
     /// Puts a pool of `workers` in place, before any job runs, whose wake counts the results as
@@ -2421,13 +2437,20 @@ fn the_words_on_the_display_s_colors() {
 
 /// the words of the status line and the file's facts name the
 /// profile the picture goes through: the output intent's where it is fit, else the built-in one
-/// (`info_pdf`'s profile is a header and a description). In Document the mark of the file's own stands
+/// (`info_pdf`'s profile is a header and a description). Past the profiles read of a file it has no
+/// reason of its own: the entry of the intent says it. In Document the mark of the file's own stands
 /// in a gray line of its own under the name.
 #[test]
 fn the_words_name_the_profile_of_the_picture() {
-    use ifpdf_view_document::testing::{cmyk_profile, info_pdf, printed_pdf};
+    use ifpdf_view_document::testing::{Embedded, cmyk_profile, profile_of};
+    use ifpdf_view_document::testing::{info_pdf, intents_pdf, printed_pdf};
     use ifpdf_view_extension::{Answer, Info, IntentUnused, Query, Simulation};
     let folder = Folder::new("t5-picture-profile");
+    let rgb = |name: String| Embedded::Profile(profile_of(&name, b"RGB "));
+    let many: Vec<_> = (1..=16)
+        .map(|n| ("GTS_PDFA1", rgb(format!("Screen {n}"))))
+        .chain([("GTS_PDFX", rgb("Press".to_string()))])
+        .collect();
     let mut bench = Bench::new(Stub::new(A4, false), 2);
     (bench.registrar.give_points(&mut bench.session)).expect("View's points hold");
     let one = bench.window;
@@ -2454,6 +2477,18 @@ fn the_words_name_the_profile_of_the_picture() {
                 "-",
                 "  ISO Coated v2 (built-in)",
                 "Output intent not used: damaged",
+                "----",
+            ],
+        ),
+        (
+            "many.pdf",
+            intents_pdf(&many),
+            "status-preview",
+            Simulation::BuiltIn { reason: None },
+            [
+                "Simulation profile",
+                "-",
+                "  ISO Coated v2 (built-in)",
                 "----",
             ],
         ),
@@ -4558,7 +4593,7 @@ fn call_at(
     (from, ppi): (usize, u32),
     each: impl Fn(&Bench),
 ) -> usize {
-    let start = crate::hang_tests::start();
+    let mut start = crate::hang_tests::start();
     loop {
         bench.session.poll(&bench.jobs);
         each(bench);
@@ -4568,7 +4603,7 @@ fn call_at(
         for index in 0..from {
             stub.open(index);
         }
-        start.check("the call comes");
+        start.polled(&bench.session, "the call comes");
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -5501,6 +5536,8 @@ fn composites_follow_the_view() {
         "the new need lies apart"
     );
     let cells = tile_cells(need, raster).unwrap();
+    // The guard alone: a composite job that has not ended is work, so `Wait::polled` would never
+    // fail earlier.
     let start = crate::hang_tests::start();
     loop {
         bench.session.poll(&bench.jobs);
@@ -6171,11 +6208,13 @@ fn a_depth_from_the_disk_store_meets_sharp() {
 
 
 
+
+
 #[test]
 fn the_threads_classes_are_read_until_their_line() {
-    static READS: AtomicUsize = AtomicUsize::new(0);
+    static READ: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
     fn class() -> Option<&'static str> {
-        READS.fetch_add(1, Ordering::SeqCst);
+        READ.lock().unwrap().push(std::thread::current().id());
         Some("test")
     }
     crate::timing::set_class_reader(class);
@@ -6192,18 +6231,18 @@ fn the_threads_classes_are_read_until_their_line() {
         .collect();
     assert_eq!(threads.len(), 1, "one threads line");
     assert!(threads[0].get("composite").is_some(), "{:?}", threads[0]);
-    // Threads of other tests that saw the flag before it was cleared end their reads first.
-    std::thread::sleep(Duration::from_millis(50));
-    let read = READS.load(Ordering::SeqCst);
+    let read = |composed: std::ops::Range<usize>| {
+        let calls = stub.composed.lock().unwrap();
+        let read = READ.lock().unwrap();
+        (calls[composed].iter()).any(|call| read.contains(&call.thread))
+    };
     let composed = stub.composites();
+    assert!(read(0..composed), "read before the line");
     bench.run("view.zoom.set", json!({ "scale": 4.0 }));
     bench.drain(&stub);
-    assert!(stub.composites() > composed, "composite jobs ran");
-    assert_eq!(
-        READS.load(Ordering::SeqCst),
-        read,
-        "no class read after the line"
-    );
+    let after = stub.composites();
+    assert!(after > composed, "composite jobs ran");
+    assert!(!read(composed..after), "no class read after the line");
 }
 
 

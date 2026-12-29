@@ -537,9 +537,9 @@ mod tests {
     #[test]
     fn an_item_of_the_edit_menu_in_a_field() {
         use super::{Edit, edit};
+        use crate::testing::default_property_set;
         use crate::widgets::text_edit::TextEdit;
         use masonry::core::NewWidget;
-        use masonry::theme::default_property_set;
         use masonry_testing::{TestHarness, TestHarnessParams};
 
         let field = NewWidget::new(TextEdit::new("abab"));

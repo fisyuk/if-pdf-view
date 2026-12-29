@@ -4655,6 +4655,7 @@ fn rows_out_of_place_stop_the_guest() {
         id: "l".to_string(),
         count: 9,
         height: 24.0,
+        apart: false,
         show: None,
         rows: vec![(2, Some(own)), (3, None), (4, None)],
     };

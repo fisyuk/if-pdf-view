@@ -956,7 +956,6 @@ mod tests {
     use masonry::core::{
         FromDynWidget, KeyboardEvent, PointerButton, TextEvent, Widget, WidgetMut, WidgetTag,
     };
-    use masonry::theme::default_property_set;
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::json;
 
@@ -966,6 +965,7 @@ mod tests {
     };
     use crate::settings_window::WINDOW;
     use crate::shell::Shell;
+    use crate::testing::default_property_set;
     use crate::view::tests::Stub;
     use crate::{Build, Identity};
 
