@@ -27,8 +27,8 @@ use masonry::core::{
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, Point, Rect, Size, Vec2};
 use masonry::layout::{AsUnit, LayoutSize, LenReq, Length};
-use masonry::parley::PlainEditor;
-use masonry::parley::editing::{Generation, PlainEditorDriver};
+use masonry::parley::editing::{Cursor, Generation, PlainEditorDriver};
+use masonry::parley::{Affinity, Cluster, PlainEditor};
 use masonry::peniko::Color;
 use masonry::properties::{
     Background, BorderColor, BorderWidth, ContentColor, CornerRadius, LineBreaking, Padding,
@@ -258,6 +258,9 @@ enum Way {
     LineEnd,
     Start,
     End,
+    /// The start and the end of the paragraph, of the one above or below from there: a Mac's.
+    ParagraphStart,
+    ParagraphEnd,
 }
 
 /// What a key does in a text.
@@ -319,8 +322,10 @@ fn asked(event: &KeyboardEvent, newline: InsertNewline, platform: Platform) -> O
         NamedKey::ArrowRight if word => Way::WordRight,
         NamedKey::ArrowRight => Way::Right,
         NamedKey::ArrowUp if to_end => Way::Start,
+        NamedKey::ArrowUp if mac && word => Way::ParagraphStart,
         NamedKey::ArrowUp => Way::Up,
         NamedKey::ArrowDown if to_end => Way::End,
+        NamedKey::ArrowDown if mac && word => Way::ParagraphEnd,
         NamedKey::ArrowDown => Way::Down,
         NamedKey::Home if primary => Way::Start,
         NamedKey::Home => Way::LineStart,
@@ -349,6 +354,46 @@ fn asked(event: &KeyboardEvent, newline: InsertNewline, platform: Platform) -> O
         _ => return None,
     };
     Some(Does::Goes(way, shift))
+}
+
+/// On a Mac a line break counts as a space for a move by a word: where blanks with a break
+/// among them lie between the byte `at` and the word `ahead` of it or before it, the place past them,
+/// from which the word is gone to as within a line; else `at`.
+fn past_breaks(text: &str, at: usize, ahead: bool) -> usize {
+    let to = if ahead {
+        let after = text.get(at..).unwrap_or_default();
+        text.len() - after.trim_start().len()
+    } else {
+        text.get(..at).unwrap_or_default().trim_end().len()
+    };
+    let crossed = text.get(at.min(to)..at.max(to));
+    if crossed.is_some_and(|blanks| blanks.contains('\n')) {
+        to
+    } else {
+        at
+    }
+}
+
+/// The end of the paragraph of the byte `at` where `ahead`, else its start; of the paragraph below or
+/// above where `at` is there already. A paragraph is the text between two line breaks.
+fn paragraph(text: &str, at: usize, ahead: bool) -> usize {
+    let (before, after) = (text.get(..at), text.get(at..));
+    let (before, after) = (before.unwrap_or_default(), after.unwrap_or_default());
+    if ahead {
+        let broken = after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix('\n'));
+        let rest = broken.unwrap_or(after);
+        let line = match rest.split_once('\n') {
+            // The toolkit takes CR LF as one break: no caret stands between the two.
+            Some((line, _)) => line.strip_suffix('\r').unwrap_or(line),
+            None => rest,
+        };
+        text.len() - rest.len() + line.len()
+    } else {
+        let before = before.strip_suffix('\n').unwrap_or(before);
+        before.rfind('\n').map_or(0, |found| found + 1)
+    }
 }
 
 impl TextEdit {
@@ -755,6 +800,58 @@ impl TextEdit {
     }
 
     fn go(&mut self, ctx: &mut EventCtx<'_>, way: Way, extend: bool) {
+        let was = self.editor.raw_selection().focus().index();
+        let bare = extend || self.selected().is_none();
+        if self.platform == Platform::MacOs && matches!(way, Way::WordLeft | Way::WordRight) {
+            let ahead = matches!(way, Way::WordRight);
+            let to = past_breaks(self.editor.raw_text(), was, ahead);
+            if to != was && !self.beside_right_to_left(ctx, was) {
+                self.put(ctx, to, extend);
+            }
+        }
+        self.step(ctx, way, extend);
+        // Where the field wraps a line, the end of the upper row and the start of the lower one are
+        // one place in the text: the first press only changes the row, so the caret goes once more.
+        let across = matches!(way, Way::Left | Way::Right | Way::WordLeft | Way::WordRight);
+        if across && bare && self.editor.raw_selection().focus().index() == was {
+            self.step(ctx, way, extend);
+        }
+        self.acted(ctx, false);
+    }
+
+    /// Whether a word beside the blanks around the byte `at` runs right to left. The toolkit's word
+    /// step goes by the screen there, against `past_breaks`, which goes by the text.
+    fn beside_right_to_left(&mut self, ctx: &mut EventCtx<'_>, at: usize) -> bool {
+        let text = self.editor.raw_text();
+        let above = text.get(..at).unwrap_or_default().trim_end();
+        let above = above.char_indices().next_back().map(|(byte, _)| byte);
+        let below = text.get(at..).unwrap_or_default().trim_start();
+        let below = (!below.is_empty()).then(|| text.len() - below.len());
+        let (fonts, layouts) = ctx.text_contexts();
+        let layout = self.editor.layout(fonts, layouts);
+        (above.into_iter().chain(below))
+            .any(|byte| Cluster::from_byte_index(layout, byte).is_some_and(|c| c.is_rtl()))
+    }
+
+    /// Puts the caret at the byte `at`, the selection's other end staying where `extend`.
+    fn put(&mut self, ctx: &mut EventCtx<'_>, at: usize, extend: bool) {
+        self.drive(ctx, |text| {
+            if extend {
+                text.extend_selection_to_byte(at);
+            } else {
+                text.move_to_byte(at);
+            }
+        });
+    }
+
+    fn step(&mut self, ctx: &mut EventCtx<'_>, way: Way, extend: bool) {
+        if let Way::ParagraphStart | Way::ParagraphEnd = way {
+            let at = self.editor.raw_selection().focus().index();
+            let ahead = matches!(way, Way::ParagraphEnd);
+            let to = paragraph(self.editor.raw_text(), at, ahead);
+            self.put(ctx, to, extend);
+            return;
+        }
         self.drive(ctx, |text| match (way, extend) {
             (Way::Left, false) => text.move_left(),
             (Way::Left, true) => text.select_left(),
@@ -776,8 +873,8 @@ impl TextEdit {
             (Way::Start, true) => text.select_to_text_start(),
             (Way::End, false) => text.move_to_text_end(),
             (Way::End, true) => text.select_to_text_end(),
+            (Way::ParagraphStart | Way::ParagraphEnd, _) => {}
         });
-        self.acted(ctx, false);
     }
 
     fn key(&mut self, ctx: &mut EventCtx<'_>, event: &KeyboardEvent) {
@@ -810,6 +907,10 @@ impl TextEdit {
                     self.edit(ctx, Made::Whole, |text| text.delete_selection());
                 }
             }
+            Does::Delete {
+                ahead: true,
+                word: true,
+            } if self.platform == Platform::MacOs => self.delete_to_word_end(ctx),
             Does::Delete { ahead, word } => {
                 self.edit(ctx, Made::Deleted, |text| match (ahead, word) {
                     (true, true) => text.delete_word(),
@@ -840,6 +941,36 @@ impl TextEdit {
             Does::Redo => self.undo(ctx, true),
             Does::Enter => ctx.submit_action::<TextAction>(TextAction::Entered(self.text())),
             Does::Cancel => ctx.submit_action::<TextAction>(TextAction::Cancelled),
+        }
+    }
+
+    /// A Mac's Option+Forward Delete: deletes the selection, else to the end of the next word, the
+    /// blanks and line breaks before it with it and those after it left.
+    fn delete_to_word_end(&mut self, ctx: &mut EventCtx<'_>) {
+        if self.selected().is_some() {
+            self.edit(ctx, Made::Deleted, |text| text.delete_selection());
+            return;
+        }
+        self.drive(ctx, |text| text.refresh_layout());
+        let at = self.editor.raw_selection().focus().index();
+        let text = self.editor.raw_text();
+        let after = text.get(at..).unwrap_or_default();
+        let start = text.len() - after.trim_start().len();
+        let Some(layout) = self.editor.try_layout() else {
+            return;
+        };
+        let cursor = Cursor::from_byte_index(layout, start, Affinity::Downstream);
+        let next = cursor.next_logical_word(layout).index();
+        let word = text.get(start..next).unwrap_or_default();
+        let word = word.split('\n').next().unwrap_or_default().trim_end();
+        let end = start + word.len();
+        if end > at {
+            self.edit(ctx, Made::Deleted, |text| {
+                text.select_byte_range(at, end);
+                text.delete_selection();
+                // As for Command+Backspace: at a wrap the caret stays on its row.
+                text.select_byte_range(at, at);
+            });
         }
     }
 
@@ -1814,9 +1945,6 @@ mod tests {
         // Ctrl+Right of the other systems goes by a word too.
         let word_end = one(Windows, ArrowRight, Modifiers::CONTROL).1;
         assert!(word_end >= 18, "{word_end}");
-        let up = one(MacOs, ArrowUp, none).1;
-        let down = one(MacOs, ArrowDown, none).1;
-        assert!(up < 8 && down > 18, "{up} {down}");
         for held in [none, shift] {
             for (key, with, to) in [
                 (ArrowLeft, option, 14),
@@ -1825,8 +1953,8 @@ mod tests {
                 (ArrowRight, command, 18),
                 (ArrowUp, command, 0),
                 (ArrowDown, command, KEYS.len()),
-                (ArrowUp, option, up),
-                (ArrowDown, option, down),
+                (ArrowUp, option, 8),
+                (ArrowDown, option, 18),
                 (Home, none, 8),
                 (End, none, 18),
                 (Home, command, 0),
@@ -1847,8 +1975,7 @@ mod tests {
             (text, (from, from))
         };
         assert_eq!(gone(MacOs, at, Backspace, option), without(14, 16));
-        let ahead = gone(Windows, at, Delete, Modifiers::CONTROL);
-        assert_eq!(gone(MacOs, at, Delete, option), ahead);
+        assert_eq!(gone(MacOs, at, Delete, option), without(16, 18));
         assert_eq!(gone(MacOs, at, Backspace, command), without(8, 16));
         assert_eq!(gone(MacOs, at, Delete, command), without(16, 17));
         for key in [Backspace, Delete] {
@@ -1887,6 +2014,229 @@ mod tests {
             assert_eq!(up(ctrl), up(Modifiers::empty()), "{platform:?}");
             let got = keyed(platform, (16, 16), &[(Key::Named(Backspace), ctrl)]);
             assert_eq!(got.text, "one two\nthree ur\nfive six", "{platform:?}");
+        }
+    }
+
+    /// A field of `platform` with `text` in it, the caret at the byte `at`.
+    fn field_at(text: &str, platform: Platform, at: usize) -> Bench<TextBox> {
+        field_of(TextEdit::new(text).on(platform), (at, at))
+    }
+
+    /// The field with `area` in it, selected `from` one byte to another.
+    fn field_of(area: TextEdit, from: (usize, usize)) -> Bench<TextBox> {
+        let mut bench = Bench::of(TextBox::new(NewWidget::new(area)).boxed());
+        bench.harness.edit_root_widget(|mut field| {
+            TextEdit::select_byte_range(&mut TextBox::text_mut(&mut field), from.0, from.1);
+        });
+        bench
+    }
+
+    /// The selection's two ends after the key.
+    fn after(bench: &mut Bench<TextBox>, key: NamedKey, held: Modifiers) -> (usize, usize) {
+        bench.run(&Do::Key(Key::Named(key), held));
+        let text = bench.harness.get_widget(bench.text);
+        text.downcast::<TextEdit>().expect("our text").state().at
+    }
+
+    const SYSTEMS: [Platform; 3] = [Platform::MacOs, Platform::Windows, Platform::Linux];
+
+    /// Two words, two lines, a line the field wraps into several rows, Cyrillic, an emoji of several
+    /// code points, and an empty line between two others.
+    const TEXTS: [&str; 6] = [
+        "one two",
+        "one two\nthree",
+        "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk",
+        "первое второе третье четвёртое пятое шестое седьмое",
+        "a \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} b \u{1F1EB}\u{1F1F7}",
+        "one two\n\nthree",
+    ];
+
+    /// every press of Left, Right or by a word moves the caret in the text, on every system,
+    /// also where the field wraps a line; at an end of the text it does nothing.
+    #[test]
+    fn a_press_moves_the_caret_over_a_wrap() {
+        use NamedKey::{ArrowLeft, ArrowRight};
+        for platform in SYSTEMS {
+            let word = if platform == Platform::MacOs {
+                Modifiers::ALT
+            } else {
+                Modifiers::CONTROL
+            };
+            for text in TEXTS {
+                for held in [
+                    Modifiers::empty(),
+                    Modifiers::SHIFT,
+                    word,
+                    word | Modifiers::SHIFT,
+                ] {
+                    let mut bench = field_at(text, platform, 0);
+                    for (key, start, end) in
+                        [(ArrowRight, 0, text.len()), (ArrowLeft, text.len(), 0)]
+                    {
+                        let (_, mut at) = after(&mut bench, NamedKey::Shift, held);
+                        assert_eq!(at, start, "{platform:?} {held:?} {text:?}");
+                        // No more presses than there are places.
+                        for _ in 0..text.len() {
+                            let (_, now) = after(&mut bench, key, held);
+                            let moved = if end > start { now > at } else { now < at };
+                            assert!(
+                                moved || (at == end && now == at),
+                                "{platform:?} {key:?} {held:?} {text:?}: {at} then {now}"
+                            );
+                            at = now;
+                        }
+                        assert_eq!(at, end, "{platform:?} {key:?} {held:?} {text:?}");
+                    }
+                }
+            }
+            // A selection collapses to its end, with no step more.
+            let mut bench = field_of(TextEdit::new(TEXTS[2]).on(platform), (5, 30));
+            let left = after(&mut bench, ArrowLeft, Modifiers::empty());
+            assert_eq!(left, (5, 5), "{platform:?}");
+        }
+    }
+
+    /// on a Mac a line break counts as a space for a move by a word, with Shift too.
+    #[test]
+    fn a_mac_s_word_goes_over_a_line_break() {
+        use NamedKey::{ArrowLeft, ArrowRight};
+        let text = "one two  \n\n  три четыре\nfive";
+        let find = |word: &str| text.find(word).expect("a word of the text");
+        let end_of = |word: &str| find(word) + word.len();
+        let line = |word: &str| text[..find(word)].rfind('\n').expect("a line") + 1;
+        // From the start of a line, and from among the blanks around the break, Left goes to the
+        // start of the last word above; from the end, Right goes to the end of the first one below.
+        for (key, from, to) in [
+            (ArrowLeft, line("три"), find("two")),
+            (ArrowLeft, find("три"), find("two")),
+            (ArrowLeft, line("five"), find("четыре")),
+            (ArrowRight, end_of("two"), end_of("три")),
+            (ArrowRight, end_of("two") + 1, end_of("три")),
+            (ArrowRight, end_of("четыре"), end_of("five")),
+        ] {
+            for held in [Modifiers::ALT, Modifiers::ALT | Modifiers::SHIFT] {
+                let mut bench = field_at(text, Platform::MacOs, from);
+                let got = after(&mut bench, key, held);
+                let anchor = if held.shift() { from } else { to };
+                assert_eq!(got, (anchor, to), "{key:?} {held:?} from {from}");
+            }
+        }
+        // Right to left the toolkit's own step stays, the one Ctrl takes on Windows.
+        let hebrew = "\u{5D0}\u{5D1} \u{5D2}\u{5D3}\n\u{5D4}\u{5D5} \u{5D6}\u{5D7}\n\u{5D8}\u{5D9} \u{5DA}\u{5DB}";
+        let broken = hebrew.find('\n').expect("a break");
+        for (key, from) in [(ArrowLeft, broken + 1), (ArrowRight, broken)] {
+            let [mac, windows] = [
+                (Platform::MacOs, Modifiers::ALT),
+                (Platform::Windows, Modifiers::CONTROL),
+            ]
+            .map(|(platform, held)| after(&mut field_at(hebrew, platform, from), key, held));
+            assert_eq!(mac, windows, "{key:?} from {from}");
+        }
+        // Windows keeps its own: Ctrl+Left stops at the end of the line above.
+        let mut bench = field_at(text, Platform::Windows, line("five"));
+        let (_, at) = after(&mut bench, ArrowLeft, Modifiers::CONTROL);
+        assert!(at >= end_of("четыре"), "{at}");
+    }
+
+    /// a Mac's Option+Forward Delete deletes to the end of the word; the blanks and breaks
+    /// before it go with it, those after it stay. The others' Ctrl+Delete takes the blanks after.
+    #[test]
+    fn a_mac_deletes_ahead_to_the_end_of_the_word() {
+        // The selection is between the marks `<` and `>`, the caret a `|` with none.
+        let deleted = |marked: &str, platform, held| {
+            let from = marked.find(['|', '<']).expect("a mark");
+            let text = marked.replace(['|', '<', '>'], "");
+            let to = marked.find('>').map_or(from, |to| to - 1);
+            let mut bench = field_of(TextEdit::new(&text).on(platform), (from, to));
+            bench.run(&Do::Key(Key::Named(NamedKey::Delete), held));
+            let widget = bench.harness.get_widget(bench.text);
+            let state = widget.downcast::<TextEdit>().expect("our text").state();
+            let mut now = state.text;
+            now.insert(state.at.1, '|');
+            now
+        };
+        for (marked, left) in [
+            ("eps|ilon zeta", "eps| zeta"),
+            ("epsilon| zeta", "epsilon|"),
+            ("one two|\nthree four", "one two| four"),
+            ("one|  \n\n  два три", "one| три"),
+            ("одно дв|а три", "одно дв| три"),
+            ("a| \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} b", "a| b"),
+            ("o<ne tw>o three", "o|o three"),
+            ("one two|", "one two|"),
+        ] {
+            let got = deleted(marked, Platform::MacOs, Modifiers::ALT);
+            assert_eq!(got, left, "{marked:?}");
+        }
+        for platform in [Platform::Windows, Platform::Linux] {
+            let got = deleted("eps|ilon zeta", platform, Modifiers::CONTROL);
+            assert_eq!(got, "eps|zeta", "{platform:?}");
+        }
+    }
+
+    /// a Mac's Option+Up and Option+Down go by paragraphs, a wrapped row being none. In a
+    /// field of one line, as a number's or one with a list, and on the other systems, they do what Up
+    /// and Down do.
+    #[test]
+    fn a_mac_s_option_up_and_down_go_by_paragraphs() {
+        use NamedKey::{ArrowDown, ArrowUp};
+        let long = "aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk";
+        let text = format!("one\n\n{long}\nпять");
+        let start = text.find(long).expect("the long line");
+        let end = start + long.len();
+        let option = Modifiers::ALT;
+        for held in [option, option | Modifiers::SHIFT] {
+            let from = start + 30;
+            let mut bench = field_at(&text, Platform::MacOs, from);
+            // The paragraph's start, the empty line above, the first; the same way down.
+            for (key, to) in [
+                (ArrowUp, start),
+                (ArrowUp, 4),
+                (ArrowUp, 0),
+                (ArrowUp, 0),
+                (ArrowDown, 3),
+                (ArrowDown, 4),
+                (ArrowDown, end),
+                (ArrowDown, text.len()),
+                (ArrowDown, text.len()),
+            ] {
+                let got = after(&mut bench, key, held);
+                let anchor = if held.shift() { from } else { to };
+                assert_eq!(got, (anchor, to), "{key:?} {held:?}");
+            }
+        }
+        // A CR LF, as a paste may bring, is one break.
+        let pasted = "one\r\ntwo\r\n\r\nfour";
+        let mut bench = field_at(pasted, Platform::MacOs, 0);
+        for (key, to) in [
+            (ArrowDown, 3),
+            (ArrowDown, 8),
+            (ArrowDown, 10),
+            (ArrowDown, pasted.len()),
+            (ArrowUp, 12),
+            (ArrowUp, 10),
+            (ArrowUp, 5),
+            (ArrowUp, 0),
+        ] {
+            assert_eq!(after(&mut bench, key, option), (to, to), "{key:?} {to}");
+        }
+        // Elsewhere the keys are the plain arrows'.
+        let from = start + 30;
+        let one_line = || TextEdit::new(long).with_word_wrap(false);
+        let wrapped = || TextEdit::new(&text);
+        for key in [ArrowUp, ArrowDown] {
+            let both = |area: &dyn Fn() -> TextEdit, platform, from| {
+                [Modifiers::ALT, Modifiers::empty()].map(|held| {
+                    let mut bench = field_of(area().on(platform), (from, from));
+                    after(&mut bench, key, held)
+                })
+            };
+            let [with, plain] = both(&one_line, Platform::MacOs, 30);
+            assert_eq!(with, plain, "{key:?}");
+            for platform in [Platform::Windows, Platform::Linux] {
+                let [with, plain] = both(&wrapped, platform, from);
+                assert_eq!(with, plain, "{platform:?} {key:?}");
+            }
         }
     }
 

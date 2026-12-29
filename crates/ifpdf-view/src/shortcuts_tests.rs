@@ -649,23 +649,52 @@ fn the_find_field_takes_the_redo_of_windows() {
     }
 }
 
-/// on a Mac Command with an arrow moves the find field's caret and is no chord to find; on
-/// Linux it is one.
+/// the chords that move and delete in a text are the find field's own, with Command
+/// on a Mac and Ctrl on Windows and Linux, and no chords to find; Ctrl+Up stays one there.
 #[test]
-fn the_find_field_takes_the_caret_keys_of_a_mac() {
+fn the_find_field_takes_the_caret_keys() {
     let (mut bench, _file) = inks_bench(1200, 750);
-    for (platform, moves) in [(Platform::MacOs, true), (Platform::Linux, false)] {
+    // The keys and what a field with "q" holds after them and a letter. One letter: whichever
+    // system's text the field has, the keys lead to the same place in it.
+    // A row a key and one with Shift: the chords share one way to the field.
+    let both: [(&[&str], &str); 5] = [
+        (&["Primary+Left"], "aq"),
+        (&["Primary+Left", "Primary+Right"], "qa"),
+        (&["Primary+Shift+Left"], "a"),
+        (&["Primary+Backspace"], "a"),
+        (&["Primary+Left", "Primary+Delete"], "a"),
+    ];
+    let others: [(&[&str], &str); 2] = [
+        (&["Primary+Home"], "aq"),
+        (&["Primary+Home", "Primary+End"], "qa"),
+    ];
+    for platform in SYSTEMS {
         bench.shell.session_mut().set_platform(platform);
         open_tab(&mut bench);
         focus_find(&mut bench);
-        in_settings(&mut bench, "Escape");
-        bench.settings().expect("open").type_text("qqq");
-        assert_eq!(in_settings(&mut bench, "Primary+Left"), []);
-        bench.settings().expect("open").type_text("a");
-        let found = chord_text(Chord::read("Primary+Left").expect("a chord"), platform);
-        let text = if moves { "aqqq".to_string() } else { found };
-        let now = field(&mut bench).0;
-        assert!(now.starts_with(&text), "{platform:?}: {now}");
+        let mac = platform == Platform::MacOs;
+        let own = others.iter().filter(|_| !mac);
+        // Linux has no way of its own there: one row of it.
+        let rows = if platform == Platform::Linux {
+            1
+        } else {
+            usize::MAX
+        };
+        for (keys, held) in both.iter().chain(own).take(rows) {
+            in_settings(&mut bench, "Escape");
+            bench.settings().expect("open").type_text("q");
+            for chord in *keys {
+                assert_eq!(in_settings(&mut bench, chord), [], "it runs nothing");
+            }
+            bench.settings().expect("open").type_text("a");
+            assert_eq!(field(&mut bench).0, *held, "{platform:?} {keys:?}");
+        }
+        if !mac {
+            in_settings(&mut bench, "Escape");
+            in_settings(&mut bench, "Primary+Up");
+            let found = chord_text(Chord::read("Primary+Up").expect("a chord"), platform);
+            assert_eq!(field(&mut bench).0, found, "{platform:?}");
+        }
     }
 }
 

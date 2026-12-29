@@ -295,7 +295,8 @@ impl Client {
     }
 
     /// Ends the client's requests, one blocked on the socket or waiting for the system's settings
-    /// at once; a later one fails.
+    /// at once; a later one fails. A wait for the host's roots of a Flatpak is not cut short: it
+    /// ends at its own limit, 5 s.
     pub fn shutdown(&self) {
         self.agent.clone().shutdown();
         self.choice.end();

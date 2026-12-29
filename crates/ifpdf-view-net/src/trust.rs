@@ -1,6 +1,10 @@
 //! Which servers are trusted: the built-in roots are asked first, offline, and only when they
 //! refuse, the system's own judgment, which knows the roots of an office. There is no way past
-//! both.
+//! both. Inside a Flatpak the system's judgment counts the host's roots too (`trust/flatpak.rs`).
+
+// Every Unix builds it for its tests.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod flatpak;
 
 use std::fmt;
 use std::sync::Arc;
@@ -29,12 +33,18 @@ pub fn random() -> Option<[u8; 16]> {
     Some(bytes)
 }
 
-/// The verifier of the system this program runs on.
+/// The verifier of the system this program runs on, made anew each time it is asked. In a Flatpak
+/// making it waits for another program: never on a window's thread.
 pub(crate) fn system() -> System {
     Box::new(|| {
-        Ok(Arc::new(rustls_platform_verifier::Verifier::new(
+        #[cfg(target_os = "linux")]
+        let verifier = rustls_platform_verifier::Verifier::new_with_extra_roots(
+            flatpak::of_this_computer(),
             provider(),
-        )?))
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        let verifier = rustls_platform_verifier::Verifier::new(provider())?;
+        Ok(Arc::new(verifier))
     })
 }
 

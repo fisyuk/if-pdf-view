@@ -45,7 +45,6 @@ Send a bug, a wish for a feature or a question from View, with a snapshot of the
 
 - Every report also holds View's version, your system, the timing log of this session and the program log, without the path of your home folder or your user name. The program log records View's starts, ends and faults, so it shows what happened before a crash. The window links to the page **How reports are kept**.
 - View sends a report through the proxy your system is set to use, and also trusts the certificates your system trusts, such as your company's own. It does not ask for a proxy's name and password. When the proxy or a certificate stops the sending, the window says so: save a zip and upload it in your browser.
-- With the Flatpak package, View may not see a certificate of your company's own.
 - {cmd:report.send} needs a title, of up to 200 characters, and a description, of up to 20,000.
 - A report takes up to 5 pictures, PNG or JPEG, each up to 10 MB. A saved zip is at most 20 MB: remove a picture or the snapshot if View says it is larger.
 - {cmd:report.stop} stops a sending. When the report has already gone out, View waits for the answer and shows its number.

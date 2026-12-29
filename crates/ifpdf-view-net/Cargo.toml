@@ -21,7 +21,13 @@ objc2-cf-network = { workspace = true }
 objc2-core-foundation = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# The program log's line of the host's roots in a Flatpak (`src/trust/flatpak.rs`).
+tracing = { workspace = true }
 zbus = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }
+
+# The host's roots of a Flatpak are tested on every Unix (`src/trust/flatpak.rs`).
+[target.'cfg(unix)'.dev-dependencies]
+tracing = { workspace = true }
