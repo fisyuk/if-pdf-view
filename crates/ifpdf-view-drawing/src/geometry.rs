@@ -189,7 +189,7 @@ impl Painted {
         let refusal = |error: DrawError| (None, error);
         let broken = |wrong: Wrong| (Some(wrong.object), refused("draw.lines", wrong.reason));
         let told = dashes::told(&self.geometry, crop).map_err(broken)?;
-        let rectangle = match self.ground_is_a_rectangle(cancel) {
+        let rectangle = match self.ground_is_a_rectangle(crop, cancel) {
             // A page with no level has no ground then, and its lines are drawn all the same.
             Err(error) if told.is_some() || error == DrawError::Canceled => {
                 return Err(refusal(error));
@@ -197,7 +197,7 @@ impl Painted {
             found => found.unwrap_or(false),
         };
         if rectangle {
-            let fill = dashes::ground(&self.geometry).and_then(|object| object.fill.as_ref());
+            let fill = dashes::ground(&self.geometry, crop).and_then(|object| object.fill.as_ref());
             self.ground = fill.map(dashes::inks_of).unwrap_or_default();
         }
         let Some(told) = told else {
@@ -289,10 +289,14 @@ impl Painted {
 
     /// The ground of the page is one rectangle, or the page has none. The first hit of the query is
     /// its fill, and ends it.
-    fn ground_is_a_rectangle(&self, cancel: &Cancel) -> Result<bool, DrawError> {
+    fn ground_is_a_rectangle(
+        &self,
+        crop: Option<[f64; 4]>,
+        cancel: &Cancel,
+    ) -> Result<bool, DrawError> {
         #[cfg(test)]
         (self.asked).fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(ground) = dashes::ground(&self.geometry) else {
+        let Some(ground) = dashes::ground(&self.geometry, crop) else {
             return Ok(true);
         };
         // Wider than the ground: an edge is cut to the region, whose far sides are not in it.
@@ -1278,7 +1282,7 @@ mod tests {
         assert_eq!(*painted.asked.get_mut(), 1);
         let stop = Cancel::new();
         stop.cancel();
-        let told = painted.lines_told(&document, None, &stop);
+        let told = painted.lines_told(&document, Some([0.0, 0.0, 96.0, 96.0]), &stop);
         assert!(matches!(told, Err((None, DrawError::Canceled))), "{told:?}");
     }
 

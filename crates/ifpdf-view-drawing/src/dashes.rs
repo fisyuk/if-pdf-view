@@ -112,12 +112,13 @@ fn ours(level: &Marked) -> bool {
     level.tag.as_deref() == Some(LINES_TAG.as_bytes())
 }
 
-/// What may be the ground of the page: its first object where that is a visible filled path in no level
-/// of ours. A page with no ground may begin with a solid of the drawing:
-/// on a page with levels [`told`] asks more of it, and of every
-/// page [`crate::geometry::Painted`] asks once a walk that it is one rectangle.
-pub(crate) fn ground(geometry: &PageGeometry) -> Option<&Object> {
-    first_fill(geometry).filter(|first| first.visible)
+/// What may be the ground of the page with the crop box `crop`: its first object where that is a filled
+/// path in no level of ours that keeps [`rule_of_ground`], and so is visible, for it is in no layer. A
+/// page with no ground may begin with a solid of the drawing: on a
+/// page with levels [`told`] asks more of it, and of every page [`crate::geometry::Painted`] asks once
+/// a walk that it is one rectangle.
+pub(crate) fn ground(geometry: &PageGeometry, crop: Option<[f64; 4]>) -> Option<&Object> {
+    first_fill(geometry).filter(|first| rule_of_ground(first, crop).is_none())
 }
 
 /// The first object of the page where that is a filled path in no level of ours.
@@ -130,8 +131,8 @@ fn first_fill(geometry: &PageGeometry) -> Option<&Object> {
     ground.then_some(first)
 }
 
-/// The rule the ground of a page with levels breaks.
-fn no_ground(object: &Object, crop: Option<[f64; 4]>) -> Option<&'static str> {
+/// What the object breaks of the rule of the ground, which holds on every page of lines.
+fn rule_of_ground(object: &Object, crop: Option<[f64; 4]>) -> Option<&'static str> {
     let [x0, y0, x1, y1] = object.bounds;
     let covers = crop.is_some_and(|[left, bottom, right, top]| {
         x0 <= left + COVERS && y0 <= bottom + COVERS && x1 >= right - COVERS && y1 >= top - COVERS
@@ -142,11 +143,16 @@ fn no_ground(object: &Object, crop: Option<[f64; 4]>) -> Option<&'static str> {
         Some("in no level of lines, and no ground, for it is in a layer")
     } else if !covers {
         Some("in no level of lines, and no ground, for it does not cover the crop box")
-    } else if !object.fill.as_ref().is_some_and(in_own_inks) {
-        Some("the ground is not painted in inks of its own")
     } else {
         None
     }
+}
+
+/// The rule the ground of a page with levels breaks: there its inks have to be its own too.
+fn no_ground(object: &Object, crop: Option<[f64; 4]>) -> Option<&'static str> {
+    let own = object.fill.as_ref().is_some_and(in_own_inks);
+    rule_of_ground(object, crop)
+        .or_else(|| (!own).then_some("the ground is not painted in inks of its own"))
 }
 
 /// The paint is of inks whose samples it tells itself: not converted, no pattern, not `All`, for which

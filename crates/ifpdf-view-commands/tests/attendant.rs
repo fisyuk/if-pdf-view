@@ -15,7 +15,7 @@ use ifpdf_view_commands::{
     Error, HAND, Icon, Invocation, JobId, JobOf, JobWhen, MarkColor, MarkPick, Mods, News,
     NoOutput, NoSettings, Overlay, OwnPart, Panel, PanelSpec, PanelView, PictureAct, PictureDo,
     PointerEvent, PointerKind, PointerShape, Pressure, Registrar, Reply, RunContext, Session,
-    SettingsTab, Spec, SurfacePoint, Text, TextKey, Tool, ToolContext, ToolGate, ToolSpec,
+    SettingsTab, Source, Spec, SurfacePoint, Text, TextKey, Tool, ToolContext, ToolGate, ToolSpec,
     ToolView, Turn, Unavailable, ViewWithout, WindowId, WindowRequest,
 };
 use ifpdf_view_extension as wire;
@@ -2250,6 +2250,44 @@ fn the_acts_on_a_picture() {
         .session
         .picture_act(on("easel.sheet", window, false, given[3]));
     assert_eq!((acts(&other).len(), answer), (0, Some(run)));
+}
+
+/// a file an attendant asks for goes to the document shown as it asked, with another one in
+/// the window by the time the request is handed on.
+#[test]
+fn an_attendants_file_is_asked_over_the_document_shown_then() {
+    let mut r = Registrar::new();
+    r.add(&ViewWithout(&[])).expect("View registers");
+    let easel = easel(&mut r, "easel");
+    let mut bench = bench(r);
+    let window = bench.window;
+    let [one, two] = ["asked-over-one", "asked-over-two"].map(|name| file(name, 1));
+    let first = bench.open(window, &one);
+    let path = json!({ "path": two.0.to_str().expect("a path of Unicode") });
+    bench.run("file.open", path).expect("it begins");
+    easel.lock().expect("its state").ask = Some(WindowRequest::SaveFile {
+        window,
+        invocation: Invocation::bare("easel.open"),
+        key: "path",
+        name: "sheet.txt".to_string(),
+    });
+    bench.session.picture_act(PictureAct {
+        window,
+        panel: "easel.sheet",
+        picture: "canvas",
+        own_window: false,
+        act: PictureDo::Double { at: [1.0, 1.0] },
+        image: None,
+    });
+    let asked = bench.session.asked_over(window, "easel.open");
+    assert_eq!(asked, Some(Source::Path(one.0.clone())));
+    bench.session.settle(&bench.jobs);
+    let shown = bench.session.view(window).expect("its view").document();
+    assert_ne!(shown, Some(first), "the second one came");
+    let mut cx = RunContext::new(&mut bench.session, None, &bench.jobs);
+    bench.r.registry().run_asked(&mut cx);
+    assert_eq!(cx.take_requests().len(), 1);
+    assert_eq!(bench.session.asked_over(window, "easel.open"), asked);
 }
 
 /// the news of a tab of the Settings window comes to the attendant of the extension

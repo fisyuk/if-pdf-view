@@ -101,8 +101,7 @@ fn all(texts: &Texts, shown: &PickerShown, platform: Platform) -> PickerTexts {
         Form::Mark(pick) => {
             let row = text(texts, "picker-ready");
             let names = pick.ready().map(|(name, _)| content::text(texts, &name));
-            let names = names.map(|name| format!("{row}: {name}")).collect();
-            (row, names)
+            (row, names.collect())
         }
         _ => (text(texts, "picker-kind"), Vec::new()),
     };

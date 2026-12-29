@@ -18,6 +18,8 @@ const TURNED: f64 = 1.0 / 256.0;
 const LEAST: f32 = 1.0e-4;
 /// The stop is looked at once in so many fills, or rings of one.
 const FILLS_A_LOOK: usize = 256;
+/// Within a fill it is looked at once in so many flattened edges and rows they go through.
+const STEPS_A_LOOK: usize = 4096;
 
 /// The fill of one object, its edges from the corner of its box.
 #[derive(Debug)]
@@ -151,19 +153,39 @@ fn around(found: &[Found]) -> [f64; 4] {
 }
 
 /// Of each ring the number of the others that hold it, as `holds` says. The rings are taken in the
-/// order of the low sides of their boxes along the longer side of the box of all, and each asks only
-/// those still open there: what holds it begins no later and ends no sooner.
+/// order of the low sides of their boxes along one axis, and each asks only those still open there:
+/// what holds it begins no later and ends no sooner. It is the axis along which fewer are asked, of
+/// equal ones the longer side of the box of all. `asked_by_the_drawer` of `ifpdf-view-dxf` charges a
+/// solid for them.
 fn rounds(
     found: &[Found],
     cancel: &Cancel,
     mut holds: impl FnMut(&Found, &Found) -> bool,
 ) -> Result<Vec<usize>, DrawError> {
-    let [x0, y0, x1, y1] = around(found);
-    let upright = y1 - y0 > x1 - x0;
-    let sides = |ring: &Found| {
+    if found.len() < 2 {
+        return Ok(vec![0; found.len()]);
+    }
+    let along = |ring: &Found, upright: bool| {
         let [x0, y0, x1, y1] = ring.bounds;
         if upright { (y0, y1) } else { (x0, x1) }
     };
+    // How many are asked: of each ring those begun no later, less those ended sooner and itself.
+    let [level, upright] = [false, true].map(|upright| -> usize {
+        let sides = found.iter().map(|ring| along(ring, upright));
+        let (mut from, mut to): (Vec<f64>, Vec<f64>) = sides.unzip();
+        from.sort_by(f64::total_cmp);
+        to.sort_by(f64::total_cmp);
+        (from.iter())
+            .map(|at| {
+                let begun = from.partition_point(|other| other <= at);
+                let ended = to.partition_point(|other| other < at);
+                begun.saturating_sub(ended + 1)
+            })
+            .sum()
+    });
+    let [x0, y0, x1, y1] = around(found);
+    let upright = upright < level || (upright == level && y1 - y0 > x1 - x0);
+    let sides = |ring: &Found| along(ring, upright);
     let mut order: Vec<(usize, &Found)> = found.iter().enumerate().collect();
     order.sort_by(|a, b| sides(a.1).0.total_cmp(&sides(b.1).0));
     let mut round = vec![0; found.len()];
@@ -277,6 +299,16 @@ pub(crate) fn covered(
     cell: Region,
     cancel: &Cancel,
 ) -> Result<Option<Covered>, DrawError> {
+    covered_until(fills, matrix, cell, &mut || crate::canceled(cancel))
+}
+
+/// [`covered`], the look at the stop being `stop`.
+fn covered_until(
+    fills: &[Fill],
+    matrix: [f64; 6],
+    cell: Region,
+    stop: &mut impl FnMut() -> bool,
+) -> Result<Option<Covered>, DrawError> {
     let [a, b, c, d, e, f] = matrix;
     let (e, f) = (e - f64::from(cell.x), f - f64::from(cell.y));
     let place = |[x, y]: [f64; 2]| [a * x + c * y + e, b * x + d * y + f];
@@ -288,7 +320,7 @@ pub(crate) fn covered(
     let mut sums = Sums::default();
     let mut points = Vec::new();
     for (i, fill) in fills.iter().enumerate() {
-        if i % FILLS_A_LOOK == 0 && crate::canceled(cancel) {
+        if i % FILLS_A_LOOK == 0 && stop() {
             return Err(DrawError::Canceled);
         }
         let [x0, y0, x1, y1] = fill.bounds;
@@ -302,22 +334,33 @@ pub(crate) fn covered(
         if columns.is_empty() || rows.is_empty() {
             continue;
         }
+        if stop() {
+            return Err(DrawError::Canceled);
+        }
         sums.clear([columns.len(), rows.len()]);
+        let mut steps = 0;
         for ring in &fill.rings {
             let at = |[x, y]: [f32; 2]| {
                 let [x, y] = place([x0 + f64::from(x), y0 + f64::from(y)]);
                 [x - columns.start as f64, y - rows.start as f64]
             };
-            points.clear();
             let mut from = at(ring.start);
-            points.push(from);
+            // Piece by piece, for a ring may have a million of them.
             for piece in &ring.pieces {
                 let [one, two, to] = piece.map(at);
+                points.clear();
+                points.push(from);
                 flatten([from, one, two, to], NEAR, &mut points);
+                for [p, q] in points.array_windows() {
+                    steps += 1 + sums.edge(*p, *q, sign);
+                    if steps >= STEPS_A_LOOK {
+                        steps = 0;
+                        if stop() {
+                            return Err(DrawError::Canceled);
+                        }
+                    }
+                }
                 from = to;
-            }
-            for [p, q] in points.array_windows() {
-                sums.edge(*p, *q, sign);
             }
         }
         let out = out.get_or_insert_with(|| Covered {
@@ -397,44 +440,60 @@ impl Sums {
 
     /// Adds what lies right of the edge `p`-`q`. Cut at the sides: what lies left of them counts as
     /// lying on the left one, what lies right of them adds nothing, and so what is above and below.
-    fn edge(&mut self, p: [f64; 2], q: [f64; 2], sign: f64) {
+    /// Gives the number of rows it went through.
+    fn edge(&mut self, p: [f64; 2], q: [f64; 2], sign: f64) -> usize {
         if !p.iter().chain(&q).all(|v| v.is_finite()) || p[1] == q[1] {
-            return;
+            return 0;
         }
         let sign = if q[1] > p[1] { sign } else { -sign };
         let [p, q] = if q[1] > p[1] { [p, q] } else { [q, p] };
         let [width, height] = self.size.map(|side| side as f64);
+        // Not at the side itself: there the rounding of `x_at` may leave a trace in the last column.
+        if p[0] > width && q[0] > width {
+            return 0;
+        }
+        // Not up to the side: there the rounding of the crossing may part a row in two sums.
+        let left = p[0] <= -1.0 && q[0] <= -1.0;
         let slope = (q[0] - p[0]) / (q[1] - p[1]);
         let x_at = |y: f64| p[0] + (y - p[1]) * slope;
         let (top, bottom) = (p[1].max(0.0), q[1].min(height));
         if top >= bottom {
-            return;
+            return 0;
         }
-        for row in top.floor() as usize..bottom.ceil() as usize {
+        let rows = top.floor() as usize..bottom.ceil() as usize;
+        for row in rows.clone() {
             let (y0, y1) = (top.max(row as f64), bottom.min(row as f64 + 1.0));
-            // Where it passes a side within the row, it is taken in parts.
-            let [one, other] = [0.0, width].map(|side| {
-                let y = p[1] + (side - p[0]) / slope;
-                if y > y0 && y < y1 { y } else { y1 }
-            });
-            let mut cuts = [y0, one, other, y1];
-            cuts.sort_by(f64::total_cmp);
-            for [from, to] in cuts.array_windows() {
-                if to > from {
-                    let ends = [x_at(*from), x_at(*to)].map(|x| x.clamp(0.0, width));
-                    self.part(row, ends, sign * (to - from));
+            let start = row * self.across();
+            if left {
+                // What `part` adds for an edge on the left side.
+                if let Some(to) = self.areas.get_mut(start) {
+                    *to += (sign * (y1 - y0)) as f32;
+                }
+            } else {
+                // Where it passes a side within the row, it is taken in parts.
+                let [one, other] = [0.0, width].map(|side| {
+                    let y = p[1] + (side - p[0]) / slope;
+                    if y > y0 && y < y1 { y } else { y1 }
+                });
+                let mut cuts = [y0, one, other, y1];
+                cuts.sort_by(f64::total_cmp);
+                for [from, to] in cuts.array_windows() {
+                    if to > from {
+                        let ends = [x_at(*from), x_at(*to)].map(|x| x.clamp(0.0, width));
+                        self.part(row, ends, sign * (to - from));
+                    }
                 }
             }
             let middle = row as f64 + 0.5;
             if p[1] <= middle && middle < q[1] {
                 // The first pixel whose middle is right of it.
                 let first = (x_at(middle) - 0.5).ceil().clamp(0.0, width) as usize;
-                let at = row * self.across() + first;
-                if let Some(to) = self.middles.get_mut(at) {
+                if let Some(to) = self.middles.get_mut(start + first) {
                     *to += if sign > 0.0 { 1 } else { -1 };
                 }
             }
         }
+        rows.len()
     }
 
     /// Of a part of an edge within a row and the sides, `high` rows high: to a pixel goes the mean over
@@ -502,9 +561,10 @@ mod tests {
         }
     }
 
-    /// The shares of the whole page, taken as the tiles of these columns and rows.
-    fn shares(painted: &Painted, sides: &[u32]) -> Vec<f32> {
-        let mut out = vec![0.0; (SIDE * SIDE) as usize];
+    /// The shares of the whole page and whether the pixels' middles are covered, taken as the tiles of
+    /// these columns and rows.
+    fn shares(painted: &Painted, sides: &[u32]) -> Vec<(f32, bool)> {
+        let mut out = vec![(0.0, false); (SIDE * SIDE) as usize];
         for y in sides.array_windows::<2>() {
             for x in sides.array_windows::<2>() {
                 let cell = Region {
@@ -517,9 +577,10 @@ mod tests {
                 let Some(found) = found.expect("no stop") else {
                     continue;
                 };
-                for (at, share) in (0..).zip(found.shares) {
+                for (at, (share, own)) in (0..).zip(found.shares.iter().zip(found.own)) {
                     let (column, row) = (x[0] + at % cell.width, y[0] + at / cell.width);
-                    out[(row * SIDE + column) as usize] = share.min(1.0);
+                    let middle = own.is_some_and(|own| own.middle);
+                    out[(row * SIDE + column) as usize] = (share.min(1.0), middle);
                 }
             }
         }
@@ -652,16 +713,24 @@ mod tests {
         assert!(matches!(asked, Err(DrawError::Canceled)), "{asked:?}");
     }
 
+    /// The stripes lie one above the other in a stack wider than it is high: along its longer side
+    /// each would ask every other.
     #[test]
     fn a_line_of_letters_asks_few_of_its_rings() {
-        let found = found(&letters(4_000));
-        let mut asked = 0;
-        let counted = |other: &Found, ring: &Found| {
-            asked += 1;
-            other.holds(ring)
-        };
-        rounds(&found, &Cancel::new(), counted).expect("no stop");
-        assert!(asked < 20 * found.len(), "{asked}");
+        let stripes: Vec<Edge> = (0..400)
+            .map(|i| 2.0 * f64::from(i))
+            .map(|y| square([0.0, y, 1_000.0, y + 1.0]))
+            .collect();
+        for (name, edges) in [("letters", letters(4_000)), ("stripes", stripes)] {
+            let found = found(&edges);
+            let mut asked = 0;
+            let counted = |other: &Found, ring: &Found| {
+                asked += 1;
+                other.holds(ring)
+            };
+            rounds(&found, &Cancel::new(), counted).expect("no stop");
+            assert!(asked < 20 * found.len(), "{name}: {asked}");
+        }
     }
 
 
@@ -678,6 +747,133 @@ mod tests {
             })
             .min();
         println!("Fill::of, 10,000 letters, 20,000 rings, least of 5: {least:?}");
+    }
+
+    /// The fill of these edges.
+    fn filled(edges: &[Edge]) -> [Fill; 1] {
+        let fill = Fill::of(0, 0, edges, &Cancel::new()).expect("no stop");
+        [fill.expect("a fill")]
+    }
+
+    /// Defects: the steps counted anew at each ring, of which no letter has enough; the stop looked at
+    /// between the rings alone.
+    #[test]
+    fn a_fill_looks_at_the_stop_inside() {
+        // All but a few of them right of the tile.
+        let row = filled(&letters(10_000));
+        let points = (0..20_000).map(|i| {
+            let turn = f64::from(i) / 20_000.0 * std::f64::consts::TAU;
+            [48.0 + 40.0 * turn.cos(), 48.0 + 40.0 * turn.sin()]
+        });
+        let ring = filled(&[Edge::Line {
+            points: points.collect(),
+            closed: true,
+        }]);
+        for (name, fill, least) in [("letters", &row, 40), ("one ring", &ring, 4)] {
+            let mut looks = 0;
+            let found = covered_until(fill, OVER, whole(), &mut || {
+                looks += 1;
+                false
+            });
+            assert!(found.expect("no stop").is_some(), "{name}: on the tile");
+            assert!(looks >= least, "{name}: {looks}");
+        }
+        // The first two are those before the fill.
+        let mut looks = 0;
+        let stopped = covered_until(&row, OVER, whole(), &mut || {
+            looks += 1;
+            looks == 3
+        });
+        assert!(matches!(stopped, Err(DrawError::Canceled)));
+        assert_eq!(looks, 3);
+    }
+
+
+    #[test]
+    #[ignore = "a probe, run by hand"]
+    fn covered_of_many_rings() {
+        use std::time::{Duration, Instant};
+        const TILE: u32 = 256;
+        fn least(mut run: impl FnMut()) -> Duration {
+            let times = (0..5).map(|_| {
+                let start = Instant::now();
+                run();
+                start.elapsed()
+            });
+            times.min().expect("five runs")
+        }
+        let tile = |name: &str, fills: &[Fill], matrix: [f64; 6], x: u32| {
+            let cell = Region {
+                x,
+                y: 0,
+                width: TILE,
+                height: TILE,
+            };
+            let mut gap = Duration::MAX;
+            let mut looks = 0;
+            let time = least(|| {
+                let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+                looks = 0;
+                let found = covered_until(fills, matrix, cell, &mut || {
+                    looks += 1;
+                    longest = longest.max(last.elapsed());
+                    last = Instant::now();
+                    false
+                });
+                std::hint::black_box(found.expect("no stop"));
+                gap = gap.min(longest.max(last.elapsed()));
+            });
+            println!("covered, {name}: {time:?}; {looks} looks, at most {gap:?} apart");
+        };
+
+        const STRIPES: u32 = 20_000;
+        let stripes: Vec<Edge> = (0..STRIPES)
+            .map(|i| f64::from(2 * i))
+            .map(|x| square([x, 0.0, x + 1.0, f64::from(TILE)]))
+            .collect();
+        let stripes = filled(&stripes);
+        let over = [1.0, 0.0, 0.0, -1.0, 0.0, f64::from(TILE)];
+        for (name, x) in [
+            ("20,000 stripes, the first tile", 0),
+            ("the middle tile", STRIPES),
+            ("the last tile", 2 * STRIPES - TILE),
+        ] {
+            tile(name, &stripes, over, x);
+        }
+
+        const PAGE: f64 = 374.0;
+        let squares: String = (0..6_000)
+            .map(|i| 340.2 - 0.0567 * f64::from(i))
+            .map(|side| {
+                let from = (PAGE - side) / 2.0;
+                format!("{from:.4} {from:.4} {side:.4} {side:.4} re ")
+            })
+            .collect();
+        let list = "/Properties << /D0 << /Color [1 0 0] >> >>";
+        let content = in_level(0, &(squares + "f* "));
+        let pdf = crate::dashes::pdf([PAGE as usize; 2], list, &content);
+        let document = Document::open(pdf).expect("the page opens");
+        let cancel = Cancel::new();
+        let walk =
+            || Painted::of_lines(&document, 1, &LayerChoice::Document, &cancel).expect("the walk");
+        let time = least(|| {
+            std::hint::black_box(walk());
+        });
+        println!("6,000 squares one in the other, the walk: {time:?}");
+        let painted = walk();
+        assert_eq!(painted.fills().len(), 1);
+        println!("rings: {}", painted.fills()[0].rings.len());
+        // The area and the numbers `lines.rs` asks for.
+        let margin = f64::from(LineWeight::default().margin());
+        let side = f64::from(TILE);
+        let area = [-margin, PAGE - side - margin, side + margin, PAGE + margin];
+        let time = least(|| {
+            let found = painted.middles(area, [0.1, 1.0, 0.0], &cancel);
+            std::hint::black_box(found.expect("no stop"));
+        });
+        println!("middles of the first tile: {time:?}");
+        let over = [1.0, 0.0, 0.0, -1.0, 0.0, PAGE];
+        tile("the first tile", painted.fills(), over, 0);
     }
 
     /// The area of `ring`, in page points, within the pixel at `x`, `y`: the ring cut by the pixel's
@@ -735,6 +931,7 @@ mod tests {
 
 
 
+
     #[test]
     fn a_fill_covers_by_its_area() {
         let sides = [[8.25, 60.5], [20.5, 60.5], [20.5, 70.25], [8.25, 70.25]];
@@ -782,8 +979,8 @@ mod tests {
             let painted = painted(&content);
             assert_eq!(painted.fills().len(), 5);
             let one_tile = shares(&painted, &[0, SIDE]);
-            let four = shares(&painted, &[0, 53, SIDE]);
-            for (at, (share, parted)) in (0..).zip(one_tile.iter().zip(&four)) {
+            let tiles = shares(&painted, &[0, 53, 64, SIDE]);
+            for (at, ((share, middle), (parted, own))) in (0..).zip(one_tile.iter().zip(&tiles)) {
                 let (x, y) = (at % SIDE, at / SIDE);
                 let area: f64 = [&sides[..], &triangle, &large, &outer]
                     .map(|ring| exact(ring, x, y))
@@ -800,6 +997,7 @@ mod tests {
                     (share - parted).abs() < 1.0e-3,
                     "{ways}: the tiles at {x}, {y}"
                 );
+                assert_eq!(middle, own, "{ways}: the middle at {x}, {y}");
             }
         }
 
@@ -819,12 +1017,12 @@ mod tests {
             for tiles in [&[0, SIDE][..], &[0, cut, SIDE]] {
                 let found = shares(&painted, tiles);
                 let line = &found[row * SIDE as usize..][..SIDE as usize];
-                assert_eq!(line[column], 0.0, "the hole, {mirrored}, {tiles:?}");
-                let first = line.iter().position(|share| *share > 0.999);
+                assert_eq!(line[column].0, 0.0, "the hole, {mirrored}, {tiles:?}");
+                let first = line.iter().position(|(share, _)| *share > 0.999);
                 let left = first.expect("the left stroke") as f64;
                 assert!(left < x0 + 4.0, "{left} from {x0}, {mirrored}, {tiles:?}");
-                assert!(line[column..].iter().any(|share| *share > 0.999));
-                assert_eq!(line[x1 as usize + 2], 0.0, "beside it");
+                assert!(line[column..].iter().any(|(share, _)| *share > 0.999));
+                assert_eq!(line[x1 as usize + 2].0, 0.0, "beside it");
             }
         }
 
@@ -1102,22 +1300,31 @@ mod tests {
         );
     }
 
-    /// The ground of a page of lines with no level is its first fill where that is shown and one
-    /// rectangle, as on a page with levels: else its ink would be taken off every pixel of the lines.
+
+
+
     #[test]
     fn the_ground_of_a_page_with_no_level() {
-        let layers = "<< /Type /Catalog /Pages 2 0 R \
-             /OCProperties << /OCGs [5 0 R] /D << /OFF [5 0 R] >> >> >>";
-        let ground = |first: &str| {
+        let with_layer = |state: &str, first: &str| {
+            let layers = format!(
+                "<< /Type /Catalog /Pages 2 0 R \
+                 /OCProperties << /OCGs [5 0 R] /D << /{state} [5 0 R] >> >> >>"
+            );
             let content = format!("0 0 0 1 k {first} 0 0 0 1 K 1 w 10 80 m 86 80 l S");
-            let off = "<< /Type /OCG /Name (Off) >>";
-            let pdf = updated(page(&content), [(1, layers), (5, off)]);
+            let layer = "<< /Type /OCG /Name (Layer) >>";
+            let pdf = updated(page(&content), [(1, layers.as_str()), (5, layer)]);
             let (tile, _) = drawn(pdf);
             assert!(tile.lines.is_some(), "{first}: a page of lines");
             tile.ground("Black")
         };
+        let ground = |first: &str| with_layer("OFF", first);
         assert_eq!(ground("0 0 96 96 re f"), 255);
-        assert_eq!(ground("/OC /L0 BDC 0 0 96 96 re f EMC"), 0, "off");
+        let in_layer = "/OC /L0 BDC 0 0 96 96 re f EMC";
+        assert_eq!(ground(in_layer), 0, "off");
+        assert_eq!(with_layer("ON", in_layer), 0, "in a layer that is on");
+        assert_eq!(ground("0 0 96 20 re f"), 0, "less than the crop box");
+        // At the width 0, for a wider stroke makes the object's box larger than its rectangle.
+        assert_eq!(ground("0 w 0 0 96 96 re B"), 0, "stroked too");
         assert_eq!(ground("0 0 m 96 0 l 0 96 l h f"), 0, "three corners");
         assert_eq!(ground("0 0 96 96 re 30 30 20 20 re f*"), 0, "a hole");
     }

@@ -588,6 +588,7 @@ impl Session {
     /// Keeps what is asked of the Window until [`Registry::run_asked`] hands it on.
     pub(crate) fn ask_window(&mut self, requests: impl IntoIterator<Item = WindowRequest>) {
         for request in requests {
+            self.note_asked_over(&request);
             if self.window_asked(&request) {
                 self.attendance.asked.push(request);
             }
@@ -1101,7 +1102,7 @@ impl Registry {
         let mut ran = self.run_ready(cx);
         for request in asked {
             let WindowRequest::Run { window, run } = request else {
-                cx.request(request);
+                cx.hand_on(request);
                 continue;
             };
             if let Some(window) = window

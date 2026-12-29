@@ -5,7 +5,8 @@
 //! and takes the focus by its [`Keys`], a ring around it:
 //! then it is a button with the words beside it for its name.
 //! one of a choice of colors, in a cell with room for the
-//! ring of the chosen one, is a button with its color's name.
+//! ring of the chosen one, is a button with its color's name. One that opens the color picker says so
+//! to a screen reader, and one of a choice of colors is then a button, not a radio button.
 
 use masonry::accesskit::{Action, Node, Role};
 use masonry::core::{
@@ -54,6 +55,10 @@ pub(crate) struct Swatch {
     focused: Option<WidgetId>,
     /// One of a choice of colors: its color's name and whether it is the chosen one.
     choice: Option<(String, bool)>,
+    /// Its place in its group, from 0.
+    place: Option<usize>,
+    /// What a screen reader says after its name of one that opens the color picker.
+    opens: Option<String>,
     /// The name of one alone, and how it takes the focus.
     name: String,
     keys: Keys,
@@ -74,6 +79,8 @@ impl Swatch {
             pressed: None,
             focused: None,
             choice: None,
+            place: None,
+            opens: None,
             name: String::new(),
             keys: Keys::None,
             held: false,
@@ -92,6 +99,14 @@ impl Swatch {
     /// The swatch taking the focus so.
     pub(crate) fn keys(self, keys: Keys) -> Swatch {
         Swatch { keys, ..self }
+    }
+
+    /// The swatch opening the color picker where `said` tells so.
+    pub(crate) fn opening(self, said: Option<String>) -> Swatch {
+        Swatch {
+            opens: said,
+            ..self
+        }
     }
 
     /// Pressed by its key or a screen reader: as by a click, but the focus comes back to it.
@@ -116,6 +131,20 @@ impl Swatch {
             choice: Some((name, chosen)),
             ..Swatch::of(&[color], true)
         }
+    }
+
+    /// The same, the one at `place` in its group, from 0.
+    pub(crate) fn placed(self, place: usize) -> Swatch {
+        Swatch {
+            place: Some(place),
+            ..self
+        }
+    }
+
+    /// Whether a screen reader may press it: by its key, and one of a choice of colors that Tab does not
+    /// reach, the color picker's.
+    fn pressable(&self) -> bool {
+        self.keys != Keys::None || (self.clickable && self.choice.is_some())
     }
 
     /// The widget a press not yet released took the focus from.
@@ -215,7 +244,7 @@ impl Widget for Swatch {
         _props: &mut PropertiesMut<'_>,
         event: &AccessEvent,
     ) {
-        if self.keys != Keys::None && event.action == Action::Click {
+        if self.pressable() && event.action == Action::Click {
             Swatch::pressed_by_key(ctx);
             ctx.set_handled();
         }
@@ -296,7 +325,7 @@ impl Widget for Swatch {
     }
 
     fn accessibility_role(&self) -> Role {
-        if self.choice.is_some() {
+        if self.choice.is_some() && self.opens.is_none() {
             Role::RadioButton
         } else if self.keys != Keys::None {
             Role::Button
@@ -313,12 +342,23 @@ impl Widget for Swatch {
     ) {
         if self.keys != Keys::None {
             node.set_label(self.name.clone());
-            node.add_action(Action::Click);
             node.add_action(Action::Focus);
+        }
+        if self.pressable() {
+            node.add_action(Action::Click);
+        }
+        if let Some(place) = self.place {
+            node.set_position_in_set(place);
         }
         if let Some((name, chosen)) = &self.choice {
             node.set_label(name.clone());
-            node.set_toggled((*chosen).into());
+            if self.opens.is_none() {
+                node.set_toggled((*chosen).into());
+            }
+        }
+        // Not as `HasPopup`: with it Windows offers no press of a button that says no expanded state.
+        if let Some(said) = &self.opens {
+            node.set_description(said.clone());
         }
     }
 

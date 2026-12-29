@@ -647,6 +647,7 @@ mod tests {
                 invocation: Invocation::bare("log.save"),
                 key: "path",
                 asked: masonry_winit::app::WindowId::next(),
+                document: None,
             },
         ];
         let own = [

@@ -1051,7 +1051,8 @@ fn in_hand(tree: &mut impl Tree, bound: &[(WidgetId, Bound)]) -> InHand {
 }
 
 /// What tells a control of the body from the others when the body is built anew: the kind of its
-/// binding and the command it runs, for a choice from a list that of the first row that runs one.
+/// binding and the command it runs, for a choice from a list that of the first row that runs one, for a
+/// segmented choice that of its first segment, whose binding is right after its own.
 type Control = (Discriminant<Bound>, Option<String>);
 
 /// The controls of `bound`, the bindings of `content`, in their order.
@@ -1065,10 +1066,15 @@ fn controls(texts: &Texts, content: &Content, bound: &[(WidgetId, Bound)]) -> Ve
         })),
         _ => None,
     });
-    (bound.iter())
-        .map(|(_, bound)| {
+    let after = bound.iter().skip(1).map(|(_, next)| Some(next));
+    (bound.iter().zip(after.chain([None])))
+        .map(|((_, bound), next)| {
             let command = match bound {
                 Bound::Pick => picks.next().flatten(),
+                Bound::Choice => match next {
+                    Some(Bound::Run(run)) => Some(run.id.clone()),
+                    _ => None,
+                },
                 Bound::Run(run)
                 | Bound::Field { run, .. }
                 | Bound::Amount { run, .. }
@@ -1853,6 +1859,16 @@ mod tests {
         find(root.as_dyn(), text).unwrap_or_else(|| panic!("an option {text}"))
     }
 
+    /// The choice the option shown as `text` is of: one stop of Tab.
+    fn choice_of(bench: &Bench, text: &str) -> WidgetId {
+        let option = option(bench, text);
+        let mut choices = bench.state.bound.iter().filter(|(id, bound)| {
+            let choice = || bench.harness.get_widget_with_id(*id);
+            *bound == Bound::Choice && choice().children().iter().any(|one| one.id() == option)
+        });
+        choices.next().expect("its choice").0
+    }
+
     fn run(id: &str, settings: serde_json::Value) -> Invocation {
         Invocation {
             id: id.to_string(),
@@ -1863,7 +1879,7 @@ mod tests {
     /// the form in English at the defaults; the tab row,
     /// the labels and the chosen option in Russian after a click on Русский, the texts built
     /// right after `app.language` with no driver round between; a click maps to its invocation
-    /// also after a rebuild; Space on a focused option not chosen runs it and its change of
+    /// also after a rebuild; an arrow to an option not chosen runs it and its change of
     /// value keeps the focus.
     ///
     #[test]
@@ -1895,8 +1911,8 @@ mod tests {
         let ran = click(&mut bench, widget);
         assert_eq!(ran, [russian], "a click on Русский runs its invocation");
         assert_eq!(bench.state.tab, SettingsTab::View, "the tab stays");
-        let chosen = Some(option(&bench, "Русский"));
-        assert_eq!(bench.harness.focused_widget_id(), chosen, "and the focus");
+        let focused = Some(choice_of(&bench, "Русский"));
+        assert_eq!(bench.harness.focused_widget_id(), focused, "and the focus");
         let titled = |bench: &Bench, at: SettingsTab| {
             let widget = bench.harness.get_widget_with_id(tab(bench, at));
             let widget = widget.downcast::<super::Tab>().expect("a tab");
@@ -1920,24 +1936,18 @@ mod tests {
         assert_eq!(titled(&bench, SettingsTab::View), "View");
 
         let piece = run("app.piece", json!({ "size": "256" }));
-        let option = option(&bench, "256");
-        assert!(bench.harness.render_root().focus_on(Some(option)));
-        for state in [KeyState::Down, KeyState::Up] {
-            bench
-                .harness
-                .process_text_event(TextEvent::Keyboard(KeyboardEvent {
-                    state,
-                    key: Key::Character(" ".into()),
-                    code: Code::Space,
-                    ..KeyboardEvent::default()
-                }));
-        }
-        let ran = round(&mut bench);
-        assert_eq!(ran, [piece], "Space on the focused option runs it");
+        let choice = choice_of(&bench, "256");
+        assert!(bench.harness.render_root().focus_on(Some(choice)));
+        let ran = press(
+            &mut bench,
+            Key::Named(NamedKey::ArrowRight),
+            Code::ArrowRight,
+        );
+        assert_eq!(ran, [piece], "an arrow to the option runs it");
         assert_eq!(
             bench.harness.focused_widget_id(),
-            Some(option),
-            "the option chosen in place keeps the focus"
+            Some(choice),
+            "the choice set in place keeps the focus"
         );
     }
 
@@ -3746,6 +3756,13 @@ mod tests {
                     entered: is("enters").then(|| "entered".to_string()),
                     focus: command == "other" && is("focus"),
                 };
+                let choice = |command: &str| C::Choice {
+                    label: words("size"),
+                    options: (["small", "large"].iter().enumerate())
+                        .map(|(at, name)| (words(name), run(command, json!({ "size": at }))))
+                        .collect(),
+                    chosen: Some(usize::from(kept["size"] == 1)),
+                };
                 let pick = |command: &str| C::Pick {
                     label: words("size"),
                     options: (["small", "large"].iter().enumerate())
@@ -3758,12 +3775,17 @@ mod tests {
                         .collect(),
                     chosen: usize::from(kept["size"] == 1),
                 };
+                // The two lists, or the same as segmented choices.
+                let sizes = |command: &str| match is("choices") {
+                    true => choice(command),
+                    false => pick(command),
+                };
                 let mut rows = Vec::new();
                 if let Some(said) = kept["said"].as_str() {
                     rows.push(C::Note(wire::Text::Plain(said.to_string())));
                 }
                 if is("above") {
-                    rows.push(setting("other", pick("other"), None));
+                    rows.push(setting("other", sizes("other"), None));
                 }
                 if is("line") {
                     rows.push(C::Note(words("line")));
@@ -3829,7 +3851,7 @@ mod tests {
                     let open = kept["row"] == row;
                     rows.push(setting("other", if open { field } else { button }, None));
                 }
-                rows.push(setting("size", pick("size"), None));
+                rows.push(setting("size", sizes("size"), None));
                 let show = C::Toggle {
                     label: words("show"),
                     on: is("on"),
@@ -4748,13 +4770,20 @@ mod tests {
             bench.harness.keyboard_type_chars("x");
             assert_eq!(text_of(&bench, "first.other"), "x");
 
-            let mut bench = shelves(json!({}));
-            let pick = list(&bench, 0);
-            assert!(bench.harness.render_root().focus_on(Some(pick)));
-            command(&mut bench, "first.set", json!({ "above": true }));
-            let again = list(&bench, 1);
-            assert_ne!(again, pick, "built anew");
-            assert_eq!(bench.harness.focused_widget_id(), Some(again));
+            // A choice among segments as a list.
+            for (choices, kind) in [(false, Bound::Pick), (true, Bound::Choice)] {
+                let mut bench = shelves(json!({ "choices": choices }));
+                let at = |bench: &Bench, at: usize| {
+                    let mut all = (bench.state.bound.iter()).filter(|(_, bound)| *bound == kind);
+                    all.nth(at).expect("it is there").0
+                };
+                let one = at(&bench, 0);
+                assert!(bench.harness.render_root().focus_on(Some(one)));
+                command(&mut bench, "first.set", json!({ "above": true }));
+                let again = at(&bench, 1);
+                assert_ne!(again, one, "built anew");
+                assert_eq!(bench.harness.focused_widget_id(), Some(again), "{kind:?}");
+            }
         }
 
         /// Tab goes on from a button that its own command turned gray, the tab built anew.
@@ -4962,7 +4991,6 @@ mod tests {
         use masonry::accesskit::{NodeId, Role, Toggled, TreeId};
 
         use super::*;
-        use crate::frame::Focus;
 
         /// The switch's segments, Keyboard's first.
         fn halves(bench: &Bench) -> [WidgetId; 2] {
@@ -4995,20 +5023,8 @@ mod tests {
             (node.data().role(), label, node.data().toggled())
         }
 
-        fn key(bench: &mut Bench, key: Key) {
-            let up = KeyboardEvent {
-                state: KeyState::Up,
-                key,
-                ..KeyboardEvent::default()
-            };
-            bench
-                .harness
-                .process_text_event(TextEvent::Keyboard(up.clone()));
-            round(bench);
-        }
-
-        /// The tab opens with Keyboard; each half takes the pointer and Space or Enter, keeps
-        /// the focus as the part changes, and a screen reader hears the switch's name, both
+        /// The tab opens with Keyboard; each half takes the pointer, an arrow goes to the other, the
+        /// switch keeps the focus as the part changes, and a screen reader hears the switch's name, both
         /// halves and the chosen one, in either language.
         #[test]
         fn the_switch_works_by_the_pointer_and_the_keys() {
@@ -5040,14 +5056,16 @@ mod tests {
             assert!(shows_mouse(&bench));
             assert_eq!(halves(&bench), [keyboard, mouse], "the switch stays");
             assert_eq!(heard(&mut bench, mouse).2, Some(Toggled::True));
-            assert_eq!(bench.harness.focused_widget_id(), Some(mouse));
-            assert!(bench.harness.focus(keyboard));
-            key(&mut bench, Key::Character(" ".into()));
-            assert!(!shows_mouse(&bench), "Space");
-            assert_eq!(bench.harness.focused_widget_id(), Some(keyboard));
-            assert!(bench.harness.focus(mouse));
-            key(&mut bench, Key::Named(NamedKey::Enter));
-            assert!(shows_mouse(&bench), "Enter");
+            let switch = bench.state.switch();
+            assert_eq!(bench.harness.focused_widget_id(), switch);
+            for (key, code, shown) in [
+                (NamedKey::ArrowLeft, Code::ArrowLeft, false),
+                (NamedKey::ArrowRight, Code::ArrowRight, true),
+            ] {
+                press(&mut bench, Key::Named(key), code);
+                assert_eq!(shows_mouse(&bench), shown, "{key:?}");
+                assert_eq!(bench.harness.focused_widget_id(), switch);
+            }
         }
 
         /// The part chosen stays over another tab and another language; `app.settings` by the

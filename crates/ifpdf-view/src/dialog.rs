@@ -8,6 +8,7 @@
 //! always the document window that gets the answer. On macOS it is not: `rfd` makes a sheet of the
 //! front window there by itself.
 
+use ifpdf_view_commands::Source;
 use masonry_winit::app::{EventLoopProxy, WindowId};
 use masonry_winit::winit::window::Window;
 
@@ -25,15 +26,15 @@ fn over_window(over: &Window) -> rfd::AsyncFileDialog {
 }
 
 /// Asks where to save for `window` by the system's save dialog, `name` suggested; a chosen path
-/// runs `invocation` again with it as the setting `key` (`Signal::Run`). A path that is not
-/// Unicode is dropped with a warning: a command's settings are JSON. On macOS and Windows the name's
-/// extension is the dialog's type of file, by which the system completes a name typed without one;
-/// on Linux that is the desktop's affair.
+/// runs `invocation` again with it as the setting `key`, over `document` alone where it is given
+/// (`Signal::Run`). A path that is not Unicode is dropped with a warning: a command's settings are
+/// JSON. On macOS and Windows the name's extension is the dialog's type of file, by which the system
+/// completes a name typed without one; on Linux that is the desktop's affair.
 pub(crate) fn save(
     proxy: EventLoopProxy,
     window: WindowId,
     over: &Window,
-    invocation: ifpdf_view_commands::Invocation,
+    (invocation, document): (ifpdf_view_commands::Invocation, Option<Source>),
     key: &'static str,
     name: String,
 ) {
@@ -47,7 +48,7 @@ pub(crate) fn save(
         _ => dialog,
     };
     let dialog = dialog.set_file_name(name).save_file();
-    answer(dialog, proxy, window, invocation, key);
+    answer(dialog, proxy, window, (invocation, document), key);
 }
 
 /// Asks for a file to open for `window` by the system's dialog, of the `extensions` given, in
@@ -57,13 +58,13 @@ pub(crate) fn open(
     proxy: EventLoopProxy,
     window: WindowId,
     over: &Window,
-    invocation: ifpdf_view_commands::Invocation,
+    (invocation, document): (ifpdf_view_commands::Invocation, Option<Source>),
     key: &'static str,
     extensions: &'static [&'static str],
 ) {
     let (name, patterns) = filter(extensions, extensions, cfg!(target_os = "linux"));
     let dialog = over_window(over).add_filter(name, &patterns).pick_file();
-    answer(dialog, proxy, window, invocation, key);
+    answer(dialog, proxy, window, (invocation, document), key);
 }
 
 /// A dialog's filter: its name of `names`, and a pattern of each extension, for `linux` or not. The
@@ -103,7 +104,7 @@ fn answer(
     dialog: impl std::future::Future<Output = Option<rfd::FileHandle>> + Send + 'static,
     proxy: EventLoopProxy,
     window: WindowId,
-    invocation: ifpdf_view_commands::Invocation,
+    (invocation, document): (ifpdf_view_commands::Invocation, Option<Source>),
     key: &'static str,
 ) {
     let spawned = std::thread::Builder::new()
@@ -128,6 +129,7 @@ fn answer(
                 invocation,
                 key,
                 asked,
+                document,
             };
             send(&proxy, window, signal);
         });

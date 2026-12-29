@@ -470,16 +470,20 @@ impl Widget for Amount {
                 LenDef::MaxContent
             };
             let unit = ctx.compute_length(&mut self.unit, unit, none, axis, None);
-            let most = size.width - AFTER - unit.get();
+            let most = size.width - AFTER - unit.get() - tip;
             let field = wanted.min(most).max(least);
             let middle = |height: f64| ((size.height - height) / 2.0).max(0.0);
             ctx.run_layout(&mut self.input, Size::new(field, HEIGHT));
             ctx.place_child(&mut self.input, Point::new(0.0, middle(HEIGHT)));
             let at = field + AFTER;
-            let room = Size::new((size.width - at).max(0.0), size.height);
+            let room = Size::new((size.width - at - tip).max(0.0), size.height);
             let unit = ctx.compute_size(&mut self.unit, SizeDef::fit(room), room.into());
             ctx.run_layout(&mut self.unit, unit);
             ctx.place_child(&mut self.unit, Point::new(at, middle(unit.height)));
+            if let Some(pod) = &mut self.tip {
+                ctx.run_layout(pod, Size::new(tip::SIDE, tip::SIDE));
+                ctx.place_child(pod, Point::new(at + unit.width + TIP, middle(tip::SIDE)));
+            }
             return;
         };
         let unit = ctx.compute_size(&mut self.unit, SizeDef::fit(size), size.into());
@@ -660,8 +664,11 @@ impl Widget for Typed {
 #[cfg(test)]
 mod tests {
     use ifpdf_view_commands::Language;
+    use masonry::core::{NewWidget, WidgetId};
+    use masonry::theme::default_property_set;
+    use masonry_testing::TestHarness;
 
-    use super::{number, shown, signed};
+    use super::{AFTER, Amount, TIP, number, shown, signed, tip};
     use crate::content::set_language;
 
     /// a point or a comma with digits on one side alone reads as a number,
@@ -721,5 +728,38 @@ mod tests {
         for text in ["--4", "4-", "-", "+4"] {
             assert_eq!(signed(text, 0), None, "{text}");
         }
+    }
+
+    /// a field without its label has its note's mark after the unit, within the line, at a
+    /// width with room for its number and at the least one.
+    #[test]
+    fn a_bare_field_places_its_tip() {
+        // The width of the field, of the unit, and of the line.
+        let laid = |width: f64| -> [f64; 2] {
+            let note = tip::Tip::new("Note".to_string(), "What it is.".to_string());
+            let unit = "mm".to_string();
+            let amount = Amount::new("Size".into(), Some(note), (1_234_567.5, 1), unit, true);
+            let amount = NewWidget::new(amount.bare());
+            let size = (width.ceil() as u32, 40);
+            let harness = TestHarness::create_with_size(default_property_set(), amount, size);
+            let amount = harness.root_widget();
+            let rect = |id: WidgetId| harness.get_widget_with_id(id).ctx().bounding_box();
+            let of = [
+                amount.input.id(),
+                amount.unit.id(),
+                amount.tip().expect("a tip"),
+            ];
+            let [input, unit, mark] = of.map(rect);
+            assert!(input.x1 <= unit.x0, "{input} {unit} in {width}");
+            assert!(unit.x1 <= mark.x0, "{unit} {mark} in {width}");
+            assert!(mark.x1 <= width.ceil(), "{mark} in {width}");
+            assert_eq!(mark.size(), (tip::SIDE, tip::SIDE).into());
+            [input.width(), unit.width()]
+        };
+        let [wide, unit] = laid(300.0);
+        let least = super::field(1);
+        assert!(wide > least, "{wide}");
+        let [narrow, _] = laid(least + AFTER + unit + TIP + tip::SIDE);
+        assert_eq!(narrow, least);
     }
 }

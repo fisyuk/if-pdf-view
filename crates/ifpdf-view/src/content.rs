@@ -33,10 +33,11 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use ifpdf_view_commands::{
-    BrailleCell, COPY_ICON, CellLook, CommandId, Content, EntryRow, EntryTabs, Error, Fact, Icon,
-    Invocation, Language, LanguageChoice, Lead, LengthField, NAVIGATOR, NEXT_ICON, NOTE_FIELD,
-    PAGE_GO, PREVIOUS_ICON, PickOption, SettingNote, Takes, Text, TextKey, Texts, TreeItem,
-    TreeNode, Units, ZOOM_IN, ZOOM_IN_ICON, ZOOM_OUT, ZOOM_OUT_ICON, zoom_place_name,
+    BrailleCell, COPY_ICON, CellLook, CommandId, Content, EntryRow, EntryTabs, Error, Fact,
+    INK_PICKER, Icon, Invocation, Language, LanguageChoice, Lead, LengthField, MARK_PICKER,
+    NAVIGATOR, NEXT_ICON, NOTE_FIELD, PAGE_GO, PREVIOUS_ICON, PickOption, SUBSTRATE_PICKER,
+    SettingNote, Takes, Text, TextKey, Texts, TreeItem, TreeNode, Units, ZOOM_IN, ZOOM_IN_ICON,
+    ZOOM_OUT, ZOOM_OUT_ICON, zoom_place_name,
 };
 use ifpdf_view_extension::Level;
 use masonry::TextAlign;
@@ -440,6 +441,9 @@ pub(crate) struct Stood {
     bound: Bound,
     /// Of a row known by a command or its tree: that, and how many equal ones stand before it.
     row: Option<(RowKey, usize)>,
+    /// It is a choice, told by its first segment, `bound`, which stands right after it: the choice itself
+    /// says nothing of what it chooses.
+    choice: bool,
     /// How many that run the same stand before it, and how many there are; none in a long list, whose
     /// rows out of view cannot be counted.
     among: Option<(usize, usize)>,
@@ -447,7 +451,7 @@ pub(crate) struct Stood {
 
 impl Stood {
     /// Of the control `id` among `bound`, in a `long` list's rows or not; of the text under a row
-    /// that row's.
+    /// that row's, of a choice its first segment's.
     pub(crate) fn of(bound: &[(WidgetId, Bound)], id: WidgetId, long: bool) -> Option<Stood> {
         let mut at = bound.iter().position(|(own, _)| *own == id)?;
         if let Bound::Row {
@@ -457,6 +461,8 @@ impl Stood {
             let row = |(_, of): &(WidgetId, Bound)| matches!(of, Bound::Row { run: own, under: false, .. } if own == run);
             at = bound.get(..at)?.iter().rposition(row).unwrap_or(at);
         }
+        let choice = bound.get(at)?.1 == Bound::Choice && at + 1 < bound.len();
+        at += usize::from(choice);
         let own = &bound.get(at)?.1;
         let before = bound.iter().take(at);
         let row = RowKey::telling(own).map(|key| {
@@ -468,7 +474,12 @@ impl Stood {
         let all = bound.iter().filter(alike).count();
         let among = (!long).then(|| (before.filter(alike).count(), all));
         let bound = own.clone();
-        Some(Stood { bound, row, among })
+        Some(Stood {
+            bound,
+            row,
+            choice,
+            among,
+        })
     }
 
     /// Whether it is a row's.
@@ -479,6 +490,16 @@ impl Stood {
     /// The control that stands there among `bound` now; `gone`: its own press may have taken it away,
     /// and the next one then stands for it, or the last.
     pub(crate) fn find(&self, bound: &[(WidgetId, Bound)], gone: bool) -> Option<WidgetId> {
+        let found = self.found(bound, gone)?;
+        if !self.choice {
+            return Some(found);
+        }
+        let at = bound.iter().position(|(id, _)| *id == found)?;
+        let (choice, of) = bound.get(at.checked_sub(1)?)?;
+        (*of == Bound::Choice).then_some(*choice)
+    }
+
+    fn found(&self, bound: &[(WidgetId, Bound)], gone: bool) -> Option<WidgetId> {
         if let Some((key, before)) = &self.row {
             let mut equal = (bound.iter()).filter(|(_, of)| RowKey::of(of).as_ref() == Some(key));
             if let Some((id, _)) = equal.nth(*before) {
@@ -1725,20 +1746,30 @@ pub(crate) fn build(
             chosen,
         } => {
             let label = text(texts, label);
+            // One color alone that opens the picker is no choice.
+            let opens = match options.as_slice() {
+                [(_, _, run)] => picker_said(texts, run),
+                _ => None,
+            };
+            let alone = opens.is_some();
             let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
             let mut keys = strip::keys(&vec![true; options.len()], Some(*chosen)).into_iter();
             let mut stops = Vec::new();
             for (index, (name, color, run)) in options.iter().enumerate() {
                 let name = format!("{label}: {}", text(texts, name));
-                let square = Swatch::choice(*color, name, index == *chosen);
+                let square = Swatch::choice(*color, name, index == *chosen).opening(opens.clone());
                 let square = NewWidget::new(square.keys(keys.next().unwrap_or_default()));
                 stops.push(square.id());
                 bound.push((square.id(), Bound::Swatch(run.clone())));
                 line = line.with_fixed(square);
             }
             let line = NewWidget::new(line).with_props(Gap::ZERO);
-            let line = Strip::new(line, Axis::Horizontal, stops, label).of_a_choice();
-            let line = NewWidget::new(line).erased();
+            let line = if alone {
+                line.erased()
+            } else {
+                let line = Strip::new(line, Axis::Horizontal, stops, label).of_a_choice();
+                NewWidget::new(line).erased()
+            };
             match before {
                 Some(before) => {
                     let before = build(texts, before, false, bound);
@@ -1780,7 +1811,7 @@ pub(crate) fn build(
         }
         Content::Swatch { color, label, run } => {
             let label = text(texts, label);
-            let square = square((color, &label), run, Keys::Stop, bound);
+            let square = square(texts, (color, &label), run, Keys::Stop, bound);
             swatch(square, label, 6.0, None).0
         }
         Content::Swatches { colors, label } => {
@@ -2042,7 +2073,7 @@ pub(crate) fn build(
                 Lead::Swatch(color) => {
                     let lead = Flex::row()
                         .cross_axis_alignment(CrossAxisAlignment::Center)
-                        .with_fixed(square((color, ""), &None, Keys::None, bound))
+                        .with_fixed(square(texts, (color, ""), &None, Keys::None, bound))
                         .with_fixed_spacer(8.0.px())
                         .with(title, 1.0);
                     head.with(NewWidget::new(lead).with_props(Gap::ZERO).erased(), 1.0)
@@ -2097,7 +2128,8 @@ pub(crate) fn build(
             run,
         } => {
             let label = text(texts, label);
-            let square = NewWidget::new(Swatch::named(&label, colors, Keys::Stop));
+            let square = Swatch::named(&label, colors, Keys::Stop);
+            let square = NewWidget::new(square.opening(picker_said(texts, run)));
             bound.push((square.id(), Bound::Swatch(run.clone())));
             // The row's tooltip is its name's: the toolkit never asks the row.
             let tip = Some(text(texts, tooltip));
@@ -2304,7 +2336,7 @@ pub(crate) fn build(
 
                     Content::Swatch { color, label, run } => {
                         let label = text(texts, label);
-                        let square = square((color, &label), run, keys, bound);
+                        let square = square(texts, (color, &label), run, keys, bound);
                         inner.extend(run.is_some().then(|| square.id()));
                         own_name.get_or_insert_with(|| label.clone());
                         // The row's tooltip is its name's: the toolkit never asks the row.
@@ -2982,9 +3014,17 @@ fn eye(
     eye
 }
 
+/// What a screen reader is told of a color whose press `run` is: that it opens the color picker, where it
+/// does.
+fn picker_said(texts: &Texts, run: &Invocation) -> Option<String> {
+    let opens = [INK_PICKER, SUBSTRATE_PICKER, MARK_PICKER].contains(&&*run.id);
+    opens.then(|| text(texts, &Text::Key(TextKey::message("picker-opens"))))
+}
+
 /// A swatch's square of `color` by its name; with `run` clickable, bound to it, taking the focus by
 /// `keys`.
 fn square(
+    texts: &Texts,
     (color, name): (&Option<[u8; 3]>, &str),
     run: &Option<Invocation>,
     keys: Keys,
@@ -2992,7 +3032,7 @@ fn square(
 ) -> NewWidget<Swatch> {
     let colors: Vec<[u8; 3]> = color.iter().copied().collect();
     let square = NewWidget::new(match run {
-        Some(_) => Swatch::named(name, &colors, keys),
+        Some(run) => Swatch::named(name, &colors, keys).opening(picker_said(texts, run)),
         None => Swatch::of(&colors, false),
     });
     if let Some(run) = run {
@@ -3673,6 +3713,19 @@ mod tests {
         let now = [(1, false), (2, false), (2, true), (2, true)];
         let now = list(4, now.map(|(n, under)| row(n, under)).to_vec());
         let stood = Stood::of(&old, ids[2], false).expect("it is there");
+        assert_eq!(stood.find(&now, false), Some(ids[5]));
+
+        // A choice among more of them is found by what it chooses.
+        let of = |id: &str| {
+            [
+                Bound::Choice,
+                Bound::Run(run(id, 0)),
+                Bound::Run(run(id, 1)),
+            ]
+        };
+        let old = list(0, of("unit").to_vec());
+        let now = list(2, [of("other"), of("unit")].concat());
+        let stood = Stood::of(&old, ids[0], false).expect("it is there");
         assert_eq!(stood.find(&now, false), Some(ids[5]));
     }
 

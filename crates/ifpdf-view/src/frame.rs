@@ -25357,7 +25357,7 @@ pub(crate) mod tests {
 
     /// The texts a panel cuts, the buttons with a reason and the keys of a tree.
     mod told_and_keyed {
-        use ifpdf_view_commands::Key;
+        use ifpdf_view_commands::{INK_PICKER, Key, SUBSTRATE_PICKER};
         use ifpdf_view_drawing::{Kind, Omission};
         use ifpdf_view_extension as wire;
         use masonry::accesskit::{Action, ActionRequest, Role, Toggled, TreeId};
@@ -25740,7 +25740,9 @@ pub(crate) mod tests {
             let mut bench = drawn(content, 240);
             let drawer = bench.harness.get_widget(DRAWER).id();
             let swatches = under::<Swatch>(&bench, drawer);
-            let segment = under::<crate::widgets::choice::Segment>(&bench, drawer)[0];
+            let choice = under::<crate::widgets::choice::Choice>(&bench, drawer)[0];
+            // The chosen one, the last: its ring is on it alone, whole at the right.
+            let segment = under::<crate::widgets::choice::Segment>(&bench, drawer)[1];
             let pick = under::<ZoomField>(&bench, drawer)[0];
             let scroll = bench.harness.get_widget(DRAWER_SCROLL).id();
             // A swatch has the ring outside its square of 16.
@@ -25748,7 +25750,7 @@ pub(crate) mod tests {
             let all = [
                 (swatches[0], around(rect(&bench, swatches[0]))),
                 (swatches[2], around(rect(&bench, swatches[2]))),
-                (segment, rect(&bench, segment)),
+                (choice, rect(&bench, segment)),
                 (pick, rect(&bench, pick)),
                 (scroll, rect(&bench, scroll)),
             ];
@@ -27007,6 +27009,20 @@ panel-rowed-branches = Branches\ntool-rowed-tool = Rowed Tool\n";
             strips
         }
 
+        /// The node of a widget, and the role and the name of the nearest one around it that is more
+        /// than a container.
+        fn read_of(bench: &Bench, widget: WidgetId) -> (masonry::accesskit::Node, (Role, String)) {
+            let state = bench.harness.access_tree().state();
+            let node = state.node_by_tree_local_id(widget.into(), TreeId::ROOT);
+            let node = node.expect("a node");
+            let mut around = node.parent().expect("a parent");
+            while around.role() == Role::GenericContainer {
+                around = around.parent().expect("a parent");
+            }
+            let group = (around.role(), around.label().unwrap_or_default());
+            (node.data().clone(), group)
+        }
+
         /// How many items each list so named has, by its role.
         fn items_of(told: &[(Role, String, Vec<String>)], of: &str) -> Vec<(Role, usize)> {
             let named = told.iter().filter(|(_, name, _)| name == of);
@@ -27062,24 +27078,48 @@ panel-rowed-branches = Branches\ntool-rowed-tool = Rowed Tool\n";
             super::run(&mut bench, "overlap.add", json!({ "inks": "3" }));
             let told = lists(&mut bench.harness);
             assert_eq!(items_of(&told, "Quality Control"), [(LIST, 3)]);
-            // The marks' color: one of a choice and in its group, which says whether it is chosen.
+            // The marks' color, alone: a button that opens the picker, in no group.
             let pick = json!({ "id": COVERAGE, "on": true });
             super::run(&mut bench, CHECK_PICK.as_str(), pick);
             lists(&mut bench.harness);
             let opens = json!({ "id": "coverage.color", "settings": {} });
             let square = bound(&bench, Part::Sections, MARK_PICKER, opens);
-            let state = bench.harness.access_tree().state();
-            let node = state.node_by_tree_local_id(square.into(), TreeId::ROOT);
-            let node = node.expect("a node");
-            let mut around = node.parent().expect("a parent");
-            while around.role() == Role::GenericContainer {
-                around = around.parent().expect("a parent");
+            let (node, around) = read_of(&bench, square);
+            assert_eq!(node.role(), Role::Button);
+            assert_ne!(around.0, Role::RadioGroup);
+            assert_eq!(node.toggled(), None);
+            let words = "Opens the color picker";
+            assert_eq!(node.description(), Some(words));
+            // An ink's square and the substrate's say the same.
+            for picker in [INK_PICKER, SUBSTRATE_PICKER] {
+                let of = |(_, _, bound): &&(Part, WidgetId, Bound)| matches!(bound, Bound::Swatch(run) if run.id == picker);
+                let square = bench.state.bound.iter().find(of).expect(picker).1;
+                let (node, _) = read_of(&bench, square);
+                let told = (node.role(), node.description());
+                assert_eq!(told, (Role::Button, Some(words)), "{picker}");
             }
-            let roles = (node.role(), around.role());
-            assert_eq!(roles, (Role::RadioButton, Role::RadioGroup));
-            let [name, group] = [&node, &around].map(|node| node.label().expect("a name"));
-            assert!(name.starts_with(&group), "{name} of {group}");
-            assert_eq!(node.toggled(), Some(Toggled::False));
+            // Of several colors one is chosen, in a group that names them.
+            let colors = || {
+                let color = |name: &str| (plain(name), [0x20, 0x80, 0xc0], count());
+                Content::Colors {
+                    label: plain("Colors"),
+                    before: None,
+                    options: ["One", "Two", "Three"].map(color).to_vec(),
+                    chosen: 1,
+                }
+            };
+            let mut colored = drawn(colors, 240);
+            colored.harness.redraw();
+            let drawer = colored.harness.get_widget(DRAWER).id();
+            let squares = under::<crate::widgets::swatch::Swatch>(&colored, drawer);
+            let told = squares.into_iter().map(|square| {
+                let (node, group) = read_of(&colored, square);
+                assert_eq!(node.role(), Role::RadioButton);
+                assert_eq!(group, (Role::RadioGroup, "Colors".to_string()));
+                node.toggled()
+            });
+            let [on, off] = [true, false].map(|on| Some(Toggled::from(on)));
+            assert_eq!(told.collect::<Vec<_>>(), [off, on, off]);
 
             let (mut bench, _file) = objects_bench();
             let rows = trees(&bench, Part::Drawer).len();
@@ -27383,6 +27423,56 @@ panel-rowed-branches = Branches\ntool-rowed-tool = Rowed Tool\n";
                 of(121.0, 100.0, 48.0),
                 "the end of the range"
             );
+        }
+
+        /// the ready colors of a mark's picker are a group of that name, each by its color
+        /// alone at its place, and a screen reader's press of one sets it.
+        #[test]
+        fn the_ready_colors_for_a_reader() {
+            let (mut bench, _file) = zoom_bench("ready-colors");
+            let pick = json!({ "id": OVERLAP, "on": true });
+            super::run(&mut bench, CHECK_PICK.as_str(), pick);
+            let square = super::mark_square(&bench, "");
+            click(&mut bench, square);
+            super::ran(&mut bench);
+            let groups = nodes_of(&mut bench.harness, &[Role::RadioGroup]).into_iter();
+            let named =
+                |(_, node): &(_, masonry::accesskit::Node)| node.label() == Some("Ready colors");
+            let groups: Vec<_> = groups.filter(named).collect();
+            let [(_, group)] = &groups[..] else {
+                panic!("one group: {groups:?}");
+            };
+            let colors = nodes_of(&mut bench.harness, &[Role::RadioButton]).into_iter();
+            let colors: Vec<_> = (colors.filter(|(id, _)| group.children().contains(id)))
+                .map(|(id, node)| {
+                    let name = node.label().unwrap_or_default().to_string();
+                    (id, name, node.position_in_set(), node.toggled())
+                })
+                .collect();
+            let names = ["Red", "Green", "Blue", "Magenta", "Orange", "Cyan", "Brown"];
+            assert_eq!(group.size_of_set(), Some(names.len()));
+            let told: Vec<_> = (colors.iter())
+                .map(|(_, name, place, on)| (name.as_str(), *place, *on))
+                .collect();
+            let of = |(at, name): (usize, &'static str)| {
+                (name, Some(at), Some(Toggled::from(name == "Red")))
+            };
+            assert_eq!(
+                told,
+                names.into_iter().enumerate().map(of).collect::<Vec<_>>()
+            );
+
+            bench.harness.process_access_event(ActionRequest {
+                action: Action::Click,
+                target_tree: TreeId::ROOT,
+                target_node: colors[2].0,
+                data: None,
+            });
+            pump(&mut bench);
+            let [r, g, b] = ifpdf_view_commands::MarkColor::of("blue").rgb();
+            let blue = json!({ "r": r, "g": g, "b": b });
+            assert_eq!(super::ran(&mut bench), one("overlap.color", blue));
+            assert_eq!(super::data(&bench).picker, None, "one press closes");
         }
 
         /// The slider an extension gives takes the arrows, Home and End as View's own do.

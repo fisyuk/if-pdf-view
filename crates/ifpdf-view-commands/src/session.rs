@@ -741,6 +741,9 @@ pub struct Session {
     sandbox: Option<Arc<Sandbox>>,
     /// What each window's opening lacked to see its file.
     unseen: HashMap<WindowId, Unseen>,
+    /// The document the last request of a window's command for a file was made over, by the
+    /// command's id ([`Session::asked_over`]).
+    asked_over: HashMap<(WindowId, String), Source>,
     /// The tab the Settings window shows, as it last said.
     pub(crate) settings_shown: Option<crate::SettingsTab>,
     /// The lengths of a ruler taken for a display ([`Session::lengths_taken`]).
@@ -975,6 +978,7 @@ impl Session {
             refused: HashMap::new(),
             sandbox: None,
             unseen: HashMap::new(),
+            asked_over: HashMap::new(),
             settings_shown: None,
             lengths_taken: 0,
             listing: settings::Listing::default(),
@@ -1732,6 +1736,44 @@ impl Session {
         self.views.get(&window).and_then(|view| view.document)
     }
 
+    /// What the document `window` shows was opened from: the same through a reload.
+    fn source_shown(&self, window: WindowId) -> Option<&Source> {
+        let open = self.documents.get(&self.shown_document(window)?)?;
+        Some(&open.source)
+    }
+
+    /// Keeps the document a request for a file is made over, where it is made and there
+    /// alone: the round that hands it to the Window may bring another one.
+    pub(crate) fn note_asked_over(&mut self, request: &WindowRequest) {
+        let (WindowRequest::SaveFile {
+            window, invocation, ..
+        }
+        | WindowRequest::OpenFile {
+            window, invocation, ..
+        }) = request
+        else {
+            return;
+        };
+        let key = (*window, invocation.id.clone());
+        match self.source_shown(*window).cloned() {
+            Some(source) => self.asked_over.insert(key, source),
+            None => self.asked_over.remove(&key),
+        };
+    }
+
+    /// The document `window` showed as its command `command` last asked for a file
+    /// ([`WindowRequest::SaveFile`], [`WindowRequest::OpenFile`]), by what it was opened from; none
+    /// where it showed none.
+    pub fn asked_over(&self, window: WindowId, command: &str) -> Option<Source> {
+        self.asked_over.get(&(window, command.to_string())).cloned()
+    }
+
+    /// Whether `window` still shows the document `asked` over ([`Session::asked_over`]): a version
+    /// of its file read anew is the same document.
+    pub fn still_over(&self, window: WindowId, asked: &Source) -> bool {
+        self.source_shown(window) == Some(asked)
+    }
+
     /// The system's memory pressure: acts only when the level rises above the last one
     /// reported, a repeated or lower report only recorded. Warning clears the kept stores of the
     /// documents not in the front window and with no work in flight, lets the formats' readers at
@@ -2480,6 +2522,7 @@ impl Session {
         self.told_by.remove(&id);
         self.refused.remove(&id);
         self.unseen.remove(&id);
+        self.asked_over.retain(|(window, _), _| *window != id);
         self.drop_unused_with(removed_view);
         self.windows.len() != before
     }
@@ -5800,6 +5843,8 @@ pub enum WindowRequest {
     /// Ask the person where to save by the system's save dialog, `name` suggested; the chosen
     /// path runs `invocation` again with it as the setting `key`. The name
     /// is given with its real extension: the dialog of macOS and Windows takes its type from it.
+    /// A document's command, one without the mark [`crate::Spec::application`], does not run where
+    /// the window shows another document by the answer.
     SaveFile {
         window: WindowId,
         invocation: Invocation,
@@ -5808,7 +5853,7 @@ pub enum WindowRequest {
     },
     /// Ask the person for a file to read by the system's dialog, of one of `extensions`; the
     /// chosen path runs `invocation` again with it as the setting `key`: the mirror of
-    /// `SaveFile`.
+    /// `SaveFile`, another document in the window by the answer included.
     OpenFile {
         window: WindowId,
         invocation: Invocation,
@@ -5832,10 +5877,11 @@ pub enum WindowRequest {
         page: Option<String>,
     },
     /// Hand an address to the system's browser, never one from
-    /// a file or a command's settings; a failure is told in `window`. Printable ASCII of at most
-    /// 2048 bytes, `https://` or `mailto:`, in a debug build also `http://localhost:<port>`: any
-    /// other is dropped with a warning in the log. The program
-    /// reads nothing back; a headless runner drops it.
+    /// a file or a command's settings; a failure is told in `window`, by the site of the address
+    /// alone. Printable ASCII of at most 2048 bytes, `https://` or `mailto:`, in a debug
+    /// build also `http://localhost:<port>`: any other is dropped with a warning in the log.
+    /// The program reads nothing back; a headless runner drops
+    /// it.
     Browse {
         window: WindowId,
         address: String,
@@ -5947,6 +5993,13 @@ impl<'a> RunContext<'a> {
     /// Asks the Window for something; the Window takes the requests after the command. A command
     /// asked for ([`WindowRequest::Run`]) waits in the session for [`crate::Registry::run_asked`].
     pub fn request(&mut self, request: WindowRequest) {
+        self.session.note_asked_over(&request);
+        self.hand_on(request);
+    }
+
+    /// [`RunContext::request`] of what was asked before and waited in the session: the document it was
+    /// asked over is noted already, and the window may show another one by now.
+    pub(crate) fn hand_on(&mut self, request: WindowRequest) {
         match request {
             WindowRequest::Run { .. } => self.session.ask_window([request]),
             _ if self.session.window_asked(&request) => self.requests.push(request),

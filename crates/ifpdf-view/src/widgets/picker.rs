@@ -890,6 +890,63 @@ impl Widget for ShadeField {
     }
 }
 
+/// The ready colors of a mark: for a screen reader a group that names them.
+struct ReadyColors {
+    name: String,
+    squares: Vec<WidgetPod<Swatch>>,
+}
+
+impl Widget for ReadyColors {
+    type Action = NoAction;
+
+    fn accepts_pointer_interaction(&self) -> bool {
+        false
+    }
+
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        for square in &mut self.squares {
+            ctx.register_child(square);
+        }
+    }
+
+    fn measure(
+        &mut self,
+        _ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        _axis: Axis,
+        _len_req: LenReq,
+        _cross_length: Option<Length>,
+    ) -> Length {
+        Length::ZERO
+    }
+
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, _size: Size) {
+        for (at, square) in self.squares.iter_mut().enumerate() {
+            ctx.run_layout(square, CHOICE);
+            ctx.place_child(square, Point::new(CHOICE.width * at as f64, 0.0));
+        }
+    }
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::RadioGroup
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        node.set_label(self.name.clone());
+        node.set_size_of_set(self.squares.len());
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        self.squares.iter().map(WidgetPod::id).collect()
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("ReadyColors", id = id.trace())
+    }
+}
+
 /// What Tab stops at.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stop {
@@ -927,7 +984,9 @@ pub(crate) struct Picker {
     /// "Opacity", its value.
     rows: Vec<WidgetPod<Label>>,
     /// A mark's ready colors.
-    ready: Vec<WidgetPod<Swatch>>,
+    ready: Option<WidgetPod<ReadyColors>>,
+    /// Their squares, for the press.
+    ready_ids: Vec<WidgetId>,
     /// The substrate's pending kind's name, cut with "…".
     name: WidgetPod<Elided>,
     list: WidgetPod<KindList>,
@@ -970,6 +1029,7 @@ impl Picker {
         in_percent: Rc<Cell<bool>>,
     ) -> Picker {
         in_percent.set(false);
+        let ready_name = texts.kind.clone();
         let slider = |shade: Shade, name: String, said: String| {
             let at = shade.of(shown.hsv);
             let slider = ShadeSlider {
@@ -1063,12 +1123,23 @@ impl Picker {
             .map(|text| NewWidget::new(Elided::new(text).color(SECONDARY)).to_pod())
             .collect();
         let ready = match &shown.form {
-            Form::Mark(pick) => (pick.ready().zip(texts.ready))
-                .map(|((_, color), name)| Swatch::choice(color.rgb(), name, color == pick.color))
-                .map(|square| NewWidget::new(square).to_pod())
-                .collect(),
-            _ => Vec::new(),
+            Form::Mark(pick) => {
+                let colors = pick.ready().zip(texts.ready).enumerate();
+                let squares = colors.map(|(at, ((_, color), name))| {
+                    let square = Swatch::choice(color.rgb(), name, color == pick.color);
+                    NewWidget::new(square.placed(at)).to_pod()
+                });
+                Some(ReadyColors {
+                    name: ready_name,
+                    squares: squares.collect(),
+                })
+            }
+            _ => None,
         };
+        let ready_ids = (ready.iter().flat_map(|ready| &ready.squares))
+            .map(WidgetPod::id)
+            .collect();
+        let ready = ready.map(|ready| NewWidget::new(ready).to_pod());
         let method_first = Rc::new(Cell::new(0));
         let mut methods = MethodList::new(texts.live.methods, shown.marked, method_first.clone());
         methods.reveal();
@@ -1080,6 +1151,7 @@ impl Picker {
             method_first,
             method_focus: false,
             ready,
+            ready_ids,
             title: NewWidget::new(Elided::new(texts.title.clone())).to_pod(),
             title_text: texts.title,
             name: NewWidget::new(Elided::new(name)).to_pod(),
@@ -1577,7 +1649,7 @@ impl Widget for Picker {
         } else if let Some(Shaded(shade, to)) = action.downcast_ref::<Shaded>() {
             Some(shade.pressed(*to, self.shown.hsv))
         } else if action.is::<SwatchPressed>() {
-            let at = self.ready.iter().position(|square| square.id() == source);
+            let at = self.ready_ids.iter().position(|square| *square == source);
             at.map(PickerInput::Ready)
         } else if action.is::<ButtonPress>() {
             if self.closed_list {
@@ -1619,8 +1691,8 @@ impl Widget for Picker {
         for row in &mut self.rows {
             ctx.register_child(row);
         }
-        for square in &mut self.ready {
-            ctx.register_child(square);
+        if let Some(ready) = &mut self.ready {
+            ctx.register_child(ready);
         }
         if let Some(tip) = &mut self.tip {
             ctx.register_child(tip);
@@ -1795,9 +1867,9 @@ impl Widget for Picker {
                 put!(*source, rect);
             }
         }
-        for (at, square) in self.ready.iter_mut().enumerate() {
-            let x = kind.x0 + CHOICE.width * at as f64;
-            put!(*square, Rect::from_origin_size((x, kind.y0), CHOICE));
+        if let Some(ready) = &mut self.ready {
+            let size = Size::new(CHOICE.width * self.ready_ids.len() as f64, CHOICE.height);
+            put!(*ready, Rect::from_origin_size((kind.x0, kind.y0), size));
         }
         ctx.set_stashed(&mut self.list, !self.shown.listing);
         if self.shown.listing {

@@ -985,16 +985,19 @@ fn pairs(count: usize) -> usize {
     count.saturating_mul(count.saturating_sub(1)) / 2
 }
 
-/// By how much one side of a solid has to be the longer here for the drawer to find it so too, points:
-/// the engine joins the rings of a fill to within 0.01, and a number of the page has four decimals.
+/// By how much one side of a solid has to be the longer here to be so for the drawer too, points: the
+/// engine joins the rings of a fill to within 0.01, and a number of the page has four decimals.
 const LONGER: f64 = 0.1;
 
-/// How many times the drawer of a page of lines asks whether one loop of a solid lies in another
-/// (`rounds` in `crates/ifpdf-view-drawing/src/fills.rs`): along the longer side of all it asks each of
-/// those that begin no later and end no sooner than it begins. Loops one in the other make
-/// [`pairs`], loops side by side next to none. Its boxes hold the control points of the curves or a
-/// part of them, so it may take either side where the box round the curves, `boxes`, and the one round
-/// their control points do not both say which is longer: the greater number counts then.
+/// What a solid is charged for the drawer of a page of lines, which asks whether one of its loops lies
+/// in another (`rounds` in `crates/ifpdf-view-drawing/src/fills.rs`): along the longer side of all, for
+/// each loop, those that begin no later and end no sooner than it begins. Loops one in the other make
+/// [`pairs`], loops side by side next to none. The drawer counts so along both sides and takes the
+/// cheaper, so of loops that neither cross nor touch it asks no more than this. Loops that cross the
+/// engine cuts into many more rings than there were loops, and those are not charged. The boxes of the
+/// drawer hold the control points of the curves or a part of them: where the box round the curves,
+/// `boxes`, and the one round their control points do not both say which side is longer, the greater
+/// number counts.
 fn asked_by_the_drawer(loops: &[Path], boxes: &[Bbox]) -> usize {
     let held: Vec<Bbox> = (loops.iter())
         .map(|path| {

@@ -27,8 +27,8 @@ use ifpdf_view_commands::reopen::{Again, Reopen, WindowPlace};
 use ifpdf_view_commands::timing::{Graphics, Parts};
 use ifpdf_view_commands::updates::UpdateState;
 use ifpdf_view_commands::{
-    AppWindow, Chord, Hands, Invocation, Key, Layout, Mods, PointerKind, PointerShape, TextKey,
-    WindowRequest,
+    AppWindow, Chord, Hands, Invocation, Key, Layout, Mods, PointerKind, PointerShape, Source,
+    TextKey, WindowRequest,
 };
 use ifpdf_view_drawing::EngineRender;
 use imaging_wgpu::wgpu;
@@ -163,12 +163,14 @@ pub(crate) enum Signal {
     #[cfg(target_os = "windows")]
     Describe,
     /// A command to run in the window that `asked`: a file dialog's answer,
-    /// the chosen path its setting `key`. With that window closed it comes to the front one
-    /// ([`Windows::live`], [`Shell::run_left`]).
+    /// the chosen path its setting `key`; `document`, where the command is of one, the document it
+    /// was asked over. With that window closed it comes to the front one ([`Windows::live`],
+    /// [`answered`]).
     Run {
         invocation: ifpdf_view_commands::Invocation,
         key: &'static str,
         asked: WindowId,
+        document: Option<Source>,
     },
     /// The system's memory pressure changed.
     Pressure(ifpdf_view_commands::Pressure),
@@ -299,6 +301,69 @@ fn look<M: PartialEq>(
 /// The error of an address no browser opened for, which names it.
 pub(crate) fn not_browsed(address: &str) -> ifpdf_view_commands::Error {
     ifpdf_view_commands::Error::new("browser.open").arg("address", address)
+}
+
+/// The same of an address an extension gave: its site alone, for the rest may be a payment page or
+/// hold a key, and the message is read by others and goes out in a report's snapshot.
+fn not_browsed_site(address: &str) -> ifpdf_view_commands::Error {
+    ifpdf_view_commands::Error::new("browser.site").arg("site", site(address))
+}
+
+/// The scheme and the host of `address`, with its port, and nothing else of it: no user's name, path,
+/// query or fragment. Of an address with no host, a letter's, the scheme: it ends at the first colon,
+/// and a `://` further on is of what the address says. A browser takes `\` for `/`
+/// (<https://url.spec.whatwg.org/#authority-state>).
+fn site(address: &str) -> String {
+    let (scheme, rest) = address.split_once(':').unwrap_or(("", ""));
+    let Some(rest) = rest.strip_prefix("//") else {
+        return format!("{scheme}:");
+    };
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    format!("{scheme}://{host}")
+}
+
+/// The document the answer to a file dialog of `invocation` in `window` has to find there; none for a
+/// command of the application, and for one asked over no document.
+fn asked_over(
+    shell: &Shell,
+    window: ifpdf_view_commands::WindowId,
+    invocation: &ifpdf_view_commands::Invocation,
+) -> Option<Source> {
+    let of_application = (shell.registrar().registry()).of_application(&invocation.id);
+    let asked = || shell.session().asked_over(window, &invocation.id);
+    (!of_application).then(asked).flatten()
+}
+
+/// The answer of a file dialog, the one place it comes back to on every system: `invocation`, the
+/// path its setting `key`, runs in the window that `asked`. Not where `document`, the one it was asked
+/// over, is no longer there: the window says so. With that window closed, as
+/// [`Shell::run_left`] has it in the `front` one.
+fn answered(
+    shell: &mut Shell,
+    (asked, front): (
+        Option<ifpdf_view_commands::WindowId>,
+        Option<ifpdf_view_commands::WindowId>,
+    ),
+    (invocation, key): (ifpdf_view_commands::Invocation, &str),
+    document: Option<&Source>,
+) {
+    let Some(window) = asked else {
+        if let Some(front) = front {
+            shell.run_left(front, invocation, key);
+        }
+        return;
+    };
+    if document.is_none_or(|document| shell.session().still_over(window, document)) {
+        return shell.run(window, invocation);
+    }
+    tracing::info!(command = %invocation.id, "another document by the file dialog's answer: not run");
+    let path = invocation.settings.get(key).and_then(|path| path.as_str());
+    let name = path.and_then(|path| std::path::Path::new(path).file_name());
+    let name = name.unwrap_or_default().to_string_lossy();
+    let error = ifpdf_view_commands::Error::new("window.another").arg("name", name);
+    shell.refuse(window, error);
 }
 
 /// Sends a signal to a window through the event loop.
@@ -2053,7 +2118,9 @@ impl Driver {
                 if let Some(id) = self.masonry_window(window) {
                     let over = self.kinds.over(window).unwrap_or(id);
                     let over = ctx.window(over).handle();
-                    crate::dialog::save(self.proxy.clone(), id, over, invocation, key, name);
+                    let document = asked_over(&self.shell, window, &invocation);
+                    let run = (invocation, document);
+                    crate::dialog::save(self.proxy.clone(), id, over, run, key, name);
                 }
             }
             WindowRequest::OpenFile {
@@ -2066,7 +2133,9 @@ impl Driver {
                     let over = self.kinds.over(window).unwrap_or(id);
                     let over = ctx.window(over).handle();
                     let proxy = self.proxy.clone();
-                    crate::dialog::open(proxy, id, over, invocation, key, extensions);
+                    let document = asked_over(&self.shell, window, &invocation);
+                    let run = (invocation, document);
+                    crate::dialog::open(proxy, id, over, run, key, extensions);
                 }
             }
             WindowRequest::Minimize(window) => {
@@ -2085,10 +2154,11 @@ impl Driver {
                 }
             }
             WindowRequest::Show(app) => self.show(app, ctx),
+            // An extension's: View's own links go by `Driver::browse`.
             WindowRequest::Browse { window, address } => {
                 if let Some(id) = self.masonry_window(window) {
                     let proxy = self.proxy.clone();
-                    let error = not_browsed(&address);
+                    let error = not_browsed_site(&address);
                     let failed = move || send(&proxy, id, Signal::NotBrowsed(error));
                     crate::platform::browse::browse(address, failed);
                 }
@@ -2793,6 +2863,11 @@ impl Driver {
                 });
                 match asked {
                     Some(Asked::Close) => send(&self.proxy, id, Signal::Close),
+                    // The program's own address, told whole.
+                    Some(Asked::Request(WindowRequest::Browse { address, .. })) => {
+                        let error = not_browsed(&address);
+                        self.browse(address, error);
+                    }
                     Some(Asked::Request(request)) => self.ask(request, ctx),
                     Some(Asked::Copy(text)) => self.copy(id, text, ctx),
                     None => {}
@@ -5215,11 +5290,13 @@ impl AppDriver for Driver {
                     invocation,
                     key,
                     asked,
-                } => match (self.windows.get(&asked), self.windows.get(&id)) {
-                    (Some(&window), _) => self.shell.run(window, invocation),
-                    (None, Some(&front)) => self.shell.run_left(front, invocation, key),
-                    (None, None) => {}
-                },
+                    document,
+                } => {
+                    let of = |id: &WindowId| self.windows.get(id).copied();
+                    let windows = (of(&asked), of(&id));
+                    let run = (invocation, key);
+                    answered(&mut self.shell, windows, run, document.as_ref());
+                }
                 Signal::Key(chord, key, repeat) => match self.kinds.fields(id) {
                     Fields::Document => {
                         if let (Some(&window), Some(state)) =
@@ -5356,15 +5433,19 @@ impl AppDriver for Driver {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     use ifpdf_view_commands::{
-        Invocation, Language, QUIT, Registrar, TextKey, ViewExtension, WindowId,
+        Command, CommandId, Error, Extension, Invocation, Language, NoOutput, NoSettings, QUIT,
+        Registrar, RunContext, Spec, TextKey, ViewExtension, WindowId, WindowRequest,
     };
     use masonry::widgets::Flex;
     use masonry_testing::{TestHarness, TestHarnessParams};
+    use serde_json::json;
 
-    use super::{look, refresh_view, take_requests};
+    use super::{answered, asked_over, look, not_browsed_site, refresh_view, take_requests};
     use crate::shell::{OpenFrom, Shell};
     use crate::testing::default_property_set;
     use crate::view::tests::{File, Stub, three_pages};
@@ -5474,5 +5555,217 @@ mod tests {
         assert!(settled, "Quit's rounds settle");
         assert!(ended, "Quit's round ends the application");
         assert!(shell.session().windows().is_empty());
+    }
+
+    /// A shell of View's own commands with one window.
+    fn one_window(extension: Option<&dyn Extension>) -> (Shell, WindowId) {
+        let mut registrar = Registrar::new();
+        registrar.add(&ViewExtension).expect("View's extension");
+        if let Some(extension) = extension {
+            registrar.add(extension).expect("the extension");
+        }
+        let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
+            .expect("the shell starts");
+        let window = shell.open_window();
+        (shell, window)
+    }
+
+    fn message(shell: &Shell, window: WindowId) -> Option<Error> {
+        let view = shell.session().view(window).expect("the window");
+        view.message().cloned()
+    }
+
+    /// The command `id` asks for a file, and `meanwhile` passes before the person has chosen `path`:
+    /// the answer comes back as the driver takes it.
+    fn asks(
+        (shell, window): (&mut Shell, WindowId),
+        id: &str,
+        path: &Path,
+        meanwhile: impl FnOnce(&mut Shell),
+    ) {
+        shell.run(window, Invocation::bare(id));
+        let (_, requests) = take_requests(shell);
+        let [
+            WindowRequest::SaveFile {
+                invocation, key, ..
+            },
+        ] = &requests[..]
+        else {
+            panic!("{requests:?}");
+        };
+        let document = asked_over(shell, window, invocation);
+        meanwhile(shell);
+        shell.settle();
+        let mut invocation = invocation.clone();
+        invocation.settings[*key] = json!(path);
+        let windows = (Some(window), Some(window));
+        answered(shell, windows, (invocation, key), document.as_ref());
+        let start = crate::hang_tests::start();
+        while shell.session().saving() {
+            shell.poll();
+            start.check("the save ends");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// a file chosen in a dialog goes to the document it was chosen for. With another one in
+    /// the window by then a document's command does not run, nothing is written and the window says so;
+    /// after a reload it runs, and an application's runs over any document.
+    #[test]
+    fn a_dialogs_answer_goes_to_its_document() {
+        let [one, two, out] =
+            ["answer-one", "answer-two", "answer-out"].map(|name| File::new(name, &three_pages()));
+        let to = |name: &str| out.path().with_file_name(name);
+        let (mut shell, window) = one_window(None);
+        let open = |shell: &mut Shell, file: &File| {
+            shell.open_path(window, file.path(), OpenFrom::Drop);
+            shell.settle();
+        };
+
+        open(&mut shell, &one);
+        let kept = to("kept.zip");
+        asks((&mut shell, window), "log.report", &kept, |shell| {
+            let before = shell.session().view(window).unwrap().document();
+            let mut other = three_pages();
+            other.extend_from_slice(b"\n% another version\n");
+            std::fs::write(one.path(), other).expect("another version");
+            shell.run(window, Invocation::bare("file.reload"));
+            shell.settle();
+            let after = shell.session().view(window).unwrap().document();
+            assert_ne!(before, after, "it was read anew");
+        });
+        assert_eq!((message(&shell, window), kept.exists()), (None, true));
+
+        let lost = to("lost.zip");
+        asks((&mut shell, window), "log.report", &lost, |shell| {
+            open(shell, &two);
+        });
+        let another = Error::new("window.another").arg("name", "lost.zip");
+        assert_eq!(message(&shell, window), Some(another));
+        assert!(!lost.exists(), "nothing is written");
+
+        let log = to("log.jsonl");
+        asks((&mut shell, window), "log.save", &log, |shell| {
+            open(shell, &one);
+        });
+        assert_eq!((message(&shell, window), log.exists()), (None, true));
+    }
+
+    /// An extension whose command hands a payment page to the browser.
+    struct Pays;
+
+    /// Its parts after the site, and the name before it, are nobody else's business.
+    const PAGE: &str = "https://buyer:word@pay.example.com:8443/pay4711?token=s3cret#sum99";
+
+    impl Extension for Pays {
+        fn name(&self) -> &'static str {
+            "pays"
+        }
+
+        fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+            r.command(Pays)?;
+            r.texts(Language::ENGLISH, "command-pays-page = Pay\n")
+        }
+    }
+
+    impl Command for Pays {
+        type Settings = NoSettings;
+        type Output = NoOutput;
+
+        fn spec(&self) -> Spec {
+            Spec::new(CommandId::new("pays.page"))
+        }
+
+        fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
+            let window = cx.window().expect("a window");
+            let address = PAGE.to_string();
+            cx.request(WindowRequest::Browse { window, address });
+            Ok(NoOutput {})
+        }
+    }
+
+    /// Every field of every event, more than the program's log takes.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<String>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Lines {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut lines = self.0.lock().expect("the lines");
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    lines.push_str(&format!("{field}={value:?} "));
+                },
+            );
+            lines.push('\n');
+        }
+    }
+
+    /// no browser opens for an address of an extension. The message holds its site alone, and
+    /// the program's log, the timing log and a report nothing of the rest; a letter's address shows its
+    /// kind.
+    #[test]
+    fn an_extensions_address_is_told_by_its_site() {
+        // A second one alive: with one alone, tracing keeps the word of whichever thread comes to a
+        // line first, here also one of another test (`callsite.rs`, `has_just_one`).
+        let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+        let lines = Lines::default();
+        let below = tracing_subscriber::registry();
+        let subscriber = tracing_subscriber::layer::SubscriberExt::with(below, lines.clone());
+        let log = File::named("browser-site", "program.log", b"");
+        let (told, report) = tracing::subscriber::with_default(subscriber, || {
+            let (mut shell, window) = one_window(Some(&Pays));
+            shell.run(window, Invocation::bare("pays.page"));
+            let (_, requests) = take_requests(&mut shell);
+            let [WindowRequest::Browse { address, .. }] = &requests[..] else {
+                panic!("{requests:?}");
+            };
+            assert_eq!(address, PAGE, "the browser gets it whole");
+            shell.refuse(window, not_browsed_site(address));
+            shell.settle();
+            tracing::warn!("the end");
+            let error = message(&shell, window).expect("it is told");
+            let args: Vec<_> = (error.args.iter())
+                .map(|(name, value)| (*name, value.as_str().into()))
+                .collect();
+            let told = (shell.texts())
+                .get(&Language::ENGLISH, &TextKey::error(error.code), &args)
+                .expect("the text exists");
+            let written = lines.0.lock().expect("the lines").clone();
+            std::fs::write(log.path(), written).expect("the log");
+            shell.set_report_logs(vec![log.path().to_path_buf()]);
+            let job = (shell.session().report_job(Some(window), false)).expect("the job");
+            (told, job.entries().expect("the entries"))
+        });
+        assert!(told.contains("https://pay.example.com:8443"), "{told}");
+        let text = |name: &str| {
+            let entry = report.iter().find(|(entry, _)| *entry == name);
+            String::from_utf8_lossy(&entry.expect(name).1).into_owned()
+        };
+        assert!(text("program.log").contains("the end"), "the log is heard");
+        assert!(text("session-log.jsonl").contains("pays.page"));
+        let all = (report.iter()).map(|(name, _)| (*name, text(name)));
+        for (name, text) in all.chain([("the message", told)]) {
+            for part in ["buyer", "pay4711", "s3cret", "sum99"] {
+                assert!(!text.contains(part), "{part} in {name}: {text}");
+            }
+        }
+        for (address, site) in [
+            ("mailto:anna@example.com?subject=4711", "mailto:"),
+            (
+                "mailto:anna@example.com?body=https://pay.example.com/s3cret",
+                "mailto:",
+            ),
+            ("anna@example.com", ":"),
+        ] {
+            assert_eq!(
+                not_browsed_site(address).get("site"),
+                Some(site),
+                "{address}"
+            );
+        }
     }
 }

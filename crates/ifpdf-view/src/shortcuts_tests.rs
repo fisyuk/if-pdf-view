@@ -1541,10 +1541,12 @@ fn a_change_of_the_keys_leaves_the_open_list() {
 fn tab_goes_from_the_switch_to_the_part() {
     let (mut bench, _file) = inks_bench(1200, 750);
     open_tab(&mut bench);
-    let [keyboard, mouse] = halves(&mut bench);
+    let [_, mouse] = halves(&mut bench);
+    let switch = bench.settings().expect("open").parts().1.switch();
+    let switch = switch.expect("the tab shows");
     let went = |bench: &mut Bench, many: usize| {
         let mut settings = bench.settings().expect("open");
-        settings.parts().0.render_root().focus_on(Some(keyboard));
+        settings.parts().0.render_root().focus_on(Some(switch));
         let mut went = Vec::new();
         for _ in 0..many {
             let mut settings = bench.settings().expect("open");
@@ -1560,7 +1562,7 @@ fn tab_goes_from_the_switch_to_the_part() {
     let cell = page.shown(harness, &RowId::tool(HAND)).cell;
     let find = find_area(harness, state).0;
     let list = harness.edit_widget(settings_window::SCROLL, |scroll| scroll.ctx.widget_id());
-    let expected = [keyboard, mouse, choice, duplicate, import, find, list, cell];
+    let expected = [switch, choice, duplicate, import, find, list, cell];
     assert_eq!(went(&mut bench, expected.len()), expected);
 
     click(&mut bench, mouse);
@@ -1568,14 +1570,14 @@ fn tab_goes_from_the_switch_to_the_part() {
     let (_, state) = settings.parts();
     let icon = (state.bound()).find(|(_, bound)| **bound == Bound::Explain);
     let icon = icon.expect("the note's icon").0;
-    let runs: Vec<_> = (state.bound())
-        .filter(|(_, bound)| matches!(bound, Bound::Run(_)))
+    let choices: Vec<_> = (state.bound())
+        .filter(|(_, bound)| **bound == Bound::Choice)
         .map(|(id, _)| id)
         .collect();
-    assert!(!runs.is_empty());
+    assert!(!choices.is_empty());
     // The box the rows scroll in, then the first row's icon before its choices, though the
     // bindings have it after them.
-    let expected = [&[keyboard, mouse, list, icon][..], &runs[..]].concat();
+    let expected = [&[switch, list, icon][..], &choices[..]].concat();
     assert_eq!(went(&mut bench, expected.len()), expected);
 }
 

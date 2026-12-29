@@ -1181,12 +1181,13 @@ mod tests {
         let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
         bench.run(acme::WINDOW, json!({}));
         bench.ran();
-        // The controls that run a command, and which of them has the focus.
+        // The choice, its segments and the buttons, and which of them has the focus.
         let at = |bench: &mut Bench| {
             let mut own = bench.panel_window(acme::PANEL).expect("it is open");
             let (harness, shown) = own.parts();
-            let runs = |(_, bound): &&(WidgetId, Bound)| matches!(bound, Bound::Run(_));
-            let ids: Vec<WidgetId> = (shown.beside.iter().filter(runs))
+            let acts =
+                |(_, bound): &&(WidgetId, Bound)| matches!(bound, Bound::Choice | Bound::Run(_));
+            let ids: Vec<WidgetId> = (shown.beside.iter().filter(acts))
                 .map(|(id, _)| *id)
                 .collect();
             let focused = harness.focused_widget_id();
@@ -1197,7 +1198,7 @@ mod tests {
             let mut own = bench.panel_window(acme::PANEL).expect("it is open");
             own.key(key);
         };
-        for (place, on) in [(2, true), (1, false)] {
+        for (place, on, press) in [(3, true, Key::Space), (0, false, Key::Right)] {
             for _ in 0..9 {
                 if at(&mut bench).1 != Some(place) {
                     key(&mut bench, Key::Tab);
@@ -1206,13 +1207,16 @@ mod tests {
             let (old, focused) = at(&mut bench);
             assert_eq!(focused, Some(place));
             *beside.lock().expect("whole") = content(on, true);
-            key(&mut bench, Key::Space);
+            bench.ran();
+            key(&mut bench, press);
+            let ran = bench.ran();
+            assert_eq!(ran.len(), 1, "{place}: {ran:?}");
             let (new, focused) = at(&mut bench);
             assert_ne!(new, old, "{place}: made anew");
             assert_eq!(focused, Some(place), "{place}");
         }
         for _ in 0..9 {
-            if at(&mut bench).1 != Some(2) {
+            if at(&mut bench).1 != Some(3) {
                 key(&mut bench, Key::Tab);
             }
         }
@@ -1220,7 +1224,7 @@ mod tests {
         key(&mut bench, Key::Space);
         assert_eq!(at(&mut bench).1, None, "gray");
         key(&mut bench, Key::Tab);
-        assert_eq!(at(&mut bench).1, Some(3), "the one after it");
+        assert_eq!(at(&mut bench).1, Some(4), "the one after it");
     }
 
 
