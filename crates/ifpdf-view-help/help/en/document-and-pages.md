@@ -11,7 +11,7 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 
 ## How to use
 
-1. Open {panel:view.document} from the left edge: the file's name and size, its PDF version, its PDF/X claim, its output intents and, under **Output intents of pages**, those of single pages, with their conditions and profiles, its **Simulation profile**, its color spaces and the profiles of its objects.
+1. Open {panel:view.document} from the left edge: the file's name and size, its PDF version, its PDF/X claim (what the file says of itself; View does not check it), its output intents and, under **Output intents of pages**, those of single pages, with their conditions and profiles, its **Simulation profile**, its color spaces and the profiles of its objects.
 2. A long list ends with "… and more". {cmd:view.info.whole} shows it whole while this document stays.
 3. Open {panel:view.pages} (1): the page's size, rotation and user unit, its **Media**, **Crop**, **Bleed**, **Trim** and **Art** boxes with their sizes, and the bleed margins.
 4. Turn on **Show boxes on the page** (2) to draw the boxes over the page, each in its color: {cmd:view.boxes}.

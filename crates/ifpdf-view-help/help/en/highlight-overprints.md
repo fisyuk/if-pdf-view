@@ -15,7 +15,7 @@ Marks the places where inks lie over each other, so every overprint and every tr
 
 1. In the {panel:view.quality} section, click {check:view.overlap} (1).
 2. The places where any number of inks lie over each other show in the mark color (2); the rest of the page fades.
-3. Click **Add a number of inks** to mark the places of exactly 2, 3 or 4 inks, or of four and more as **4+**, each row in a color of its own.
+3. Click **Add a number of inks** to add a row, and type its number: the row marks the places of exactly so many inks, such as 2 or 3. With a + after the number it marks that many and more: **4+** is four and more. Each row has a color of its own.
 4. Click a row's eye to stop marking its places, and the empty frame in its place to mark them again; click its color to choose any other.
 5. Zoom in on a trap and measure its width with {tool:view.tape}.
 
@@ -24,7 +24,7 @@ Marks the places where inks lie over each other, so every overprint and every tr
 | Setting | What it does | Range |
 |---|---|---|
 | Any number of inks | The first row: every place of two or more inks. | on, off |
-| Number of inks | A row's number of inks; its color stays when the number changes. | 2 to 999, or **4+** |
+| Number of inks | A row's number of inks; its color stays when the number changes. | 2 to 999; with + after it, as **4+**, that many and more |
 | Fading | How much the rest of the artwork fades. | 0 to 100 %, 75 at first |
 
 ## Good to know

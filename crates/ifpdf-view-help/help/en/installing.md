@@ -9,7 +9,7 @@ Download View at ifpdf.app and install it with the package of your system.
 | Your system | Package | What it needs |
 |---|---|---|
 | macOS | .dmg | macOS 11 or later, on a Mac with Intel or Apple silicon |
-| Windows | .exe | Windows 10 or 11; no administrator |
+| Windows | .exe | 64-bit Windows 10 or 11; no administrator |
 | Linux | .flatpak | Wayland and Flatpak, on a 64-bit Intel or AMD computer |
 
 ## macOS
@@ -39,7 +39,7 @@ View is not signed yet, so Windows may warn you about the setup program.
 - If a window "Open File - Security Warning" says that the publisher could not be verified and names an **Unknown Publisher**, click **Run**.
 - On Windows 11, **Smart App Control** may block programs that are not signed, View among them. It then does not run on that computer.
 
-To put a newer version over the old one, run the new setup program: it installs into the same folder. If View is open, the setup asks you to close its windows and try again, and **Cancel** leaves the installed version as it was. To remove View, uninstall **ifPDF View** in Windows **Settings**, among the installed apps.
+To put a newer version over the old one, run the new setup program: it installs into the same folder. If View is open, the setup asks you to close its windows and try again, and **Cancel** leaves the installed version as it was. To remove View, quit it and uninstall **ifPDF View** in Windows **Settings**, among the installed apps.
 
 ## Linux
 
@@ -49,9 +49,9 @@ To put a newer version over the old one, run the new setup program: it installs 
 
 flatpak install --user ./ifPDF-View-VERSION-linux-x86_64.flatpak
 
-The first installation also downloads the runtime that View runs on from Flathub, so it needs an internet connection.
+If your computer does not have the runtime that View runs on, the installation downloads it from Flathub and needs an internet connection.
 
-To put a newer version over the old one, remove View and then install the new file. To remove View, run:
+To put a newer version over the old one, quit View, run the same install command with the name of the new file and answer **y**. To remove View, quit it and run:
 
 flatpak uninstall --user app.ifpdf.view
 
@@ -59,5 +59,6 @@ flatpak uninstall --user app.ifpdf.view
 
 - View does not make itself your default PDF application and does not change how other programs are registered. It is in your system's **Open With** list; to make it the default, use your system's own settings.
 - On Linux, where neither you nor your desktop chose a default PDF application, PDF files may open in View once it is installed.
+- Removing View as described above leaves its settings, logs and disk cache in your account, and any cache folders next to your PDFs. If you install View again, it finds its settings as they were.
 - To open files in View, DXF drawings among them, see {page:opening-a-file}.
 - With the Flatpak package, a path typed in a terminal needs a permission first: see {page:opening-a-file}.

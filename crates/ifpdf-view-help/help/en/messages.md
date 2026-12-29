@@ -25,7 +25,7 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 
 ## Good to know
 
-- A broken file or a page View cannot draw gives a message, never a crash.
+- A broken file or a page View cannot draw gives a message.
 - A click on a row, or on **Previous** or **Next**, never zooms in. It does not move the page when the object is already whole in the window, however small; an object past the window's edge goes to the middle at the same zoom, and one larger than the window is brought farther. The bold frame of the object shown stays large enough to see, even where the object is tiny.
 - The frames are solid red for errors and **Not Drawn**, dashed yellow on dark for warnings and **Repaired**. They are on the page only while the drawer is open.
 - While {cmd:repeat.on} is on, an object is framed in every copy of the page that shows it in the window.
@@ -46,7 +46,7 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - In a file for CMYK print, a profile that only a transparency group, the alternate of a spot ink or a JPEG 2000 image uses is also told with all its pages once they have been read, before you look at them. Where embedded profiles could not be read, being too large, too many or damaged, one more warning names the pages.
 - A file that an extension turned into a PDF, such as a DXF drawing, gets no warnings of RGB objects, Lab objects, transparency groups or output intents. It has the extension's own messages and, where such profiles are in it, the warnings of embedded profiles.
 - Output intents differ when they embed different profiles or, without profiles, name different conditions. The warning names the one in use and the others, three at most by name; when none is in use, the ink values are for ISO Coated v2 (built-in).
-- Warnings about the file also put a yellow triangle at the page's corner, red where the file has an error or something is not drawn. The status line gives the number of warnings about the file, without those on embedded profiles.
+- Warnings about the file also put a yellow triangle at the page's corner, red where the file has an error or something is not drawn. The status line gives the numbers of errors and warnings about the file; warnings of embedded profiles are not counted.
 - After a click the rows of **Not Drawn** and **Repaired** stay where they are until you move the page yourself; a dimmed row has nothing in the window.
 - A note under **About This File** says when the file information could not be read, or not whole: pages not read, for example, or an output intent. Such a note puts no triangle on the page and is not counted in the status line.
 - The message of a refused command stays until your next command in the window.

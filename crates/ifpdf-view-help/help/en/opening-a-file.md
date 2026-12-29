@@ -12,7 +12,7 @@ Open a PDF to view and check it, or a DXF drawing to look at it and measure it.
 1. Choose {menu:file.open} and pick a PDF or a DXF drawing, or several files at once. Or drag one file or several from the desktop onto the window. A PDF or a DXF drawing can also be opened from your system's file manager: View is in its Open With list, beside your other programs.
 2. One file opened from View, also from **Open Recent**, or dropped onto a window replaces the document the window shows. To keep both, open {cmd:window.new} first, or set **File › Open and Drop** to **New Window** in {page:settings}: then only an empty window takes the file, and otherwise a new window opens beside yours. Several files opened together each get a window of their own, and no open document is replaced: the window you opened them from or dropped them on takes the first only if it is empty.
 3. To open a file you opened before, choose **File › Open Recent** and pick it from the list. {cmd:file.recent.clear} at the end of the list empties it.
-4. A large file shows its first page at once and grows sharper as it draws. {cmd:view.draw.stop} stops the drawing; the next change of the view draws again.
+4. A large file shows its first page at once and grows sharper as it draws. {cmd:view.draw.stop} stops the drawing; the next change of the view draws again. If part of the window is still coarse after a stop, the status line says "Picture not finished, fine details may be missing".
 
 ## When the File Changes on Disk
 
@@ -99,7 +99,7 @@ Turn it on when you want that zoom ready from the start, as for a file you zoom 
 1. Turn on {cmd:app.prepare} in {page:settings}.
 2. Open the file: the page shows whole.
 3. If the drawing takes more than a moment, the page dims under "Building tiles…", a bar and the percent done, and the status line says "Opening…".
-4. Wait for the page to open, or click **Open Now** or choose {cmd:view.draw.stop} to open it at once with what is ready.
+4. Wait for the page to open, or click **Open Now** or choose {cmd:view.draw.stop} to open it at once with what is ready; the rest is drawn while you look.
 
 ## Good to know
 
@@ -116,6 +116,6 @@ Turn it on when you want that zoom ready from the start, as for a file you zoom 
 - When some of the files opened together do not open, a message in the window in front names them after “Did not open:”. When just one file fails to open, the message gives the reason, as for a file opened alone. With Flatpak the message for several files can differ, as described above.
 - While {check:view.flexo} is on, a curve file dropped together with documents goes to it, and the documents open as they do without the curve.
 - View never writes to the file it shows.
-- A file that cannot be opened gives a message in {panel:view.messages}, never a crash.
+- A file that cannot be opened gives a message in {panel:view.messages}.
 - While a page waits for its tiles, a command that changes the view or acts on the page through a tool is refused with a message, and clicks and drags on the page do nothing. The menus, {page:settings}, other windows and closing the window work.
 - The tiles are kept in the disk cache, compressed without loss. The tiles drawn ahead for one document take at most half of **Disk Cache**, counted before compression; when a large page fills that half, it opens with what is ready. When the document's last window closes, its tiles are deleted from the disk, unless {cmd:app.cache.free.disk} is switched off in {page:settings}.
