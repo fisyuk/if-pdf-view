@@ -9,7 +9,7 @@
 //! A picked item is the bar's action, [`Picked`].
 
 use ifpdf_view_commands::{Chord, Icon, Invocation, Key, Mods, Shortcuts};
-use masonry::accesskit::{Action, Node, NodeId, Role};
+use masonry::accesskit::{Action, HasPopup, Node, NodeId, Role};
 use masonry::core::{
     AccessCtx, ChildrenIds, EventCtx, KeyboardEvent, LayoutCtx, MeasureCtx, MutateCtx, NewWidget,
     PaintCtx, PointerButton, PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef,
@@ -800,8 +800,8 @@ pub(crate) struct Column {
     places: Vec<WidgetPod<Label>>,
     boxes: Vec<Rect>,
     pub(crate) place_hot: Option<usize>,
-    /// The nodes of a field's list for a screen reader ([`Choosable`]), each with its row; none of a
-    /// menu.
+    /// The nodes of a field's list or of a menu for a screen reader ([`Choosable`]), each with its row;
+    /// none of the bar's.
     options: Vec<(usize, WidgetPod<Choosable>)>,
     /// The least widths of the titles and of the notes: those of rows not shown.
     pub(crate) least: [f64; 2],
@@ -830,13 +830,49 @@ impl Column {
             };
             let option = Choosable {
                 name: name.clone(),
-                checked,
+                kind: Kind::Option(checked),
                 gray,
                 place,
-                words: title.iter().chain(note).map(WidgetPod::id).collect(),
+                words: (title.iter().chain(note))
+                    .map(|word| word.id().into())
+                    .collect(),
             };
             column.options.push((at, NewWidget::new(option).to_pod()));
             place += 1;
+        }
+        column
+    }
+
+    /// A column of a menu that stands alone, its rows told to a screen reader. `sub`: the row
+    /// whose submenu is open, and the nodes of that submenu's rows, told as this row's own.
+    pub(crate) fn menu(
+        rows: &[Row],
+        hot: Option<usize>,
+        sub: Option<(usize, Vec<NodeId>)>,
+    ) -> Column {
+        let mut column = Column::new(rows, hot);
+        let mut place = 0;
+        for (at, (row, (title, note))) in rows.iter().zip(&column.labels).enumerate() {
+            let own = sub.as_ref().filter(|(of, _)| *of == at);
+            let (name, kind) = match row {
+                Row::Run { title, checked, .. } => (title.as_str(), Kind::Item(*checked)),
+                Row::Gray { title, .. } => (title.as_str(), Kind::Item(None)),
+                Row::Submenu { title, .. } => (title.as_str(), Kind::Submenu(own.is_some())),
+                Row::Separator => ("", Kind::Line),
+                Row::Places { .. } => continue,
+            };
+            let words = title.iter().chain(note).map(|word| word.id().into());
+            let option = Choosable {
+                name: name.to_string(),
+                kind,
+                gray: matches!(row, Row::Gray { .. }),
+                place,
+                words: words
+                    .chain(own.iter().flat_map(|(_, sub)| sub.clone()))
+                    .collect(),
+            };
+            column.options.push((at, NewWidget::new(option).to_pod()));
+            place += usize::from(kind != Kind::Line);
         }
         column
     }
@@ -1240,16 +1276,29 @@ impl Column {
     }
 }
 
-/// The node of a row of a field's open list, laid over it: it paints nothing and takes no
-/// pointer, and what a screen reader asks of it goes to the list.
+/// What a row's node is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// An option of a field's list: the one in effect, not the marked one; none where the row says
+    /// neither.
+    Option(Option<bool>),
+    /// A menu's row, checked or not; none where it has no check.
+    Item(Option<bool>),
+    /// One that opens a submenu, and whether it is open.
+    Submenu(bool),
+    /// The line between two groups.
+    Line,
+}
+
+/// The node of a row of a field's open list or of a menu, laid over it: it paints
+/// nothing and takes no pointer, and what a screen reader asks of it goes to the list.
 struct Choosable {
     name: String,
-    /// The option in effect, not the marked one; none where the row says neither.
-    checked: Option<bool>,
+    kind: Kind,
     gray: bool,
     /// Its place among the options, from 0.
     place: usize,
-    words: Vec<WidgetId>,
+    words: Vec<NodeId>,
 }
 
 impl Widget for Choosable {
@@ -1277,20 +1326,34 @@ impl Widget for Choosable {
     fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
 
     fn accessibility_role(&self) -> Role {
-        Role::ListBoxOption
+        match self.kind {
+            Kind::Option(_) => Role::ListBoxOption,
+            Kind::Item(Some(_)) => Role::MenuItemCheckBox,
+            Kind::Item(None) | Kind::Submenu(_) => Role::MenuItem,
+            Kind::Line => Role::Splitter,
+        }
     }
 
     fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        if self.kind == Kind::Line {
+            return;
+        }
         node.set_label(self.name.clone());
         node.set_position_in_set(self.place);
         match self.gray {
             true => node.set_disabled(),
             false => node.add_action(Action::Click),
         }
-        if let Some(checked) = self.checked {
-            node.set_selected(checked);
+        match self.kind {
+            Kind::Option(Some(checked)) => node.set_selected(checked),
+            Kind::Item(Some(checked)) => node.set_toggled(checked.into()),
+            Kind::Submenu(open) => {
+                node.set_has_popup(HasPopup::Menu);
+                node.set_expanded(open);
+            }
+            _ => {}
         }
-        node.set_children(Vec::from_iter(self.words.iter().map(|id| (*id).into())));
+        node.set_children(self.words.clone());
         crate::widgets::listing::over(node);
     }
 

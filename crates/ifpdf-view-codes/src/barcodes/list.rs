@@ -2,6 +2,7 @@
 //! check and its place.
 
 use ifpdf_view_barcodes::{Part, Type, Verdict, parts};
+#[cfg(feature = "guest")]
 use ifpdf_view_extension::{Held, HeldState};
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -43,6 +44,7 @@ pub struct ListedPart {
 
 /// What the `barcodes.list` of a guest that adds nothing to it gives: the codes the frames read of
 /// a page. View's own Barcodes gives a type of its own with these keys and more.
+#[cfg(feature = "guest")]
 #[derive(Serialize, JsonSchema)]
 pub struct FrameList {
     /// From 1.
@@ -152,9 +154,11 @@ pub fn listed_codes(found: &Found, framed: &Found) -> Vec<(usize, ListedCode)> {
 }
 
 /// The error of a frame that Stop Drawing ended while it showed.
+#[cfg(feature = "guest")]
 const STOPPED: &str = "frame.stopped";
 
 /// The state of the frame held on `page` in the list.
+#[cfg(feature = "guest")]
 pub fn frame_state(held: Option<&Held>, page: usize) -> Option<&'static str> {
     let held = held.filter(|held| held.page == page)?;
     Some(match held.state {

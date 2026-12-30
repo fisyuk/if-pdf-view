@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ifpdf_view_drawing::{
-    Composite, Covered, InkKind, Look, Region, Tile, TileKey, TrialLevels, ViewImage, area_over,
-    fade_over,
+    Composite, Covered, InkKind, LineWeight, Look, Region, Tile, TileKey, TrialLevels, ViewImage,
+    area_over, fade_over,
 };
 
 use super::comment_pass::FoldComments;
@@ -74,6 +74,8 @@ pub(crate) struct Fold {
     pub faults: Option<(Vec<u8>, Look)>,
     pub fade: Option<u8>,
     pub outlines: Option<Vec<u8>>,
+    /// The weight of lines the tile was asked with, by which its lines are mixed.
+    pub weight: LineWeight,
 }
 
 /// An extension's areas over one tile: how much of the
@@ -212,6 +214,7 @@ impl Session {
         let key = super::schedule::ShownKey {
             page: held.need.page,
             ppi: held.need.ppi,
+            weight: held.need.drawn.lines,
             field: held.need.field,
             region: view.imaged(held),
             k,

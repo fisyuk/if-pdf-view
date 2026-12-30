@@ -19,7 +19,7 @@ use ifpdf_view_drawing::{
 };
 use serde_json::{Value, json};
 
-use ifpdf_view_extension::Level;
+use ifpdf_view_extension::{self as wire, Level};
 
 use super::super::places::{page_rect, step};
 use super::super::{InfoState, Kind as Job, Session, WindowId};
@@ -1131,6 +1131,151 @@ fn the_frames_of_a_turned_page_go_with_its_copies() {
     assert_eq!(bold(&brought.marks), expected);
 }
 
+/// The copies whose box, `bounds` of the page in shown points moved by the copy's offset, meets what
+/// the area shows.
+fn in_sight(bench: &Bench, bounds: [f64; 4]) -> Vec<[f64; 2]> {
+    let view = bench.session.view(bench.window).expect("the window");
+    let area = view.area();
+    let ([left, top], [right, bottom]) = (
+        view.page_point([0.0, 0.0]).expect("a page"),
+        view.page_point([area.width, area.height]).expect("a page"),
+    );
+    (view.repetition().expect("Seamless Print is on").offsets())
+        .into_iter()
+        .filter(|[x, y]| {
+            bounds[0] + x <= right
+                && bounds[2] + x >= left
+                && bounds[1] + y <= bottom
+                && bounds[3] + y >= top
+        })
+        .collect()
+}
+
+/// A native extension whose check draws `check`, and that shows `marks` whatever the tool in hand.
+struct Marker {
+    check: Vec<wire::Mark>,
+    marks: Vec<wire::Mark>,
+}
+
+impl wire::Guest for Marker {
+    fn declare(&self) -> wire::Declaration {
+        let text = |of: &str| format!("marker-{of}");
+        wire::Declaration {
+            about: wire::About {
+                id: "marker".to_string(),
+                version: "1.0".to_string(),
+                author: "Test".to_string(),
+                name: text("name"),
+                about: text("about"),
+            },
+            checks: vec![wire::CheckDecl {
+                id: "marker.finds".to_string(),
+                group: wire::CheckGroup::Find,
+                icon: wire::Icon::default(),
+                tool: None,
+            }],
+            marks: true,
+            ..Default::default()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        _: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        Ok(match request {
+            wire::Request::CheckOverlay { .. } => wire::Response::Marks(self.check.clone()),
+            wire::Request::Marks { .. } => wire::Response::Marks(self.marks.clone()),
+            _ => wire::Response::Done,
+        })
+    }
+}
+
+
+
+
+
+#[test]
+fn the_marks_of_a_check_go_with_the_copies() {
+    let boxes = "/MediaBox [0 0 300 200] /TrimBox [40 50 240 150] /Rotate 90";
+    let page = (boxes.to_string(), "<< >>".to_string(), Vec::new());
+    let file = ifpdf_view_document::testing::boxed_pages_pdf(&[page]);
+    let render = Noted {
+        sheet: Some([200.0, 300.0]),
+        ..Noted::default()
+    };
+    let mut bench = Bench::of("copies-check", Arc::new(render), &file);
+
+    let on_page = |shape| wire::Mark {
+        space: wire::Space::Page(1),
+        shape,
+        style: wire::Style::Color([200, 0, 0]),
+    };
+    let frame = |bounds| {
+        on_page(wire::Shape::Frame {
+            corners: CORNERS(bounds),
+            strong: false,
+        })
+    };
+    let lines = wire::Lines::new(vec![[[60.0, 70.0], [80.0, 90.0]]]);
+    let marker = Marker {
+        check: vec![
+            frame([60.0, 70.0, 80.0, 90.0]),
+            frame([5.0, 5.0, 20.0, 20.0]),
+            on_page(wire::Shape::Lines(lines.clone())),
+        ],
+        marks: vec![frame([60.0, 70.0, 80.0, 90.0])],
+    };
+    (bench.registrar)
+        .guest(crate::Origin::BuiltIn, Box::new(marker))
+        .expect("it registers");
+    (bench.registrar.give_points(&mut bench.session)).expect("the points hold");
+    bench.run("check.pick", json!({ "id": "marker.finds", "on": true }));
+    let drawn = |bench: &Bench| {
+        let (session, w) = (&bench.session, bench.window);
+        let (mut of_check, mut whatever) = (Overlay::default(), Overlay::default());
+        let check = session.check(w).expect("the check in use");
+        check.overlay(&PanelView::new(session, w), &mut of_check);
+        session.guest_marks(w, &mut whatever);
+        assert_eq!(whatever.marks.len(), 1);
+        assert_eq!(whatever.marks[0].space, Space::Page(1));
+        of_check.marks
+    };
+    let alone = drawn(&bench);
+    assert_eq!(alone.len(), 3);
+    assert!(alone.iter().all(|mark| mark.space == Space::Page(1)));
+
+    bench.run("repeat.on", json!({ "on": true }));
+    bench.run("view.zoom.fit", json!({}));
+    bench.settle();
+    let marks = drawn(&bench);
+    assert_eq!(marks[..3], alone);
+    // The first frame as shown: the page turned by 90° has the user space's y across, x down.
+    let near = in_sight(&bench, [70.0, 60.0, 90.0, 80.0]);
+    assert!(near.len() >= 3, "{near:?}");
+    let all = (bench.session.view(bench.window))
+        .and_then(|view| Some(view.repetition()?.offsets()))
+        .expect("Seamless Print is on");
+    let copies = |mark: &Mark, offsets: Vec<[f64; 2]>| -> Vec<Mark> {
+        (offsets.into_iter().filter(|by| *by != [0.0, 0.0]))
+            .map(|by| Mark {
+                space: Space::Copy { page: 1, by },
+                ..mark.clone()
+            })
+            .collect()
+    };
+    let mut expected = copies(&alone[0], near);
+    expected.extend(copies(&alone[2], all));
+    assert_eq!(marks[3..], expected);
+    let same = |mark: &&Mark| mark.shape == Shape::Lines(lines.clone());
+    assert_eq!(marks.iter().filter(same).count(), 9);
+
+    bench.run("repeat.on", json!({ "on": false }));
+    bench.settle();
+    assert_eq!(drawn(&bench), alone);
+}
+
 /// The copies in which the object whose corners in user space are `bounds` is framed in the window,
 /// as offsets in shown points: all four corners of a frame go by one offset from `home`, the
 /// object's part on the page. They are the copies whose bounds meet what the area shows, each once.
@@ -1155,21 +1300,8 @@ fn framed_copies(bench: &Bench, bounds: [[f64; 2]; 4], home: [[f64; 2]; 4]) -> V
             by(f64::max, 1),
         ]
     };
-    let area = view.area();
-    let ([left, top], [right, bottom]) = (
-        view.page_point([0.0, 0.0]).expect("a page"),
-        view.page_point([area.width, area.height]).expect("a page"),
-    );
     let (bounds, home) = (of(shown(bounds)), shown(home));
-    let mut expected: Vec<[f64; 2]> = (view.repetition().expect("Seamless Print is on").offsets())
-        .into_iter()
-        .filter(|[x, y]| {
-            bounds[0] + x <= right
-                && bounds[2] + x >= left
-                && bounds[1] + y <= bottom
-                && bounds[3] + y >= top
-        })
-        .collect();
+    let mut expected = in_sight(bench, bounds);
     let mut copies: Vec<[f64; 2]> = (frames(&bench.overlay()).into_iter())
         .map(|(space, corners, _)| {
             assert_eq!(space, Space::Page(1));

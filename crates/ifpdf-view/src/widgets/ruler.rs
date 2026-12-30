@@ -12,8 +12,9 @@ use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Line, Point, Size, Stroke};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
 use masonry::peniko::Color;
-use masonry::widgets::Label;
 use tracing::{Span, trace_span};
+
+use super::elided::Elided;
 
 /// The marks' height, the line's and the marks' width, and the gap above the caption.
 const MARK: f64 = 12.0;
@@ -30,11 +31,11 @@ pub(crate) struct Ruler {
     room: f64,
     /// The line's left edge at the last layout.
     at: f64,
-    caption: WidgetPod<Label>,
+    caption: WidgetPod<Elided>,
 }
 
 impl Ruler {
-    pub(crate) fn new(length: f64, column: f64, room: f64, caption: NewWidget<Label>) -> Ruler {
+    pub(crate) fn new(length: f64, column: f64, room: f64, caption: NewWidget<Elided>) -> Ruler {
         Ruler {
             length: if length.is_finite() {
                 length.max(0.0)
@@ -103,7 +104,8 @@ impl Widget for Ruler {
                 Axis::Horizontal,
                 None,
             )
-            .get();
+            .get()
+            .min(size.width);
         let height = ctx
             .compute_length(
                 pod,
@@ -115,7 +117,8 @@ impl Widget for Ruler {
             .get();
         ctx.run_layout(pod, Size::new(width, height));
         let middle = self.at + (STROKE + self.length) / 2.0;
-        ctx.place_child(pod, Point::new(middle - width / 2.0, MARK + GAP));
+        let left = (middle - width / 2.0).min(size.width - width).max(0.0);
+        ctx.place_child(pod, Point::new(left, MARK + GAP));
     }
 
     fn paint(

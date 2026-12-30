@@ -28,10 +28,16 @@ use deletion::{
     After, Asked, Deletion, Ppis, SLICE, after_message, hash_of, is_ours, mark, marker,
 };
 
+use lock::Lock;
+use rights::Rights;
+
 pub use beside::{DiskPlace, Found};
+pub use rights::AccessLists;
 
 mod beside;
 mod deletion;
+mod lock;
+mod rights;
 
 /// The bound of the disk store in bytes.
 pub const TILE_DISK_BYTES: u64 = 4 << 30;
@@ -68,7 +74,9 @@ const MOST_FILES: u64 = 262_144;
 
 
 
-pub const TILE_FORMAT: u32 = 21;
+
+
+pub const TILE_FORMAT: u32 = 22;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");
@@ -320,6 +328,8 @@ struct Shared {
     generation: AtomicU64,
     /// The number of the last Clear worked off, 0 at the start ([`Shared::clearing`]).
     cleared: AtomicU64,
+    /// The quit's helper has left the marker of a Clear, or is about to ([`Shared::mark_clear`]).
+    marked: AtomicBool,
     /// The state [`TileStore::keep`] asked last; the lock is held for its swap and its reading alone.
     asked: Mutex<Asked>,
     /// The number of that state, raised with it, read by the thread before each message and each
@@ -329,6 +339,9 @@ struct Shared {
     used: AtomicU64,
     /// The `Write` messages a full queue refused (no other message counts).
     dropped: AtomicU64,
+    /// Another copy of the program has the folder ([`Own`]): the store answers nothing, takes no tile
+    /// and touches no file, until its thread has the lock ([`Lock::wait`]).
+    shut: AtomicBool,
     /// The thread runs: cleared when it ends, so that a waiting write does not wait for it.
     alive: AtomicBool,
     /// What is known of the files: filled by the thread's sweep, kept at each write, eviction and
@@ -336,8 +349,31 @@ struct Shared {
     names: Arc<Names>,
     /// How long a slice of removals goes on ([`SLICE`]; the tests: a name or a file).
     slice: Duration,
+    /// A test holds the thread inside a removal, where no gate frees it.
+    #[cfg(test)]
+    stall: Stall,
     /// Next to a file: what its writing place has beyond the system's store.
     beside: Option<Beside>,
+}
+
+/// A slow removal of the tests.
+#[cfg(test)]
+#[derive(Default)]
+struct Stall {
+    on: AtomicBool,
+    /// The thread stands there.
+    there: AtomicBool,
+}
+
+#[cfg(test)]
+impl Stall {
+    fn pass(&self) {
+        while self.on.load(Ordering::SeqCst) {
+            self.there.store(true, Ordering::SeqCst);
+            std::thread::sleep(WAIT_STEP);
+        }
+        self.there.store(false, Ordering::SeqCst);
+    }
 }
 
 /// What is known of a store's files without the disk.
@@ -348,8 +384,10 @@ struct Names(Mutex<Held>);
 struct Held {
     /// The cells held at k 1.
     cells: Cells,
+    /// In the system's store the cells held at k 2 and 4 too ([`TileStore::known`]).
+    finer: HashMap<(StoredLevel, u8), LevelCells>,
     /// The names of all tiles and records next to a file, by document; `None` for the system's store,
-    /// which asks the disk for the others.
+    /// which knows its tiles by their cells and asks the disk for a record.
     files: Option<HashMap<[u8; 32], HashSet<String>>>,
 }
 
@@ -377,14 +415,13 @@ impl Names {
         if let Some(names) = held.files.as_mut().and_then(|files| files.get_mut(&hash)) {
             names.remove(name);
         }
-        let Some((level, cell)) = cell_of(hash, name) else {
+        let Some((level, k, cell)) = cell_of(hash, name) else {
             return;
         };
-        if let Some(cells) = held.cells.get_mut(&level) {
-            cells.remove(&cell);
-            if cells.is_empty() {
-                held.cells.remove(&level);
-            }
+        if k == 1 {
+            take(&mut held.cells, &level, cell);
+        } else {
+            take(&mut held.finer, &(level, k), cell);
         }
     }
 
@@ -421,6 +458,17 @@ impl Names {
         names.is_some_and(|names| names.contains(name))
     }
 
+    /// Whether the system's store holds the tile of `key`.
+    fn holds(&self, key: &TileKey) -> bool {
+        let (level, cell) = (StoredLevel::of(key), (key.column, key.row));
+        let held = self.lock();
+        let cells = match key.k {
+            1 => held.cells.get(&level),
+            k => held.finer.get(&(level, k)),
+        };
+        cells.is_some_and(|cells| cells.contains(&cell))
+    }
+
     /// The levels of a page held at k 1, with their cells.
     fn levels(&self, of: ([u8; 32], u64, usize)) -> Vec<(u32, LevelCells)> {
         (self.lock().cells.iter())
@@ -447,6 +495,7 @@ impl Held {
     fn new(listed: bool) -> Held {
         Held {
             cells: Cells::new(),
+            finer: HashMap::new(),
             files: listed.then(HashMap::new),
         }
     }
@@ -455,11 +504,27 @@ impl Held {
         let Some((hash, name)) = document_of(path) else {
             return;
         };
-        if let Some((level, cell)) = cell_of(hash, name) {
-            self.cells.entry(level).or_default().insert(cell);
+        match cell_of(hash, name) {
+            Some((level, 1, cell)) => {
+                self.cells.entry(level).or_default().insert(cell);
+            }
+            Some((level, k, cell)) if self.files.is_none() => {
+                self.finer.entry((level, k)).or_default().insert(cell);
+            }
+            _ => {}
         }
         if let Some(files) = &mut self.files {
             files.entry(hash).or_default().insert(name.to_owned());
+        }
+    }
+}
+
+/// Takes `cell` out of the cells of `level`, which goes with its last one.
+fn take<K: Eq + std::hash::Hash>(levels: &mut HashMap<K, LevelCells>, level: &K, cell: (u32, u32)) {
+    if let Some(cells) = levels.get_mut(level) {
+        cells.remove(&cell);
+        if cells.is_empty() {
+            levels.remove(level);
         }
     }
 }
@@ -497,10 +562,24 @@ impl StoredLevel {
 /// written to by the setting ([`DiskPlace`]); behind them the system's folder. The drop of the last clone ends the thread and waits for
 /// it: the message or the slice of removals in hand is finished, the queued ones are dropped, as the
 /// process's end drops them, and no file is written after the drop but the marker of a Clear that
-/// is not worked off. The files still to go are the next start's. Nobody waits for the threads next to
-/// files.
+/// is not worked off. The program's own waits for a bounded time and lets the thread go
+/// ([`Own::lets_go`]). The files still to go are the next start's. Nobody waits for the threads next
+/// to files.
 #[derive(Clone)]
 pub struct TileStore(Arc<Front>);
+
+/// What the program's own store has beyond that of a test or a host ([`TileStore::open_own`]).
+#[derive(Clone)]
+pub struct Own {
+    /// How long the last handle's drop waits for the thread, which may stand in a slow removal; then
+    /// the end of the process cuts it.
+    pub lets_go: Duration,
+    /// How long between two tries for the folder while another copy of the program has it.
+    pub again: Duration,
+    /// Called once, on the store's thread, when the folder became this copy's after a wait: the work
+    /// at rest has somewhere to go.
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+}
 
 struct Front {
     system: Owner,
@@ -538,6 +617,8 @@ impl Drop for Front {
 struct Owner {
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// [`Own::lets_go`]; `None` waits for the thread's end.
+    lets_go: Option<Duration>,
 }
 
 impl Shared {
@@ -553,23 +634,29 @@ impl Shared {
             bound: AtomicU64::new(bound),
             generation: AtomicU64::new(0),
             cleared: AtomicU64::new(0),
+            marked: AtomicBool::new(false),
             asked: Mutex::default(),
             asks: AtomicU64::new(1),
             used: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            shut: AtomicBool::new(false),
             alive: AtomicBool::new(true),
             names,
             slice: SLICE,
+            #[cfg(test)]
+            stall: Stall::default(),
             beside: None,
         };
         (shared, receiver)
     }
 
-    /// Starts the thread over `folder`, the one that holds the store's own.
+    /// Starts the thread over `folder`, the one that holds the store's own; it has the `lock` until
+    /// its end.
     fn start(
         self: &Arc<Self>,
         folder: PathBuf,
         receiver: Receiver<Message>,
+        lock: Option<Lock>,
     ) -> io::Result<std::thread::JoinHandle<()>> {
         self.pending.add();
         let writer = Arc::clone(self);
@@ -577,7 +664,7 @@ impl Shared {
             .name("tile store".to_string())
             .spawn(move || {
                 let _alive = Alive(&writer);
-                run(&writer, &folder, &receiver);
+                run(&writer, &folder, &receiver, lock);
             })
     }
 
@@ -591,6 +678,16 @@ impl Shared {
     /// files may be there, and none of them answers.
     fn clearing(&self) -> bool {
         self.generation.load(Ordering::SeqCst) != self.cleared.load(Ordering::SeqCst)
+    }
+
+    fn shut(&self) -> bool {
+        self.shut.load(Ordering::SeqCst)
+    }
+
+    /// Whether the store answers no question: another copy has its folder, or a Clear is not worked
+    /// off.
+    fn mute(&self) -> bool {
+        self.shut() || self.clearing()
     }
 
     /// Whether files are to go, whoever asked; a thread that ended removes no more.
@@ -609,9 +706,41 @@ impl Shared {
             left.deleted = deletion.count;
         }
         left.removing = !deletion.is_empty();
-        self.cleared.store(deletion.cleared, Ordering::SeqCst);
+        let before = self.cleared.swap(deletion.cleared, Ordering::SeqCst);
         drop(left);
+        // The quit's helper may have marked the Clear between the marker's removal and here.
+        if before != deletion.cleared && !self.clearing() && self.marked.load(Ordering::SeqCst) {
+            fs::remove_file(marker(&self.root)).ok();
+        }
         self.pending.done.notify_all();
+    }
+
+    /// Leaves the marker of a Clear that is not worked off, for its thread may stand in a removal and
+    /// never take it up; and takes it away where the Clear was done meanwhile, as [`Shared::publish`]
+    /// does.
+    fn mark_clear(&self) {
+        if !self.at_hand() {
+            return;
+        }
+        self.marked.store(true, Ordering::SeqCst);
+        mark(&self.root);
+        if !self.clearing() {
+            fs::remove_file(marker(&self.root)).ok();
+        }
+    }
+
+    /// Waits until `deadline` at most for the thread's end; whether it has ended.
+    fn ended(&self, deadline: Instant) -> bool {
+        let mut left = self.pending.left();
+        while self.alive.load(Ordering::SeqCst) {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return false;
+            }
+            let waited = self.pending.done.wait_timeout(left, wait);
+            left = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        true
     }
 }
 
@@ -630,6 +759,10 @@ impl Drop for Owner {
         // the gate before its next one.
         let _ = self.shared.sender.try_send(Message::Wake);
         if let Some(thread) = self.thread.take() {
+            if (self.lets_go).is_some_and(|most| !self.shared.ended(Instant::now() + most)) {
+                tracing::info!("the tile store's thread is let go: a file's removal takes long");
+                return;
+            }
             // A thread that panicked has ended as well.
             let _ = thread.join();
         }
@@ -652,31 +785,45 @@ impl TileStore {
 
     /// [`TileStore::open`] as the engine `rev` (its first 12 hex digits name the folder).
     fn open_as(folder: &Path, bound: u64, rev: &str) -> Option<TileStore> {
-        TileStore::open_with(folder, bound, rev, |_| {})
+        TileStore::open_with(folder, bound, (rev, None), |_| {})
     }
 
-    /// [`TileStore::open_as`], with what `set` changes before the thread starts (tests).
+    /// [`TileStore::open`] for the program, whose quit waits for no slow disk: the thread may outlive
+    /// the store, so nobody may remove the folder after it.
+    pub fn open_own(folder: &Path, bound: u64, own: Own) -> Option<TileStore> {
+        TileStore::open_with(folder, bound, (ENGINE_REV, Some(own)), |_| {})
+    }
+
+    /// [`TileStore::open_as`] or [`TileStore::open_own`], with what `set` changes before the thread
+    /// starts (tests).
     fn open_with(
         folder: &Path,
         bound: u64,
-        rev: &str,
+        (rev, own): (&str, Option<Own>),
         set: impl FnOnce(&mut Shared),
     ) -> Option<TileStore> {
         let root = folder.join(revision(rev));
-        if let Err(error) = make_folder(&root) {
+        let refused = |error: io::Error| {
             tracing::warn!(folder = %folder.display(), %error, "no tile store");
-            return None;
+        };
+        make_folder(folder).map_err(refused).ok()?;
+        let lock = (own.as_ref()).map(|own| Lock::of(folder, own.again, Arc::clone(&own.wake)));
+        let shut = lock.as_ref().is_some_and(|lock| lock.theirs);
+        if !shut {
+            make_folder(&root).map_err(refused).ok()?;
         }
-        let left_undone = marker(&root).exists();
+        let left_undone = !shut && marker(&root).exists();
         let (mut shared, receiver) = Shared::new(root, bound, Arc::default());
         shared.generation = AtomicU64::new(u64::from(left_undone));
+        shared.shut = AtomicBool::new(shut);
         set(&mut shared);
         let shared = Arc::new(shared);
-        match shared.start(folder.to_path_buf(), receiver) {
+        match shared.start(folder.to_path_buf(), receiver, lock) {
             Ok(thread) => Some(TileStore(Arc::new(Front {
                 system: Owner {
                     shared,
                     thread: Some(thread),
+                    lets_go: own.map(|own| own.lets_go),
                 },
                 places: Mutex::default(),
                 limit: beside::LIMIT,
@@ -703,13 +850,33 @@ impl TileStore {
         self.places().routes(hash)
     }
 
-    /// The stores the tiles of the document `hash` go to.
+    /// The stores the tiles of the document `hash` go to; none where only the system's folder is left,
+    /// and another copy of the program has it.
     fn stores_of(&self, hash: &[u8; 32]) -> Vec<Arc<Shared>> {
         let Routes { mut beside, system } = self.routes(hash);
-        if system {
+        if system && !self.0.shut() {
             beside.push(Arc::clone(&self.0.shared));
         }
         beside
+    }
+
+    /// Whether the tiles of the document `hash` have somewhere to go: what is drawn ahead for
+    /// the disk alone is drawn in vain without.
+    pub fn takes(&self, hash: &[u8; 32]) -> bool {
+        !self.stores_of(hash).is_empty()
+    }
+
+    /// Whether another copy of the program has the system's folder: this one keeps its tiles in memory
+    /// and next to files until it is free.
+    pub fn shut(&self) -> bool {
+        self.0.shut()
+    }
+
+    /// [`TileStore::used`] where the store keeps anything on the disk: `None` while another copy of the
+    /// program has the system's folder and no place next to a file is written.
+    pub fn in_use(&self) -> Option<u64> {
+        let written = || self.places().writers().iter().any(|place| !place.refused());
+        (!self.shut() || written()).then(|| self.used())
     }
 
     /// Whether View looks next to a file under System Folder too: on macOS the system would ask the
@@ -718,11 +885,21 @@ impl TileStore {
         self.places().looks = always;
     }
 
+    /// Reads and writes the access lists next to a file by `lists` from now on: the
+    /// application's calls of its system. It says so once, before the first file. Without, the crate's
+    /// own on Linux; on another system nothing is written next to a file then.
+    pub fn set_access_lists(&self, lists: Arc<dyn AccessLists>) {
+        self.places().lists = Some(lists);
+    }
+
     /// Looks next to `file`, whose contents are `hash`, for a folder of tiles: an opening job's call,
     /// two seconds at most. `None` when the file's own path did not come, or the job is `stopped`.
     pub fn look(&self, file: &Path, hash: [u8; 32], stopped: impl Fn() -> bool) -> Option<Found> {
-        let looks = self.places().looks();
-        beside::look(file, hash, (looks, self.0.limit), stopped)
+        let (looks, lists) = {
+            let places = self.places();
+            (places.looks(), places.lists.clone())
+        };
+        beside::look(file, hash, lists, (looks, self.0.limit), stopped)
     }
 
     /// Takes in what an opening found next to its file, once, before anything asks for a tile of it
@@ -795,9 +972,27 @@ impl Shared {
         true
     }
 
+    /// Waits until `deadline` at most for the deletion of the closed documents; whether it is done.
+    fn gone(&self, deadline: Instant) -> bool {
+        let asked = self.asked.lock();
+        if !asked.unwrap_or_else(PoisonError::into_inner).delete || self.shut() {
+            return true;
+        }
+        let mut left = self.pending.left();
+        while self.deleting(&left) {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if wait.is_zero() {
+                return false;
+            }
+            let waited = self.pending.done.wait_timeout(left, wait);
+            left = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        left.deleted == self.asks.load(Ordering::SeqCst)
+    }
+
     /// [`TileStore::read`] of the system's folder, with the file's bytes.
     fn read(&self, key: &TileKey, raster: (u32, u32)) -> Option<((Tile, PageNotes), Vec<u8>)> {
-        if self.clearing() {
+        if self.mute() {
             return None;
         }
         let path = self.path(key);
@@ -873,7 +1068,7 @@ impl TileStore {
     pub fn finest_k1(&self, of: ([u8; 32], u64, usize)) -> Option<u32> {
         let beside = self.reading(&of.0);
         let beside = beside.iter().filter_map(|place| place.names().finest(of));
-        let system = (!self.0.clearing()).then(|| self.0.names.finest(of));
+        let system = (!self.0.mute()).then(|| self.0.names.finest(of));
         beside.max().max(system.flatten())
     }
 
@@ -894,7 +1089,7 @@ impl TileStore {
                 }
             }
         };
-        if !self.0.clearing() {
+        if !self.0.mute() {
             take(&self.0.names);
         }
         for place in self.reading(&of.0) {
@@ -925,9 +1120,8 @@ impl TileStore {
             .or_else(|| self.system_ppi_k(hash, options, page, ppi, ceiling))
     }
 
-    /// [`TileStore::ppi_k`] of the system's folder alone, for the interface thread: it touches no file
-    /// next to a PDF.
-    pub fn system_ppi_k(
+    /// [`TileStore::ppi_k`] of the system's folder alone.
+    fn system_ppi_k(
         &self,
         hash: &[u8; 32],
         options: u64,
@@ -935,7 +1129,7 @@ impl TileStore {
         ppi: u32,
         ceiling: u8,
     ) -> Option<u8> {
-        if self.0.clearing() {
+        if self.0.mute() {
             return None;
         }
         let path = self
@@ -1028,13 +1222,13 @@ impl TileStore {
             voice,
             asked,
             both,
+            rights,
         } = making;
         let folder = beside::folder_of(&file);
         let (mut shared, receiver) = Shared::new(root, self.bound(), names);
         shared.asked = Mutex::new(asked);
         shared.asks = AtomicU64::new(2);
         shared.beside = Some(Beside {
-            file,
             folder: folder.clone(),
             voice,
             system: Arc::clone(&self.0.shared),
@@ -1043,15 +1237,14 @@ impl TileStore {
             swept: AtomicBool::new(false),
             over: AtomicBool::new(false),
             age: beside::OTHERS_AGE,
-            #[cfg(unix)]
-            rights: Mutex::new(None),
+            rights,
         });
         #[cfg(test)]
         if let Some(set) = self.0.set {
             set(&mut shared);
         }
         let shared = Arc::new(shared);
-        match shared.start(folder, receiver) {
+        match shared.start(folder, receiver, None) {
             Ok(_) => Some(shared),
             Err(error) => {
                 tracing::warn!(%error, "no tiles next to the file: the thread did not start");
@@ -1075,11 +1268,14 @@ impl TileStore {
 
     /// Whether the thread has work in hand (its sweep, a write, files to go for a Clear, a bound, a
     /// closed document or another revision): [`used`] may still change.
-    ///
+    /// Not while another copy of the program has the folder.
     ///
     /// [`used`]: TileStore::used
     pub fn busy(&self) -> bool {
         self.stores().iter().any(|store| {
+            if store.shut() {
+                return false;
+            }
             let left = store.pending.left();
             left.messages > 0 || store.removing(&left)
         })
@@ -1181,7 +1377,7 @@ impl TileStore {
     }
 
     /// Waits until every queued message is handled and every file asked to go is gone (tests and
-    /// `tile_time`).
+    /// `tile_time`); first for the folder, where another copy of the program has it.
     pub fn settle(&self) {
         // The system's last: a place that cannot be written gives it its tiles.
         for store in self.stores() {
@@ -1194,39 +1390,65 @@ impl TileStore {
         }
     }
 
-    /// Waits for the deletion asked by [`TileStore::keep`], until `deadline` at most;
-    /// whether it is done. At once when none is asked or the thread has ended;
-    /// for no Clear, bound or other revision. First, whatever is asked, for the queues of the places
-    /// next to files, or one file seen and closed would leave nothing there: the last window's close
-    /// ends the program.
-    pub fn finish(&self, deadline: Instant) -> bool {
-        for place in self.places().writers() {
-            if !place.finished(deadline) {
-                return false;
-            }
+    /// The application's end: waits for the deletion asked by [`TileStore::keep`]; whether it
+    /// is done. Two ends. Until `places` at most for what lies next to files: the queued
+    /// writes, or one file seen and closed would leave nothing there, a Clear, and the end of a closed
+    /// file's place, for no start removes what is left there. Until `system` at most for the system's
+    /// folder, whose rest the next start removes: at once when nothing is asked to go or the thread has
+    /// ended, for no bound or other revision. A Clear not worked off leaves its marker there and in the
+    /// written places, by a thread of its own begun before any wait; a disk that hangs altogether loses
+    /// it, as a crash does.
+    pub fn finish(&self, places: Instant, system: Instant) -> bool {
+        let marked = self.mark_clears();
+        let writers = self.places().writers();
+        // Every one, whatever the first says.
+        let all = |finished, place: &Arc<Shared>| place.finished(places) && finished;
+        let finished = writers.iter().fold(true, all);
+        let gone = self.0.gone(system);
+        if let Some(marked) = marked {
+            let wait = system.saturating_duration_since(Instant::now());
+            marked.recv_timeout(wait).ok();
         }
-        let asked = self.0.asked.lock();
-        if !asked.unwrap_or_else(PoisonError::into_inner).delete {
-            return true;
+        finished && gone
+    }
+
+    /// Starts the helper that leaves the markers of the Clears not worked off, the system's first; it
+    /// answers once they are written. `None` where there is no such Clear.
+    fn mark_clears(&self) -> Option<Receiver<()>> {
+        let mut stores = self.stores();
+        stores.reverse();
+        // Another copy's folder is not this one's to clear.
+        stores.retain(|store| store.clearing() && !store.shut());
+        if stores.is_empty() {
+            return None;
         }
-        let pending = &self.0.pending;
-        let mut left = pending.left();
-        while self.0.deleting(&left) {
-            let wait = deadline.saturating_duration_since(Instant::now());
-            if wait.is_zero() {
-                return false;
-            }
-            let waited = pending.done.wait_timeout(left, wait);
-            left = waited.unwrap_or_else(PoisonError::into_inner).0;
-        }
-        left.deleted == self.0.asks.load(Ordering::SeqCst)
+        let (sender, receiver) = sync_channel(1);
+        std::thread::Builder::new()
+            .name("tile marker".to_string())
+            .spawn(move || {
+                for store in stores {
+                    store.mark_clear();
+                }
+                sender.send(()).ok();
+            })
+            .ok()?;
+        Some(receiver)
     }
 
     /// Whether the file of `key` is on disk (not read: [`TileStore::read`] checks it), next to the file by
-    /// the names known alone; `false` while a Clear is not worked off.
+    /// the names known alone; `false` while a Clear is not worked off. A worker's call: it asks the
+    /// disk, for the names are empty while the start's sweep runs.
     pub fn has(&self, key: &TileKey) -> bool {
         self.reading(&key.hash).iter().any(|place| place.has(key))
-            || !self.0.clearing() && self.0.path(key).is_file()
+            || !self.0.mute() && self.0.path(key).is_file()
+    }
+
+    /// [`TileStore::has`] for the interface thread, by the names in memory alone: a file that
+    /// went behind them is still told, one the start's sweep has not come to is not. Of the system's
+    /// folder none while a Clear is not worked off: its names go only when the thread takes it up.
+    pub fn known(&self, key: &TileKey) -> bool {
+        self.reading(&key.hash).iter().any(|place| place.has(key))
+            || !self.0.mute() && self.0.names.holds(key)
     }
 
     /// Whether the tile of `key` on disk is free ([`Tile::free`]), by the first bytes of its file: read
@@ -1234,9 +1456,7 @@ impl TileStore {
     pub(crate) fn free(&self, key: &TileKey) -> bool {
         (self.reading(&key.hash).iter())
             .find_map(|place| place.free(key))
-            .unwrap_or_else(|| {
-                !self.0.clearing() && is_free(&self.0.path(key), key).unwrap_or(false)
-            })
+            .unwrap_or_else(|| !self.0.mute() && is_free(&self.0.path(key), key).unwrap_or(false))
     }
 }
 
@@ -1312,10 +1532,18 @@ fn make_folder(folder: &Path) -> io::Result<()> {
     builder.create(folder)
 }
 
-/// The store's thread ([`work`]); wherever that ends, a Clear not worked off leaves its marker for
-/// the next start.
-fn run(shared: &Shared, folder: &Path, receiver: &Receiver<Message>) {
-    work(shared, folder, receiver);
+/// The store's thread ([`work`]), once the folder is this copy's; wherever that ends, a Clear not
+/// worked off leaves its marker for the next start. One asked of a store that never had the folder is
+/// forgotten: its marker would throw away the other copy's tiles. The `lock` goes last.
+fn run(shared: &Shared, folder: &Path, receiver: &Receiver<Message>, lock: Option<Lock>) {
+    let mut wake = None;
+    if let Some(lock) = lock.as_ref().filter(|_| shared.shut()) {
+        if !lock.wait(shared, receiver) {
+            return;
+        }
+        wake = Some(&*lock.wake);
+    }
+    work(shared, folder, receiver, wake);
     if shared.clearing() && shared.at_hand() {
         mark(&shared.root);
     }
@@ -1330,8 +1558,14 @@ fn run(shared: &Shared, folder: &Path, receiver: &Receiver<Message>) {
 /// another while the queue is empty, one after a message only while at most half the queue is
 /// unhandled, so that it never fills up behind them; the work ahead keeps to that half
 /// ([`TileStore::write_waiting`]). Behind more messages than that only as much goes as was written,
-/// while the disk is over its bound ([`after_message`]).
-fn work(shared: &Shared, folder: &Path, receiver: &Receiver<Message>) {
+/// while the disk is over its bound ([`after_message`]). `wake` is called once the sweep is over
+/// ([`Own::wake`]).
+fn work(
+    shared: &Shared,
+    folder: &Path,
+    receiver: &Receiver<Message>,
+    wake: Option<&(dyn Fn() + Send + Sync)>,
+) {
     shared.goes();
     let at_hand = shared.at_hand();
     if shared.beside.is_some() && at_hand && fs::symlink_metadata(marker(&shared.root)).is_ok() {
@@ -1359,6 +1593,9 @@ fn work(shared: &Shared, folder: &Path, receiver: &Receiver<Message>) {
     deletion.choose(&index, shared.bound.load(Ordering::SeqCst), &shared.gate);
     shared.publish(&index, &deletion);
     shared.pending.finish();
+    if let Some(wake) = wake {
+        wake();
+    }
     loop {
         if deletion.is_empty() && shared.ends(deletion.count) {
             return;
@@ -1520,9 +1757,9 @@ fn document_of(path: &Path) -> Option<([u8; 32], &str)> {
     Some((hash, path.file_name()?.to_str()?))
 }
 
-/// The level and cell of the tile file `name` of the document `hash` held at k 1 ([`tile_name`]);
-/// `None` for another k or a name not of a tile.
-fn cell_of(hash: [u8; 32], name: &str) -> Option<(StoredLevel, (u32, u32))> {
+/// The level, the k and the cell of the tile file `name` of the document `hash` ([`tile_name`]);
+/// `None` for a k no tile has or a name not of a tile.
+fn cell_of(hash: [u8; 32], name: &str) -> Option<(StoredLevel, u8, (u32, u32))> {
     let mut parts = name.strip_suffix(".tile")?.split('-');
     let options = u64::from_str_radix(parts.next()?, 16).ok()?;
     let page = parts.next()?.parse().ok()?;
@@ -1530,7 +1767,7 @@ fn cell_of(hash: [u8; 32], name: &str) -> Option<(StoredLevel, (u32, u32))> {
     let k: u8 = parts.next()?.parse().ok()?;
     let column = parts.next()?.parse().ok()?;
     let row = parts.next()?.parse().ok()?;
-    if k != 1 || parts.next().is_some() {
+    if !matches!(k, 1 | 2 | 4) || parts.next().is_some() {
         return None;
     }
     let level = StoredLevel {
@@ -1539,14 +1776,16 @@ fn cell_of(hash: [u8; 32], name: &str) -> Option<(StoredLevel, (u32, u32))> {
         page,
         ppi,
     };
-    Some((level, (column, row)))
+    Some((level, k, (column, row)))
 }
 
 /// The index of the cells held at k 1 among the `names` of the document `hash`.
 fn cells_of(hash: [u8; 32], names: &HashSet<String>) -> Cells {
     let mut cells = Cells::new();
-    for (level, cell) in names.iter().filter_map(|name| cell_of(hash, name)) {
-        cells.entry(level).or_default().insert(cell);
+    for (level, k, cell) in names.iter().filter_map(|name| cell_of(hash, name)) {
+        if k == 1 {
+            cells.entry(level).or_default().insert(cell);
+        }
     }
     cells
 }
@@ -1694,14 +1933,17 @@ fn store(
     noted: Option<&mut HashSet<PathBuf>>,
 ) -> io::Result<Option<(PathBuf, u64)>> {
     let folder = shared.root.join(hex(&key.hash));
-    match &shared.beside {
+    // One reading for all: the document's own, whatever was opened from its path since.
+    let rights = (shared.beside.as_ref()).map(|beside| beside.rights(&key.hash));
+    match shared.beside.as_ref().zip(rights.as_ref()) {
         Some(beside) => make_folders(shared, beside, &folder)?,
         None => make_folder(&folder)?,
     }
+    let rights = rights.as_ref();
     if let Some(record) = k_name(key.options, key.page, key.ppi, ceiling) {
         let k_path = folder.join(&record);
         let old = noted.as_ref().is_some_and(|noted| !noted.contains(&k_path));
-        if (old || !k_path.exists()) && replace(shared, &k_path, &[key.k]).is_ok_and(|done| done) {
+        if (old || !k_path.exists()) && replace(rights, &k_path, &[key.k]).is_ok_and(|done| done) {
             shared.names.put(&k_path);
             if let Some(noted) = noted {
                 noted.insert(k_path);
@@ -1710,34 +1952,24 @@ fn store(
     }
     let path = folder.join(tile_name(key));
     let length = u64::try_from(file.len()).unwrap_or(u64::MAX);
-    let replaced = replace(shared, &path, file)?;
+    let replaced = replace(rights, &path, file)?;
     Ok(replaced.then(|| (path, whole_blocks(length))))
 }
 
 /// Writes `bytes` to a new `<name>.<number>.tmp` beside `path`, then renames it over that; whether the
 /// rename went. The number is drawn at random and nothing of that name may be there: two computers
 /// may have one process id, and a name that can be guessed may be a stranger's link. Next to a file
-/// it takes its name with the rights of the PDF ([`Beside::give_rights`]).
-fn replace(shared: &Shared, path: &Path, bytes: &[u8]) -> io::Result<bool> {
+/// it has the `rights` of the PDF before the first byte ([`Rights::create`]).
+fn replace(rights: Option<&Rights>, path: &Path, bytes: &[u8]) -> io::Result<bool> {
     let number = RandomState::new().hash_one(path);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".{number}.tmp"));
     let tmp = path.with_file_name(name);
-    let mut new = fs::OpenOptions::new();
-    new.write(true).create_new(true);
-    // Next to a file it is closed to others until it has its rights.
-    #[cfg(unix)]
-    if shared.beside.is_some() {
-        std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
-    }
-    let mut file = new.open(&tmp)?;
+    let mut file = match rights {
+        Some(rights) => rights.create(&tmp)?,
+        None => fs::File::create_new(&tmp)?,
+    };
     let written = file.write_all(bytes);
-    #[cfg(unix)]
-    if let Some(beside) = &shared.beside {
-        beside.give_rights(&file, shared.asks.load(Ordering::SeqCst));
-    }
-    #[cfg(not(unix))]
-    let _ = shared;
     drop(file);
     let renamed = written.map(|()| fs::rename(&tmp, path).is_ok());
     if !renamed.as_ref().is_ok_and(|renamed| *renamed) {
@@ -3270,6 +3502,7 @@ mod tests {
 
 
 
+
     #[test]
     #[ignore = "a probe, run by hand with --release"]
     fn quit_while_files_go() {
@@ -3322,6 +3555,44 @@ mod tests {
         });
         assert_eq!(on_disk(&store), (0, false));
         drop(store);
+
+        // the quit itself, with the setting that deletes the closed documents' tiles: the end's
+        // wait and the drop of the program's store.
+        for clearing in ["the opening", "the bound to a sixteenth", "a Clear"] {
+            let mut longest = Duration::ZERO;
+            for _ in 0..20 {
+                // The marker of a Clear cut short would empty the next round's folder.
+                fs::remove_dir_all(&folder).unwrap();
+                fill_blocks(&folder, files);
+                let own = Own {
+                    lets_go: Duration::from_millis(20),
+                    again: WAIT_STEP,
+                    wake: Arc::new(|| {}),
+                };
+                let first = if clearing == "the opening" { 16 } else { 1 };
+                let store = TileStore::open_own(&folder, bound / first, own).unwrap();
+                if clearing != "the opening" {
+                    store.settle();
+                    assert_eq!(store.used(), count * BLOCK, "the files of this round");
+                }
+                match clearing {
+                    "a Clear" => store.clear(),
+                    "the opening" => {}
+                    _ => store.set_bound(bound / 16),
+                }
+                store.keep(HashSet::new(), DiskPlace::System, true);
+                let shared = Arc::clone(&store.0.shared);
+                let started = Instant::now();
+                store.finish(
+                    started + Duration::from_secs(2),
+                    started + Duration::from_millis(80),
+                );
+                drop(store);
+                longest = longest.max(started.elapsed());
+                shared.ended(Instant::now() + Duration::from_secs(600));
+            }
+            println!("{clearing}: the longest quit of 20 {longest:?}");
+        }
         fs::remove_dir_all(&folder).ok();
     }
 
@@ -3571,7 +3842,8 @@ mod tests {
         };
         let finish = |wait: Duration| {
             let store = store.clone();
-            returns("finish", move || store.finish(Instant::now() + wait))
+            let end = Instant::now() + wait;
+            returns("finish", move || store.finish(end, end))
         };
         let shut = || store.0.gate.state.lock().unwrap().shut;
         keep(true);
@@ -3593,7 +3865,8 @@ mod tests {
 
         let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
         store.keep(HashSet::new(), DiskPlace::System, true);
-        assert!(store.finish(Instant::now() + Duration::from_secs(60)));
+        let far = Instant::now() + Duration::from_secs(60);
+        assert!(store.finish(far, far));
         assert_eq!(names(&store.0.root), [] as [PathBuf; 0]);
         assert_eq!(store.used(), 0);
         fs::remove_dir_all(&folder).ok();
@@ -3606,7 +3879,7 @@ mod tests {
             shared.slice = Duration::ZERO;
             set(shared);
         };
-        TileStore::open_with(folder, bound, ENGINE_REV, set).unwrap()
+        TileStore::open_with(folder, bound, (ENGINE_REV, None), set).unwrap()
     }
 
     /// Waits until the store's thread comes to the gate shut.
@@ -3651,7 +3924,8 @@ mod tests {
         assert!(store.busy());
         let ended = store.clone();
         let done = returns("finish", move || {
-            ended.finish(Instant::now() + Duration::from_secs(2))
+            let end = Instant::now() + Duration::from_secs(2);
+            ended.finish(end, end)
         });
         assert!(done, "the end waits for the closed documents alone");
         returns("the last handle's drop", move || drop(store));
@@ -3661,6 +3935,118 @@ mod tests {
         store.settle();
         assert_eq!(names(&document).len(), 2, "a tile and its record");
         assert_eq!(store.used(), on_disk(&store).0);
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// Waits until `done`, 60 s at most.
+    pub(super) fn until(what: &str, done: impl Fn() -> bool) {
+        let far = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < far, "{what}");
+            std::thread::sleep(WAIT_STEP);
+        }
+    }
+
+    /// The program's store, the folder asked for again every 2 ms.
+    fn own(folder: &Path, lets_go: Duration, wake: impl Fn() + Send + Sync + 'static) -> TileStore {
+        let own = Own {
+            lets_go,
+            again: WAIT_STEP,
+            wake: Arc::new(wake),
+        };
+        TileStore::open_own(folder, TILE_DISK_BYTES, own).unwrap()
+    }
+
+    /// of two copies of the program on one folder the first alone has it. The second answers
+    /// nothing, writes nothing, clears nothing and deletes nothing, holds nobody, and takes over once
+    /// the first has ended.
+    #[test]
+    fn one_copy_has_the_folder() {
+        const FAR: Duration = Duration::from_secs(60);
+        let folder = folder("two-copies");
+        let first = own(&folder, FAR, || {});
+        first.keep(open(&[1]), DiskPlace::System, true);
+        let files = four(&first);
+        let document = document_folder(&first, 1);
+
+        let woken = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&woken);
+        let second = own(&folder, FAR, move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let (old, new) = (tile_of(1, 0), tile_of(2, 0));
+        second.keep(open(&[2]), DiskPlace::System, true);
+        second.write(Arc::clone(&new), Arc::default(), 4);
+        let batch = second.write_waiting([tile_of(2, 1)], &Arc::default(), 1, &Cancel::new());
+        assert_eq!(batch.written, 0);
+        // It has taken up all it was told: only its start is left.
+        until("its messages", || second.0.pending.left().messages == 1);
+        assert!(second.shut() && !second.takes(&[2; 32]));
+        assert!(!second.busy() && second.used() == 0 && second.in_use().is_none());
+        assert!(!second.has(&old.key) && !second.known(&old.key) && !second.free(&old.key));
+        assert!(second.read(&old.key, (2048, 2048), 4).is_none());
+        assert_eq!(second.ppi_k(&[1; 32], 0xab, 1, 72, 4), None);
+        assert_eq!(second.cells_k1(&StoredLevel::of(&old.key)).len(), 0);
+        assert!(second.finish(Instant::now(), Instant::now()), "at once");
+
+        let third = own(&folder, FAR, || {});
+        third.clear();
+        let far = Instant::now() + FAR;
+        assert!(third.finish(far, far));
+        returns("the third's drop", move || drop(third));
+        assert!(!marker(&first.0.root).exists(), "no marker");
+        first.settle();
+        assert_eq!(names(&document), files, "the first's");
+        assert!(!document_folder(&first, 2).exists(), "nothing written");
+        assert!(first.has(&old.key) && woken.load(Ordering::SeqCst) == 0);
+
+        drop(first);
+        second.settle();
+        until("the wake", || woken.load(Ordering::SeqCst) == 1);
+        assert!(!second.shut() && second.takes(&[2; 32]));
+        assert!(!document.exists(), "the closed document's");
+        second.write(Arc::clone(&new), Arc::default(), 4);
+        second.settle();
+        assert!(second.has(&new.key));
+        assert_eq!(second.in_use(), Some(on_disk(&second).0));
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+        drop(second);
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// a quit waits for a removal that takes long neither at the end's wait, though the places
+    /// next to files have a far end, nor at the drop of the program's store; a Clear asked meanwhile
+    /// has its marker, and the next start removes the files.
+    #[test]
+    fn a_slow_removal_holds_no_quit() {
+        let folder = folder("slow-removal");
+        let store = own(&folder, Duration::from_millis(20), || {});
+        store.keep(open(&[1]), DiskPlace::System, true);
+        let files = four(&store);
+        let (shared, document) = (Arc::clone(&store.0.shared), document_folder(&store, 1));
+        shared.stall.on.store(true, Ordering::SeqCst);
+        store.keep(HashSet::new(), DiskPlace::System, true);
+        until("the removal", || shared.stall.there.load(Ordering::SeqCst));
+        store.clear();
+        let ends = store.clone();
+        let done = returns("finish", move || {
+            let now = Instant::now();
+            ends.finish(
+                now + Duration::from_secs(60),
+                now + Duration::from_millis(20),
+            )
+        });
+        assert!(!done, "files are left");
+        until("the marker of the Clear", || marker(&shared.root).exists());
+        returns("the last handle's drop", move || drop(store));
+        assert!(shared.alive.load(Ordering::SeqCst), "the thread is let go");
+        assert_eq!(names(&document), files);
+
+        shared.stall.on.store(false, Ordering::SeqCst);
+        until("the thread's end", || !shared.alive.load(Ordering::SeqCst));
+        let store = TileStore::open(&folder, TILE_DISK_BYTES).unwrap();
+        store.settle();
+        assert_eq!(names(&store.0.root), [] as [PathBuf; 0]);
         fs::remove_dir_all(&folder).ok();
     }
 

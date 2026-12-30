@@ -5,18 +5,19 @@
 //!
 //! Units: the area is in logical pixels, with `Area::scale` device pixels per logical pixel; the
 //! view's scale is in logical pixels per point; its level, the scale times the display's scale,
-//! is in device pixels per point. A picture is drawn at `ppi = max(1, round(72 · level))`; from
-//! 24 ppi up the level of Fit ([`whole_ppi`]) and of a step of zoom at rest ([`Zoom::Near`]) is of a
-//! whole one.
+//! is in device pixels per point. A picture is drawn at `ppi = max(1, round(72 · level))`, of a page
+//! of lines alone rounded down; from 24 ppi up the level of Fit ([`whole_ppi`]) and of a step of zoom
+//! at rest ([`Zoom::Near`]) is of a whole one. Under it a page of lines alone is drawn up to twice
+//! finer than the window's pixels and shrunk by the window ([`View::ppi`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use ifpdf_view_drawing::{
-    Composite, Drawn, Field, ImageFilter, InkKind, Look, ObjectProfiles, Offsets, Overlay,
-    PageBoxes, Print, ROUGH_K, Region, Repeat, ShownInks, TILE_SIDE, Tile, TileKey, ViewImage,
-    WideColor,
+    Composite, Drawn, Field, ImageFilter, InkKind, LineWeight, Look, ObjectProfiles, Offsets,
+    Overlay, PageBoxes, Print, ROUGH_K, Region, Repeat, ShownInks, TILE_SIDE, Tile, TileKey,
+    ViewImage, WideColor,
 };
 use ifpdf_view_extension::AreaShapes;
 use ifpdf_view_qc::{Apart, Flexo, Marks};
@@ -46,7 +47,9 @@ use crate::units::Units;
 /// The least and the greatest level, device pixels per point.
 pub const MIN_LEVEL: f64 = 1.0 / 64.0;
 pub const MAX_LEVEL: f64 = 64.0;
-/// The least ppi Fit ([`whole_ppi`]) and a step of zoom ([`Zoom::Near`]) make a whole one.
+/// The least ppi Fit ([`whole_ppi`]) and a step of zoom ([`Zoom::Near`]) make a whole one. Under it the
+/// step to a whole one would be seen, and a page of lines alone is drawn finer instead
+/// (`View::finer_ppi`).
 const LEAST_WHOLE: f64 = 24.0;
 /// How far off a whole ppi a level's own rounding can leave it.
 const GRAIN: f64 = 1e-6;
@@ -288,9 +291,10 @@ pub enum DrawState {
 pub(crate) enum Coming {
     #[default]
     Nothing,
-    /// A file is being read, on the workers that draw: the document shown stands still.
+    /// A file is being read, for less than [`crate::session::READING`]: the document shown stands
+    /// still.
     Reads,
-    /// The PDF of a file read is being made, apart from those workers: the document shown lives.
+    /// The reading goes on, or a PDF of the file read is being made: the document shown lives.
     Makes,
 }
 
@@ -390,7 +394,16 @@ pub(crate) struct Need {
     pub visible: Region,
 }
 
+/// The page, the ppi and the weight of the lines of a picture: pictures of one ppi stand for several
+/// zooms.
+pub(crate) type PictureOf = (usize, u32, LineWeight);
+
 impl Need {
+    /// What the need's picture is of.
+    pub(crate) fn of(&self) -> PictureOf {
+        (self.page, self.ppi, self.drawn.lines)
+    }
+
     /// The sheet's cells the need asks.
     pub(crate) fn cells(&self) -> Vec<(u32, u32)> {
         self.cells_of(self.region)
@@ -877,6 +890,9 @@ pub struct View {
     pub(crate) shown_key: Option<ShownKey>,
     /// The shown image is of the quick k = 1 tiles: `max_k` 4 tiles follow.
     pub(crate) shown_quick: bool,
+    /// The shown image was sharp and up to date when the tab was hidden, and nothing it is drawn
+    /// with has changed since.
+    pub(crate) stands: bool,
     /// The k of the shown image's tiles.
     pub(crate) shown_k: u8,
     /// The plates job in flight: its need.
@@ -972,6 +988,9 @@ pub struct View {
     /// The quality control tool that is on, none when a window
     /// opens; kept while the window lives, never stored.
     pub(crate) check: Option<&'static str>,
+    /// Another document of its window is shown over it and it is not drawn
+    /// ([`crate::Session::hidden`]).
+    pub(crate) hidden: bool,
     /// Simulate Seamless Print is on; kept while the window
     /// lives, never stored. The frame in effect is the treatment's.
     pub(crate) repeat: bool,
@@ -1096,6 +1115,47 @@ impl View {
     }
 }
 
+impl View {
+    /// This view, made anew over a version that adds to the one before, with the layers and the ink
+    /// shown alone by what that version lists.
+    pub(crate) fn listing(self, crossing: Crossing) -> View {
+        let mut inks = self.inks;
+        if crossing.inks_shown {
+            inks.show_all();
+        }
+        View {
+            layers: crossing.layers,
+            inks,
+            ..self
+        }
+    }
+
+    /// This view with the picture `old` shows, until its own first one is complete, is refused or is
+    /// stopped ([`View::drop_picture_before`]): no empty page stands between them. For the same page at the same place. It is no picture of this document's
+    /// (`shown_key`), so all of its own is asked for.
+    pub(crate) fn under_picture_of(self, old: &View) -> View {
+        View {
+            shown: old.shown.clone(),
+            shown_quick: old.shown_quick,
+            stands: false,
+            shown_k: old.shown_k,
+            shown_treatment: old.shown_treatment.clone(),
+            overview: old.overview.clone(),
+            ..self
+        }
+    }
+
+    /// Takes the picture of [`View::under_picture_of`] away: none of this document's is to come.
+    pub(crate) fn drop_picture_before(&mut self) {
+        if self.shown.is_some() && self.shown_key.is_none() {
+            self.shown = None;
+            self.shown_treatment = None;
+            self.shown_quick = false;
+            self.overview = None;
+        }
+    }
+}
+
 /// What of a view holds in another version of its file ([`View::reloaded`]).
 pub(crate) struct Crossing {
     /// The page shown: the old one, or the last where there are fewer.
@@ -1149,6 +1209,7 @@ impl View {
             media: _,
             mode: _,
             check: _,
+            hidden: _,
             repeat: _,
             display: _,
             display_ppi: _,
@@ -1167,6 +1228,7 @@ impl View {
             shown: _,
             shown_key: _,
             shown_quick: _,
+            stands: _,
             shown_k: _,
             in_flight: _,
             flight_call: _,
@@ -1262,6 +1324,7 @@ impl Default for View {
             shown: None,
             shown_key: None,
             shown_quick: false,
+            stands: false,
             shown_k: 0,
             in_flight: None,
             flight_call: FlightCall::default(),
@@ -1303,6 +1366,7 @@ impl Default for View {
             media: false,
             mode: Mode::Preview,
             check: None,
+            hidden: false,
             repeat: false,
             before: None,
             marked: None,
@@ -1407,13 +1471,63 @@ impl View {
         self.scale * self.area.scale
     }
 
-    /// The ppi a picture of the view is drawn at.
+    /// The most pieces of the window's surface a picture finer than the window's pixels comes to
+    /// ([`View::finer_ppi`]): the renderer has 961 places for all windows and keeps one for three
+    /// frames, each of which can bring a wholly new picture, and the ground and the drawer Pages stand
+    /// beside them.
+    pub const FINER_PIECES: u32 = 280;
+
+    /// The ppi a picture of the view is drawn at: [`View::finer_ppi`] where there is one, else
+    /// that of the window's pixels.
     pub fn ppi(&self) -> u32 {
+        (self.finer_ppi()).unwrap_or_else(|| ppi_of(self.level(), self.lines))
+    }
+
+    /// The ppi of a picture finer than the window's pixels, which the window shrinks smoothly:
+    /// of a page of lines alone under
+    /// [`LEAST_WHOLE`], where the view's ppi is not whole and a picture of a whole one would be
+    /// stretched, some of its columns doubled. It is the greatest whole ppi up to twice the view's
+    /// whose picture has at most [`View::FINER_PIECES`] pieces; `None` where even the least has more, and
+    /// everywhere else. The pieces are those of all a picture is asked for ([`asked`]) at the worst
+    /// place on the page, so that a pan never changes the ppi.
+    fn finer_ppi(&self) -> Option<u32> {
+        let ppi = 72.0 * self.level();
+        if !self.lines || ppi >= LEAST_WHOLE || (ppi - ppi.round()).abs() <= GRAIN {
+            return None;
+        }
+        let [left, top, right, bottom] = self.shown_stage()?;
+        let (area, piece) = (self.area, f64::from(TILE_SIDE));
+        let sides = [(right - left, area.width), (bottom - top, area.height)];
+        let pieces = |finer: u32| -> f64 {
+            let finer = f64::from(finer);
+            let along = |(side, room): (f64, f64)| {
+                let whole = (side * finer / 72.0).ceil() / piece;
+                let asked = room * area.scale * finer / ppi / piece;
+                whole.ceil().min(asked.ceil() + 3.0)
+            };
+            sides.into_iter().map(along).product()
+        };
+        let least = (ppi - GRAIN).ceil().max(1.0) as u32;
+        let most = (2.0 * ppi + GRAIN).floor() as u32;
+        (least..=most)
+            .rev()
+            .find(|finer| pieces(*finer) <= f64::from(View::FINER_PIECES))
+    }
+
+    /// The ppi of the window's own pixels: what a distance on the screen goes by, a click's reach among
+    /// them. That of the picture ([`View::ppi`]) wherever this one is not finer.
+    pub(crate) fn window_ppi(&self) -> u32 {
         ppi_of(self.level(), self.lines)
     }
 
-    /// Every page of the document is of lines alone, thin on the pixels of the display: its picture
-    /// is never of more pixels than the window shows it on, and is to be shown pixel for pixel.
+    /// Whether the view's picture is finer than the window's pixels, to be shrunk smoothly.
+    pub fn finer(&self) -> bool {
+        self.finer_ppi().is_some()
+    }
+
+    /// Every page of the document is of lines alone, thin on the pixels of the display: its picture is
+    /// to be shown pixel for pixel, but where it is of more pixels than the window shows it on
+    /// ([`View::finer`]).
     pub fn lines(&self) -> bool {
         self.lines
     }
@@ -1676,8 +1790,9 @@ impl View {
         (self.treatment.as_deref()).map_or(ImageFilter::Document, |treatment| treatment.images)
     }
 
-    /// How the window draws its page: the view's layers, [`View::images`] and, on a page of lines
-    /// alone, their weight on the display the window stands on now.
+    /// How the window draws its page, its look: the view's layers, [`View::images`] and, on a page of
+    /// lines alone, their weight on the display the window stands on now. A picture is asked by
+    /// [`View::drawn_at`].
     pub(crate) fn drawn(&self) -> Drawn {
         let lines = self.lines.then(|| self.line_width.weight(self.area.scale));
         Drawn {
@@ -1685,6 +1800,28 @@ impl View {
             lines: lines.unwrap_or_default(),
             ..self.read_as()
         }
+    }
+
+    /// The look for a picture of `ppi` the window shows at the present zoom: where the view's own is
+    /// finer than the window's pixels, the lines of one that is shrunk are as much thicker; those of
+    /// one that is stretched stay ([`LineWeight::finer`]).
+    pub(crate) fn drawn_at(&self, ppi: u32) -> Drawn {
+        let mut drawn = self.drawn();
+        if self.finer() {
+            let ratio = f64::from(ppi) / (72.0 * self.level());
+            drawn.lines = drawn.lines.finer(ratio);
+        }
+        drawn
+    }
+
+    /// The look of the view's own picture: [`View::drawn_at`] its ppi.
+    pub(crate) fn picture_drawn(&self) -> Drawn {
+        self.drawn_at(self.ppi())
+    }
+
+    /// The page, the ppi and the weight of lines of the view's own picture.
+    pub(crate) fn picture_of(&self) -> PictureOf {
+        (self.page, self.ppi(), self.picture_drawn().lines)
     }
 
     /// How the page is drawn for what reads its plates, whatever the window's tool: the view's
@@ -1706,8 +1843,9 @@ impl View {
 
     /// Whether an opening of the window is in flight, or the window waits for its level ahead:
     /// it reads as not yet open. The
-    /// document it still shows is drawn, read and searched while the PDF of the other is made: what
-    /// only needs that document asks [`View::stands_still`].
+    /// document it still shows is drawn, read and searched but for the first 100 ms of the other's
+    /// reading: what only needs that document asks [`View::stands_still`]; that another file is on
+    /// its way tells [`View::being_opened`].
     pub fn opening(&self) -> bool {
         self.comes() || self.prepare.waits.is_some()
     }
@@ -1717,11 +1855,19 @@ impl View {
         self.coming != Coming::Nothing
     }
 
-    /// Whether the document shown asks for nothing: a file is being read in its place, by the
-    /// workers that draw. `being_opened() && !stands_still()`: the PDF of the other file is being
-    /// made, up to a minute, and the document shown is worked with.
+    /// Whether the document shown asks for nothing: a file has been read in its place for less than
+    /// 100 ms, and an ordinary one comes before a picture would. `being_opened() && !stands_still()`:
+    /// the other file takes longer, seconds for its reading or up to a minute for the making of its
+    /// PDF, and the document shown is worked with.
     pub fn stands_still(&self) -> bool {
         self.coming == Coming::Reads
+    }
+
+    /// Whether the document asks for nothing to be drawn, read or searched: it stands still or is
+    /// hidden behind another tab. A place led by a link and an area wished go on in a hidden one, and
+    /// ask [`View::stands_still`] alone.
+    pub(crate) fn asks_nothing(&self) -> bool {
+        self.hidden || self.stands_still()
     }
 
     /// Whether an opening of the window is in flight, the wait for the level ahead left out: the
@@ -1859,6 +2005,15 @@ impl View {
         self.shown_key.as_ref().is_some_and(|key| {
             key.page == self.page && self.field(key.field.sheet, key.ppi) == key.field
         })
+    }
+
+    /// Whether the sharp picture kept while the tab was hidden is still of what the window shows:
+    /// its page, ppi and weight of lines on `field`, all of `visible` in it.
+    pub(crate) fn kept_stands(&self, field: &Field, visible: Region) -> bool {
+        self.stands
+            && self.shown_key.as_ref().is_some_and(|key| {
+                key.is_of(self.picture_of()) && key.field == *field && contains(key.region, visible)
+            })
     }
 
     /// How far past the field's own edge the window reads at `ppi`: its shift's reach, for the
@@ -2390,7 +2545,8 @@ fn whole_ppi(scale: f64, display: f64) -> f64 {
 }
 
 /// The ppi of a level: `max(1, round(72 · level))`; of a page of `lines` alone rounded down, so that
-/// the window never shrinks its picture, and a row with a line in it never falls out. The grain keeps
+/// the window never shrinks a picture it shows pixel for pixel, and a row with a line in it never falls
+/// out (the finer picture of [`View::ppi`] is shrunk smoothly). The grain keeps
 /// a whole ppi that the level's own rounding left a little under itself, and a level half way between
 /// two of them, where steps of zoom there and back come to it a little off, at the upper one.
 pub(crate) fn ppi_of(level: f64, lines: bool) -> u32 {

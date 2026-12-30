@@ -4,11 +4,9 @@
 //! the pages once it is done, without a word of a text; that a file
 //! has none of them says nothing of the file.
 
-use std::collections::BTreeSet;
-
-use crate::color_walk::{numbers, ranges};
 use crate::info::{ColorSpaceData, Context, InkKind, IntentData, Pages};
 use crate::intent_profile::PDFX;
+use crate::layers::joined;
 use crate::{ColorClass, ColorFacts, FileInfo, ObjectKind, info};
 
 /// The facts of a file meant for CMYK print.
@@ -109,9 +107,8 @@ pub(crate) fn converted(data: &info::Data) -> (Pages, Pages) {
     for space in data.color_spaces.iter().filter(|s| prints(&s.contexts)) {
         match (space.family.as_str(), space.components) {
             ("ICCBased", 3) if by_profile => {
-                let named: BTreeSet<u32> = profiles().flat_map(|of| numbers(&of.pages)).collect();
-                let rest = numbers(&space.pages).difference(&named).copied().collect();
-                rgb.extend(ranges(&rest));
+                let named = profiles().flat_map(|of| of.pages.iter().copied()).collect();
+                rgb.extend(without(joined(space.pages.clone()), &joined(named)));
             }
             ("DeviceRGB" | "CalRGB", _) | ("ICCBased", 3) => rgb.extend(&space.pages),
             ("Lab", _) => lab.extend(&space.pages),
@@ -125,6 +122,30 @@ pub(crate) fn converted(data: &info::Data) -> (Pages, Pages) {
         }
     }
     (rgb, lab)
+}
+
+/// The pages of `pages` that are not of `named`, both sorted and joined.
+fn without(pages: Pages, named: &Pages) -> Pages {
+    let mut rest = Pages::new();
+    let mut named = named.iter().peekable();
+    for [mut from, to] in pages {
+        while from <= to {
+            while named.next_if(|[_, last]| *last < from).is_some() {}
+            let next = named.peek().filter(|[first, _]| *first <= to);
+            let Some([first, last]) = next else {
+                rest.push([from, to]);
+                break;
+            };
+            if from < *first {
+                rest.push([from, first - 1]);
+            }
+            let Some(after) = last.checked_add(1) else {
+                break;
+            };
+            from = after;
+        }
+    }
+    rest
 }
 
 /// The intents that differ, the used one being the first of the digest `used`, a PDF/X one before the

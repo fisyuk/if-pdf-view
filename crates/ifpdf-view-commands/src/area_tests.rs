@@ -11,14 +11,15 @@ use ifpdf_view_document::testing::{
 use ifpdf_view_drawing::{EngineRender, TILE_DISK_BYTES, TileCache, TileStore};
 use serde_json::{Value, json};
 
+use super::inks::{Latch, Sourced};
 use super::tape::{in_hand, lines, state};
-use super::{Bench, Folder};
+use super::{Bench, Folder, Stub};
 use crate::RepeatBox;
 use crate::extension::{PagePoint, PageRect};
-use crate::session::Kind;
 use crate::session::meter::MeterMark;
 use crate::session::omitted::To;
 use crate::session::repeat::Unfit;
+use crate::session::thumbnails::AT_ONCE;
 use crate::{DocumentId, WindowId};
 
 /// The media box of the pages of [`marked_sheet_pdf`].
@@ -229,7 +230,7 @@ fn the_last_wish_stands() {
     };
     bench.run("ink.alone", json!({ "ink": "Orange" }));
     turn(&mut bench, false);
-    let held = [0, 1].map(|_| bench.hold(Kind::Search, u64::MAX));
+    let held = bench.hold_workers(2);
     let given = bench.jobs.given();
     bench.run("file.reload", json!({}));
     // The job that makes the document, then the one that gathers its information.
@@ -253,7 +254,7 @@ fn the_last_wish_stands() {
     for (stop, on) in [(false, false), (true, true)] {
         let picture = |bench: &Bench| bench.view().shown().map(Arc::as_ptr);
         let before = picture(&bench);
-        let held = [0, 1].map(|_| bench.hold(Kind::Search, u64::MAX));
+        let held = bench.hold_readings();
         bench.open(&broken);
         wish(&mut bench, window, on);
         bench.session.poll(&bench.jobs);
@@ -542,5 +543,62 @@ fn a_turn_closes_the_open_comment() {
         assert_eq!(rows(&bench), (all, 1));
         turn(&mut bench, on);
         assert_eq!(rows(&bench), (all, 0), "{on}");
+    }
+}
+
+/// in a document of more pages than are read at once Show Media Box reads no page on the
+/// interface's thread: the area turns by itself once a job has read the boxes, before the rest of
+/// the information; in a shorter one at once.
+#[test]
+fn a_long_document_turns_once_its_boxes_are_read() {
+    let folder = Folder::new("area-long");
+    for (pages, long) in [(AT_ONCE + 1, true), (3, false)] {
+        let page = |number| {
+            let crop = if number == pages {
+                "/CropBox [10 10 100 100]"
+            } else {
+                ""
+            };
+            let boxes = format!("/MediaBox [0 0 200 200] {crop}");
+            (boxes, "<< >>".to_string(), Vec::new())
+        };
+        let pdf = boxed_pages_pdf(&(1..=pages).map(page).collect::<Vec<_>>());
+        let stub = Stub::new([200.0, 200.0], false);
+        let gate = Arc::<Latch>::default();
+        let render = Sourced {
+            stub: stub.clone(),
+            gate: Some(Arc::clone(&gate)),
+            order: None,
+            values: None,
+        };
+        // The one worker holds the information, the other does what is asked beside it.
+        let mut bench = Bench::new(Arc::new(render), 2);
+        bench.session.set_area(bench.window, 400.0, 300.0, 1.0);
+        let workers = [0, 1].map(|_| {
+            let (hold, held) = std::sync::mpsc::channel::<()>();
+            bench.jobs.spawn(crate::jobs::Job::new(move |_| {
+                let _ = held.recv();
+                Ok(Box::new(()))
+            }));
+            hold
+        });
+        bench.open(&folder.file("area.pdf", &pdf));
+        let w = bench.window;
+        bench.poll_until(|session| {
+            session
+                .view(w)
+                .is_some_and(|view| view.document().is_some())
+        });
+
+        wish(&mut bench, w, true);
+        assert_eq!(whole(&bench), !long, "{pages} pages: by the command itself");
+        if long {
+            drop(workers);
+            bench.all_sent(&stub);
+            assert!(!whole(&bench), "before any poll");
+            bench.session.poll(&bench.jobs);
+            assert!(whole(&bench), "the information still held");
+        }
+        gate.open();
     }
 }

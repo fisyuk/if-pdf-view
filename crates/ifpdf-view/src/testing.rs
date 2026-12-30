@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
+use std::time::Duration;
 
 use ifpdf_view_commands::{
     AppWindow, Button, Chord, Error, Invocation, Key, KeyEvent, Layout, Registrar, Session,
@@ -104,7 +105,7 @@ impl Tree for TestHarness<FrameRoot> {
         self.focused_widget_id()
     }
 
-    fn pressed(&self) -> Option<WidgetId> {
+    fn captured(&self) -> Option<WidgetId> {
         self.pointer_capture_target_id()
     }
 
@@ -135,7 +136,7 @@ impl Tree for TestHarness<PanelRoot> {
         self.render_root().focus_text(id)
     }
 
-    fn pressed(&self) -> Option<WidgetId> {
+    fn captured(&self) -> Option<WidgetId> {
         self.pointer_capture_target_id()
     }
 
@@ -233,6 +234,8 @@ pub struct Bench {
     asked: Vec<WindowRequest>,
     /// Enter and Space pressed and not let go of, of whichever window has the keys.
     presses: Presses,
+    /// How long the key of a swap of files is held when it is let go.
+    pub(crate) held: Duration,
     /// The type of the widget that acted last.
     acted: Option<&'static str>,
     size: (u32, u32),
@@ -473,7 +476,11 @@ macro_rules! acts {
             let place = sides.origin() + Vec2::new(across * sides.width(), down * sides.height());
             harness.mouse_move(place);
             let widget = harness.get_widget_with_id(at.widget);
-            if !widget.ctx().has_hovered() {
+            // A button whose words may be cut stands in a widget that takes the pointer for it.
+            let root = harness.root_widget();
+            let under = root.as_dyn().find_widget_under_pointer(place);
+            let for_it = under.and_then(crate::content::button_of_bare) == Some(at.widget);
+            if !widget.ctx().has_hovered() && !for_it {
                 let what = self.name(at);
                 panic!("{what} is not what stands at {place}: scrolled out, or covered");
             }
@@ -526,6 +533,15 @@ impl Bench {
         let path = file.to_str().expect("a Unicode path");
         self.shell.run(self.window, Invocation::open_path(path));
         self.settle();
+    }
+
+    /// Opens `file` in a new tab of the window, as a second file opened there gets one, and turns
+    /// to it.
+    pub fn open_tab(&mut self, file: &Path) {
+        let tab = self.shell.session_mut().open_tab(self.window);
+        self.shell.session_mut().turn(tab);
+        self.settle();
+        self.open(file);
     }
 
     /// The files of one drop on the window. Of several documents each opens in a window of its own,
@@ -606,6 +622,9 @@ impl Bench {
     /// Where a widget acts at each refresh, as a guest's whose column is made anew each time with
     /// something that acts as it is built: the message names the widget and the last command run.
     pub fn settle(&mut self) {
+        // A tab turned holds the session's polls until the window shows it: the driver's round
+        // follows the tabs first.
+        follow_tabs(self);
         let mut turns = Turns::default();
         apply_by(self, &mut turns);
         pump_by(self, &mut turns);
@@ -668,6 +687,11 @@ impl Bench {
     /// what the field in use gives away runs as a chord, the rest goes to the widgets.
     pub(crate) fn key_event(&mut self, event: KeyboardEvent) {
         let event = seen(event, self.shell.session().shortcuts().layout());
+        if let Some(up) = crate::keys::released(&event)
+            && let Some(since) = self.shell.swap_since()
+        {
+            self.shell.key_up(up, since + self.held);
+        }
         if !passes(&mut self.presses, &mut self.harness, &event) {
             return self.settle();
         }
@@ -677,7 +701,16 @@ impl Bench {
         let taken = frame::lent_key(lent, Some(&self.state), &event)
             .unwrap_or_else(|| frame::takes_key(&self.state, &event, bound));
         let moves = frame::moves_focus(&event).then(|| self.harness.focused_widget_id());
-        let taken = taken.or_else(|| give(&mut self.harness, event, &self.shell));
+        let asks = taken.is_none() && crate::keys::asks_menu(&event, Platform::Linux);
+        let taken = if asks {
+            let found = crate::keys::menu_key(self.harness.render_root());
+            if found == crate::keys::MenuKey::Nothing {
+                self.shell.tool_menu(self.window);
+            }
+            None
+        } else {
+            taken.or_else(|| give(&mut self.harness, event, &self.shell))
+        };
         if let Some((chord, key)) = taken {
             frame::run_taken(
                 &mut self.harness,
@@ -743,6 +776,7 @@ impl Bench {
         match windows.command(1, &run.id) {
             Route::Run(window) => {
                 self.shell.key(window, chord, key);
+                self.shell.drop_swap();
                 false
             }
             route => matches!(route, Route::Close(_)),
@@ -1170,7 +1204,7 @@ fn passes<R: Widget>(
     event: &KeyboardEvent,
 ) -> bool {
     let passes = presses.passes(event);
-    if crate::keys::presses(event) && crate::keys::in_text(&*harness.render_root()) {
+    if crate::keys::at_press(&*harness.render_root()).takes(event) {
         presses.over(event);
     }
     passes
@@ -1186,7 +1220,8 @@ pub(crate) fn give<R: Widget>(
     let command = frame::command_of(shell, &event);
     let platform = shell.session().shortcuts().platform();
     // The windows of the tests are Linux's, whatever system runs them.
-    if crate::keys::menu_key(harness.render_root(), &event, Platform::Linux) {
+    if crate::keys::asks_menu(&event, Platform::Linux) {
+        crate::keys::menu_key(harness.render_root());
         return None;
     }
     let in_text = || crate::keys::in_text(&*harness.render_root());
@@ -1629,10 +1664,13 @@ pub(crate) fn bench_at(
         asked: Vec::new(),
         acted: None,
         presses: Presses::default(),
+        held: Duration::ZERO,
         size,
         scale,
         _folder: folder,
     };
+    let pointer = bench.state.pointer();
+    bench.shell.watch_pointer(bench.window, pointer);
     pump(&mut bench);
     bench
 }
@@ -1657,11 +1695,13 @@ fn apply_by(bench: &mut Bench, turns: &mut Turns) {
             frame::into_view(&mut bench.harness, &bench.state);
             if let Some(input) = input {
                 bench.shell.input(bench.window, input);
+                follow_tabs(bench);
             }
         } else {
             while let Some(event) = bench.harness.pop_root_text_event() {
                 acted = true;
-                view::text_event(&mut bench.shell, bench.window, &event);
+                let focused = bench.harness.focused_widget_id().is_some();
+                view::text_event(&mut bench.shell, bench.window, &event, focused);
             }
         }
         bench.shell.aimed(bench.window);
@@ -1725,8 +1765,10 @@ pub(crate) fn pump(bench: &mut Bench) {
 /// [`pump`], its turns counted in `turns`.
 fn pump_by(bench: &mut Bench, turns: &mut Turns) {
     loop {
+        follow_tabs(bench);
         bench.shell.aimed(bench.window);
         bench.shell.settle();
+        follow_tabs(bench);
         take_asked(bench);
         // Every window's widgets: what one's act changed is to stand in the others.
         let mut acted = round(bench) | own_windows(bench);
@@ -1739,6 +1781,21 @@ fn pump_by(bench: &mut Bench, turns: &mut Turns) {
             return;
         }
         turns.count(bench);
+    }
+}
+
+/// The window shows the document its row does by now, as the driver brings it about.
+fn follow_tabs(bench: &mut Bench) {
+    let now = bench.shell.session().shown_tab(bench.window);
+    if let Some(now) = now.filter(|now| *now != bench.window) {
+        let was = std::mem::replace(&mut bench.window, now);
+        bench.shell.focus_lost(was);
+        let (root, state) = (&mut bench.harness, &bench.state);
+        frame::turned(root, state, &mut bench.shell, (was, now), None);
+        for own in &mut bench.panels {
+            own.state.window = now;
+        }
+        bench.shell.refreshed();
     }
 }
 
@@ -1863,7 +1920,8 @@ pub(crate) fn round(bench: &mut Bench) -> bool {
     }
     while let Some(event) = bench.harness.pop_root_text_event() {
         acted = true;
-        view::text_event(&mut bench.shell, bench.window, &event);
+        let focused = bench.harness.focused_widget_id().is_some();
+        view::text_event(&mut bench.shell, bench.window, &event, focused);
     }
     acted
 }
@@ -2303,6 +2361,7 @@ command-acme-paint = Paint
     /// attendant.
     struct Numbers {
         asked: Asked,
+        above: Above,
         beside: Beside,
         /// The colors picked: of the swatch in the document window.
         painted: BTreeMap<(u64, u64), [u8; 3]>,
@@ -2310,6 +2369,9 @@ command-acme-paint = Paint
 
     /// The document window whose own window of the panel is asked for.
     type Asked = Arc<Mutex<Option<u64>>>;
+
+    /// The row across the top of the panel's own window, where a test gives one.
+    pub(crate) type Above = Arc<Mutex<Option<wire::Content>>>;
 
     /// The column of the panel's own window, where a test gives one.
     pub(crate) type Beside = Arc<Mutex<Option<Vec<wire::Content>>>>;
@@ -2401,7 +2463,7 @@ command-acme-paint = Paint
                 settings_tabs: vec![wire::SettingsTabDecl {
                     id: ID.to_string(),
                     title: "acme-tab".to_string(),
-                    own_tab: false,
+                    place: wire::SettingsPlace::Page,
                 }],
                 ..Default::default()
             }
@@ -2447,6 +2509,7 @@ command-acme-paint = Paint
                 Request::Options { .. } => lines(vec![field(true), field(false)]),
                 Request::Overlay { .. } => Response::Marks(Vec::new()),
                 Request::Popup { .. } => Response::Popup(None),
+                Request::Menu { .. } => Response::Menu(None),
                 Request::Tags { .. } => Response::Tags(Vec::new()),
                 Request::Shape { .. } => Response::Shape(wire::PointerShape::Cross),
                 Request::SettingsTab { .. } => {
@@ -2479,7 +2542,7 @@ command-acme-paint = Paint
                         ratio: 1.0,
                         name: Text::Key("acme-name".to_string()),
                     }),
-                    above: None,
+                    above: self.above.lock().expect("no panic held it").clone(),
                     beside: Some(Content::List({
                         let given = self.beside.lock().expect("no panic held it");
                         let mut given = given.clone().unwrap_or_else(|| vec![field(true)]);
@@ -2575,6 +2638,15 @@ command-acme-paint = Paint
 
     /// [`registrar_saying`], `beside` the column of its panel's own window.
     pub(crate) fn registrar_with(says: Says, beside: Beside) -> (Registrar, Arc<Provider>) {
+        registrar_of(says, Above::default(), beside)
+    }
+
+    /// [`registrar_with`], `above` the row across the top of that window.
+    pub(crate) fn registrar_of(
+        says: Says,
+        above: Above,
+        beside: Beside,
+    ) -> (Registrar, Arc<Provider>) {
         let mut registrar = Registrar::new();
         registrar.add(&ViewExtension).expect("View registers");
         let asked = Asked::default();
@@ -2582,6 +2654,7 @@ command-acme-paint = Paint
         let make = Arc::new(move || {
             Box::new(Numbers {
                 asked: Arc::clone(&asked),
+                above: Arc::clone(&above),
                 beside: Arc::clone(&beside),
                 painted: BTreeMap::new(),
             }) as Box<dyn wire::Guest>

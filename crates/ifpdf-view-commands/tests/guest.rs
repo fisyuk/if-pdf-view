@@ -701,13 +701,16 @@ fn requests_and_answers_cross_the_border() {
 /// an outside guest's own words of a failure are told in 255 characters, on one
 /// line that nothing in them turns, whatever way it fails: its error with its arguments, one it has not, its end, its panic, a
 /// command it may not run and a declaration refused. A built-in guest's are View's own: those of a
-/// refusal are told whole, those it is stopped for are cut as well.
+/// refusal are told whole, on such a line too, those it is stopped for are cut as well.
+///
 #[test]
 fn what_an_outside_guest_says_of_a_failure_is_cut() {
     // The separators of lines and paragraphs, and what turns the text's direction (UAX #9).
     const TURNS: &str =
         "\u{2028}\u{2029}\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}\u{2066}\u{2067}\u{2068}\u{2069}";
-    let words = format!("first\r\n{TURNS}\u{1b}second {}", "ю".repeat(1 << 16));
+    let long = "ю".repeat(1 << 16);
+    let words = format!("first\r\n{TURNS}\u{1b}second {long}");
+    let line = format!("first second {long}");
     let cut = |error: &Error| {
         let told = error.args.iter().map(|(_, value)| value);
         let turns = |c: char| c.is_control() || TURNS.contains(c);
@@ -749,7 +752,7 @@ fn what_an_outside_guest_says_of_a_failure_is_cut() {
         if stops {
             cut(&whole);
         } else {
-            let told = whole.args.iter().any(|(_, told)| told.contains(&words));
+            let told = whole.args.iter().any(|(_, told)| told.contains(&line));
             assert!(told, "{how}: {} of a built-in one", whole.code);
         }
     }
@@ -3160,6 +3163,85 @@ fn a_built_in_guest_links_windows_by_a_pair() {
     assert!(!asked.session.linked(own));
 }
 
+/// A guest that notes the windows told of a change of their tabs.
+struct HearsTabs(Arc<Mutex<Vec<u64>>>);
+
+impl wire::Guest for HearsTabs {
+    fn declare(&self) -> wire::Declaration {
+        let mut declaration = declaration("hearing", &[], &[]);
+        declaration.texts.clear();
+        declaration
+    }
+
+    fn handle(
+        &mut self,
+        _reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        if let wire::Request::Tabs { window } = request {
+            self.0.lock().unwrap().push(window);
+        }
+        Ok(wire::Response::Done)
+    }
+}
+
+/// `Query::Tabs` gives the documents of a window in the order of its tabs with the one
+/// shown, after an opening, a turn, a move and a close; the news comes once for each window of the
+/// system changed, by its document shown, and not for a window opened. Defect: the documents in the
+/// order they were opened.
+#[test]
+fn a_guest_knows_the_tabs_of_a_window() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let hears = Box::new(HearsTabs(told.clone()));
+    let mut asked = Asked::with("tabs", Origin::BuiltIn, Some(hears));
+    let one = asked.window;
+    // The tabs as each of `windows` has them, and who heard of them since.
+    let stands = |asked: &mut Asked, rows: &[(&[WindowId], WindowId)], news: &[WindowId]| {
+        for (tabs, shown) in rows {
+            let due = wire::Tabs {
+                shown: shown.0,
+                windows: tabs.iter().map(|tab| tab.0).collect(),
+            };
+            for tab in *tabs {
+                let query = wire::Query::Tabs { window: tab.0 };
+                assert_eq!(asked.ask(query).unwrap(), wire::Answer::Tabs(due.clone()));
+            }
+        }
+        let mut heard = std::mem::take(&mut *told.lock().unwrap());
+        heard.sort_unstable();
+        assert_eq!(heard, news.iter().map(|tab| tab.0).collect::<Vec<_>>());
+    };
+    stands(&mut asked, &[(&[one], one)], &[]);
+
+    // Each right of the first: the order of the row is not that of the openings.
+    let two = asked.session.open_tab(one);
+    stands(&mut asked, &[(&[one, two], one)], &[one]);
+    let three = asked.session.open_tab(one);
+    stands(&mut asked, &[(&[one, three, two], one)], &[one]);
+    assert!(asked.session.turn(three));
+    stands(&mut asked, &[(&[one, three, two], three)], &[three]);
+
+    let alone = asked.session.open_window();
+    stands(&mut asked, &[(&[alone], alone)], &[]);
+    assert!(asked.session.move_tab(three, Some(alone), Some(0)));
+    let rows: [(&[WindowId], WindowId); 2] = [(&[one, two], one), (&[three, alone], three)];
+    stands(&mut asked, &rows, &[one, three]);
+    assert!(asked.session.move_tab(alone, None, None));
+    let rows: [(&[WindowId], WindowId); 2] = [(&[three], three), (&[alone], alone)];
+    stands(&mut asked, &rows, &[three, alone]);
+
+    assert!(asked.session.close_window(one));
+    stands(&mut asked, &[(&[two], two)], &[two]);
+    assert!(asked.session.close_window(two));
+    stands(&mut asked, &[], &[]);
+    let gone = asked.ask(wire::Query::Tabs { window: two.0 });
+    let none = wire::Tabs {
+        shown: 0,
+        windows: Vec::new(),
+    };
+    assert_eq!(gone.unwrap(), wire::Answer::Tabs(none));
+}
+
 /// the pair of two linked windows is told by the corners of the pages shown, so the
 /// news of the link reaches both windows when one of them shows its other area, and when the page
 /// turned to has its crop box elsewhere. Defect: the news of a changed link alone.
@@ -4047,16 +4129,18 @@ fn a_guests_switch_stands_beside_any_check() {
 }
 
 /// a tab of the settings window outside the form, one another extension has or the same
-/// one twice, and any of an outside extension are refused at registration.
+/// one twice, a second one on the Color tab, and any of an outside extension are refused at
+/// registration.
 #[test]
 fn a_settings_tab_out_of_place_is_refused() {
-    let with_tabs = |id: &str, ids: &[&str]| {
+    use wire::SettingsPlace::{Color, Page};
+    let with_tabs = |id: &str, ids: &[&str], place| {
         let (guest, _) = probe(wire::Declaration {
             settings_tabs: (ids.iter())
                 .map(|id| wire::SettingsTabDecl {
                     id: id.to_string(),
                     title: "probe-tab".to_string(),
-                    own_tab: false,
+                    place,
                 })
                 .collect(),
             texts: Vec::new(),
@@ -4065,25 +4149,37 @@ fn a_settings_tab_out_of_place_is_refused() {
         guest
     };
     let mut r = view();
-    (register(&mut r, Origin::Module, with_tabs("first", &["first.tab"]))).expect("a tab");
-    for (origin, id, ids, code) in [
-        (Origin::Module, "probe", vec!["tab"], "point.name"),
-        (Origin::Module, "probe", vec!["probe.Tab"], "point.name"),
-        (Origin::Module, "probe", vec!["first.tab"], "point.taken"),
+    (register(
+        &mut r,
+        Origin::Module,
+        with_tabs("first", &["first.tab"], Page),
+    ))
+    .expect("a tab");
+    for (origin, ids, place, code) in [
+        (Origin::Module, vec!["tab"], Page, "point.name"),
+        (Origin::Module, vec!["probe.Tab"], Page, "point.name"),
+        (Origin::Module, vec!["first.tab"], Page, "point.taken"),
         (
             Origin::Module,
-            "probe",
             vec!["probe.tab", "probe.tab"],
+            Page,
             "point.taken",
         ),
         (
+            Origin::Module,
+            vec!["probe.tab", "probe.other"],
+            Color,
+            "extension.failed",
+        ),
+        (
             Origin::Outside,
-            "probe",
             vec!["probe.tab"],
+            Page,
             "extension.outside",
         ),
     ] {
-        let error = (register(&mut r, origin, with_tabs(id, &ids))).expect_err("refused");
+        let guest = with_tabs("probe", &ids, place);
+        let error = (register(&mut r, origin, guest)).expect_err("refused");
         assert_eq!(error.code, code, "{ids:?}: {error}");
     }
 }
@@ -4157,6 +4253,31 @@ fn shown_twice(content: wire::Content) -> ([Content; 2], Option<String>) {
     (shown, stopped(&r, "probe"))
 }
 
+/// a name out of a file in an extension's text neither turns the line nor breaks it: what
+/// disturbs it is a space. A plain text keeps the line breaks it is written with.
+#[test]
+fn a_text_of_an_extension_is_shown_undisturbed() {
+    let name = "a\u{202e}b\u{7}c\r\nd".to_string();
+    let args = |name: &str| vec![("n", name.to_string())];
+    let key = "codes-layers-off";
+    let shown = |text| {
+        let ([shown, _], stopped) = shown_twice(wire::Content::Label(text));
+        assert_eq!(stopped, None);
+        shown
+    };
+    let plain = Text::Plain("a b c\nd".to_string());
+    assert_eq!(
+        shown(wire::Text::Plain(name.clone())),
+        Content::Label(plain)
+    );
+    let message = Text::Message {
+        key: TextKey::message(key),
+        args: args("a b c d"),
+    };
+    let told = wire::Text::message(key, args(&name));
+    assert_eq!(shown(told), Content::Label(message));
+}
+
 /// A guest showing one content in its panel, in its tool's options and, where it has one, at its tab
 /// of the settings.
 struct Placing {
@@ -4173,7 +4294,7 @@ impl wire::Guest for Placing {
             declaration.settings_tabs.push(wire::SettingsTabDecl {
                 id: "probe.tab".to_string(),
                 title: "panel-probe-tree".to_string(),
-                own_tab: false,
+                place: wire::SettingsPlace::Page,
             });
         }
         declaration

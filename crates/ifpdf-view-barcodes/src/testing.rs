@@ -226,6 +226,25 @@ pub fn wide(sample: &Sample, ratio: f64) -> Sample {
     }
 }
 
+/// The linear code as a picture of `ppi` in the file has it, its module `module` millimeters: every
+/// edge on the nearest whole pixel of the picture, the first `offset` pixels past one.
+pub fn pictured(sample: &Sample, module: f64, ppi: f64, offset: f64) -> Sample {
+    let Modules::Bars(widths) = &sample.modules else {
+        unreachable!("a linear code");
+    };
+    let pixels = module * ppi / 25.4;
+    let mut at = offset;
+    let widths = widths.iter().map(|width| {
+        let from = at.round();
+        at += width * pixels;
+        (at.round() - from) / pixels
+    });
+    Sample {
+        modules: Modules::Bars(widths.collect()),
+        ..sample.clone()
+    }
+}
+
 
 
 pub fn ten() -> Sample {

@@ -30,8 +30,8 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 | Setting | What it does | Range |
 |---|---|---|
 | {cmd:view.thumbnails.size} | The width of a page's picture in {panel:view.pages}, one for all documents and kept between starts. | 48 to 202 pixels, 96 at first |
-| {cmd:view.media} | On: the window shows the whole media box of the page; off: its crop box. It belongs to one window and is off again in a new one. | on, off; off at first |
-| {cmd:profiles.used} | On: a CMYK object whose embedded profile differs from the **Simulation profile** is converted to it. Off: its ink values are those in the file. It belongs to one window; how files open is set in {page:settings}. | on, off; on at first |
+| {cmd:view.media} | On: the window shows the whole media box of the page; off: its crop box. It belongs to one document: a new window has it off, and a new tab takes it from the tab it opens beside. | on, off; off at first |
+| {cmd:profiles.used} | On: a CMYK object whose embedded profile differs from the **Simulation profile** is converted to it. Off: its ink values are those in the file. It belongs to one document; how files open is set in {page:settings}. | on, off; on at first |
 
 ## Good to know
 
@@ -44,12 +44,13 @@ The {panel:view.document} drawer tells about the file; the {panel:view.pages} dr
 - Under **Profiles of objects** each profile has its name and, under it, **Converted** or **Ignored** with its pages. A profile that is not CMYK, or is the **Simulation profile** itself, has neither word. Embedded profiles that could not be read or were not checked stand there as one row for each cause, with its pages: **Not read: too large**, **Not read: too many profiles**, **Not read: damaged** or **Not checked: too many profiles**. Such a row says **May be converted** while the profiles are used, and **Ignored** while they are ignored.
 - While the profiles are ignored, the status line says "Embedded CMYK profiles ignored" in yellow. An ignored profile leaves the object as DeviceCMYK, overprint mode 1 included, so more than the ink values may change.
 - With the file's profile the status line says "sRGB preview by the output intent": the screen is still no proof of color.
-- There is no switch to another profile. The output intents that PDF 2.0 gives single pages are listed with their pages, but neither the picture nor the ink values go through them.
+- View itself takes no profile but the file's output intent or ISO Coated v2 (built-in), and has no switch to another. Where an extension gives another profile, that one is used instead. The output intents that PDF 2.0 gives single pages are listed with their pages, but neither the picture nor the ink values go through them.
 - With {cmd:view.media} on, the tools, the checks and {cmd:repeat.on} work outside the crop box too, and a percentage of the area counts all that is shown.
 - The switch changes neither the sizes in {panel:view.pages} nor what {panel:view.document} tells. Coordinates are still counted from the top left corner of the crop box, so a point left of it or above it is negative.
 - At the turn of the switch the open comment closes and the barcodes found are cleared. Turning it off also removes a line of {tool:view.tape} or a band of {tool:view.gauge} that ends outside the crop box, and the points of {tool:view.meter} out there.
 - A page whose crop box is as large as its media box looks the same either way.
-- Each window has its own switch, linked windows too: they stay on the same place of the page whichever area each of them shows.
+- In a document of more than 4,096 pages, {cmd:view.media} chosen before the boxes of all pages are read takes effect once they are; the window goes on working meanwhile.
+- Each document has its own switch, linked ones too: they stay on the same place of the page whichever area each of them shows.
 - A box the file does not set is shown as the box it falls back to, such as "not set, as Media".
 - Sizes follow the units of the window: {cmd:view.units}.
 - The sizes at the boxes come only while a box is drawn, the crop box's frame of {cmd:view.media} too, and the pointer is at one of its lines. They show each drawn box's name and size, as {panel:view.pages} gives them, at the bottom left inside the outer box, and stay in view when that corner is scrolled out of it. Clicks and the wheel go through them to the page.

@@ -21,6 +21,7 @@ ifpdf-view-marks = { path = "../ifpdf-view-marks" }
 ifpdf-view-meter = { path = "../ifpdf-view-meter" }
 ifpdf-view-modes = { path = "../ifpdf-view-modes" }
 ifpdf-view-net = { path = "../ifpdf-view-net" }
+ifpdf-view-opacity = { path = "../ifpdf-view-opacity" }
 ifpdf-view-press = { path = "../ifpdf-view-press" }
 ifpdf-view-seamless = { path = "../ifpdf-view-seamless" }
 ifpdf-view-tape = { path = "../ifpdf-view-tape" }
@@ -43,6 +44,7 @@ tracing = { workspace = true }
 ifpdf-view-barcodes = { path = "../ifpdf-view-barcodes", features = ["testing"] }
 ifpdf-view-drawing = { path = "../ifpdf-view-drawing", features = ["testing"] }
 ifpdf-view-document = { path = "../ifpdf-view-document", features = ["testing"] }
+ifpdf-view-host = { path = "../ifpdf-view-host", features = ["testing"] }
 # The Size Gauge's `gauge.state`, answered and never declared, for the tests' reach of its state.
 #
 ifpdf-view-gauge = { path = "../ifpdf-view-gauge", features = ["testing"] }

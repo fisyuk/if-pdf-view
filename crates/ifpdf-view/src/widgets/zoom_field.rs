@@ -66,6 +66,8 @@ pub(crate) const ENTRY: f64 = 104.0;
 /// A choice's least, wider where one of its values asks for more: a box's name in
 /// either language and the chevron.
 const PICK: f64 = 144.0;
+/// The width a choice or a wide field gives way to in a narrow panel: a few letters and the chevron.
+const LEAST: f64 = 56.0;
 /// A choice's least of the Settings window: "Unlimited" in Russian whole.
 const SETTING: f64 = 168.0;
 pub(crate) const HEIGHT: f64 = 24.0;
@@ -799,6 +801,9 @@ impl Widget for ZoomField {
             } else if self.split.is_some() {
                 ctx.capture_pointer();
                 ctx.set_handled();
+            } else if self.input.is_some() && ctx.target() != ctx.widget_id() {
+                // The text's alone, not of a row the field stands in.
+                ctx.set_handled();
             }
         } else if self.split.is_some() && ctx.is_active() {
             if ctx.is_hovered() && !opens {
@@ -1021,15 +1026,20 @@ impl Widget for ZoomField {
             // A long value, the name of an ink or of a curve, widens no column it stands in.
             return match len_req {
                 LenReq::FitContent(space) => wanted.min(space.get()),
-                LenReq::MinContent => self.least_wide(),
+                LenReq::MinContent => LEAST,
                 LenReq::MaxContent => wanted,
             }
             .px();
         }
         if axis == Axis::Horizontal
-            && let (Some(full), LenReq::FitContent(space)) = (self.full, len_req)
+            && let Some(full) = self.full
         {
-            return full.min(space.get()).px();
+            return match len_req {
+                LenReq::FitContent(space) => full.min(space.get()),
+                LenReq::MinContent => full.min(LEAST),
+                LenReq::MaxContent => full,
+            }
+            .px();
         }
         if let Some(split) = &mut self.split {
             let all = widest(ctx, &split.faces).ceil();
@@ -1042,7 +1052,7 @@ impl Widget for ZoomField {
             self.width = widest(ctx, texts).ceil() + BESIDE;
         }
         match axis {
-            Axis::Horizontal => self.full.unwrap_or(self.width).px(),
+            Axis::Horizontal => self.width.px(),
             Axis::Vertical => (HEIGHT + 2.0 * self.top).px(),
         }
     }

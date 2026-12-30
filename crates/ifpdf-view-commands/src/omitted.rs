@@ -40,6 +40,7 @@ use super::places::{
 };
 use super::{InfoState, Session, WindowId, meter};
 use crate::arrangement::PAGE_GO;
+use crate::layers::ShownLayers;
 use crate::panels::WRONG_ICON;
 use crate::registry::{Command, CommandId, NoOutput, NoSettings, Spec};
 use crate::remarks::{self, REMARKS_TITLE};
@@ -512,9 +513,14 @@ impl Sight {
         [left, bottom, right, top]: [f64; 4],
     ) -> impl Iterator<Item = [f64; 2]> {
         let corners = [[left, bottom], [right, bottom], [right, top], [left, top]];
-        let placed = self.part.and_then(|(device, part)| {
-            Some((bounding(corners.map(|at| Some(apply(device, at))))?, part))
-        });
+        let shown =
+            (self.part).and_then(|(device, _)| bounding(corners.map(|at| Some(apply(device, at)))));
+        self.shown_copies(shown)
+    }
+
+    /// The same of a box already in shown points, `[left, top, right, bottom]`.
+    pub(crate) fn shown_copies(&self, shown: Option<[f64; 4]>) -> impl Iterator<Item = [f64; 2]> {
+        let placed = self.part.and_then(|(_, part)| Some((shown?, part)));
         (self.offsets.iter().copied()).filter(move |[dx, dy]| match placed {
             None => [*dx, *dy] == [0.0, 0.0],
             Some((_, None)) => false,
@@ -673,8 +679,8 @@ pub(super) fn frames(
     sight.copies(bounds).filter_map(moved).collect()
 }
 
-/// The box `[left, top, right, bottom]` that bounds four points; `None` where one is missing.
-fn bounding(points: [Option<[f64; 2]>; 4]) -> Option<[f64; 4]> {
+/// The box `[left, top, right, bottom]` that bounds the points; `None` where one is missing.
+pub(crate) fn bounding(points: impl IntoIterator<Item = Option<[f64; 2]>>) -> Option<[f64; 4]> {
     let mut out = [
         f64::INFINITY,
         f64::INFINITY,
@@ -815,7 +821,10 @@ impl Session {
             Some(object) if note.of_optional_content() => {
                 (false, self.layer_place(view, page, object))
             }
-            Some(object) => self.form_places(view, page, object),
+            Some(object) => {
+                let layers = self.shown_layers(window);
+                self.form_places(view, page, object, layers.as_ref())
+            }
             None => (false, To::Nowhere(None)),
         };
         let called = if form { Called::Form } else { Called::Object };
@@ -845,7 +854,13 @@ impl Session {
     /// Whether `object` is a form XObject, and its placements on `page` by the file information, in
     /// its order: the box of its `/BBox` where the content places it. Left out are those off the page
     /// and those the layers shown hide, by the rule of Objects ([`crate::layers::hidden`]).
-    fn form_places(&self, view: &View, page: usize, object: [u32; 2]) -> (bool, To) {
+    fn form_places(
+        &self,
+        view: &View,
+        page: usize,
+        object: [u32; 2],
+        layers: Option<&ShownLayers<'_>>,
+    ) -> (bool, To) {
         let unknown = (false, To::Nowhere(Some(NO_PLACE)));
         let data = match view.document.and_then(|id| self.file_info(id)) {
             Some(InfoState::Reading) => return (false, To::Nowhere(Some(WAITING))),
@@ -869,7 +884,6 @@ impl Session {
             let boxes = page.boxes.as_ref()?;
             Some(if wide { boxes.media } else { boxes.crop })
         });
-        let layers = view.drawn().layers;
         let mut hidden = false;
         let mut list = Vec::new();
         for placement in form.placements.iter().filter(|one| one.page == number) {
@@ -879,7 +893,8 @@ impl Session {
             if area.is_some_and(|area| meter::cut(bounds, area).is_none()) {
                 continue;
             }
-            if crate::layers::hidden(&placement.oc, &data.layers, &layers) {
+            let hides = |shown| crate::layers::hidden(&placement.oc, &data.layers, shown);
+            if layers.is_some_and(hides) {
                 hidden = true;
             } else {
                 list.push(page_rect(page, bounds));

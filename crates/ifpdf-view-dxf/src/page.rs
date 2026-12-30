@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
-use ifpdf_view_extension::{LINES_TAG, Stopped};
+use ifpdf_view_extension::LINES_TAG;
 use ifpdf_view_shapes::geom::Bbox;
 use ifpdf_view_shapes::{Path, Point, Segment};
 use schemars::JsonSchema;
@@ -17,7 +17,7 @@ use crate::line_types::{Lists, lists};
 use crate::names::readable;
 use crate::read::Map;
 use crate::texts::{Letters, Words};
-use crate::{Color, DxfDrawing, DxfUnit, Shown};
+use crate::{Color, DxfDrawing, DxfUnit, Shown, Stopped};
 
 /// What a drawing is shown on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

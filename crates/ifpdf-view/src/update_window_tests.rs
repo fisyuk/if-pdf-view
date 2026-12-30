@@ -17,6 +17,8 @@ use ifpdf_view_commands::{
     Invocation, Language, Registrar, RunContext, Sandbox, Session, ViewExtension, WindowId, reopen,
 };
 use ifpdf_view_drawing::EngineRender;
+use ifpdf_view_host::Documents as _;
+use ifpdf_view_updates::https::Blocked;
 use ifpdf_view_updates::replace::{Own, Reason, Uninstall, Way};
 use ifpdf_view_updates::signed::{Description, News, Package, Program, compose, signed_bytes};
 use ifpdf_view_updates::{Asked as Told, Newest, Source, SourceError, Stop, System, Take, hex};
@@ -308,6 +310,14 @@ impl Bench {
         self.show();
     }
 
+    /// The title typed in the report of a problem.
+    fn type_report(&mut self, title: &str) {
+        let id = "report.edit".to_string();
+        let settings = json!({ "title": title });
+        self.run(&Invocation { id, settings });
+        self.show();
+    }
+
     /// Polls until the report is saved.
     fn saved(&mut self) {
         let start = Instant::now();
@@ -353,6 +363,16 @@ impl State {
             other => panic!("{other:?}"),
         }
     }
+}
+
+/// The heading and the texts of the window, from the top.
+pub(crate) fn told(state: &State) -> Vec<&str> {
+    let lines = &state.shown.as_ref().expect("shown").lines;
+    let texts = lines.iter().filter_map(|line| match line {
+        Line::Head(text) | Line::Text(text) => Some(text.as_str()),
+        _ => None,
+    });
+    texts.collect()
 }
 
 /// Every button by the name a screen reader gets with what a screen reader's click on it asks.
@@ -730,12 +750,39 @@ fn the_window_of_the_installation() {
     let stop = json!({ "stop_work": true, "only_close": false });
     let stop = button("Stop and Close Test View", installs(stop));
     let wait = button("Wait", run("app.update.cancel"));
-    assert_eq!(bench.buttons(), [stop, wait]);
+    assert_eq!(bench.buttons(), [stop, wait.clone()]);
+    bench.press("app.update.cancel");
+
+    bench.saved();
+
+    let file = bench.folder.join("page.pdf");
+    std::fs::write(&file, b"page").unwrap();
+    let ((standing, stands), (go, waits)) = (channel(), channel::<()>());
+    let waits = Mutex::new(waits);
+    let disk = Arc::clone(bench.session.disk());
+    disk.sync_by(move |file| {
+        let _ = standing.send(());
+        let _ = waits.lock().unwrap().recv();
+        file.sync_all()
+    });
+    let append = std::thread::spawn(move || {
+        let doc = disk.handle(&file).unwrap();
+        let base = disk.describe(&doc).unwrap().version;
+        let stop = ifpdf_view_host::Stop::new();
+        disk.append(&doc, &base, b"more", &stop).is_ok()
+    });
+    stands.recv().unwrap();
+    bench.press("app.update.install");
+    bench.show();
+    let shown = (bench.lines().last().cloned(), bench.buttons());
+    drop(go);
+    let writing = Line::Note("A document is still being written.".to_string());
+    assert_eq!(shown, (Some(writing), vec![wait]));
+    assert!(append.join().unwrap());
     bench.press("app.update.cancel");
 
     let other = std::fs::File::open(bench.folder.join("state/running.lock")).unwrap();
     other.lock_shared().unwrap();
-    bench.saved();
     bench.press("app.update.install");
     bench.show();
     let again = button("Try Again", installs(json!({})));
@@ -810,6 +857,15 @@ fn the_window_of_a_program_that_replaces_itself() {
     let later = button("Later", Asked::Close);
     let more = "Test View will close, update and open the same files again.".to_string();
     let head = Line::Head("Version 0.2.0 is ready".to_string());
+    assert_eq!(bench.lines(), [head.clone(), Line::Text(more.clone())]);
+    // over a list of what is lost the sentence points at it, and promises no more.
+    bench.type_report("The page is black");
+    let less =
+        "Test View will close, update and start again. What will not come back is listed below.";
+    let lost = "Not kept:\nthe problem report you have typed";
+    let listed = [Line::Text(less.to_string()), Line::Note(lost.to_string())];
+    assert_eq!(bench.lines()[1..], listed);
+    bench.type_report("");
     assert_eq!(bench.lines(), [head.clone(), Line::Text(more)]);
     let restart = button("Restart and Update", installs(json!({})));
     assert_eq!(bench.buttons(), [later, restart]);
@@ -889,6 +945,25 @@ fn the_window_of_a_program_that_replaces_itself() {
             assert!(!reason.is_empty() && !told.contains(reason), "{reason}");
             told.push(reason.clone());
         }
+    }
+}
+
+/// The window gives the program's name to an error that has it in its sentence, in both languages.
+#[test]
+fn an_error_names_the_program() {
+    let mut source = newer();
+    source.refused[0] = Some(SourceError::Blocked(Blocked::Proxy));
+    let mut bench = Bench::new(source);
+    bench.check();
+    for language in [Language::ENGLISH, Language::RUSSIAN] {
+        let settings = json!({ "language": language.tag() });
+        let id = "app.language".to_string();
+        bench.run(&Invocation { id, settings });
+        bench.show();
+        let Some(Line::Text(why)) = bench.lines().last() else {
+            panic!("{:?}", bench.lines());
+        };
+        assert!(why.contains("Test View") && !why.contains('{'), "{why}");
     }
 }
 
@@ -1006,6 +1081,17 @@ fn the_window_where_the_system_installs() {
         }
 
         press(&mut bench, Ok(()));
+        // the sentence of a program with a list of what is lost, and without one.
+        let whole = bench.lines()[1].clone();
+        bench.type_report("The page is black");
+        let ends = match language == Language::RUSSIAN {
+            true => "не восстановится то, что указано ниже.",
+            false => "what is listed below will not come back.",
+        };
+        assert!(matches!(&bench.lines()[1], Line::Text(text) if text.ends_with(ends)));
+        assert_eq!(bench.lines().len(), 3);
+        bench.type_report("");
+        assert_eq!(bench.lines()[1..], [whole]);
         assert_eq!(
             bench.buttons(),
             [later, button(restart, installs(json!({})))]

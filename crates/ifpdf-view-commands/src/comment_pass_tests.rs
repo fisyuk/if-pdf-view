@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
-use ifpdf_view_document::testing::{COMMENTED_CROP, commented_pdf};
+use ifpdf_view_document::testing::{
+    COMMENTED_CROP, ReviewForm, ReviewRow, commented_pdf, review as review_of,
+};
 use ifpdf_view_drawing::{
     CommentArea, Composite, DrawError, Drawn, EngineRender, Kept, MARGIN, OwnColor, PageBoxes,
     PlatesRequest, Region, Render, ShownInk, ShownInks, Tile, TileCache, TileStore, WideColor,
@@ -371,11 +373,14 @@ fn held_cells(session: &Session, window: WindowId) -> Vec<(bool, bool)> {
         .collect()
 }
 
-/// A page without comments asks and holds what it does with the extension off.
+
+
 #[test]
 fn a_page_without_comments_costs_nothing() {
     let folder = Folder::new("no-comments-no-cost");
     let file = commented_pdf(0, false);
+    let review = [ReviewRow::new("Text", "n1", "Anna", "of the file")];
+    folder.file("page.xfdf", &review_of(ReviewForm::Xfdf, &review, None));
     let of = |on: bool| {
         let watched = Arc::new(Watched::default());
         let mut bench = Bench::new(watched.clone(), 2);
@@ -385,6 +390,16 @@ fn a_page_without_comments_costs_nothing() {
         bench.run("app.extension", json!({ "id": "view.comments", "on": on }));
         bench.open(&folder.file("page.pdf", &file));
         bench.session.settle(&bench.jobs);
+        if on {
+            let listed = bench.try_run("comments.list", json!({}));
+            let listed = listed.expect("the comments are read");
+            assert_eq!(listed["comments"][0]["file"], "page.xfdf");
+        }
+        // What a page has of comments is asked as it is reached.
+        for page in [2, 1] {
+            bench.run("view.page.go", json!({ "page": page }));
+            bench.session.settle(&bench.jobs);
+        }
         bench.run("view.zoom.set", json!({ "scale": 4.0 }));
         bench.session.settle(&bench.jobs);
         assert_eq!(bench.view().comment_layers.layers().count(), 0);

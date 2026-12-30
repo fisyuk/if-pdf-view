@@ -100,21 +100,99 @@ pub struct CommentsRefused {
 #[derive(Clone, Debug)]
 pub enum CommentsTold {
     Reading,
-    Ready(Arc<FileComments>),
+    Ready {
+        comments: Arc<FileComments>,
+        /// The files beside the PDF are still to be read: what is told has none of them, or old ones.
+        files_reading: bool,
+    },
     /// Why they could not be read.
     Failed(String),
 }
 
-/// The comments of a file, a comment's number its index and one.
+/// The comments of a file and of the files beside it, a comment's number its index and one.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileComments {
+    /// The file's own first, then those of each file beside it.
     pub items: Vec<FileComment>,
+    /// How many are the file's own.
+    pub own: usize,
+    /// The files beside it, in the order of their comments.
+    pub files: Vec<FileBeside>,
+    /// The number of the reading of the files beside it: after another one a number behind the own
+    /// may be another comment's.
+    pub reading: u64,
     /// The items that could not be read.
     pub unread: usize,
     /// The pages whose comments could not be read, as ranges.
     pub unread_pages: Vec<[usize; 2]>,
     /// A limit ended the reading: the file has more.
     pub cut: bool,
+}
+
+/// A file with comments beside the PDF, and what is to be said of it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileBeside {
+    pub name: String,
+    /// How many comments of it are listed.
+    pub comments: usize,
+    /// Why nothing of it was read.
+    pub refused: Option<FileRefused>,
+    /// Which version of the PDF it was made for.
+    pub version: FileVersion,
+    /// Its comments and statuses that the PDF, or the file before, has already.
+    pub repeated: usize,
+    /// Those on pages the PDF does not have.
+    pub elsewhere: usize,
+    /// The items that could not be read.
+    pub unread: usize,
+    /// A limit ended the reading: the file has more.
+    pub cut: bool,
+    /// The byte from which on it is damaged and nothing is read.
+    pub damaged: Option<usize>,
+    /// The statuses it gives to comments of the PDF, in the order of these.
+    pub statuses: Vec<GivenStatus>,
+    /// Its statuses of what is not found or not listed.
+    pub statuses_unplaced: usize,
+}
+
+/// Why nothing of a file beside the PDF was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRefused {
+    /// It is larger than so many MiB.
+    Large {
+        mib: u64,
+    },
+    /// Not an FDF or XFDF file.
+    Form,
+    /// Its text is not UTF-8.
+    Encoding,
+    Encrypted,
+    /// It cannot be opened, or is being written.
+    Closed,
+}
+
+/// The version of the PDF a file beside it was made for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FileVersion {
+    Same,
+    /// Another saved version of this PDF.
+    Other,
+    OtherPdf,
+    /// The file or the PDF does not say it.
+    #[default]
+    Unknown,
+}
+
+/// A status that a file beside the PDF gives to a comment of the PDF.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GivenStatus {
+    /// The comment's number.
+    pub comment: usize,
+    /// Of a reply to it, that one's `/NM`.
+    pub reply: Option<String>,
+    /// The end of the message of the state, `comments-status-…`; `none` takes one back.
+    pub state: &'static str,
+    pub author: Option<String>,
 }
 
 /// A comment, its names and its text as the file has them.
@@ -127,7 +205,7 @@ pub struct FileComment {
     /// `[left, bottom, right, top]` in the page's default user space.
     pub place: [f64; 4],
     pub author: Option<String>,
-    pub date: Option<Date>,
+    pub date: Option<Written>,
     pub text: String,
     /// The name of the attached file.
     pub attachment: Option<String>,
@@ -135,6 +213,8 @@ pub struct FileComment {
     pub prints: bool,
     pub status: Option<FileStatus>,
     pub replies: Vec<FileReply>,
+    /// Of one in a file beside the PDF: the number of the PDF's comment it answers.
+    pub reply_to: Option<usize>,
     /// `/NM`.
     pub name: Option<String>,
     /// The object's number and generation.
@@ -146,7 +226,7 @@ pub struct FileComment {
 pub struct FileReply {
     pub kind: &'static str,
     pub author: Option<String>,
-    pub date: Option<Date>,
+    pub date: Option<Written>,
     pub text: String,
     /// The reply's own.
     pub status: Option<FileStatus>,
@@ -160,6 +240,14 @@ pub struct FileStatus {
     /// The end of the message of the state, `comments-status-…`.
     pub state: &'static str,
     pub author: Option<String>,
+}
+
+/// The date of a comment as its file gives it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Written {
+    Date(Date),
+    /// What is no date of a PDF, as written.
+    Words(String),
 }
 
 /// A date in its writer's own time zone.

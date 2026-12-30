@@ -573,3 +573,37 @@ fn the_commands_of_arrange_take_keys() {
         }
     }
 }
+
+/// Ctrl+Tab turns to the next tab on every system by the chord that
+/// system tells it by, and its row is listed with keys that never change; the other chord has no row.
+#[test]
+fn ctrl_tab_is_one_fixed_row() {
+    use crate::shortcuts::Refusal;
+    use crate::{Key, Mods};
+
+    let command = |id: &RowId| match id {
+        RowId::Command { command, .. } => command.clone(),
+        other => panic!("{other:?} has Tab"),
+    };
+    for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+        let bench = Bench::with(json!({}), platform, Layout::default());
+        let ctrl = match platform {
+            Platform::MacOs => Mods::CONTROL,
+            _ => Mods::PRIMARY,
+        };
+        let rows = bench.session.shortcuts().rows().iter();
+        let tabs: Vec<_> = rows
+            .filter(|row| row.keys.is_some_and(|keys| keys.key == Key::Tab))
+            .map(|row| (command(&row.id), row.keys, row.fixed))
+            .collect();
+        let row = |id: &str, mods| {
+            let keys = Some(Chord::new(mods, Key::Tab));
+            (id.to_string(), keys, Some(Refusal::Windows))
+        };
+        let both = [
+            row("window.tab.next", ctrl),
+            row("window.tab.previous", ctrl.with(Mods::SHIFT)),
+        ];
+        assert_eq!(tabs, both, "{platform:?}");
+    }
+}

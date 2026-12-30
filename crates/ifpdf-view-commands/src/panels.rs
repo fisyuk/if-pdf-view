@@ -1289,8 +1289,10 @@ fn objects(cx: &PanelView<'_>) -> Content {
         _ => None,
     };
     let listed = report.map_or(&[][..], |report| report.data.layers.as_slice());
-    let hides =
-        |node: &ifpdf_view_qc::layout::Node| hidden(&node.oc, listed, view.layers().choice());
+    let layers = session.shown_layers(window);
+    let hides = |node: &ifpdf_view_qc::layout::Node| {
+        (layers.as_ref()).is_some_and(|shown| hidden(&node.oc, listed, shown))
+    };
     if !layout.roots.is_empty() {
         let list = own_rows((session, window), (OBJECTS, TREE), true, |walked| {
             object_rows(&layout.roots, None, 0, state, unit, &hides, walked);
@@ -2149,9 +2151,9 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 let [line, about] = [line, about].map(|of| text(texts, of));
                 out.push(format!("{pad}{line} (i) {about}"));
             }
-            Content::Field { label, .. } | Content::Setting { label, .. } => {
-                out.push(format!("{pad}{}", text(texts, label)))
-            }
+            Content::Field { label, .. }
+            | Content::Lines { label, .. }
+            | Content::Setting { label, .. } => out.push(format!("{pad}{}", text(texts, label))),
             Content::Entry {
                 label,
                 value,

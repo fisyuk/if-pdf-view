@@ -765,3 +765,191 @@ fn pictures_come_before_the_facts() {
         assert_eq!(kept, 2 - again);
     }
 }
+
+/// The window's stack but for the picture `image`, and whether that lies at its bottom.
+fn under(bench: &Bench, image: &Arc<ViewImage>) -> (Vec<Arc<ViewImage>>, bool) {
+    let stack = bench.session.pictures(bench.window);
+    let lies = stack.first().is_some_and(|first| Arc::ptr_eq(first, image));
+    let rest = (stack.into_iter())
+        .filter(|picture| !Arc::ptr_eq(picture, image))
+        .collect();
+    (rest, lies)
+}
+
+/// from a turn to a page on its thumbnail lies in the window until the page's ground comes,
+/// under the tiles that have come; it is no picture of the view's, asks for nothing and the log does
+/// not count it, though it has the view's ppi and full k.
+#[test]
+fn a_page_turned_to_shows_its_thumbnail_first() {
+    use crate::milestones::{Inputs, Milestones, Rule, Tracker};
+    let folder = Folder::new("thumbnails-bridge");
+    let mut asked = Vec::new();
+    for with_drawer in [false, true] {
+        let stub = Stub::new(A4, true);
+        let mut bench = paged(&stub, &folder, 3, 1);
+        let w = bench.window;
+        if with_drawer {
+            near(&mut bench, 1..=3, 2.0);
+            come(&mut bench, &stub, &[1, 2, 3]);
+        } else {
+            drawer(&mut bench, false);
+        }
+        bench.run("view.zoom.set", json!({ "scale": 8 }));
+        bench.drain(&stub);
+
+        let from = stub.calls();
+        bench.run("view.page.go", json!({ "page": 2 }));
+        if !with_drawer {
+            assert!(bench.session.pictures(w).is_empty(), "paper");
+        }
+        bench.poll_until(|_| stub.calls() > from);
+        let small = at_hand(&bench);
+        let image = small.get(1).map(|(_, image)| image);
+        if let Some(image) = image {
+            let (rest, lies) = under(&bench, image);
+            assert!(lies && rest.is_empty(), "the thumbnail alone");
+            assert!(bench.view().whole_page_image().is_none());
+            assert!(bench.session.covered(w), "no paper");
+        }
+        stub.open(from);
+        bench.poll_until(|s| s.pictures(w).iter().any(|one| one.ppi == 576));
+        if let Some(image) = image {
+            let (rest, lies) = under(&bench, image);
+            assert!(lies && !rest.is_empty(), "under the tiles");
+        }
+        bench.drain(&stub);
+        if let Some(image) = image {
+            let ground = bench.view().ground.image.as_ref().expect("the ground");
+            assert!(!Arc::ptr_eq(ground, image));
+            assert!(under(&bench, ground).1, "the ground at the bottom");
+            let (rest, _) = under(&bench, image);
+            assert_eq!(rest.len(), bench.session.pictures(w).len(), "gone");
+        }
+        let mut calls: Vec<_> = (from..stub.calls())
+            .map(|index| {
+                let (page, ppi, region) = stub.call(index);
+                let sides = (region.x, region.y, region.width, region.height);
+                (page, ppi, sides, stub.max_k(index))
+            })
+            .collect();
+        calls.sort_unstable();
+        asked.push(calls);
+
+        let Some((_, last)) = small.get(2) else {
+            continue;
+        };
+        // A window smaller than the thumbnail, at the thumbnail's own ppi.
+        bench.session.set_area(w, 100.0, 100.0, 1.0);
+        let scale = f64::from(last.ppi) / 72.0;
+        bench.session.set_zoom(w, Zoom::Scale(scale), None);
+        bench.drain(&stub);
+        let mut tracker = Tracker::new(&bench.session, w, Rule::Drawn);
+        bench.run("view.page.go", json!({ "page": 3 }));
+        assert_eq!((bench.view().ppi(), last.k()), (last.ppi, 4));
+        let (rest, lies) = under(&bench, last);
+        assert!(lies && rest.is_empty(), "the thumbnail alone");
+        let field = ifpdf_view_drawing::Field::page(last.raster);
+        let visible = bench.view().visible(&field, last.ppi);
+        let inputs = Inputs {
+            raster: last.raster,
+            visible: visible.expect("a part of the page"),
+            full_k: Some(4),
+        };
+        tracker.update(&bench.session, w, 1.0, Some(inputs));
+        assert_eq!(tracker.milestones(), &Milestones::default());
+        bench.drain(&stub);
+    }
+    assert!(!asked[0].is_empty());
+    assert_eq!(asked[0], asked[1], "the same calls with the drawer");
+}
+
+/// a page turned to is paper where the window shows another state than its thumbnail has;
+/// untouched, its thumbnail stands, whatever kinds the file gives its inks and before its information
+/// comes too.
+#[test]
+fn no_thumbnail_of_another_state_stands_for_a_page() {
+    use crate::session::tests::inks::{Latch, Sourced, ready, sourced_bench};
+    let folder = Folder::new("thumbnails-state");
+    // Both pages in small, begun before the file information where `held`, which waits then; the
+    // drawer closed, so that none is drawn anew.
+    let bench_of = |held: bool| {
+        let (stub, gate) = (Stub::inks(), Arc::new(Latch::default()));
+        let render = Arc::new(Sourced {
+            stub: stub.clone(),
+            gate: held.then(|| gate.clone()),
+            order: None,
+            values: None,
+        });
+        let mut bench = sourced_bench(render, None, &folder);
+        let w = bench.window;
+        bench.session.set_rest(Duration::ZERO);
+        if held {
+            bench.session.thumbnailing.patience = Duration::ZERO;
+        } else {
+            bench.poll_until(|s| ready(s, w));
+        }
+        drawer(&mut bench, true);
+        near(&mut bench, 1..=2, 2.0);
+        come(&mut bench, &stub, &[1, 2]);
+        drawer(&mut bench, false);
+        (bench, stub, gate)
+    };
+    let stands = |bench: &mut Bench| {
+        bench.run("view.page.go", json!({ "page": 2 }));
+        let (_, second) = at_hand(bench).remove(1);
+        let (rest, lies) = under(bench, &second);
+        assert!(rest.is_empty(), "no other picture");
+        lies
+    };
+    type Change = fn(&mut Bench);
+    let changes: [(&str, Change); 6] = [
+        ("an ink hidden", |bench| {
+            bench.run("ink.visible", json!({ "ink": "Cyan", "on": false }));
+        }),
+        ("the substrate", |bench| {
+            let color = json!({ "r": 200, "g": 180, "b": 150 });
+            bench.run("substrate.color.rgb", color);
+        }),
+        ("the back side", |bench| bench.run("view.back", json!({}))),
+        ("the layers", |bench| {
+            let view = bench.session.views.get_mut(&bench.window);
+            view.expect("a view").layers.choice = ifpdf_view_drawing::LayerChoice::Absent;
+        }),
+        ("Wireframe", |bench| {
+            bench.run("view.wireframe", json!({ "on": true }));
+        }),
+        ("a repeat", |bench| {
+            bench.run("repeat.on", json!({ "on": true }));
+        }),
+    ];
+    for (name, change) in changes {
+        let (mut bench, stub, _) = bench_of(false);
+        change(&mut bench);
+        bench.drain(&stub);
+        assert!(!stands(&mut bench), "{name}");
+        bench.drain(&stub);
+    }
+
+    let (mut bench, stub, _) = bench_of(false);
+    assert!(stands(&mut bench), "the file as it is, a spot not Normal");
+    bench.drain(&stub);
+
+    let (mut bench, _, gate) = bench_of(true);
+    assert!(stands(&mut bench), "the information still to come");
+    gate.open();
+    let w = bench.window;
+    bench.poll_until(|s| ready(s, w));
+
+    let (mut bench, stub, gate) = bench_of(true);
+    bench.run("ink.visible", json!({ "ink": "Cyan", "on": false }));
+    assert!(!stands(&mut bench), "an ink hidden, no ink listed yet");
+    gate.open();
+    bench.drain(&stub);
+
+    let (mut bench, stub, gate) = bench_of(true);
+    gate.open();
+    let w = bench.window;
+    bench.poll_until(|s| ready(s, w));
+    assert!(!stands(&mut bench), "begun before a spot was known");
+    bench.drain(&stub);
+}

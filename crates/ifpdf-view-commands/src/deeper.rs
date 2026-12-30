@@ -532,7 +532,7 @@ impl Session {
     /// twice. The pass is looked at before the view's need: with a quick one the need asks the
     /// ring, and the ring asks here again ([`Session::deeper_goes`]), without end.
     pub(super) fn deeper_may(&self, window: WindowId, view: &View) -> bool {
-        let quiet = !view.stands_still()
+        let quiet = !view.asks_nothing()
             && !self.tool_reads()
             && view.in_flight.is_none()
             && view.composing.is_none()
@@ -573,7 +573,8 @@ impl Session {
     }
 
     /// Whether the box's call over `cells` would ask the engine: one of them has no tile at its
-    /// ppi's full k in memory or on disk.
+    /// ppi's full k in memory or on disk, as far as memory knows: no disk is asked on this
+    /// thread. It errs towards lacking, which stops the map once; the box's job looks at the disk.
     fn lens_lacks(&self, window: WindowId, cells: &[(u32, u32)]) -> bool {
         let Some((id, need)) = self
             .views
@@ -658,6 +659,7 @@ impl Session {
                     areas: AreaWork::of(view),
                     wire,
                     comments: Self::comments_over(view, need.ppi, true),
+                    weight: need.drawn.lines,
                 };
                 let detail = vec![
                     ("purpose", Value::Code(Purpose::Shown.code())),

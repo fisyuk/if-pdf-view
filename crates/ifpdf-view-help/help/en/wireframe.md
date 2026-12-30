@@ -29,4 +29,4 @@ Shows only the outlines of the page's objects, on white, so you see how the artw
 - Inks and layers you hide leave no outlines.
 - Switching from {cmd:view.preview} to {cmd:view.wireframe} turns {cmd:view.boxes} on; you can turn it off again.
 - {cmd:view.wireframe} does not run together with {check:view.coverage}, {check:view.break} or {check:view.overlap}: turning one of them on brings back {cmd:view.preview}, and {cmd:view.wireframe} ends the check.
-- The mode belongs to the window: a new window opens in {cmd:view.preview}.
+- The mode belongs to the document: a new window opens in {cmd:view.preview}, and a new tab in the mode of the tab it opens beside.

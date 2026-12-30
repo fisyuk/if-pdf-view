@@ -150,6 +150,7 @@ fn expected(bench: &Bench, stand: &ViewImage) -> Vec<u8> {
         areas: None,
         wire: None,
         comments: None,
+        weight: view.drawn().lines,
     };
     let render: Arc<dyn Render> = Stub::inks();
     let purpose = Purpose::Shown;

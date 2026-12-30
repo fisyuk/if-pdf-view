@@ -23,6 +23,7 @@ use crate::extension::{
 use crate::frame_tool::FrameDrag;
 use crate::keys::{Chord, Key, Mods};
 use crate::registry::{Checker, CommandId, Icon, MenuId, MenuPlace, Runner, Spec, ToolbarPlace};
+use crate::remarks::{undisturbed, undisturbed_lines};
 use crate::session::held_frame::Finder;
 use crate::session::{RunContext, Session, WindowId};
 use crate::texts::{Language, TextKey};
@@ -121,12 +122,23 @@ pub struct OpacityField {
     pub step: [f64; 2],
 }
 
-/// A guest's page of settings ([`wire::SettingsTabDecl`]): its id, its title and whether it stands in
-/// the window's row of tabs.
+/// A guest's page of settings ([`wire::SettingsTabDecl`]): its id, its title and where it stands.
 pub(crate) struct GuestTab {
     pub(crate) id: &'static str,
     pub(crate) title: Text,
-    pub(crate) own: bool,
+    pub(crate) place: wire::SettingsPlace,
+}
+
+impl GuestTab {
+    /// The tab of the window it shows in: one of its own, or View's Color tab.
+    pub(crate) fn shown_as(&self) -> crate::SettingsTab {
+        match self.place {
+            wire::SettingsPlace::Page | wire::SettingsPlace::Tab => {
+                crate::SettingsTab::Module(self.id)
+            }
+            wire::SettingsPlace::Color => crate::SettingsTab::Color,
+        }
+    }
 }
 
 /// A registered guest: its declaration's identity, the guest behind its lock and whether it is
@@ -208,6 +220,11 @@ impl Hosted {
         self.stopped.get().map(|stopped| stopped.reason)
     }
 
+    /// Whether it is, its own part and its attendant with it: a look that takes no lock.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.is()
+    }
+
     /// The border of an extension with a module's own part beside it or a mode of the window: once
     /// it is stopped, its work ends ([`Session::end_stopped`]). None for any other extension.
     pub(crate) fn ended_border(&self) -> Option<Border> {
@@ -222,8 +239,17 @@ impl Hosted {
         }
     }
 
-    /// What the guest says of a failure, as View shows, keeps and logs it: an outside one's words
-    /// cut ([`wire::cut_reason`]), a native one's as they are. The reason a native one is stopped
+    /// What the guest says of a failure, as View shows it: an outside one's words cut
+    /// ([`wire::cut_reason`]), a native one's whole, each run of characters that disturb them a space.
+    fn told(&self, words: String) -> String {
+        match self.origin {
+            Origin::Outside => wire::cut_reason(&words),
+            Origin::BuiltIn | Origin::Module => undisturbed(words),
+        }
+    }
+
+    /// What the guest is stopped for, as View keeps and logs it: an outside one's words cut
+    /// ([`wire::cut_reason`]), a native one's as they are. The reason a native one is stopped
     /// for is whole in the log line alone: it is kept and shown cut too ([`Stop::set`]).
     fn words(&self, words: String) -> String {
         match self.origin {
@@ -333,6 +359,7 @@ impl Hosted {
         let mut remakes = false;
         let mut answers = Vec::new();
         let mut profiles = Vec::new();
+        let mut on_open = Vec::new();
         for effect in effects {
             let refused = match (&effect, self.origin) {
                 (wire::Effect::Copy { .. }, Origin::Outside) => {
@@ -340,6 +367,9 @@ impl Hosted {
                 }
                 (wire::Effect::SimulationProfile { .. }, Origin::Outside) => {
                     Some("an outside extension asks to give a profile")
+                }
+                (wire::Effect::SimulationOnOpen { .. }, Origin::Outside) => {
+                    Some("an outside extension asks to give a profile for the files opened")
                 }
                 (wire::Effect::Show { .. }, Origin::Outside) => {
                     Some("an outside extension asks to show a place")
@@ -381,6 +411,7 @@ impl Hosted {
                         .ok_or_else(|| Error::new("command.window").arg("id", id))?;
                     profiles.push((window, given));
                 }
+                wire::Effect::SimulationOnOpen { given, files } => on_open.push((given, files)),
                 wire::Effect::Show { page, rect, tool } => {
                     let window =
                         window.ok_or_else(|| Error::new("command.window").arg("id", id))?;
@@ -523,6 +554,12 @@ impl Hosted {
             match given {
                 Some(file) => (cx.session()).give_profile(window, self.id, file.name, file.icc),
                 None => cx.session().take_back_profile(window, self.id),
+            }
+        }
+        for (given, files) in on_open {
+            match given {
+                Some(file) => (cx.session()).give_on_open(self.id, file.name, file.icc, files),
+                None => cx.session().take_back_on_open(self.id),
             }
         }
         if remakes {
@@ -792,7 +829,7 @@ impl Hosted {
         let failed = || {
             Error::new("extension.failed")
                 .arg("id", self.id)
-                .arg("reason", self.words(failure.to_string()))
+                .arg("reason", self.told(failure.to_string()))
         };
         let Some(code) = self.codes.get(&failure.key) else {
             return failed();
@@ -804,7 +841,7 @@ impl Hosted {
                 return failed();
             };
             if error.get(name).is_none() {
-                error = error.arg(name, self.words(value.clone()));
+                error = error.arg(name, self.told(value.clone()));
             }
         }
         error
@@ -903,7 +940,7 @@ impl Hosted {
             W::List(contents) => Content::List(self.contents(contents, stands)?),
             // The core's overview: its panel fills it.
             W::Navigator => {
-                let panel = stands.panel.ok_or("a picture of the core's")?;
+                let panel = stands.in_panel().ok_or("a picture of the core's")?;
                 (panel.navigator)().map_or_else(|| Content::List(Vec::new()), Content::Navigator)
             }
             W::Picture {
@@ -912,7 +949,7 @@ impl Hosted {
                 ratio,
                 name,
             } => {
-                let panel = stands.panel.ok_or("a picture out of a panel")?;
+                let panel = stands.in_panel().ok_or("a picture out of a panel")?;
                 if self.origin == Origin::Outside {
                     return Err("a picture of an outside extension".to_string());
                 }
@@ -930,7 +967,7 @@ impl Hosted {
             }
             // Where one may stand, [`Hosted::panel`] takes it before it comes here.
             W::Rows { id, .. } => {
-                return Err(match stands.panel {
+                return Err(match stands.in_panel() {
                     Some(panel) if panel.drawer => {
                         format!("the long list `{id}` deeper than the top list of its drawer")
                     }
@@ -1347,7 +1384,7 @@ impl Hosted {
                 key,
                 wide,
                 entered,
-                focus,
+                focus: focus && !matches!(stands.panel, Some(Within::ViewTab)),
             },
             W::Setting {
                 label,
@@ -1528,6 +1565,16 @@ impl Hosted {
             target: popup.target,
             clear: popup.clear,
         })
+    }
+
+    /// A guest's menu as View's; one with no entries is none.
+    fn thing_menu(
+        &self,
+        menu: wire::ThingMenu,
+    ) -> Result<Option<crate::extension::ThingMenu>, String> {
+        fits::thing_menu(&menu)?;
+        let (entries, of) = (self.entries(menu.entries)?, menu.of);
+        Ok((!entries.is_empty()).then_some(crate::extension::ThingMenu { entries, of }))
     }
 
     fn reply(&self, reply: wire::Reply) -> Result<Reply, String> {
@@ -1740,7 +1787,8 @@ fn key_of(names: &BTreeSet<&'static str>, key: String) -> Result<TextKey, String
 }
 
 /// A text of a guest as View's, the argument and attribute names from `names`; one outside them
-/// refuses it.
+/// refuses it. Its arguments and plain texts are names out of a file too: no character that disturbs
+/// the text shown stays in them ([`wire::disturbs`]), but a plain text keeps its lines.
 fn text_of(names: &BTreeSet<&'static str>, text: wire::Text) -> Result<Text, String> {
     Ok(match text {
         wire::Text::Key(key) => Text::Key(key_of(names, key)?),
@@ -1748,12 +1796,12 @@ fn text_of(names: &BTreeSet<&'static str>, text: wire::Text) -> Result<Text, Str
             key: key_of(names, key)?,
             args: (args.into_iter())
                 .map(|(name, value)| match names.get(name.as_str()) {
-                    Some(name) => Ok((*name, value)),
+                    Some(name) => Ok((*name, undisturbed(value))),
                     None => Err(format!("an argument `{name}` its texts do not hold")),
                 })
                 .collect::<Result<_, _>>()?,
         },
-        wire::Text::Plain(text) => Text::Plain(text),
+        wire::Text::Plain(text) => Text::Plain(undisturbed_lines(text)),
         wire::Text::Join(texts) => Text::Join(
             (texts.into_iter())
                 .map(|text| text_of(names, text))
@@ -1894,7 +1942,7 @@ fn shows(session: &Session, window: u64) -> Option<wire::Shows> {
         pointer: view.pointer_at().map(|(at, m)| (at, mods(m))),
         area: [view.area().width, view.area().height],
         display: view.area().scale,
-        ppi: view.ppi(),
+        ppi: view.window_ppi(),
         fit: view.scale_of(crate::view::Zoom::Fit),
         limit: crate::navigator::limit(view),
         percent: view.percent(),
@@ -1906,11 +1954,28 @@ fn shows(session: &Session, window: u64) -> Option<wire::Shows> {
 /// place do.
 #[derive(Clone, Copy, Default)]
 struct Stands<'a> {
-    /// The panel it is of, where the pictures stand.
-    panel: Option<&'a InPanel<'a>>,
+    /// The panel it is of, where the pictures stand; or View's own rows, which it stands among.
+    panel: Option<Within<'a>>,
     /// In a panel or under a check's icon: whether a list of places brought its window nearer
     /// ([`Session::zoomed_in`]), what the zoom button of a [`wire::Content::Places`] does next.
     near: Option<bool>,
+}
+
+/// What a guest's content stands in, where that changes what may stand there.
+#[derive(Clone, Copy)]
+enum Within<'a> {
+    Panel(&'a InPanel<'a>),
+    /// A tab of View's in the Settings window: a field takes no focus by itself there.
+    ViewTab,
+}
+
+impl<'a> Stands<'a> {
+    fn in_panel(&self) -> Option<&'a InPanel<'a>> {
+        match self.panel {
+            Some(Within::Panel(panel)) => Some(panel),
+            Some(Within::ViewTab) | None => None,
+        }
+    }
 }
 
 struct InPanel<'a> {
@@ -2255,6 +2320,20 @@ impl Tool for GuestTool {
                 None
             }
         }
+    }
+
+    fn menu(&self, cx: &ToolView<'_>) -> Option<crate::extension::ThingMenu> {
+        let response = self.ask(cx.session(), cx.window(), |window, tool| {
+            wire::Request::Menu { window, tool }
+        });
+        let menu = match response? {
+            wire::Response::Menu(menu) => self.hosted.thing_menu(menu?),
+            _ => Err("an answer out of place to `menu`".to_string()),
+        };
+        menu.unwrap_or_else(|reason| {
+            self.hosted.stop(reason);
+            None
+        })
     }
 
     /// A frame tool's is its frame's, its finder's marks among them; another tool's, its own.
@@ -3207,7 +3286,7 @@ impl Registrar {
                     GuestTab {
                         id: keep(tab.id.clone()),
                         title,
-                        own: tab.own_tab,
+                        place: tab.place,
                     }
                 })
                 .collect(),
@@ -3484,6 +3563,7 @@ impl Registrar {
             }
         }
         let mut tabs: Vec<&str> = Vec::new();
+        let mut on_color: Option<&str> = None;
         for decl in &declaration.settings_tabs {
             let id = decl.id.as_str();
             if !origin.native() {
@@ -3509,6 +3589,15 @@ impl Registrar {
                     .arg("second", name));
             }
             tabs.push(id);
+            // The news of a tab tells of one at a time ([`crate::News::SettingsTab`]).
+            if decl.place == wire::SettingsPlace::Color
+                && let Some(first) = on_color.replace(id)
+            {
+                return Err(Error::new("extension.failed").arg("id", name).arg(
+                    "reason",
+                    format!("two pages on the Color tab, `{first}` and `{id}`"),
+                ));
+            }
         }
         for (at, place) in declaration.places.iter().enumerate() {
             let (point, own) = match place.point {
@@ -3714,9 +3803,13 @@ impl Session {
             id: hosted.id,
             session: self,
         };
+        let name = match &news {
+            wire::Request::SimulationOnOpenRefused { .. } => "simulation_on_open_refused",
+            _ => "simulation_refused",
+        };
         let error = match hosted.call(&mut reach, news) {
             Ok(wire::Response::Done) => return,
-            Ok(_) => hosted.wrong("simulation_refused"),
+            Ok(_) => hosted.wrong(name),
             Err(error) => error,
         };
         tracing::warn!(extension = hosted.id, %error, "extension's news failed");

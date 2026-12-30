@@ -2782,6 +2782,9 @@ fn the_bands_menu() {
     let view = hand.bench.view();
     let surface = |x: f64, y: f64| view.area_point(view.shown_point(x, y).unwrap()).unwrap();
     let (middle, to) = (surface(50.0, 110.0), surface(50.0, 170.0));
+    let from = surface(50.0, 50.0);
+    let [wide, _] = view.page_size().expect("the boxes");
+    let page = [0.0, wide].map(|x| view.area_point([x, 0.0]).unwrap()[0]);
     let off = [to[0], to[1] + 50.0 * (to[1] - middle[1]).signum()];
     let menu = |hand: &mut Hand, by: f64| {
         let at = [middle[0] + by, middle[1]];
@@ -2800,6 +2803,18 @@ fn the_bands_menu() {
         "Reset Size Gauge",
     ];
     assert_eq!(menu_rows(&entries), meant);
+    // the menu key's are the same, at the band's box, the page wide; none with nothing held.
+    let asked = |hand: &Hand| {
+        hand.tool
+            .menu(&ToolView::new(&hand.bench.session, hand.bench.window))
+    };
+    let of = asked(&hand).map(|menu| {
+        assert_eq!(menu.entries, entries);
+        menu.of
+    });
+    let meant = [page[0], from[1].min(to[1]), page[1], from[1].max(to[1])];
+    let near = |of: [f64; 4]| of.iter().zip(meant).all(|(a, b)| (a - b).abs() < 1e-6);
+    assert!(of.is_some_and(near), "{of:?}, not {meant:?}");
     let save = match &entries[0] {
         MenuEntry::Run { run, .. } => Some(run.clone()),
         _ => None,
@@ -2844,6 +2859,8 @@ fn the_bands_menu() {
     assert_ne!(hand.held(), held, "the band moved");
     let reply = hand.send(PointerKind::Down, RIGHT, off, false);
     assert_eq!(reply, Reply::Ignored);
+    hand.run("gauge.clear", json!({}));
+    assert_eq!(asked(&hand), None, "nothing held");
 }
 
 /// the direction's button shows and switches the direction

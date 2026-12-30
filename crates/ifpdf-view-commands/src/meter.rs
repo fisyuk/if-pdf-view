@@ -183,7 +183,7 @@ pub(crate) struct MeterBasis {
     shift: Option<(Apart, u32)>,
     /// Of points alone: the Overhang or the staggered cut of the picture shown ([`shown_lends`]).
     lends: Option<Lends>,
-    /// Of points on a page of lines alone: the ppi they are read at ([`lines_ppi`]) and the weight of
+    /// Of points on a page of lines alone: the ppi they are read at ([`lines_shown`]) and the weight of
     /// the lines, by which a place shows a line or the ground.
     ///
     lines: Option<(u32, LineWeight)>,
@@ -201,15 +201,17 @@ fn basis(view: &View, mark: &MeterMark) -> MeterBasis {
         inks,
         shift: points.then(|| shown_shift(view)).flatten(),
         lends: points.then(|| shown_lends(view)).flatten(),
-        lines: (points.then(|| lines_ppi(view)).flatten()).map(|ppi| (ppi, view.drawn().lines)),
+        lines: points.then(|| lines_shown(view)).flatten(),
     }
 }
 
-/// On a page of lines alone the ppi of the picture shown, for the reason of [`shown_shift`], the
-/// view's while none is shown: a point there is read as it is seen, not at the setting's ppi.
-fn lines_ppi(view: &View) -> Option<u32> {
-    let shown = view.shown_key.as_ref().map(|key| key.ppi);
-    (view.lines).then(|| shown.unwrap_or_else(|| view.ppi()))
+/// On a page of lines alone the ppi and the weight of lines of the picture shown, for the reason of
+/// [`shown_shift`], the view's own while none is shown: a point there is read as it is seen, not at
+/// the setting's ppi.
+fn lines_shown(view: &View) -> Option<(u32, LineWeight)> {
+    let shown = view.shown_key.as_ref().map(|key| (key.ppi, key.weight));
+    let own = || (view.ppi(), view.picture_drawn().lines);
+    (view.lines).then(|| shown.unwrap_or_else(own))
 }
 
 /// The shift of the picture shown and its ppi, while it moves an ink there by a pixel at least:
@@ -438,8 +440,7 @@ fn settings_error(id: CommandId, reason: String) -> Error {
 impl Session {
     /// The measurement resolution of a window: its frame's, else the start arrangement's.
     pub(crate) fn meter_ppi(&self, window: WindowId) -> u32 {
-        self.frames
-            .get(&window)
+        self.frame(window)
             .map_or(self.start.meter_ppi, |frame| frame.arrangement.meter_ppi)
     }
 
@@ -853,11 +854,16 @@ impl Session {
         let (shift, lent) = (shown_shift(view), shown_lends(view));
         let shown_ppi = shift.map(|(_, ppi)| ppi).or(lent.map(|(_, _, ppi)| ppi));
         let ppi = shown_ppi.unwrap_or_else(|| view.ppi());
+        // Of the picture shown at that ppi, not of the zoom: their weights of lines may differ.
+        let mut drawn = view.picture_drawn();
+        if let Some(key) = view.shown_key.as_ref().filter(|key| key.ppi == ppi) {
+            drawn.lines = key.weight;
+        }
         let Some(held) = view.held.as_ref().filter(|held| {
             !held.quick
                 && held.need.page == view.page
                 && held.need.ppi == ppi
-                && held.need.drawn == view.drawn()
+                && held.need.drawn == drawn
         }) else {
             return Live::Wait;
         };
@@ -965,7 +971,7 @@ impl Session {
                 };
                 view.meter.lacks()
                     && !view.meter_halted
-                    && !view.stands_still()
+                    && !view.asks_nothing()
                     && !self.running.iter().any(reads)
             });
             if asks {
@@ -1011,14 +1017,17 @@ impl Session {
         let plates = inks.len().max(1);
         let document = open.document.clone();
         let kept = open.kept.clone();
+        let shown = lines_shown(view).filter(|_| point);
         let drawn = match point {
-            true => view.drawn(),
+            true => Drawn {
+                lines: shown.map(|(_, lines)| lines).unwrap_or_default(),
+                ..view.drawn()
+            },
             false => Drawn {
                 images: view.images(),
                 ..view.read_as()
             },
         };
-        let shown = lines_ppi(view).filter(|_| point);
         let spots = census_spots(view.document.and_then(|id| self.info.get(&id)), page);
         let render = Arc::clone(&self.render);
         let cache = self.cache.clone();
@@ -1041,7 +1050,8 @@ impl Session {
             };
             let ppi = match (shift, lent) {
                 (Some((_, ppi)), _) | (None, Some((_, _, ppi))) => ppi,
-                (None, None) => shown.unwrap_or_else(|| held_ppi(rect, setting, plates, raster_at)),
+                (None, None) => (shown.map(|(ppi, _)| ppi))
+                    .unwrap_or_else(|| held_ppi(rect, setting, plates, raster_at)),
             };
             let raster = guarded(|| render.raster(&document, page, ppi)).map_err(failed)?;
             let region = if point {

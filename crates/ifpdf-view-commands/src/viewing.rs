@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::Error;
 use crate::arrangement::PAGE_GO;
 use crate::extension::{
-    Button, Invocation, KeyEvent, PointerEvent, PointerKind, PointerShape, Registrar, Reply, Tool,
+    Button, Invocation, PointerEvent, PointerKind, PointerShape, Registrar, Reply, Tool,
     ToolContext, ToolSpec, ToolView,
 };
 use crate::keys::{Chord, Key, Mods};
@@ -531,6 +531,11 @@ impl Command for OpenFile {
                 return Ok(NoOutput {});
             }
         };
+        if !cx.session().unsaved_work(window).is_empty() {
+            let then = Invocation::open_source(&source);
+            cx.request(WindowRequest::Leave { window, then });
+            return Ok(NoOutput {});
+        }
         let (session, jobs) = cx.session_and_jobs();
         session.open(window, source, jobs);
         Ok(NoOutput {})
@@ -554,6 +559,11 @@ impl Command for ReloadFile {
 
     fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
         if let Some(window) = cx.window() {
+            if cx.session().can_reload(window) && !cx.session().unsaved_work(window).is_empty() {
+                let then = Invocation::bare(RELOAD.as_str());
+                cx.request(WindowRequest::Leave { window, then });
+                return Ok(NoOutput {});
+            }
             let (session, jobs) = cx.session_and_jobs();
             session.reload_file(window, jobs);
         }
@@ -635,14 +645,12 @@ where
     }
 }
 
-/// The arrow keys' step, logical pixels.
-const ARROW_STEP: f64 = 40.0;
 /// The wheel's zoom: the scale is multiplied by this to the power of the logical pixels scrolled.
 pub(crate) const WHEEL_ZOOM: f64 = 1.005;
 
 /// The hand tool: a drag with the primary or the middle button pans the page; the wheel does
-/// what its rows in Settings › Controls say ([`wheel`]); the arrow keys pan by 40 logical pixels,
-/// with Shift by the area's side less 40. It keeps the last pointer point itself and changes
+/// what its rows in Settings › Controls say ([`wheel`]); the arrow keys move the page with every tool,
+/// so they are the Window's. It keeps the last pointer point itself and changes
 /// nothing but by an invocation.
 #[derive(Default)]
 struct Hand {
@@ -846,32 +854,6 @@ impl Tool for Hand {
             PointerKind::Wheel { .. } => wheel(cx, e),
             _ => Reply::Ignored,
         }
-    }
-
-    fn key(&mut self, cx: &mut ToolContext<'_>, e: &KeyEvent) -> Reply {
-        if e.mods.primary || e.mods.alt || e.mods.control {
-            return Reply::Ignored;
-        }
-        let area = cx
-            .session()
-            .view(cx.window())
-            .map(|view| view.area())
-            .unwrap_or_default();
-        let step = |side: f64| {
-            if e.mods.shift {
-                (side - ARROW_STEP).max(ARROW_STEP)
-            } else {
-                ARROW_STEP
-            }
-        };
-        let (dx, dy) = match e.key {
-            Key::Left => (step(area.width), 0.0),
-            Key::Right => (-step(area.width), 0.0),
-            Key::Up => (0.0, step(area.height)),
-            Key::Down => (0.0, -step(area.height)),
-            _ => return Reply::Ignored,
-        };
-        invocation(PAN, json!({ "dx": dx, "dy": dy }))
     }
 }
 

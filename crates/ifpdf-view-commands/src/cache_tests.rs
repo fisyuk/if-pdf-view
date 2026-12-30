@@ -950,6 +950,22 @@ fn a_closed_document_leaves_the_disk_when_asked() {
     assert_eq!(held(), [hash(&bench, window)], "the one it replaced went");
 }
 
+/// Plain files next to a PDF: the calls for the system's lists are the program's.
+#[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
+struct PlainFiles;
+
+#[cfg(not(target_os = "linux"))]
+impl ifpdf_view_drawing::AccessLists for PlainFiles {
+    fn of(&self, _: &std::path::Path) -> std::io::Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn create(&self, _: &std::path::Path, _: &str) -> std::io::Result<std::fs::File> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// what a session wrote next to a file is found by another one, with a system folder of
 /// its own and nothing chosen, before its first picture; not where View does not look there unasked
 /// (macOS). A host's document has no file to be next to: its tiles are in the system's folder.
@@ -964,6 +980,8 @@ fn a_second_session_opens_from_beside() {
             let tiles = folder.0.join(name);
             let store = TileStore::open(&tiles, TILE_DISK_BYTES).expect("the store opens");
             store.look_beside(looks);
+            #[cfg(not(target_os = "linux"))]
+            store.set_access_lists(Arc::new(PlainFiles));
             (bench.session).set_tile_cache(TileCache::new(GIB, Some(store.clone())));
             (stub, bench, store, tiles)
         };

@@ -83,7 +83,7 @@ pub struct ModeSettings {
 
 /// Highlight Break, Total Ink Coverage and Highlight Overprints: the checks whose treatment marks
 /// places, apart from the modes.
-fn marking_check(id: &str) -> bool {
+pub(super) fn marking_check(id: &str) -> bool {
     [BREAK, COVERAGE, OVERLAP].contains(&id)
 }
 
@@ -115,15 +115,20 @@ impl Session {
     /// Sets a window's mode: from Preview to a mode the page boxes go on;
     /// a mode ends a marking check, and no other; leaving a mode changes nothing else.
     pub(crate) fn set_mode(&mut self, window: WindowId, mode: Mode) {
+        let check = self.view(window).and_then(|view| view.check);
+        if mode != Mode::Preview && check.is_some_and(marking_check) {
+            self.set_check(window, None);
+        }
         self.with_view(window, |view| {
             if view.mode == Mode::Preview && mode != Mode::Preview {
                 view.boxes_shown = true;
             }
-            if mode != Mode::Preview && view.check.is_some_and(marking_check) {
-                view.check = None;
-            }
             view.mode = mode;
         });
+        // Only a mode kept the row's check off here.
+        if mode == Mode::Preview && !self.hidden(window) {
+            self.check_of_hand(window);
+        }
         self.sync_over(window);
     }
 

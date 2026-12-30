@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use ifpdf_view_extension as wire;
 
-use super::{Hosted, InPanel, Look, Stands, fits, icon, keep};
+use super::{Hosted, InPanel, Look, Stands, Within, fits, icon, keep};
 use crate::extension::{
     Content, Holding, Overlay, Panel, PanelContext, PanelPlace, PanelSpec, PanelView,
 };
@@ -138,7 +138,7 @@ impl Hosted {
     ) -> Result<Content, String> {
         let mut before: Option<String> = None;
         let stands = Stands {
-            panel: Some(place),
+            panel: Some(Within::Panel(place)),
             near: Some(session.zoomed_in(window)),
         };
         let mut item = |content| match content {
@@ -256,7 +256,7 @@ impl Hosted {
             pictures: std::cell::RefCell::default(),
         };
         let stands = Stands {
-            panel: Some(&place),
+            panel: Some(Within::Panel(&place)),
             near: Some(session.zoomed_in(window)),
         };
         let part = |content: Option<wire::Content>| {
@@ -298,6 +298,53 @@ impl Hosted {
         if let Some(why) = session.stopped(self.id) {
             return Content::Warning(why);
         }
+        let content = match self.settings_answer(session, tab, Stands::default()) {
+            Ok(content) => content.unwrap_or_else(|reason| {
+                self.stop(reason);
+                Content::List(Vec::new())
+            }),
+            Err(error) => Content::Warning(Text::Message {
+                key: TextKey::error(error.code),
+                args: error.args,
+            }),
+        };
+        (session.stopped(self.id)).map_or(content, Content::Warning)
+    }
+
+    /// The rows of its page `tab` among View's own on the Color tab
+    /// ([`wire::SettingsPlace::Color`]), no field of them taking the focus by itself. None where it
+    /// answers none, is stopped or fails: its words would stand there with no word whose they are. An
+    /// answer that is no list of settings alone stops it.
+    pub(crate) fn color_rows(&self, session: &Session, tab: &str) -> Vec<Content> {
+        if self.stopped().is_some() {
+            return Vec::new();
+        }
+        let stands = Stands {
+            panel: Some(Within::ViewTab),
+            near: None,
+        };
+        let Ok(content) = self.settings_answer(session, tab, stands) else {
+            return Vec::new();
+        };
+        let is_setting = |row: &Content| matches!(row, Content::Setting { .. });
+        let rows = content.and_then(|content| match content {
+            Content::List(rows) if rows.iter().all(is_setting) => Ok(rows),
+            _ => Err("an answer for the Color tab that is no list of settings".to_string()),
+        });
+        rows.unwrap_or_else(|reason| {
+            self.stop(reason);
+            Vec::new()
+        })
+    }
+
+    /// The answer to [`wire::Request::SettingsTab`] for `tab`, none an empty list, or why it is out of
+    /// place; its own failure, which the log is told.
+    fn settings_answer(
+        &self,
+        session: &Session,
+        tab: &str,
+        stands: Stands<'_>,
+    ) -> Result<Result<Content, String>, Error> {
         let mut reach = Look {
             id: self.id,
             session,
@@ -305,23 +352,15 @@ impl Hosted {
         let request = wire::Request::SettingsTab {
             tab: tab.to_string(),
         };
-        let content = match self.call(&mut reach, request) {
-            Ok(wire::Response::Content(Some(content))) => self.content(content),
-            Ok(wire::Response::Content(None)) => Ok(Content::List(Vec::new())),
-            Ok(_) => Err("an answer out of place to `settings_tab`".to_string()),
+        match self.call(&mut reach, request) {
+            Ok(wire::Response::Content(Some(content))) => Ok(self.fill(content, stands)),
+            Ok(wire::Response::Content(None)) => Ok(Ok(Content::List(Vec::new()))),
+            Ok(_) => Ok(Err("an answer out of place to `settings_tab`".to_string())),
             Err(error) => {
                 tracing::warn!(tab, %error, "extension's settings failed");
-                Ok(Content::Warning(Text::Message {
-                    key: TextKey::error(error.code),
-                    args: error.args,
-                }))
+                Err(error)
             }
-        };
-        let content = content.unwrap_or_else(|reason| {
-            self.stop(reason);
-            Content::List(Vec::new())
-        });
-        (session.stopped(self.id)).map_or(content, Content::Warning)
+        }
     }
 }
 

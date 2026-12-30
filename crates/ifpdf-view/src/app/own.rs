@@ -137,8 +137,6 @@ mod windows {
         /// One for every window.
         processor: Processor,
         windows: HashMap<WindowId, Kept>,
-        /// Windows made hidden, to be shown with their first frame.
-        unshown: Vec<WindowId>,
     }
 
     /// What one window keeps between its frames.
@@ -190,19 +188,8 @@ mod windows {
     }
 
     impl Own {
-        /// A window made hidden.
-        pub(in crate::app) fn made(&mut self, id: WindowId) {
-            self.unshown.push(id);
-        }
-
-        /// The windows still to be shown.
-        pub(in crate::app) fn take_unshown(&mut self) -> Vec<WindowId> {
-            take(&mut self.unshown)
-        }
-
         pub(in crate::app) fn closed(&mut self, id: WindowId) {
             self.windows.remove(&id);
-            self.unshown.retain(|other| *other != id);
         }
 
         /// The window got a new size: its picture may be gone, whatever the next frame holds.
@@ -400,17 +387,32 @@ mod windows {
         ) {
             tracing::warn!(why, %error, "the system does not take the windows' pixels: drawn by the toolkit from now on");
             set_past_the_toolkit(false);
-            let windows = take(&mut self.own.windows);
-            self.own.processor = Processor::default();
-            (self.shell).change_renderer("processor", why, error.raw_os_error());
+            let listening = self.hand_over("processor", why, error.raw_os_error());
             for &id in self.handles.values() {
                 let window = ctx.window(id);
                 // The toolkit tells the changes from here on: the whole tree comes first.
-                if windows.get(&id).is_some_and(|kept| kept.listening) {
+                if listening.contains(&id) {
                     (window.render_root()).handle_window_event(WindowEvent::EnableAccessTree);
                 }
                 window.handle().request_redraw();
             }
+        }
+
+        /// What was kept for the windows drawn past the toolkit goes, for the toolkit draws them by
+        /// `renderer` from now on; the open timing logs say `why`. The windows whose assistive
+        /// programs listen.
+        pub(in crate::app) fn hand_over(
+            &mut self,
+            renderer: &'static str,
+            why: &'static str,
+            os_error: Option<i32>,
+        ) -> Vec<WindowId> {
+            let windows = take(&mut self.own.windows);
+            self.own.processor = Processor::default();
+            (self.shell).change_renderer(renderer, why, os_error);
+            (windows.into_iter())
+                .filter_map(|(id, kept)| kept.listening.then_some(id))
+                .collect()
         }
     }
 }

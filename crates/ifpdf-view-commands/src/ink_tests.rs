@@ -1663,12 +1663,25 @@ pub(super) fn sourced_bench(
     host: Option<Arc<dyn Resources>>,
     folder: &Folder,
 ) -> Bench {
-    let mut bench = Bench::new(render, 3);
+    sourced(Bench::new(render, 3), host, None, folder)
+}
+
+/// [`sourced_bench`] in `bench`; the settings are `start` where one is given, set after the points,
+/// as the shell sets those it read.
+fn sourced(
+    mut bench: Bench,
+    host: Option<Arc<dyn Resources>>,
+    start: Option<crate::Arrangement>,
+    folder: &Folder,
+) -> Bench {
     bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
     if let Some(host) = host {
         bench.session.set_resources(host);
     }
     points(&mut bench);
+    if let Some(start) = start {
+        bench.session.set_start_arrangement(start);
+    }
     bench.open(&folder.file("inks.pdf", &inks_pdf()));
     let w = bench.window;
     bench.poll_until(|s| s.view(w).is_some_and(|v| v.document().is_some()));
@@ -3024,15 +3037,8 @@ fn keep_methods(bench: &mut Bench, methods: &[(&str, MethodKind, Option<u8>)]) {
     (bench.session).set_application(|arrangement| arrangement.methods = kept.clone());
 }
 
-/// A bench whose file says `file` of `ink` and whose host defines `host`, its information held
-/// by `gate`; the library's screen printing is Opaque and its flexo Normal.
-fn method_bench(
-    ink: &str,
-    file: FileInk,
-    host: Option<InkDefinition>,
-    gate: Option<Arc<Latch>>,
-    folder: &Folder,
-) -> (Bench, Arc<Stub>) {
+/// A drawer whose file says `file` of `ink`, its information held by `gate`, over the stub given.
+fn saying(ink: &str, file: FileInk, gate: Option<Arc<Latch>>) -> (Arc<Sourced>, Arc<Stub>) {
     let stub = Stub::inks();
     let mut values = FileValues::default();
     values.inks.insert(ink.to_string(), file);
@@ -3042,12 +3048,44 @@ fn method_bench(
         order: None,
         values: Some(values),
     });
+    (render, stub)
+}
+
+/// A bench for [`open_methods`], whose file says `file` of [`PANTONE`]: View without its own
+/// Custom Ink Opacity, in whose place [`Opener`] comes.
+fn opener_bench(file: FileInk, folder: &Folder) -> (Bench, Arc<Stub>) {
+    method_bench_without(&["view.opacity"], PANTONE, file, None, None, folder)
+}
+
+/// A bench whose file says `file` of `ink` and whose host defines `host`, its information held
+/// by `gate`; the library's screen printing is Opaque and its flexo Normal.
+fn method_bench(
+    ink: &str,
+    file: FileInk,
+    host: Option<InkDefinition>,
+    gate: Option<Arc<Latch>>,
+    folder: &Folder,
+) -> (Bench, Arc<Stub>) {
+    method_bench_without(&[], ink, file, host, gate, folder)
+}
+
+/// [`method_bench`] with the built-in extensions `left` out.
+fn method_bench_without(
+    left: &'static [&'static str],
+    ink: &str,
+    file: FileInk,
+    host: Option<InkDefinition>,
+    gate: Option<Arc<Latch>>,
+    folder: &Folder,
+) -> (Bench, Arc<Stub>) {
+    let (render, stub) = saying(ink, file, gate);
     let answering = TestHost {
         gate: Arc::new(Latch::default()),
         inks: Some(host.into_iter().collect()),
     };
     answering.gate.open();
-    let mut bench = sourced_bench(render, Some(Arc::new(answering)), folder);
+    let bench = Bench::without(left, render, 3);
+    let mut bench = sourced(bench, Some(Arc::new(answering)), None, folder);
     let kept = [
         ("screen", MethodKind::Opaque),
         ("flexo", MethodKind::Normal),
@@ -3338,7 +3376,7 @@ fn a_change_of_the_library() {
     use InkKind::{Normal, Opaque};
     let folder = Folder::new("17-t-m4");
     let file = file_ink(Applied::Absent, false, Some("Flexography"));
-    let (mut bench, stub) = method_bench(PANTONE, file, None, None, &folder);
+    let (mut bench, stub) = opener_bench(file, &folder);
     open_methods(&mut bench);
     bench.run(
         "app.method.kind",
@@ -3556,7 +3594,8 @@ impl crate::Attendant for Falls {
     }
 }
 
-/// Registers [`Opener`] with the bench's session; what is given tells its attendant to panic.
+/// Registers [`Opener`] with the session of [`opener_bench`]; what is given tells its attendant to
+/// panic.
 fn open_methods(bench: &mut Bench) -> Arc<AtomicBool> {
     let falls = Arc::new(AtomicBool::new(false));
     let told = Arc::clone(&falls);
@@ -3575,7 +3614,7 @@ fn open_methods(bench: &mut Bench) -> Arc<AtomicBool> {
 fn the_commands_of_a_closed_library() {
     let folder = Folder::new("closed-library");
     let file = file_ink(Applied::Absent, false, Some("HotStamp"));
-    let (mut bench, stub) = method_bench(PANTONE, file, None, None, &folder);
+    let (mut bench, stub) = opener_bench(file, &folder);
     bench.drain(&stub);
     let given = [
         ("flexo", MethodKind::NotSet, Some(60)),
@@ -3651,7 +3690,7 @@ fn a_method_brings_a_percent() {
     use ShownKind::{Normal, Opaque, SemiOpaque};
     let folder = Folder::new("method-percent");
     let file = file_ink(Applied::Absent, false, Some("Flexography"));
-    let (mut bench, stub) = method_bench(PANTONE, file, None, None, &folder);
+    let (mut bench, stub) = opener_bench(file, &folder);
     let falls = open_methods(&mut bench);
     bench.drain(&stub);
     let has = |bench: &Bench| {
@@ -3688,6 +3727,43 @@ fn a_method_brings_a_percent() {
     assert!(composes(&mut bench, window), "stopped");
     assert_eq!(has(&bench), ((Normal, 0), Plain), "stopped");
     assert_eq!(bench.session.start.methods, kept, "stopped");
+}
+
+/// a percent in the settings a person has stored acts with View's own tool, on at first,
+/// waits while it is switched off, and starts so where that is stored. Defects: the id of the tool
+/// spelled otherwise than the stored one; the library closed where the settings come after the points.
+#[test]
+fn a_stored_percent_acts_with_views_own_tool() {
+    use crate::ValueSource::{Default as Plain, Method};
+    use ShownKind::{Normal, SemiOpaque};
+    let folder = Folder::new("stored-percent");
+    let by_method = ((SemiOpaque, 60), Method);
+    let not_set = ((Normal, 0), Plain);
+    for (switched, first) in [(None, by_method), (Some(false), not_set)] {
+        let file = file_ink(Applied::Absent, false, Some("Flexography"));
+        let (render, stub) = saying(PANTONE, file, None);
+        let bench = Bench::new(render, 3);
+        let form = bench.session.start_arrangement().to_json();
+        let mut form: serde_json::Value = serde_json::from_str(&form).unwrap();
+        form["methods"] = json!([{ "name": "flexo", "kind": "not-set", "percent": 60 }]);
+        if let Some(on) = switched {
+            form["extensions"] = json!({ "view.opacity": on });
+        }
+        let start = crate::Arrangement::from_json(&form.to_string()).unwrap();
+        let mut bench = sourced(bench, None, Some(start), &folder);
+        bench.drain(&stub);
+        let has = |bench: &Bench| {
+            let inks = bench.view().inks();
+            let value = (inks.shown_kind(PANTONE), inks.opacity(PANTONE));
+            (value, inks.source_of_kind(PANTONE))
+        };
+        assert_eq!(has(&bench), first, "stored {switched:?}");
+        for (on, then) in [(false, not_set), (true, by_method)] {
+            let switch = json!({ "id": "view.opacity", "on": on });
+            bench.run("app.extension", switch);
+            assert_eq!(has(&bench), then, "stored {switched:?}, switched {on}");
+        }
+    }
 }
 
 fn english(bench: &Bench, text: &crate::Text) -> String {
@@ -3795,7 +3871,7 @@ fn runs(run: &crate::Invocation) -> String {
 fn the_methods_open_and_closed() {
     let folder = Folder::new("methods-tab");
     let file = file_ink(Applied::Absent, false, Some("HotStamp"));
-    let (mut bench, stub) = method_bench(PANTONE, file, None, None, &folder);
+    let (mut bench, stub) = opener_bench(file, &folder);
     bench.drain(&stub);
     let kept = [
         ("offset", MethodKind::NotSet, Some(60)),
@@ -3910,7 +3986,7 @@ fn the_methods_open_and_closed() {
 fn the_library_on_its_tab() {
     let folder = Folder::new("17-t-m5");
     let file = file_ink(Applied::Absent, false, Some("HotStamp"));
-    let (mut bench, stub) = method_bench(PANTONE, file, None, None, &folder);
+    let (mut bench, stub) = opener_bench(file, &folder);
     open_methods(&mut bench);
     bench.drain(&stub);
     bench.run(

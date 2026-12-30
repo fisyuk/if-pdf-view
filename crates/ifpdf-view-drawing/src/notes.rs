@@ -199,10 +199,10 @@ impl Kind {
     }
 }
 
-/// The engine's warning code of a record whose object is of a kind the engine does not draw yet:
-/// born with records of its
-/// new reason ([`Reason::Unmodeled`]) and with some of other reasons, a font or an annotation's
-/// appearance the engine does not draw yet. See [`Omission::not_drawn_yet`].
+
+
+
+
 pub const NOT_DRAWN_YET_CODE: &str = "render.unmodelled";
 
 /// Why the engine left an object out: View's own reason, one per id of the engine's closed list,
@@ -234,6 +234,7 @@ pub enum Reason {
     Draft,
     Limit,
     StreamData,
+    Truncated,
     Pattern,
     Unmodeled,
     Other,
@@ -242,7 +243,7 @@ pub enum Reason {
 impl Reason {
     /// Every reason this View knows, without [`Reason::Other`]: each has the message
     /// `omitted-reason-<name>`.
-    pub const ALL: [Reason; 26] = [
+    pub const ALL: [Reason; 27] = [
         Reason::Operands,
         Reason::Unparsed,
         Reason::Misplaced,
@@ -267,6 +268,7 @@ impl Reason {
         Reason::Draft,
         Reason::Limit,
         Reason::StreamData,
+        Reason::Truncated,
         Reason::Pattern,
         Reason::Unmodeled,
     ];
@@ -299,6 +301,7 @@ impl Reason {
             "draft" => Reason::Draft,
             "limit" => Reason::Limit,
             "stream_data" => Reason::StreamData,
+            "truncated" => Reason::Truncated,
             "pattern" => Reason::Pattern,
             "unmodelled" => Reason::Unmodeled,
             _ => Reason::Other,
@@ -334,6 +337,7 @@ impl Reason {
             Reason::Draft => "draft",
             Reason::Limit => "limit",
             Reason::StreamData => "stream-data",
+            Reason::Truncated => "truncated",
             Reason::Pattern => "pattern",
             Reason::Unmodeled => "unmodeled",
             Reason::Other => "other",

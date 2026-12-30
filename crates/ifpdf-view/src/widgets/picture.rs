@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use ifpdf_view_commands::{Button, PanelPicture, PictureDo, wheel_pixels};
+use ifpdf_view_commands::{Button, PanelPicture, PictureDo, PictureSize, wheel_pixels};
 use ifpdf_view_extension::Image;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
@@ -99,6 +99,18 @@ impl PictureView {
         this.ctx.request_compose();
     }
 
+    /// Its window shows another document, which has `has` for this place, or no size yet: from
+    /// here that is the size given, so only another one is told, at the next [`tell`](Self::tell)
+    /// or layout. The press goes on.
+    pub(crate) fn turned_to(this: &mut WidgetMut<'_, Self>, has: Option<PictureSize>) {
+        this.widget.given = has.map(|has| (has.size, has.scale));
+    }
+
+    /// Tells its size once placed, where that is not the one last given.
+    pub(crate) fn tell(this: &mut WidgetMut<'_, Self>) {
+        this.ctx.request_compose();
+    }
+
     /// What it shows now; a drag goes on. The same image again changes nothing.
     pub(crate) fn set(this: &mut WidgetMut<'_, Self>, now: &PanelPicture, name: String) {
         if this.widget.image != now.image {
@@ -165,12 +177,14 @@ impl Widget for PictureView {
             PointerEvent::Move(e) if ctx.is_active() => {
                 let at = ctx.local_position(e.current.position);
                 if let Some(press) = &mut self.press {
+                    let begun = press.moved;
                     press.moved |= (at - press.at).hypot() > SLOP;
                     if press.moved {
                         let step = [at.x - press.last.x, at.y - press.last.y];
                         press.last = at;
                         let act = PictureDo::Drag {
                             step,
+                            from: (!begun).then_some([press.at.x * scale, press.at.y * scale]),
                             button: press.button,
                             shift: press.shift,
                         };
@@ -234,7 +248,9 @@ impl Widget for PictureView {
     ) -> Length {
         match (axis, len_req) {
             (Axis::Horizontal, LenReq::FitContent(space)) => space,
-            (Axis::Horizontal, _) => WIDTH.px(),
+            // It widens no panel it stands in.
+            (Axis::Horizontal, LenReq::MinContent) => Length::ZERO,
+            (Axis::Horizontal, LenReq::MaxContent) => WIDTH.px(),
             (Axis::Vertical, _) => {
                 let width = cross_length.map_or(WIDTH, |width| width.get());
                 (width * self.ratio).round().px()

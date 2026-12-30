@@ -68,6 +68,9 @@ pub enum PictureDo {
     /// The step since the last one, logical pixels; Shift as it was at the press.
     Drag {
         step: [f64; 2],
+        /// Where the button went down, display pixels: given with the first step of a press alone,
+        /// so it also says that a drag begins. That step holds the whole way from there.
+        from: Option<[f64; 2]>,
         button: Button,
         shift: bool,
     },
@@ -222,10 +225,23 @@ impl Session {
         panel: &str,
         picture: &str,
     ) -> Option<PictureSize> {
+        let own = self.picture_size_at(window, panel, picture, true);
+        let own = own.filter(|_| self.panel_window(window, panel));
+        own.or_else(|| self.picture_size_at(window, panel, picture, false))
+    }
+
+    /// The size last given of a picture at one of its places alone: in the panel's own window, or in
+    /// its section or drawer.
+    pub fn picture_size_at(
+        &self,
+        window: WindowId,
+        panel: &str,
+        picture: &str,
+        own_window: bool,
+    ) -> Option<PictureSize> {
         let sizes = self.pictures.sizes.get(&window)?;
-        let given = |own| sizes.get(&(panel.to_string(), picture.to_string(), own));
-        let own = given(true).filter(|_| self.panel_window(window, panel));
-        own.or_else(|| given(false)).copied()
+        let place = (panel.to_string(), picture.to_string(), own_window);
+        sizes.get(&place).copied()
     }
 
     /// A job that draws the page a window shows, or a part of it, as the window draws it: with its
@@ -237,7 +253,7 @@ impl Session {
         let view = (self.view(window)).ok_or_else(|| refused("no window"))?;
         let open = (view.document()).and_then(|id| self.documents.get(&id));
         let open = open.ok_or_else(|| refused("no document"))?;
-        if view.stands_still() {
+        if view.asks_nothing() {
             return Err(refused("the document still opens"));
         }
         let (Some(device), Some(size)) = (view.device(), view.size) else {

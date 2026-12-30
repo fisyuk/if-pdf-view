@@ -10,11 +10,12 @@ use ifpdf_view_extension::Reach;
 use super::{Hosted, Look, Stands};
 use crate::Error;
 use crate::extension::{
-    Check, CheckSpec, Content, FieldOwner, Invocation, ModeOwner, Overlay, PanelView, Text,
-    TreatField, TreatmentPart,
+    Check, CheckSpec, Content, FieldOwner, Invocation, Mark, ModeOwner, Overlay, PanelView, Shape,
+    Space, Text, TreatField, TreatmentPart,
 };
+use crate::session::omitted::{Sight, bounding};
 use crate::session::{Session, WindowId};
-use crate::view::{Areas, Outlines, Treatment};
+use crate::view::{Areas, Outlines, Treatment, View, apply};
 
 /// The reach of a call with no window: nothing of View.
 struct Bare;
@@ -149,6 +150,7 @@ fn treated(session: &Session, of: &str, window: WindowId, part: wire::Treatment)
                 repeats: repeat.repeats,
                 cut: (repeat.cut).and_then(|cut| session.kept_cut(view, &cut.ink)),
                 faults: repeat.faults,
+                bottom: session.on_bottom_row(view),
             }),
             ..Treatment::default()
         },
@@ -212,6 +214,68 @@ impl GuestCheck {
             self.hosted.stop(reason);
             fallback
         })
+    }
+}
+
+/// The marks of a check in the copies of the page shown, while the window repeats it: each copy is
+/// print, and a check speaks of the print. The same marks
+/// in each copy whose box meets the part in sight, the page's own left out; a mark off what a copy
+/// covers has none, nor has a band, which crosses the whole view as it is; a [`Shape::Lines`] is not
+/// measured and has all.
+fn copies(view: &View, marks: &[Mark]) -> Vec<Mark> {
+    let (Some(repeat), Some(device)) = (view.repetition(), view.device()) else {
+        return Vec::new();
+    };
+    let (sight, span) = (Sight::of(view), repeat.span());
+    let within = |[left, top, right, bottom]: [f64; 4]| {
+        left < span[2] && right > span[0] && top < span[3] && bottom > span[1]
+    };
+    let mut out = Vec::new();
+    for mark in marks {
+        let Space::Page(page) = mark.space else {
+            continue;
+        };
+        if page != view.page() || matches!(mark.shape, Shape::Band { .. }) {
+            continue;
+        }
+        let of = |by: [f64; 2]| {
+            (by != [0.0, 0.0]).then(|| Mark {
+                space: Space::Copy { page, by },
+                ..mark.clone()
+            })
+        };
+        if matches!(mark.shape, Shape::Lines(_)) {
+            out.extend(repeat.offsets().into_iter().filter_map(of));
+        } else if let Some(shown) = shown_box(&mark.shape, device).filter(|at| within(*at)) {
+            out.extend(sight.shown_copies(Some(shown)).filter_map(of));
+        }
+    }
+    out
+}
+
+/// The box of a shape of the page's user space in shown points; none for the two not measured.
+fn shown_box(shape: &Shape, device: [f64; 6]) -> Option<[f64; 4]> {
+    let of = |points: &[[f64; 2]]| {
+        let shown = points.iter().map(|at| Some(apply(device, *at)));
+        bounding(shown).filter(|_| !points.is_empty())
+    };
+    match shape {
+        Shape::Line(a, b) => of(&[*a, *b]),
+        Shape::Rectangle {
+            left,
+            bottom,
+            right,
+            top,
+        } => of(&[
+            [*left, *bottom],
+            [*right, *bottom],
+            [*right, *top],
+            [*left, *top],
+        ]),
+        Shape::Polygon(points) => of(points),
+        Shape::Label { at, .. } | Shape::Number { at, .. } | Shape::Ring { at } => of(&[*at]),
+        Shape::Frame { corners, .. } => of(corners),
+        Shape::Lines(_) | Shape::Band { .. } => None,
     }
 }
 
@@ -301,9 +365,10 @@ impl Check for GuestCheck {
             Some(_) => out_of_place("check_overlay"),
             None => Ok(Vec::new()),
         };
-        self.kept(marks, Vec::new())
-            .into_iter()
-            .for_each(|mark| out.push(mark));
+        let marks = self.kept(marks, Vec::new());
+        let copies = (cx.session().view(cx.window())).map(|view| copies(view, &marks));
+        out.marks.extend(marks);
+        out.marks.extend(copies.into_iter().flatten());
     }
 
     fn tool(&self) -> Option<&'static str> {

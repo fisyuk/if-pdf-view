@@ -9,6 +9,11 @@
 //!
 //!
 //!
+//! every control is a stop of Tab ([`Stop`]), ringed where
+//! it is no field: the fields, the switch (Left and Right), Kind, Opacity, Printing method, Print order
+//! (Up and Down), the ready colors (the arrows), the buttons. Space presses the control with the focus
+//! at its release; Enter on Reset or Cancel presses that one.
+//!
 //! two rows taller, 296 × 372. The "Kind" row
 //! (y 276–300): a drop-down button 112–224 with the pending kind and "▾", reached by Tab after
 //! the fields, Up and Down stepping the kind while it has the focus; its list (x 112–224, y
@@ -69,10 +74,10 @@ use masonry::TextAlign;
 use masonry::accesskit::{Action, ActionData, Node, Role};
 use masonry::core::keyboard::{Key, KeyState, NamedKey};
 use masonry::core::{
-    AccessCtx, AccessEvent, ActionCtx, ChildrenIds, ErasedAction, EventCtx, LayoutCtx, MeasureCtx,
-    NewWidget, NoAction, PaintCtx, PointerButton, PointerEvent, PointerScrollEvent, PropertiesMut,
-    PropertiesRef, RegisterCtx, Subwindow, TextEvent, Update, UpdateCtx, Widget, WidgetId,
-    WidgetMut, WidgetPod,
+    AccessCtx, AccessEvent, ActionCtx, ChildrenIds, ErasedAction, EventCtx, KeyboardEvent,
+    LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx, PointerButton, PointerEvent,
+    PointerScrollEvent, PropertiesMut, PropertiesRef, RegisterCtx, Subwindow, TextEvent, Update,
+    UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod,
 };
 use masonry::dpi::{LogicalPosition, PhysicalPosition};
 use masonry::imaging::Painter;
@@ -85,6 +90,8 @@ use tracing::{Span, trace_span};
 
 use super::elided::Elided;
 use super::icon::{CURRENT, INK};
+use super::ring;
+use super::strip;
 use super::swatch::{CHOICE, Swatch, SwatchPressed};
 use super::tip::{self, Tip};
 use crate::content::SECONDARY;
@@ -752,7 +759,7 @@ impl ShadeSlider {
 }
 
 /// The number a screen reader sets: a number, or a text with or without its unit.
-fn number_of(data: Option<&ActionData>) -> Option<f64> {
+pub(super) fn number_of(data: Option<&ActionData>) -> Option<f64> {
     match data? {
         ActionData::NumericValue(number) => Some(*number),
         ActionData::Value(text) => {
@@ -831,6 +838,83 @@ impl Widget for ShadeSlider {
 
     fn make_trace_span(&self, id: WidgetId) -> Span {
         trace_span!("ShadeSlider", id = id.trace())
+    }
+}
+
+/// The place in the print order for a screen reader, over the number the picker draws: it paints
+/// nothing and takes no pointer; the keys are the picker's.
+struct PlaceNumber {
+    name: String,
+    at: usize,
+    count: usize,
+}
+
+/// The place set by a screen reader: a place later in the order, or earlier.
+#[derive(Debug)]
+struct Placed(bool);
+
+impl Widget for PlaceNumber {
+    type Action = Placed;
+
+    fn accepts_pointer_interaction(&self) -> bool {
+        false
+    }
+
+    fn on_access_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &AccessEvent,
+    ) {
+        let (later, moves) = match event.action {
+            Action::Increment => (true, self.at < self.count),
+            Action::Decrement => (false, self.at > 1),
+            _ => return,
+        };
+        if moves {
+            ctx.submit_action::<Placed>(Placed(later));
+        }
+        ctx.set_handled();
+    }
+
+    fn register_children(&mut self, _ctx: &mut RegisterCtx<'_>) {}
+
+    fn measure(
+        &mut self,
+        _ctx: &mut MeasureCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        _axis: Axis,
+        _len_req: LenReq,
+        _cross_length: Option<Length>,
+    ) -> Length {
+        Length::ZERO
+    }
+
+    fn layout(&mut self, _ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, _size: Size) {}
+
+    fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, _: &mut Painter<'_>) {}
+
+    fn accessibility_role(&self) -> Role {
+        Role::SpinButton
+    }
+
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        node.set_label(self.name.clone());
+        node.set_min_numeric_value(1.0);
+        node.set_max_numeric_value(self.count as f64);
+        node.set_numeric_value_step(1.0);
+        node.set_numeric_value(self.at as f64);
+        for action in [Action::Increment, Action::Decrement] {
+            node.add_action(action);
+        }
+    }
+
+    fn children_ids(&self) -> ChildrenIds {
+        ChildrenIds::new()
+    }
+
+    fn make_trace_span(&self, id: WidgetId) -> Span {
+        trace_span!("PlaceNumber", id = id.trace())
     }
 }
 
@@ -952,8 +1036,15 @@ impl Widget for ReadyColors {
 enum Stop {
     /// A field, by its place among them.
     Field(usize),
+    /// "RGB | Lab".
+    Switch,
     Kind,
     Method,
+    Order,
+    /// The ready colors, one stop for all.
+    Ready,
+    /// A button, by its place among them.
+    Button(usize),
 }
 
 pub(crate) struct Picker {
@@ -994,8 +1085,13 @@ pub(crate) struct Picker {
     /// The title's text, the box's accessible name.
     title_text: String,
     places: Vec<String>,
-    /// The Kind button has the focus: Up and Down step the kind.
-    kind_focus: bool,
+    /// The control with the focus that is no field; of the ready colors the one the arrows came to.
+    stop: Option<Stop>,
+    ready_at: usize,
+    /// The keys came to it, not the pointer: it is ringed.
+    ringed: bool,
+    /// Where Space went down: its release acts there alone.
+    space: Option<Stop>,
     /// The last press closed the open list: a button it fell on does not act.
     closed_list: bool,
     /// The sources of the pending kind, place and method, then the opacity's, which
@@ -1006,8 +1102,8 @@ pub(crate) struct Picker {
     methods: WidgetPod<MethodList>,
     /// The method list's first row shown.
     method_first: Rc<Cell<usize>>,
-    /// The method button has the focus: Up and Down step the method.
-    method_focus: bool,
+    /// The place in the print order for a screen reader.
+    order: WidgetPod<PlaceNumber>,
     /// The strip and the field for a screen reader.
     hue: WidgetPod<ShadeSlider>,
     field: WidgetPod<ShadeField>,
@@ -1057,6 +1153,11 @@ impl Picker {
         let place = place.cloned().unwrap_or_default();
         let name = kinds.get(index(&shown)).cloned().unwrap_or_default();
         let opacity = texts.opacity_label.clone();
+        let order = PlaceNumber {
+            name: texts.order.clone(),
+            at: shown.place,
+            count: shown.count,
+        };
         let rows = [
             Label::new(texts.kind),
             Label::new(texts.order),
@@ -1149,7 +1250,6 @@ impl Picker {
             method: NewWidget::new(Elided::new(texts.live.method)).to_pod(),
             methods: NewWidget::new(methods).to_pod(),
             method_first,
-            method_focus: false,
             ready,
             ready_ids,
             title: NewWidget::new(Elided::new(texts.title.clone())).to_pod(),
@@ -1171,7 +1271,11 @@ impl Picker {
             list: NewWidget::new(list).to_pod(),
             kinds,
             places,
-            kind_focus: false,
+            stop: None,
+            ready_at: 0,
+            ringed: false,
+            space: None,
+            order: NewWidget::new(order).to_pod(),
             closed_list: false,
             hue,
             field,
@@ -1283,6 +1387,9 @@ impl Picker {
             if let (Some(pod), Some(place)) = (this.widget.rows.get_mut(3), place) {
                 Label::set_text(&mut this.ctx.get_mut(pod), place);
             }
+            let mut order = this.ctx.get_mut(&mut this.widget.order);
+            order.widget.at = shown.place;
+            order.ctx.request_accessibility_update();
         }
         if old.listing != shown.listing {
             this.ctx.request_layout();
@@ -1382,15 +1489,166 @@ impl Picker {
         button.expect("a button").0.id()
     }
 
-    /// What Tab goes round: the color's fields, the Kind button, the Opacity row's field
-    /// and the method button, those there are.
+    /// What Tab goes round, from the top down, the controls that show: the color's fields, the switch,
+    /// the Kind button, the Opacity row's field, the method button, the
+    /// print order, the ready colors and the buttons as they stand.
     fn stops(&self) -> Vec<Stop> {
         let geometry = geometry(&self.shown);
         let mut stops: Vec<Stop> = (0..OPACITY).map(Stop::Field).collect();
+        stops.push(Stop::Switch);
         stops.extend(geometry.kinds.then_some(Stop::Kind));
         stops.extend((self.shown.entry.as_ref()).map(|_| Stop::Field(OPACITY)));
-        stops.extend(geometry.order.then_some(Stop::Method));
+        if geometry.order {
+            stops.extend([Stop::Method, Stop::Order]);
+        }
+        stops.extend((!self.ready_ids.is_empty()).then_some(Stop::Ready));
+        // Reset is there as the Kind button is.
+        let first = if geometry.kinds { 0 } else { 1 };
+        stops.extend((first..self.buttons.len()).map(Stop::Button));
         stops
+    }
+
+    /// Tab, or with Shift back: the focus to the next stop.
+    fn tab(&mut self, ctx: &mut EventCtx<'_>, back: bool) {
+        let stops = self.stops();
+        let at = self.focused.map(Stop::Field).or(self.stop);
+        let at = at.and_then(|at| stops.iter().position(|stop| *stop == at));
+        let last = stops.len() - 1;
+        let next = match (at, back) {
+            (None, false) => 0,
+            (None, true) => last,
+            (Some(at), false) => (at + 1) % stops.len(),
+            (Some(at), true) => (at + last) % stops.len(),
+        };
+        let next = stops.get(next).copied().unwrap_or(Stop::Field(0));
+        if next == Stop::Ready
+            && let Form::Mark(pick) = &self.shown.form
+        {
+            // At the color of the mark, as a choice of colors is.
+            let chosen = pick.ready().position(|(_, color)| color == pick.color);
+            self.ready_at = chosen.unwrap_or(0);
+        }
+        let area = match next {
+            Stop::Field(at) => self.areas.get(at),
+            _ => None,
+        };
+        match area {
+            Some(&area) => {
+                self.stop = None;
+                ctx.set_focus(area);
+            }
+            None => {
+                self.stop = Some(next);
+                self.ringed = true;
+                ctx.request_focus();
+            }
+        }
+    }
+
+    /// A key on the control with the focus that is no field; whether it was the control's.
+    fn stop_key(&mut self, ctx: &mut EventCtx<'_>, event: &TextEvent, key: &KeyboardEvent) -> bool {
+        let Some(stop) = self.stop else {
+            return false;
+        };
+        let space = matches!(&key.key, Key::Character(text) if text == " ");
+        if space {
+            let down = key.state == KeyState::Down;
+            let held = std::mem::replace(&mut self.space, down.then_some(stop));
+            if !down && held == Some(stop) {
+                self.pressed(ctx, stop);
+            }
+            return true;
+        }
+        let along = strip::arrow(event, Axis::Horizontal);
+        let updown = strip::arrow(event, Axis::Vertical);
+        let input = match (stop, updown, along) {
+            (Stop::Kind, Some(later), _) => Some(PickerInput::KindStep(later)),
+            (Stop::Method, Some(later), _) => Some(PickerInput::MethodStep(later)),
+            // At the order's ends the key is the control's and does nothing.
+            (Stop::Order, Some(later), _) => self.order_step(later),
+            (Stop::Switch, _, Some(later)) => {
+                let model = if later { Model::Lab } else { Model::Rgb };
+                (model != self.shown.model).then_some(PickerInput::Switch(model))
+            }
+            (Stop::Ready, updown, along) if updown.or(along).is_some() => {
+                let count = self.ready_ids.len();
+                let by = if updown.or(along) == Some(true) {
+                    1
+                } else {
+                    count - 1
+                };
+                self.ready_at = (self.ready_at + by) % count;
+                None
+            }
+            _ => return false,
+        };
+        self.ringed = true;
+        if let Some(input) = input {
+            ctx.submit_action::<PickerInput>(input);
+        }
+        true
+    }
+
+    /// A place later in the print order or earlier; none past its ends.
+    fn order_step(&self, later: bool) -> Option<PickerInput> {
+        let (place, count) = (self.shown.place, self.shown.count);
+        match later {
+            true => (place < count).then_some(PickerInput::Later),
+            false => (place > 1).then_some(PickerInput::Earlier),
+        }
+    }
+
+    /// Space let go on a control: as the pointer's press.
+    fn pressed(&mut self, ctx: &mut EventCtx<'_>, stop: Stop) {
+        let input = match stop {
+            _ if self.shown.listing || self.shown.method_listing => PickerInput::CloseList,
+            Stop::Field(_) | Stop::Order => return,
+            Stop::Switch => PickerInput::Switch(match self.shown.model {
+                Model::Rgb => Model::Lab,
+                Model::Lab => Model::Rgb,
+            }),
+            Stop::Kind => PickerInput::KindList,
+            Stop::Method => PickerInput::MethodList,
+            Stop::Ready => PickerInput::Ready(self.ready_at),
+            Stop::Button(at) => self.button(at),
+        };
+        ctx.submit_action::<PickerInput>(input);
+    }
+
+    /// What the button at `at` does.
+    fn button(&self, at: usize) -> PickerInput {
+        match at {
+            0 => PickerInput::Reset,
+            at if at == self.ok => PickerInput::Ok,
+            _ => PickerInput::Cancel,
+        }
+    }
+
+    /// The place of a stop that is no field, in the box, and who tells it to a screen reader.
+    fn stop_place(&self, stop: Stop) -> Option<(Rect, WidgetId)> {
+        let geometry = geometry(&self.shown);
+        let label = |labels: &[WidgetPod<Label>], at: usize| labels.get(at).map(WidgetPod::id);
+        Some(match stop {
+            Stop::Field(_) => return None,
+            Stop::Switch => {
+                let lab = usize::from(self.shown.model == Model::Lab);
+                (SWITCH, label(&self.labels, 2 + lab)?)
+            }
+            Stop::Kind if self.shown.form == Form::Ink => (geometry.kind, label(&self.rows, 2)?),
+            Stop::Kind => (geometry.kind, self.name.id()),
+            Stop::Method => (geometry.lowered(METHOD), self.method.id()),
+            Stop::Order => (geometry.lowered(EARLIER.union(LATER)), self.order.id()),
+            Stop::Ready => {
+                let x = geometry.kind.x0 + CHOICE.width * self.ready_at as f64;
+                let square = Rect::from_origin_size((x, geometry.kind.y0), CHOICE);
+                (square, *self.ready_ids.get(self.ready_at)?)
+            }
+            Stop::Button(at) => {
+                let (x0, x1) = *BUTTONS.get(at)?;
+                let (top, bottom) = geometry.buttons;
+                (Rect::new(x0, top, x1, bottom), self.buttons.get(at)?.id())
+            }
+        })
     }
 
     fn press(&mut self, ctx: &mut EventCtx<'_>, at: Point, drag: bool) {
@@ -1428,11 +1686,15 @@ impl Picker {
                 return;
             }
             let on_kind = geometry.kinds && geometry.kind.contains(q);
-            self.kind_focus = on_kind;
             let (place, count) = (self.shown.place, self.shown.count);
             let order = geometry.order;
             let on_method = order && geometry.lowered(METHOD).contains(q);
-            self.method_focus = on_method;
+            self.stop = if on_kind {
+                Some(Stop::Kind)
+            } else {
+                on_method.then_some(Stop::Method)
+            };
+            self.ringed = false;
             let input = if on_kind {
                 Some(PickerInput::KindList)
             } else if on_method {
@@ -1533,9 +1795,15 @@ impl Widget for Picker {
         };
         let down = key.state == KeyState::Down;
         match &key.key {
+            // At the press, on a button too: its release is the application's to keep
+            // ([`crate::keys::at_press`]).
             Key::Named(NamedKey::Enter) => {
                 if down {
-                    ctx.submit_action::<PickerInput>(PickerInput::Ok);
+                    let input = match self.stop {
+                        Some(Stop::Button(at)) => self.button(at),
+                        _ => PickerInput::Ok,
+                    };
+                    ctx.submit_action::<PickerInput>(input);
                 }
             }
             Key::Named(NamedKey::Escape) => {
@@ -1549,51 +1817,17 @@ impl Widget for Picker {
                     ctx.submit_action::<PickerInput>(input);
                 }
             }
-            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if self.kind_focus => {
-                if down {
-                    let later = key.key == Key::Named(NamedKey::ArrowDown);
-                    ctx.submit_action::<PickerInput>(PickerInput::KindStep(later));
-                }
-            }
-            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if self.method_focus => {
-                if down {
-                    let later = key.key == Key::Named(NamedKey::ArrowDown);
-                    ctx.submit_action::<PickerInput>(PickerInput::MethodStep(later));
-                }
-            }
             Key::Named(NamedKey::Tab) => {
-                if down {
-                    let stops = self.stops();
-                    let back = key.modifiers.shift();
-                    let at = match (self.focused, self.kind_focus, self.method_focus) {
-                        (Some(at), _, _) => Some(Stop::Field(at)),
-                        (None, true, _) => Some(Stop::Kind),
-                        (None, false, true) => Some(Stop::Method),
-                        (None, false, false) => None,
-                    };
-                    let at = at.and_then(|at| stops.iter().position(|stop| *stop == at));
-                    let last = stops.len() - 1;
-                    let next = match (at, back) {
-                        (None, false) => 0,
-                        (None, true) => last,
-                        (Some(at), false) => (at + 1) % stops.len(),
-                        (Some(at), true) => (at + last) % stops.len(),
-                    };
-                    let next = stops.get(next).copied().unwrap_or(Stop::Field(0));
-                    self.kind_focus = next == Stop::Kind;
-                    self.method_focus = next == Stop::Method;
-                    let area = match next {
-                        Stop::Field(at) => self.areas.get(at),
-                        Stop::Kind | Stop::Method => None,
-                    };
-                    match area {
-                        Some(&area) => ctx.set_focus(area),
-                        None => ctx.request_focus(),
-                    }
+                // An open list keeps the focus where it is.
+                if down && !self.shown.listing && !self.shown.method_listing {
+                    self.tab(ctx, key.modifiers.shift());
                 }
             }
+            _ if self.stop_key(ctx, event, key) => {}
             _ => return,
         }
+        // The ring, and what a screen reader is told of.
+        ctx.request_render();
         ctx.set_handled();
     }
 
@@ -1612,8 +1846,7 @@ impl Widget for Picker {
                 FieldAct::Focused => {
                     self.focused = Some(index);
                     self.in_percent.set(index == OPACITY);
-                    self.kind_focus = false;
-                    self.method_focus = false;
+                    self.stop = None;
                     None
                 }
                 FieldAct::Changed(text) => {
@@ -1648,6 +1881,8 @@ impl Widget for Picker {
             }
         } else if let Some(Shaded(shade, to)) = action.downcast_ref::<Shaded>() {
             Some(shade.pressed(*to, self.shown.hsv))
+        } else if let Some(Placed(later)) = action.downcast_ref::<Placed>() {
+            self.order_step(*later)
         } else if action.is::<SwatchPressed>() {
             let at = self.ready_ids.iter().position(|square| *square == source);
             at.map(PickerInput::Ready)
@@ -1657,9 +1892,7 @@ impl Widget for Picker {
                 return;
             }
             match self.buttons.iter().position(|button| button.id() == source) {
-                Some(0) => Some(PickerInput::Reset),
-                Some(at) if at == self.ok => Some(PickerInput::Ok),
-                Some(_) => Some(PickerInput::Cancel),
+                Some(at) => Some(self.button(at)),
                 None => return,
             }
         } else {
@@ -1702,6 +1935,7 @@ impl Widget for Picker {
             ctx.register_child(source);
         }
         ctx.register_child(&mut self.method);
+        ctx.register_child(&mut self.order);
         ctx.register_child(&mut self.list);
         ctx.register_child(&mut self.methods);
     }
@@ -1852,6 +2086,10 @@ impl Widget for Picker {
                     bottom
                 ))
             );
+        }
+        ctx.set_stashed(&mut self.order, !geometry.order);
+        if geometry.order {
+            put!(self.order, geometry.lowered(PLACE));
         }
         let source = |(top, bottom): (f64, f64)| Rect::new(SOURCES.0, top + 4.0, SOURCES.1, bottom);
         let rows = [
@@ -2018,6 +2256,22 @@ impl Widget for Picker {
             .draw();
     }
 
+    /// The ring of the control with the focus, over the controls.
+    fn post_paint(
+        &mut self,
+        ctx: &mut PaintCtx<'_>,
+        _props: &PropertiesRef<'_>,
+        painter: &mut Painter<'_>,
+    ) {
+        let listing = self.shown.listing || self.shown.method_listing;
+        let stop = self
+            .stop
+            .filter(|_| ctx.is_focus_target() && self.ringed && !listing);
+        if let Some((place, _)) = stop.and_then(|stop| self.stop_place(stop)) {
+            ring::draw(painter, place + self.origin.to_vec2());
+        }
+    }
+
     fn accessibility_role(&self) -> Role {
         Role::Dialog
     }
@@ -2029,6 +2283,9 @@ impl Widget for Picker {
         node: &mut Node,
     ) {
         node.set_label(self.title_text.clone());
+        if let Some((_, id)) = self.stop.and_then(|stop| self.stop_place(stop)) {
+            node.set_active_descendant(id.into());
+        }
     }
 
     fn children_ids(&self) -> ChildrenIds {
@@ -2045,6 +2302,7 @@ impl Widget for Picker {
         ids.push(self.name.id());
         ids.extend(self.sources.iter().map(WidgetPod::id));
         ids.push(self.method.id());
+        ids.push(self.order.id());
         // Last: the open lists lie over the switch and the fields.
         ids.push(self.list.id());
         ids.push(self.methods.id());

@@ -1,22 +1,32 @@
 //! Line types: the dashes and gaps of one, and the lists
 //! by which the page tells View's drawer how each line is dashed. The page keeps every line whole.
 
+#[cfg(feature = "guest")]
 use std::collections::HashMap;
+#[cfg(feature = "guest")]
 use std::fmt::Write;
 
-use ifpdf_view_extension::{LINES_COLOR, LINES_CORNERS, LINES_DASH, Stopped};
+#[cfg(feature = "guest")]
+use ifpdf_view_extension::{LINES_COLOR, LINES_CORNERS, LINES_DASH};
+#[cfg(feature = "guest")]
 use ifpdf_view_shapes::model::POINTS_PER_MM;
 
+#[cfg(feature = "guest")]
 use crate::aside::Item;
+#[cfg(feature = "guest")]
 use crate::hatches::{Hatched, Part};
+#[cfg(feature = "guest")]
 use crate::page::{Background, PATHS_A_LOOK, Unpaged, color_of_solid, color_on, numbers, stroke};
-use crate::{By, DxfDrawing, DxfUnit, Shown};
+#[cfg(feature = "guest")]
+use crate::{By, DxfDrawing, DxfUnit, Shown, Stopped};
 
 /// The most numbers of one pattern, and of all the lists of a page together, 8 counted for each
 /// list beside its pattern: the engine keeps 4,096 nodes of a list and 2^20 of a page, and cuts
 /// what is over.
+#[cfg(feature = "guest")]
 pub(crate) const LISTS: [usize; 2] = [2_000, 1 << 19];
 /// The least and the greatest period of a pattern that is drawn, points.
+#[cfg(feature = "guest")]
 const PERIODS: std::ops::RangeInclusive<f64> = 0.001..=1.0e9;
 
 /// A line type of the drawing.
@@ -57,6 +67,7 @@ pub(crate) fn pattern(elements: &[f64]) -> Vec<f64> {
 }
 
 /// How the page tells the drawer its lines are dashed.
+#[cfg(feature = "guest")]
 #[derive(Debug, PartialEq)]
 pub(crate) enum Lists {
     /// No line is dashed: the page says nothing.
@@ -77,6 +88,7 @@ pub(crate) enum Lists {
 /// `items` after them: with any of them everything on the page has a list, by which alone the drawer
 /// shows a fill. Without `dashes` the lists have the
 /// colors alone.
+#[cfg(feature = "guest")]
 pub(crate) fn lists(
     drawing: &DxfDrawing,
     (hatches, items): (&[Hatched], &[Item]),
@@ -162,6 +174,7 @@ pub(crate) fn lists(
 
 /// A pattern at `size` as [`numbers`] writes it, in points; none where the line is solid: no gap is
 /// left, or the period is out of [`PERIODS`] or no number.
+#[cfg(feature = "guest")]
 fn written(pattern: &[f64], size: f64) -> Option<Vec<f64>> {
     let pattern: Vec<f64> = (pattern.iter())
         .map(|length| (length * size * 1.0e4).round() / 1.0e4)
@@ -171,6 +184,7 @@ fn written(pattern: &[f64], size: f64) -> Option<Vec<f64>> {
 }
 
 /// The dictionary of one list, by which `ifpdf-view-drawing` reads it (`dashes.rs` there).
+#[cfg(feature = "guest")]
 fn entry(color: [u8; 3], pattern: &[f64], corners: bool) -> String {
     let array = |values: &[f64]| {
         let mut out = String::new();

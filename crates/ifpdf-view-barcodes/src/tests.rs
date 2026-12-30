@@ -6,7 +6,7 @@ use crate::gs1::{Part, parts_in};
 use crate::matrix::bounds;
 use crate::testing::{
     How, Modules, Plate, Sample, block, code, codes, corners, draw, light_edge, pharmacode,
-    read_code, smeared, ten,
+    pictured, read_code, smeared, ten,
 };
 use crate::zones::{STRAIGHT, Sums, smooth, sums};
 use crate::{
@@ -176,8 +176,8 @@ fn a_linear_code_is_read_in_every_turn_and_light_on_dark() {
 
 #[test]
 fn a_wrong_check_is_told_at_1200_ppi_alone_and_a_thin_sound_code_never() {
-    let wrong = |sample: &Sample| matches!(sample.verdict, Verdict::Wrong { .. });
-    for sample in linear().iter().filter(|sample| wrong(sample)) {
+    let wrong_check = |sample: &Sample| matches!(sample.verdict, Verdict::Wrong { .. });
+    for sample in linear().iter().filter(|sample| wrong_check(sample)) {
         // At 300 ppi: `every_linear_code_of_the_file_is_read`.
         let (plate, _) = alone(sample, &How::default(), 1200.0);
         let answer = all(&plate.bits(|_, _| false), 1200.0);
@@ -185,7 +185,53 @@ fn a_wrong_check_is_told_at_1200_ppi_alone_and_a_thin_sound_code_never() {
             panic!("{}: {answer:?}", name(sample));
         };
         assert!(is(code, sample), "{code:?}");
+        // A first look states none, however many pixels a module has: 7.8 here.
+        let how = How {
+            module: 0.66,
+            ..How::default()
+        };
+        let (plate, _) = alone(sample, &how, 300.0);
+        let answer = all(&plate.bits(|_, _| false), 300.0);
+        let read = |place: &Place| place.read.as_ref().is_some_and(|code| is(code, sample));
+        assert!(answer.codes.is_empty(), "{answer:?}");
+        assert!(answer.places.iter().any(read), "{answer:?}");
     }
+    // Through both looks, by three sources of rounding: the drawn code, the upright drawing of a
+    // turned one, and a picture in the file.
+    let mut failed = Vec::new();
+    for (index, sample) in linear()
+        .into_iter()
+        .filter(|one| wrong_check(one))
+        .enumerate()
+    {
+        let mut cells = vec![(sample.clone(), 0.66, 0.0), (sample.clone(), 0.33, 12.0)];
+        let offsets = if index == 0 { 4 } else { 1 };
+        cells.extend((0..offsets).map(|quarter| {
+            let module = 0.264;
+            let picture = pictured(&sample, module, 300.0, f64::from(quarter) / 4.0);
+            (picture, module, 0.0)
+        }));
+        // A module so large that a second look shows no margin beside the code.
+        if sample.kind == Type::Itf14 {
+            cells.push((sample.clone(), 2.0, 0.0));
+        }
+        for (at, (shown, module, angle)) in cells.into_iter().enumerate() {
+            let how = How {
+                at: [12.0; 2],
+                module,
+                height: 12.0,
+                angle,
+                ..How::default()
+            };
+            let size = extent(&shown, &how).map(|side| side + 12.0);
+            let found = looks(size, |plate| {
+                draw(plate, &shown, &how);
+            });
+            let what = wrong(&[&sample], &found);
+            failed.extend(what.map(|what| format!("{}, cell {at}: {what}", name(&sample))));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
     // Digits of the manual calculation of GS1, 7.9.1: 4006381333937 asks for 1.
     let sample = code("4006381333937");
     let (found, expected) = ("7".to_string(), "1".to_string());
@@ -193,7 +239,7 @@ fn a_wrong_check_is_told_at_1200_ppi_alone_and_a_thin_sound_code_never() {
 
     let sound = linear()
         .into_iter()
-        .find(|sample| sample.text == "LOT-12345" && !wrong(sample))
+        .find(|sample| sample.text == "LOT-12345" && !wrong_check(sample))
         .unwrap();
     for module in [0.17, 0.20] {
         for step in 0..20 {
@@ -703,12 +749,55 @@ fn a_damaged_thin_code_is_told_and_a_screen_is_not() {
         draw(plate, &sample, &how);
     });
     assert_eq!((codes.len(), told.len()), (0, 1), "0.10 mm: {codes:?}");
-    // As fine as such a code, which its lines alone would tell.
-    for (lines, angle) in [(85.0, 0.0), (133.0, 45.0)] {
+    // Most distances between its like edges are one, for its digits are; not all, as a screen's.
+    let digits = "3030303030303030";
+    let widths = crate::linear::elements(Type::Itf, digits, &[]).unwrap();
+    let even = Sample {
+        kind: Type::Itf,
+        text: digits.to_string(),
+        add_on: None,
+        verdict: Verdict::None,
+        modules: Modules::Bars(widths.iter().map(|one| one.modules(2.5)).collect()),
+    };
+    let (sample, how) = (
+        smeared(&even, 3.0),
+        How {
+            module: 0.25,
+            ..how
+        },
+    );
+    let [wide, high] = size_of(&sample, &how);
+    let (codes, told) = looks([wide + 20.0, high + 20.0], |plate| {
+        draw(plate, &sample, &how);
+    });
+    assert_eq!((codes.len(), told.len()), (0, 1), "an even ITF: {codes:?}");
+    // As fine as such a code, which its lines alone would tell; and coarser ones, of one pitch.
+    for (lines, angle) in [(85.0, 0.0), (133.0, 45.0), (65.0, 15.0), (85.0, 45.0)] {
         let found = looks([44.0, 44.0], |plate| {
             line_screen(plate, [9.0, 9.0, 35.0, 35.0], lines, angle);
         });
         assert_eq!(found, (Vec::new(), Vec::new()), "{lines} lines at {angle}°");
+    }
+}
+
+/// A light stripe in the third digit of the UPC-E leaves elements 0.4 of a module off, which read as
+/// another digit, and the check fails: no fault of the code's.
+#[test]
+fn a_damaged_code_has_no_wrong_check() {
+    let sample = bleached(&code("02739175"), 3.0);
+    // Read at the first look alone, and at the second.
+    for module in [0.66, 0.33] {
+        let how = How {
+            at: [12.0, 12.0],
+            module,
+            height: 20.0,
+            ..How::default()
+        };
+        let [across, high] = size_of(&sample, &how);
+        let (codes, told) = looks([across + 24.0, high + 24.0], |plate| {
+            draw(plate, &sample, &how);
+        });
+        assert_eq!((codes.len(), told.len()), (0, 1), "{module} mm: {codes:?}");
     }
 }
 
@@ -1319,36 +1408,94 @@ fn a_code_beside_a_rule_is_read_and_told() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
-/// Its first 14 digits pass the check of an ITF-14, and the widths of a stop follow them.
-#[test]
-fn a_longer_itf_holds_no_itf_14() {
+/// An ITF whose first 14 digits pass the check of an ITF-14, and the widths of a stop follow them;
+/// its wide elements `ratio` modules.
+fn longer_itf(ratio: f64) -> Sample {
     let text = "0538023427078956";
     let widths = crate::linear::elements(Type::Itf, text, &[]).unwrap();
-    let sample = Sample {
+    Sample {
         kind: Type::Itf,
         text: text.to_string(),
         add_on: None,
         verdict: Verdict::None,
-        modules: Modules::Bars(widths.iter().map(|one| one.modules(2.5)).collect()),
-    };
+        modules: Modules::Bars(widths.iter().map(|one| one.modules(ratio)).collect()),
+    }
+}
+
+#[test]
+fn a_longer_itf_holds_no_itf_14() {
+    // The edge, in millimeters, 5 modules beyond that stop; and in the last half millimeter of the
+    // wide space after it, 152.16 to 155.2 mm, where the light is over `EDGE`.
+    for (ratio, edge) in [(2.5, 142.5), (3.0, 154.9)] {
+        let sample = longer_itf(ratio);
+        let how = How {
+            at: [15.0, 15.0],
+            module: 1.016,
+            height: 15.0,
+            ..How::default()
+        };
+        let mut plate = Plate::new(extent(&sample, &how).map(|side| side + 15.0), 300.0);
+        draw(&mut plate, &sample, &how);
+        let bits = plate.bits(|_, _| false);
+        let codes = all(&bits, 300.0).codes;
+        assert!(
+            matches!(codes.as_slice(), [code] if is(code, &sample)),
+            "{ratio}, whole: {codes:?}"
+        );
+        // The area ends there, and a larger one reads it whole.
+        let pixel = (edge * 300.0 / MM) as u32;
+        let cut = read_area(&bits, [0, 0, pixel, bits.height()], 300.0);
+        assert!(cut.codes.is_empty(), "{ratio}, cut: {:?}", cut.codes);
+        assert!(cut.cut.iter().any(|one| one.told), "{ratio}: {cut:?}");
+    }
+    // The page itself ends there: nothing more can be drawn, and the check is right.
+    let sample = longer_itf(3.0);
     let how = How {
         at: [15.0, 15.0],
         module: 1.016,
         height: 15.0,
         ..How::default()
     };
-    let mut plate = Plate::new(extent(&sample, &how).map(|side| side + 15.0), 300.0);
+    let mut plate = Plate::new([154.9, 45.0], 300.0);
     draw(&mut plate, &sample, &how);
-    let bits = plate.bits(|_, _| false);
-    let codes = all(&bits, 300.0).codes;
+    let codes = all(&plate.bits(|_, _| false), 300.0).codes;
     assert!(
-        matches!(codes.as_slice(), [code] if is(code, &sample)),
-        "whole: {codes:?}"
+        matches!(codes.as_slice(), [code] if code.kind == Type::Itf14 && code.tight),
+        "the page's edge: {codes:?}"
     );
-    // The area's edge 5 modules beyond that stop.
-    let edge = (142.5 * 300.0 / MM) as u32;
-    let codes = read_area(&bits, [0, 0, edge, bits.height()], 300.0).codes;
-    assert!(codes.is_empty(), "cut: {codes:?}");
+}
+
+/// The page's own edge `light` modules beyond a code's last bar.
+#[test]
+fn a_code_at_the_page_edge() {
+    let at_edge = |sample: &Sample, light: f64| {
+        let how = How {
+            at: [12.0, 12.0],
+            module: 0.508,
+            height: 15.0,
+            ..How::default()
+        };
+        let [right, foot] = extent(sample, &how);
+        let mut plate = Plate::new([right + light * how.module, foot + 12.0], 300.0);
+        draw(&mut plate, sample, &how);
+        all(&plate.bits(|_, _| false), 300.0)
+    };
+    for kind in [Type::Itf14, Type::UpcE] {
+        let sample = first_of(kind);
+        for (light, tight) in [(0.0, true), (3.0, true), (6.0, false)] {
+            let codes = at_edge(&sample, light).codes;
+            assert!(
+                matches!(codes.as_slice(), [code] if is(code, &sample) && code.tight == tight),
+                "{kind:?}, {light} modules: {codes:?}"
+            );
+        }
+    }
+    // No check digit to prove it.
+    let sample = longer_itf(2.5);
+    let answer = at_edge(&sample, 3.0);
+    let read = |place: &Place| place.read.as_ref().is_some_and(|code| is(code, &sample));
+    assert!(answer.codes.is_empty(), "{:?}", answer.codes);
+    assert!(answer.places.iter().any(read), "{:?}", answer.places);
 }
 
 #[test]
@@ -2647,6 +2794,198 @@ fn nothing_false_is_read_as_a_pharmacode_and_a_cut_one_is_named() {
         &all(&plate.bits(|_, _| false), 300.0),
     ));
     assert!(failed.is_empty(), "{} failed: {failed:#?}", failed.len());
+}
+
+/// A Pharmacode has no start, stop or check: what stands beside it is the only proof there is.
+#[test]
+fn a_longer_row_is_no_pharmacode() {
+    let kinds = |codes: &[Code]| -> Vec<(Type, String)> {
+        let mut kinds: Vec<_> = (codes.iter())
+            .map(|code| (code.kind, code.text.clone()))
+            .collect();
+        kinds.sort_by(|one, other| one.1.cmp(&other.1));
+        kinds
+    };
+    let own = |samples: &[&Sample]| -> Vec<(Type, String)> {
+        let mut kinds: Vec<_> = (samples.iter())
+            .map(|sample| (sample.kind, sample.text.clone()))
+            .collect();
+        kinds.sort_by(|one, other| one.1.cmp(&other.1));
+        kinds
+    };
+    // Strokes of one width, a wider space after every fourth.
+    let strokes = |plate: &mut Plate| {
+        let mut x = 12.0;
+        for stroke in 1..=25 {
+            plate.fill([x, 12.0, x + 0.5, 22.0], 255);
+            x += 0.5 + if stroke % 4 == 0 { 3.5 } else { 1.0 };
+        }
+    };
+    let found = looks([80.0, 34.0], strokes);
+    assert_eq!(found, (Vec::new(), Vec::new()), "strokes");
+    // At two spaces, a part of the row at one pitch: a zone there would be looked at again, and that
+    // part alone read.
+    let two = looks([106.0, 41.0], |plate| {
+        let mut x = 15.0;
+        for space in "111110100000010010110001 ".chars() {
+            plate.fill([x, 15.0, x + 0.4971, 25.523], 255);
+            x += 0.4971 + if space == '1' { 0.8325 } else { 3.895 };
+        }
+    });
+    assert!(two.0.is_empty(), "strokes at two spaces: {two:?}");
+    // The first strokes, and an ITF-14 far below that begins where their second four do.
+    let itf = first_of(Type::Itf14);
+    let how = How {
+        at: [20.5, 32.0],
+        module: 0.5,
+        height: 15.0,
+        ..How::default()
+    };
+    let size = extent(&itf, &how).map(|side| side + 12.0);
+    let below = looks(size, |plate| {
+        strokes(plate);
+        draw(plate, &itf, &how);
+    });
+    assert_eq!(kinds(&below.0), own(&[&itf]), "strokes over an ITF-14");
+    assert!(below.1.is_empty(), "strokes over an ITF-14: {below:?}");
+    // A damaged code: three modules of it are wide enough for a margin.
+    let shown = smeared(&first_of(Type::Ean13), 3.0);
+    let how = How {
+        at: [12.0, 12.0],
+        module: 1.016,
+        height: 20.0,
+        ..How::default()
+    };
+    let found = looks(extent(&shown, &how).map(|side| side + 12.0), |plate| {
+        draw(plate, &shown, &how);
+    });
+    assert_eq!((found.0.len(), found.1.len()), (0, 1), "damaged: {found:?}");
+
+    // The Pharmacode 25, and `other` 4 mm to its right or left with the same top edge.
+    let (sample, how) = pharmacode(25, STANDARD, 0.0, 0.0);
+    let pair = |other: &Sample, module: f64, height: f64, left: bool, by: f64| {
+        let [long, high] = size_of(&sample, &how);
+        let beside = How {
+            module,
+            height,
+            ..How::default()
+        };
+        let [wide, tall] = extent(
+            other,
+            &How {
+                at: [0.0; 2],
+                ..beside
+            },
+        );
+        let from = 12.0 + by;
+        let (here, there) = if left {
+            (from + wide + 4.0, from)
+        } else {
+            (from, from + long + 4.0)
+        };
+        let at = |x: f64, of: How| How {
+            at: [x, 12.0],
+            ..of
+        };
+        let size = [from + long + 4.0 + wide + 12.0, high.max(tall) + 24.0];
+        (size, at(here, how), at(there, beside))
+    };
+    let both_read = |what: &str, other: &Sample, module: f64, height: f64, left: bool| {
+        let (size, one, two) = pair(other, module, height, left, 0.0);
+        let (codes, told) = looks(size, |plate| {
+            draw(plate, &sample, &one);
+            draw(plate, other, &two);
+        });
+        assert_eq!(kinds(&codes), own(&[&sample, other]), "{what}");
+        assert!(told.is_empty(), "{what}: {told:?}");
+    };
+    both_read("two side by side", &sample, 1.0, 8.0, false);
+    let ean = first_of(Type::Ean13);
+    both_read("an EAN-13 to the right", &ean, 0.33, 20.0, false);
+    both_read("an EAN-13 to the left", &ean, 0.33, 20.0, true);
+    // The Pharmacode stands in its margin of 5 modules: it is read on the lines below alone.
+    both_read("an ITF-14", &first_of(Type::Itf14), 0.8, 20.0, false);
+    // Read by the second look alone.
+    both_read("a thin Code 128", &sound(Type::Code128), 0.15, 8.0, false);
+    // Its cells are no bars, for they do not go on from line to line: in the first fewer than nine
+    // lines of ten have two that could be bars, in the second nine, at distances of their own.
+    for (what, kind) in [
+        ("a Data Matrix", Type::DataMatrix),
+        ("a GS1 DataMatrix", Type::Gs1DataMatrix),
+    ] {
+        let matrix = codes().into_iter().find(|sample| match &sample.modules {
+            Modules::Cells(rows) => sample.kind == kind && rows.len() >= 16,
+            Modules::Bars(_) => false,
+        });
+        both_read(what, &matrix.unwrap(), 0.5, 0.0, false);
+    }
+
+    // The area ends in the middle of the EAN-13, as a frame around the Pharmacode alone does.
+    let (size, one, two) = pair(&ean, 0.33, 20.0, false, 0.0);
+    let mut plate = Plate::new(size, 300.0);
+    draw(&mut plate, &sample, &one);
+    draw(&mut plate, &ean, &two);
+    let bits = plate.bits(|_, _| false);
+    let edge = (two.at[0] + size_of(&ean, &two)[0] / 2.0) * 300.0 / MM;
+    let answer = read(
+        &bits,
+        FRAME,
+        [0, 0, edge as u32, bits.height()],
+        300.0,
+        &|| false,
+    );
+    assert_eq!(
+        kinds(&answer.unwrap().codes),
+        own(&[&sample]),
+        "a row that is cut"
+    );
+
+    // At 150 ppi a code of 0.25 mm is read at some offsets alone: the Pharmacode as it is alone.
+    let lot = sound(Type::Code128);
+    let reads = |codes: &[Code]| kinds(codes).contains(&own(&[&sample])[0]);
+    for quarter in 0..4 {
+        let by = f64::from(quarter) / 4.0 * MM / 150.0;
+        let (size, one, two) = pair(&lot, 0.25, 8.0, false, by);
+        let [alone, beside] = [false, true].map(|beside| {
+            let found = looks_at(size, 150.0, |plate| {
+                draw(plate, &sample, &one);
+                if beside {
+                    draw(plate, &lot, &two);
+                }
+            });
+            reads(&found.0)
+        });
+        assert_eq!((alone, beside), (true, true), "150 ppi, offset {quarter}");
+    }
+
+    // Beside it strokes over half its height, and a box's rules, which run on past both its ends.
+    let [right, _] = extent(
+        &sample,
+        &How {
+            at: [12.0; 2],
+            ..how
+        },
+    );
+    let short = [4.0, 5.5, 8.0].map(|apart| [apart, 12.0, 16.0]);
+    let rules = [4.0, 8.0].map(|apart| [apart, 6.0, 26.0]);
+    for (what, beside) in [("short strokes", &short[..]), ("rules", &rules[..])] {
+        let (codes, told) = looks([right + 24.0, 38.0], |plate| {
+            draw(
+                plate,
+                &sample,
+                &How {
+                    at: [12.0; 2],
+                    ..how
+                },
+            );
+            for [apart, top, foot] in beside {
+                let x = right + apart;
+                plate.fill([x, *top, x + 0.5, *foot], 255);
+            }
+        });
+        assert_eq!(kinds(&codes), own(&[&sample]), "{what}");
+        assert!(told.is_empty(), "{what}: {told:?}");
+    }
 }
 
 #[test]

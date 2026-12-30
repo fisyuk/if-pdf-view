@@ -398,10 +398,11 @@ impl Marks {
                 let Some((numbers, late)) = numbers.filter(|_| max_k <= 1 && !called) else {
                     return next;
                 };
-                // A block's square may meet the visible region with margin cells alone missing.
+                // The first block has a visible cell wherever one is missing.
                 let Some(block) = blocks(&next.cells, visible, PROBE_SIDE)
                     .into_iter()
-                    .find(|block| block.iter().any(|cell| screen.contains(cell)))
+                    .next()
+                    .filter(|block| block.iter().any(|cell| screen.contains(cell)))
                 else {
                     return next;
                 };
@@ -1154,6 +1155,48 @@ mod tests {
 
     const SMALL: (u32, u32) = (998, 929);
     const LARGE: (u32, u32) = (3456, 2160);
+
+    /// after a pan the first call holds a visible cell, though the block nearest the center
+    /// among those that touch the window misses cells of the margin alone. Defect: the window waits
+    /// for the second call to show anything sharp.
+    #[test]
+    fn a_block_with_a_visible_cell_goes_first() {
+        // Cells of 256: columns 16 to 20, rows 16 to 23.
+        let visible = Region {
+            x: 4096,
+            y: 4096,
+            width: 1280,
+            height: 2048,
+        };
+        let region = Region {
+            width: 1536,
+            height: 2304,
+            ..visible
+        };
+        let margin = (16..=24).map(|row| (21, row));
+        let uncovered = (16..=20).map(|column| (column, 23));
+        let missing: Vec<_> = margin.chain(uncovered).collect();
+        let seen = tile_cells(visible, RASTER).unwrap();
+        for (rule, probe) in [(CallRule::Blocks(512), false), (RULE, true)] {
+            let marks = Marks::default();
+            let next = marks.next(
+                rule,
+                (1, 1, 300),
+                &missing,
+                region,
+                visible,
+                RASTER,
+                false,
+                false,
+            );
+            assert_eq!(next.probe, probe, "{rule:?}");
+            assert!(
+                next.cells.iter().any(|cell| seen.contains(cell)),
+                "{rule:?}: {:?}",
+                next.cells
+            );
+        }
+    }
 
     /// a block, then the rest of 36 units in four strips. One strip is 9 units in
     /// 481 − 460 + 340 = 361 ms: ĉ = (361 − 41) / (9 − 1) = 40 ms, f̂ = 41 − 40 = 1 ms. Defects:

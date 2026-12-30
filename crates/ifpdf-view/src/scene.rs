@@ -220,6 +220,7 @@ pub fn draw_scene(
     for extension in more {
         registrar.add(*extension).map_err(SceneError::Start)?;
     }
+    // No picture shows the name; a scene that does must be given the program's own.
     let mut shell = Shell::new(&crate::Identity::view().name, registrar, render, None, None)
         .map_err(SceneError::Start)?;
     let mut start = shell.session().start_arrangement().clone();

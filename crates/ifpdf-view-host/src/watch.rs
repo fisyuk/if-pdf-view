@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::disk::{CHUNK, io, tag_of};
+use crate::disk::{CHUNK, io, locked_on_share, tag_of};
 use crate::{Digest, HostError, Stop, VersionTag};
 
 /// Bytes read between two looks at the version.
@@ -39,8 +39,12 @@ const LET_GO: Duration = Duration::from_millis(2);
 /// margin of our own for files with bytes after it.
 const ENDS: u64 = 1024;
 
-/// `ERROR_SHARING_VIOLATION` of Windows: another program holds the file.
-const HELD: i32 = 32;
+/// `ERROR_SHARING_VIOLATION` of Windows: another program holds the file, and
+/// `ERROR_LOCK_VIOLATION`: a lock stands on what is read, that of an append of this process too, for
+/// it binds every other handle
+/// (<https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499->,
+/// <https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex>).
+const HELD: [i32; 2] = [32, 33];
 
 /// What a look at a file found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,6 +152,10 @@ pub struct Rest {
     /// again.
     known: Option<VersionTag>,
     begun: Option<Begun>,
+    /// Since when every look has found no file, and whether that is told.
+    missing: Option<(Instant, bool)>,
+    /// What [`Rest::gone`] has to tell.
+    news: Option<bool>,
 }
 
 impl Rest {
@@ -156,12 +164,26 @@ impl Rest {
             periods,
             known: Some(known),
             begun: None,
+            missing: None,
+            news: None,
         }
     }
 
     /// What follows a look at `now`; `shown` tells whether a version shown has this length.
     pub fn look(&mut self, look: Option<Look>, now: Instant, shown: impl Fn(u64) -> bool) -> Step {
         let periods = self.periods;
+        if look.is_some() {
+            if let Some((_, true)) = self.missing.take() {
+                self.news = Some(false);
+            }
+        } else {
+            // A program that deletes and writes anew, or renames over, is done long before.
+            let (since, told) = self.missing.get_or_insert((now, false));
+            if !*told && now.saturating_duration_since(*since) >= periods.long {
+                *told = true;
+                self.news = Some(true);
+            }
+        }
         // Gone, or back as it was: a difference begun is forgotten, and nothing is said.
         let Some(look) = look.filter(|look| Some(&look.version) != self.known.as_ref()) else {
             self.begun = None;
@@ -181,6 +203,12 @@ impl Rest {
             return Step::Mark;
         }
         Step::Sleep(periods.close)
+    }
+
+    /// What the last look tells of the file itself, once: `true`, every look for the long rest has
+    /// found none; `false`, one told gone is there again.
+    pub fn gone(&mut self) -> Option<bool> {
+        self.news.take()
     }
 
     /// What follows the mark asked for, read at `now`. A file another program holds is looked at
@@ -215,21 +243,28 @@ impl Rest {
         self.begun = None;
     }
 
+    /// The version last taken goes by `name` from now on.
+    pub fn renamed(&mut self, name: VersionTag) {
+        self.known = Some(name);
+    }
+
     /// The version last taken, or the one the watch began with.
     pub fn known(&self) -> Option<&VersionTag> {
         self.known.as_ref()
     }
 }
 
-/// The bytes of `range` of the version `version` of the file at `path`. Without the file's lock: on
+/// The bytes of `range` of the version of the file at `path` that bears one of the tags `versions`: a
+/// server may give the told time back while the file is read, so what bytes they are is for the caller
+/// to tell where he gives more than one. Without the file's lock: on
 /// Windows a shared lock "denies all processes write access"
 /// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex>), and a
 /// reading nobody asked for would break another program's save. The version is looked at before,
-/// between the pieces and after, and another one is [`HostError::Changed`]; so is a file another
+/// between the pieces and after, and one of another tag is [`HostError::Changed`]; so is a file another
 /// program holds.
 pub fn read(
     path: &Path,
-    version: &VersionTag,
+    versions: &[VersionTag],
     range: Range<u64>,
     stop: &Stop,
 ) -> Result<Vec<u8>, HostError> {
@@ -238,23 +273,23 @@ pub fn read(
     // Once, by the known length: a `Vec` grown by doubling holds its old and new copy at once.
     out.try_reserve_exact(length)
         .map_err(|error| io(std::io::Error::new(std::io::ErrorKind::OutOfMemory, error)))?;
-    in_pieces(path, version, range, stop, PIECE, |file, most| {
+    in_pieces(path, versions, range, stop, PIECE, |file, most| {
         file.take(most).read_to_end(&mut out)
     })?;
     Ok(out)
 }
 
-/// The digest of the version `version` of the file at `path`, `length` bytes long, read as [`read`]
-/// reads and never held whole.
+/// The digest of the version of the file at `path` that bears one of the tags `versions`, `length`
+/// bytes long, read as [`read`] reads and never held whole.
 pub fn digest(
     path: &Path,
-    version: &VersionTag,
+    versions: &[VersionTag],
     length: u64,
     stop: &Stop,
 ) -> Result<Digest, HostError> {
     let mut hash = Sha256::new();
     let mut buffer = Vec::new();
-    in_pieces(path, version, 0..length, stop, PIECE, |file, most| {
+    in_pieces(path, versions, 0..length, stop, PIECE, |file, most| {
         buffer.clear();
         let got = file.take(most).read_to_end(&mut buffer)?;
         hash.update(&buffer);
@@ -267,14 +302,14 @@ pub fn digest(
 /// which gives how much it did; the file let go and the version looked at every `piece` bytes.
 fn in_pieces(
     path: &Path,
-    version: &VersionTag,
+    versions: &[VersionTag],
     range: Range<u64>,
     stop: &Stop,
     piece: u64,
     mut take: impl FnMut(&mut File, u64) -> std::io::Result<usize>,
 ) -> Result<(), HostError> {
     let same = || match look(path) {
-        Some(look) if look.version == *version => Ok(look),
+        Some(look) if versions.contains(&look.version) => Ok(look),
         Some(_) => Err(HostError::Changed),
         None => Err(HostError::NotFound),
     };
@@ -302,7 +337,7 @@ fn in_pieces(
             looked = 0;
         }
         let most = left.min(CHUNK).min(piece - looked);
-        let got = take(&mut file, most).map_err(held)? as u64;
+        let got = take(&mut file, most).map_err(unread)? as u64;
         if got == 0 {
             return Err(HostError::Changed);
         }
@@ -315,8 +350,16 @@ fn in_pieces(
 /// The error of a file not read: one that another program holds is still being written.
 fn held(error: std::io::Error) -> HostError {
     match error.raw_os_error() {
-        Some(HELD) if cfg!(windows) => HostError::Changed,
+        Some(code) if cfg!(windows) && HELD.contains(&code) => HostError::Changed,
         _ => io(error),
+    }
+}
+
+/// [`held`], of a file already open too.
+pub(crate) fn unread(error: std::io::Error) -> HostError {
+    match locked_on_share(&error) {
+        true => HostError::Changed,
+        false => held(error),
     }
 }
 
@@ -325,6 +368,7 @@ mod tests {
     use std::fs::FileTimes;
     use std::io::Write;
     use std::path::PathBuf;
+    use std::slice::from_ref;
     use std::time::UNIX_EPOCH;
 
     use super::*;
@@ -364,16 +408,24 @@ mod tests {
     /// When a version is taken, its letter and its mark.
     type Taken<'a> = &'a [(u64, char, Mark)];
 
-    /// The times at which a version is taken, with its letter and its mark, over 30 s of `way`: the
-    /// looks and the marks as a thread would ask for them.
-    fn taken(way: Way) -> Vec<(u64, char, Mark)> {
+    /// When the file is told gone (`true`) and there again.
+    type Gone<'a> = &'a [(u64, bool)];
+
+    /// What a thread told over the time of a [`Way`]: the versions taken, and the file gone or back.
+    type Told = (Vec<(u64, char, Mark)>, Vec<(u64, bool)>);
+
+    /// The times at which a version is taken, with its letter and its mark, and those at which the
+    /// file is told gone or back, over 30 s of `way`: the looks and the marks as a thread would ask
+    /// for them.
+    fn taken(way: Way) -> Told {
         let start = Instant::now();
         let mut rest = Rest::new(seen(SHOWN).version, Periods::default());
-        let (mut at, mut told) = (0, Vec::new());
+        let (mut at, mut told, mut gone) = (0, Vec::new(), Vec::new());
         while at < 30_000 {
             let now = start + Duration::from_millis(at);
             let (_, file, mark) = way.iter().rfind(|(from, ..)| *from <= at).expect("a file");
             let mut step = rest.look(file.map(seen), now, |length| length == SHOWN.1);
+            gone.extend(rest.gone().map(|news| (at, news)));
             if step == Step::Mark {
                 step = rest.marked(Ok(*mark), now);
             }
@@ -388,8 +440,10 @@ mod tests {
             };
             at += u64::try_from(slept.as_millis()).expect("a short sleep");
         }
-        told
+        (told, gone)
     }
+
+
 
 
 
@@ -397,7 +451,7 @@ mod tests {
     fn a_version_is_taken_at_rest() {
         use Mark::{Other, Unfinished, Whole};
         let shown = (0, Some(SHOWN), Whole);
-        let ways: [(&str, Way, Taken); 11] = [
+        let ways: [(&str, Way, Taken); 13] = [
             ("nothing", &[shown], &[]),
             (
                 "a rename over it",
@@ -430,6 +484,20 @@ mod tests {
                 &[(5_000, 'b', Whole)],
             ),
             ("gone", &[shown, (1_900, None, Other)], &[]),
+            (
+                "gone, and back as it was",
+                &[shown, (1_900, None, Other), (19_000, Some(SHOWN), Whole)],
+                &[],
+            ),
+            (
+                "gone, and back as another",
+                &[
+                    shown,
+                    (1_900, None, Other),
+                    (19_000, Some(('b', 90)), Whole),
+                ],
+                &[(21_000, 'b', Whole)],
+            ),
             (
                 "a difference begun, gone, and there again: it rests anew",
                 &[
@@ -469,8 +537,20 @@ mod tests {
                 &[(7_000, 'b', Other)],
             ),
         ];
+        // The looks at 2 s, 4 s, 6 s and 8 s find none: 5 s are over by the last.
+        let gone = |name: &str| -> Gone {
+            match name {
+                "gone" => &[(8_000, true)],
+                "gone, and back as it was" | "gone, and back as another" => {
+                    &[(8_000, true), (20_000, false)]
+                }
+                _ => &[],
+            }
+        };
         for (name, way, expected) in ways {
-            assert_eq!(taken(way), expected, "{name}");
+            let (versions, news) = taken(way);
+            assert_eq!(versions, expected, "{name}");
+            assert_eq!(news, gone(name), "{name}: gone and back");
         }
     }
 
@@ -514,29 +594,68 @@ mod tests {
         let stop = Stop::new();
         let all = 0..look.length;
         assert_eq!(
-            read(&file.0, &look.version, all.clone(), &stop),
+            read(&file.0, from_ref(&look.version), all.clone(), &stop),
             Ok(bytes.clone())
         );
-        let digested = digest(&file.0, &look.version, look.length, &stop);
+        let digested = digest(&file.0, from_ref(&look.version), look.length, &stop);
         assert_eq!(digested, Ok(Digest::of(&bytes)));
         let mut pieces = Vec::new();
-        let result = in_pieces(&file.0, &look.version, 5..35, &stop, 10, |open, most| {
-            open.take(most).read_to_end(&mut pieces)
-        });
+        let result = in_pieces(
+            &file.0,
+            from_ref(&look.version),
+            5..35,
+            &stop,
+            10,
+            |open, most| open.take(most).read_to_end(&mut pieces),
+        );
         assert_eq!((result, &pieces[..]), (Ok(()), &bytes[5..35]));
 
         let mut steps = 0;
-        let result = in_pieces(&file.0, &look.version, all, &stop, 10, |open, most| {
-            steps += 1;
-            if steps == 2 {
-                let mut other = File::options().write(true).open(&file.0)?;
-                other.write_all(b"b")?;
-                // By a time of its own: the clock of a file may tell two writings by nothing.
-                let time = UNIX_EPOCH + Duration::from_secs(1);
-                other.set_times(FileTimes::new().set_modified(time))?;
-            }
-            open.take(most).read_to_end(&mut Vec::new())
-        });
+        let result = in_pieces(
+            &file.0,
+            from_ref(&look.version),
+            all,
+            &stop,
+            10,
+            |open, most| {
+                steps += 1;
+                if steps == 2 {
+                    let mut other = File::options().write(true).open(&file.0)?;
+                    other.write_all(b"b")?;
+                    // By a time of its own: the clock of a file may tell two writings by nothing.
+                    let time = UNIX_EPOCH + Duration::from_secs(1);
+                    other.set_times(FileTimes::new().set_modified(time))?;
+                }
+                open.take(most).read_to_end(&mut Vec::new())
+            },
+        );
         assert_eq!((result, steps), (Err(HostError::Changed), 2));
+    }
+
+    /// a server gives the file another time while it is read: one of the tags given is the same
+    /// file, any other is `Changed`. Catches a long reading thrown away on Linux.
+    #[test]
+    fn a_time_given_back_during_a_reading_is_the_same_file() {
+        let file = Temporary::new("times", &[7; 30]);
+        let timed = |seconds: u64| {
+            let open = File::options().write(true).open(&file.0);
+            open.and_then(|open| open.set_modified(UNIX_EPOCH + Duration::from_secs(seconds)))
+                .expect("the time is set");
+            look(&file.0).expect("the file is there").version
+        };
+        let (told, other) = (timed(1), timed(3));
+        for (to, want) in [(1, Ok(())), (2, Err(HostError::Changed))] {
+            timed(3);
+            let tags = [other.clone(), told.clone()];
+            let mut steps = 0;
+            let result = in_pieces(&file.0, &tags, 0..30, &Stop::new(), 10, |open, most| {
+                steps += 1;
+                if steps == 2 {
+                    timed(to);
+                }
+                open.take(most).read_to_end(&mut Vec::new())
+            });
+            assert_eq!(result, want, "{to}");
+        }
     }
 }

@@ -27,6 +27,7 @@ use super::catch::{Ask, Found};
 use super::meter::{meter_inks, shift_unknown, shown_shift};
 use super::modes::Mode;
 use super::{Kind, Running, Session, WindowId, draw_error, guarded};
+use crate::Error;
 use crate::gauge::along;
 use crate::jobs::{Job, JobError, JobResult, Jobs};
 use crate::view::{DrawState, View, apply, invert};
@@ -46,8 +47,8 @@ pub(crate) struct Geometry {
     pub(crate) generation: u64,
     key: Option<GeometryKey>,
     /// The walk of `key`, held with its geometry so that every other taker of the page finds it, or
-    /// the code of its refusal; `None` in flight.
-    held: Option<Result<PageWalk, &'static str>>,
+    /// its refusal; `None` in flight.
+    held: Option<Result<PageWalk, Error>>,
     /// The widths of its strokes, asked once a walk: an inner none where they are not known, their
     /// job stopped or failed too; none before the job and in it.
     widths: Option<Option<Arc<Widths>>>,
@@ -108,11 +109,8 @@ impl Session {
         })
     }
 
-    /// The walk of what `view` shows, or the code of its refusal; `None` while it is not in.
-    pub(super) fn walk_held<'a>(
-        &self,
-        view: &'a View,
-    ) -> Option<&'a Result<PageWalk, &'static str>> {
+    /// The walk of what `view` shows, or its refusal; `None` while it is not in.
+    pub(super) fn walk_held<'a>(&self, view: &'a View) -> Option<&'a Result<PageWalk, Error>> {
         let key = self.geometry_key(view)?;
         (view.geometry.held.as_ref()).filter(|_| view.geometry.key == Some(key))
     }
@@ -163,6 +161,28 @@ impl Session {
         held.ok().map(PageWalk::into_painted)
     }
 
+    /// The tab of `window` is hidden: the walk in flight stops, to be asked again when it is shown,
+    /// and that for the widths with the walk held, which would else be taken for a failed one.
+    pub(super) fn leave_geometry(&mut self, window: WindowId) {
+        let flies = |job: &Running| {
+            job.window == window && matches!(job.kind, Kind::Geometry | Kind::Widths)
+        };
+        if !self.running.iter().any(flies) {
+            return;
+        }
+        self.stop_jobs(window, Some(Kind::Geometry));
+        self.stop_jobs(window, Some(Kind::Widths));
+        let old = (self.views.get_mut(&window)).map(|view| view.geometry.reset());
+        if let Some(Geometry {
+            held: Some(Ok(walk)),
+            widths,
+            ..
+        }) = old
+        {
+            let_go(walk, widths.flatten());
+        }
+    }
+
     /// The user's stop holds the walk in flight; with none in flight it holds nothing.
     pub(super) fn hold_geometry(&mut self, window: WindowId) {
         let walks = (self.views.get(&window)).is_some_and(|view| self.walks(window, view));
@@ -204,9 +224,9 @@ impl Session {
             let waits = view.geometry.stopped
                 && matches!(view.state, DrawState::Stopped)
                 && !self.notes_read_walk(window);
-            if wanted && !view.stands_still() && view.geometry.held.is_none() && !walks && !waits {
+            if wanted && !view.asks_nothing() && view.geometry.held.is_none() && !walks && !waits {
                 self.start_geometry(window, key, jobs);
-            } else if wanted && self.snaps_in_hand(window) && !view.stands_still() {
+            } else if wanted && self.snaps_in_hand(window) && !view.asks_nothing() {
                 self.start_widths(window, jobs);
             } else if !wanted && let Some(view) = self.views.get_mut(&window) {
                 view.geometry.stopped = false;
@@ -321,7 +341,7 @@ impl Session {
     }
 
     /// A walk's answer of the view's geometry generation, held for its key: the geometry, or a
-    /// refusal's code (no message: the picture has its own); a stopped one or an older one is
+    /// refusal (told in a mode alone: Preview shows no outlines); a stopped one or an older one is
     /// dropped. Of what is shown only the engine's notes change by it, whoever asked for the walk:
     /// `true` where they read it.
     pub(crate) fn apply_geometry(
@@ -349,11 +369,11 @@ impl Session {
             Err(JobError::Stopped) => return false,
             Err(error) => {
                 let error = error.to_error();
-                view.geometry.held = Some(Err(error.code));
                 // a mode's outlines refused are told, never a white page alone.
-                if view.mode != Mode::Preview {
-                    view.message = Some(error);
+                if view.mode != Mode::Preview && !matches!(view.state, DrawState::Refused(_)) {
+                    view.message = Some(no_outlines(error.clone()));
                 }
+                view.geometry.held = Some(Err(error));
             }
         }
         self.notes_read_walk(window)
@@ -363,7 +383,8 @@ impl Session {
     /// `None` while its geometry of the view's key is neither held nor refused,
     /// so its composites wait; `Some(None)` in Preview; else the outlines' work, a refused walk's
     /// without geometry (the fading alone), as a page's whose boxes are refused. The walk's, the
-    /// boxes' and the crosses' refusals are told in the window's message.
+    /// boxes' and the crosses' refusals are told in the window's message, as what is missing of the
+    /// outlines; a page that is refused itself keeps its own.
     pub(crate) fn wire_of(&mut self, window: WindowId) -> Option<Option<Arc<Wire>>> {
         let outlines = self.outlines_asked(window);
         let view = self.views.get(&window)?;
@@ -378,9 +399,10 @@ impl Session {
         // geometry, told on every return to a mode, the refusal held from Preview too.
         let (place, painted, refused) = match (view.boxes.as_ref()?, view.geometry.held.as_ref()?) {
             (Ok(boxes), Ok(painted)) => (Placement::of(boxes), Some(painted.clone()), None),
-            (Ok(boxes), Err(code)) => (Placement::of(boxes), None, Some(crate::Error::new(code))),
-            (Err(error), _) => (Placement::NOWHERE, None, Some(error.clone())),
+            (Ok(boxes), Err(error)) => (Placement::of(boxes), None, Some(error)),
+            (Err(error), _) => (Placement::NOWHERE, None, Some(error)),
         };
+        let refused = refused.cloned().map(no_outlines);
         let shown = view.shown_inks().inks;
         let wire = Wire {
             inks: shown.iter().map(|ink| ink.name.clone()).collect(),
@@ -391,12 +413,10 @@ impl Session {
             painted,
         };
         let crosses = || wire.painted.as_ref()?.crosses_refused();
-        let refused = refused.or_else(|| crosses().map(crate::Error::new));
+        let refused = refused.or_else(|| crosses().map(no_crosses));
         if let (Some(refused), Some(view)) = (refused, self.views.get_mut(&window))
-            && view
-                .message
-                .as_ref()
-                .is_none_or(|error| error.code != refused.code)
+            && !matches!(view.state, DrawState::Refused(_))
+            && view.message.as_ref() != Some(&refused)
         {
             view.message = Some(refused);
         }
@@ -489,6 +509,24 @@ impl Session {
             boxes,
         }
     }
+}
+
+/// A mode's outlines refused by `error`: the page itself is drawn, so the text of `draw.page` says
+/// by `what` that they are missing. Any other error keeps its own sentence.
+pub(super) fn no_outlines(error: Error) -> Error {
+    match error.code {
+        "draw.page" => error.arg("what", "outlines"),
+        _ => error,
+    }
+}
+
+/// The images' frames outlined without their crosses, refused by the engine's `code`, which no
+/// sentence shows.
+pub(super) fn no_crosses(code: &'static str) -> Error {
+    Error::new("draw.page")
+        .arg("code", code)
+        .arg("why", crate::error::why(code))
+        .arg("what", "crosses")
 }
 
 /// All that a question at a place reads of the view, for the interface thread and the job alike:
@@ -748,7 +786,7 @@ struct Line {
 
 /// a logical pixel in shown points, by the device's ppi and the display scale.
 fn pixel(view: &View) -> f64 {
-    72.0 * view.area.scale / f64::from(view.ppi())
+    72.0 * view.area.scale / f64::from(view.window_ppi())
 }
 
 /// Where default user space lies on a page's raster: the page's device matrix (points at 72 ppi,

@@ -1,19 +1,31 @@
 //! The hatches of a drawing: what the file tells of one, and
 //! the lines, the solid or the outline the page has of it.
 
+#[cfg(feature = "guest")]
 use std::cmp::Ordering::{Equal, Less};
+#[cfg(feature = "guest")]
 use std::collections::BTreeMap;
 use std::f64::consts::TAU;
 
+#[cfg(feature = "guest")]
 use ifpdf_view_shapes::flatten::{Budget, walk};
-use ifpdf_view_shapes::geom::{Bbox, add, cross, dist, dot, len, perp, scale, sub, unit};
-use ifpdf_view_shapes::model::{Path, Point, Segment, ShapeError};
+#[cfg(feature = "guest")]
+use ifpdf_view_shapes::geom::{Bbox, add, dot, sub, unit};
+use ifpdf_view_shapes::geom::{cross, dist, len, perp, scale};
+use ifpdf_view_shapes::model::Point;
+#[cfg(feature = "guest")]
+use ifpdf_view_shapes::model::{Path, Segment, ShapeError};
 
+#[cfg(feature = "guest")]
 use crate::page::widen;
 
 use crate::pairs::Pair;
-use crate::read::{Map, ROUNDED_TURN, SOLID, bulged, spline, sweep};
-use crate::{Arc, DxfDrawing, DxfPath, Passes, Shown, Spline, Step};
+#[cfg(feature = "guest")]
+use crate::read::SOLID;
+use crate::read::{Map, ROUNDED_TURN, bulged, spline, sweep};
+use crate::{Arc, Shown, Spline, Step};
+#[cfg(feature = "guest")]
+use crate::{DxfDrawing, DxfPath, Passes};
 
 /// The most numbers of loops and patterns kept of a file.
 pub(crate) const NUMBERS: usize = 1_000_000;
@@ -654,6 +666,7 @@ fn marks(lengths: &[f64], period: f64) -> Vec<(f64, f64)> {
 }
 
 /// How much the hatches of a drawing take at the most: their own, so that they cost it no text.
+#[cfg(feature = "guest")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Most {
     /// The pieces of the loops, each insert anew, the beginning and the close of a loop among them.
@@ -666,6 +679,7 @@ pub(crate) struct Most {
     pub(crate) work: usize,
 }
 
+#[cfg(feature = "guest")]
 pub(crate) const MOST: Most = Most {
     pieces: 1_000_000,
     own: 100_000,
@@ -674,19 +688,26 @@ pub(crate) const MOST: Most = Most {
 };
 
 /// The most crossings held of one family.
+#[cfg(feature = "guest")]
 const CROSSINGS: f64 = 400_000.0;
 /// The most pieces of one path of lines or of an outline.
+#[cfg(feature = "guest")]
 const PIECES: usize = 1_000;
 /// The length of a dot, points.
+#[cfg(feature = "guest")]
 const DOT: f64 = 0.01;
 /// Lengths under this are none, points: a number of the page has four decimals.
+#[cfg(feature = "guest")]
 const LEAST: f64 = 1.0e-4;
 /// The part of its area the lines of a hatch cover at the most.
+#[cfg(feature = "guest")]
 const COVERED: f64 = 1.0 / 3.0;
 /// From here on not every whole number is an `f64`.
+#[cfg(feature = "guest")]
 const WHOLE: f64 = (1u64 << 52) as f64;
 
 /// A hatch on the page, points.
+#[cfg(feature = "guest")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Hatched {
     pub(crate) shown: Shown,
@@ -698,6 +719,7 @@ pub(crate) struct Hatched {
 }
 
 /// Why a hatch is shown by its outline alone.
+#[cfg(feature = "guest")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Hollow {
     /// The file does not hold its pattern, or its colors.
@@ -706,6 +728,7 @@ pub(crate) enum Hollow {
     Many,
 }
 
+#[cfg(feature = "guest")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Part {
     /// Of the boundary, where there is no more to show.
@@ -716,6 +739,7 @@ pub(crate) enum Part {
 }
 
 /// What the drawer goes by at a line of a pattern.
+#[cfg(feature = "guest")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct Rank {
     /// The pieces are dashes and dots.
@@ -726,6 +750,7 @@ pub(crate) struct Rank {
 }
 
 /// Why a hatch is not made as the file has it.
+#[cfg(feature = "guest")]
 enum Cut {
     Stopped,
     /// Too many lines for one hatch.
@@ -738,6 +763,7 @@ enum Cut {
     Damaged,
 }
 
+#[cfg(feature = "guest")]
 impl From<ShapeError> for Cut {
     fn from(_: ShapeError) -> Cut {
         Cut::Work
@@ -745,6 +771,7 @@ impl From<ShapeError> for Cut {
 }
 
 /// A family on the page.
+#[cfg(feature = "guest")]
 struct Lines<'a> {
     way: Point,
     base: Point,
@@ -757,6 +784,7 @@ struct Lines<'a> {
 }
 
 /// Where a line of a family crosses a loop.
+#[cfg(feature = "guest")]
 struct Crossing {
     line: i64,
     at: f64,
@@ -764,12 +792,14 @@ struct Crossing {
 }
 
 /// A part of a line within the area.
+#[cfg(feature = "guest")]
 struct Stretch {
     line: i64,
     from: f64,
     to: f64,
 }
 
+#[cfg(feature = "guest")]
 impl Style {
     /// Whether a place with so many loops round it is hatched.
     fn holds(self, round: usize) -> bool {
@@ -782,6 +812,7 @@ impl Style {
 }
 
 /// The making of the hatches of one drawing.
+#[cfg(feature = "guest")]
 struct Making<'a> {
     most: Most,
     passes: &'a Passes,
@@ -792,6 +823,7 @@ struct Making<'a> {
     idle: bool,
 }
 
+#[cfg(feature = "guest")]
 impl DxfDrawing {
     /// The hatches in points, a drawing unit `f` points long, but for those of a dimension that is
     /// `gone`, and the number of those left out; none where `passes` ended it.
@@ -924,6 +956,7 @@ impl DxfDrawing {
 
 /// The boundary in paths of no more than [`PIECES`], cut between the loops, a longer loop between its
 /// pieces.
+#[cfg(feature = "guest")]
 fn outline(loops: &[Path]) -> Vec<Part> {
     let mut out = Vec::new();
     let mut now: Vec<Segment> = Vec::new();
@@ -962,6 +995,7 @@ fn outline(loops: &[Path]) -> Vec<Part> {
 }
 
 /// The middle of the first piece of a loop.
+#[cfg(feature = "guest")]
 fn first_middle(path: &Path) -> Option<Point> {
     let mut segments = path.0.iter();
     let Some(&Segment::MoveTo(a)) = segments.next() else {
@@ -981,12 +1015,14 @@ fn first_middle(path: &Path) -> Option<Point> {
 }
 
 /// How many pairs so many loops make.
+#[cfg(feature = "guest")]
 fn pairs(count: usize) -> usize {
     count.saturating_mul(count.saturating_sub(1)) / 2
 }
 
 /// By how much one side of a solid has to be the longer here to be so for the drawer too, points: the
 /// engine joins the rings of a fill to within 0.01, and a number of the page has four decimals.
+#[cfg(feature = "guest")]
 const LONGER: f64 = 0.1;
 
 /// What a solid is charged for the drawer of a page of lines, which asks whether one of its loops lies
@@ -998,6 +1034,7 @@ const LONGER: f64 = 0.1;
 /// drawer hold the control points of the curves or a part of them: where the box round the curves,
 /// `boxes`, and the one round their control points do not both say which side is longer, the greater
 /// number counts.
+#[cfg(feature = "guest")]
 fn asked_by_the_drawer(loops: &[Path], boxes: &[Bbox]) -> usize {
     let held: Vec<Bbox> = (loops.iter())
         .map(|path| {
@@ -1040,6 +1077,7 @@ fn asked_by_the_drawer(loops: &[Path], boxes: &[Bbox]) -> usize {
     }
 }
 
+#[cfg(feature = "guest")]
 impl Making<'_> {
     fn going(&self) -> Result<(), Cut> {
         match self.passes.go_on() {
@@ -1236,6 +1274,7 @@ impl Making<'_> {
     }
 }
 
+#[cfg(feature = "guest")]
 impl Lines<'_> {
     /// The family on the other side of `map`; none: its lines fall together there.
     fn of<'a>(family: &'a Family, map: &Map) -> Option<Lines<'a>> {
@@ -1312,6 +1351,7 @@ impl Lines<'_> {
 
 /// How much of its area a hatch covers, by the width of its lines: never more than all its lines
 /// whole, nor than its dashes with a round end each.
+#[cfg(feature = "guest")]
 struct Measure {
     /// In a unit of area the length of its lines, that of their dashes, and the number of these.
     lines: f64,
@@ -1319,6 +1359,7 @@ struct Measure {
     ends: f64,
 }
 
+#[cfg(feature = "guest")]
 impl Measure {
     fn of<'a, 'b: 'a>(families: impl Iterator<Item = &'a Lines<'b>>) -> Measure {
         let mut out = Measure {
@@ -1366,6 +1407,7 @@ impl Measure {
 
 /// Hands the pieces on in bunches of no more than [`PIECES`], each of one place: halved along the
 /// longer side of the box round their middles until they are few enough.
+#[cfg(feature = "guest")]
 fn gather(pieces: &mut [[Point; 2]], out: &mut impl FnMut(&[[Point; 2]])) {
     if pieces.len() <= PIECES {
         if !pieces.is_empty() {
@@ -1385,7 +1427,7 @@ fn gather(pieces: &mut [[Point; 2]], out: &mut impl FnMut(&[[Point; 2]])) {
     gather(other, out);
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "guest"))]
 pub(crate) mod tests {
     use super::*;
     use crate::read_dxf;
@@ -1564,7 +1606,7 @@ pub(crate) mod tests {
 
     /// The pieces of the pattern of the only hatch of a drawing, a point a unit, in order.
     fn pieces(entity: &str) -> Vec<[f64; 4]> {
-        let passes = Passes::new(&ifpdf_view_extension::Stopped::never());
+        let passes = Passes::new(&crate::Stopped::never());
         let drawing = drawn(entity.trim_end_matches(','));
         let (hatches, left_out) = drawing
             .hatched(1.0, |_| false, MOST, &passes)

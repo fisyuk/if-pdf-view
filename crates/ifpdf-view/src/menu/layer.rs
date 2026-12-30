@@ -59,6 +59,22 @@ impl NativeMenus {
         self.core.resolve(id)
     }
 
+    /// The windows show other documents each: [`Native::turned`].
+    pub(crate) fn turned(&mut self, turned: &[(WindowId, WindowId)]) {
+        self.core.turned(turned);
+        let now = |of: WindowId| crate::windows::now_of(turned, of);
+        let bars = std::mem::take(&mut self.layer.bars);
+        self.layer.bars = (bars.into_iter())
+            .map(|(of, made)| (now(of), made))
+            .collect();
+        #[cfg(target_os = "windows")]
+        {
+            let handles = std::mem::take(&mut self.layer.handles);
+            let handles = handles.into_iter().map(|(of, handle)| (now(of), handle));
+            self.layer.handles = handles.collect();
+        }
+    }
+
     /// Before the window closes: its bar removed (Windows).
     pub(crate) fn close(&mut self, window: WindowId) {
         self.core.close(window, &mut self.layer);

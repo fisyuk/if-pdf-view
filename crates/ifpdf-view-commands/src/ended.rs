@@ -12,11 +12,12 @@ use crate::guest::Border;
 impl Session {
     /// Ends the work of the extension `id`, still on when this is called: what the windows are
     /// asked for with it. Simulate Seamless Print goes off with the zoom and the place of before,
-    /// a mode of the extension's gives way to Preview, a profile it gave to the file's own, a
-    /// finder's reading ends, its panels' own windows close.
+    /// a mode of the extension's gives way to Preview, a profile it gave to the file's own, and none
+    /// of it stands for the files opened, a finder's reading ends, its panels' own windows close.
     pub(crate) fn extension_ended(&mut self, id: &str) -> Vec<WindowRequest> {
         let mut asked = Vec::new();
         self.stop_attended(|of, _| of == id);
+        self.take_back_on_open(id);
         let finders: Vec<_> = (self.finders.iter())
             .filter(|entry| entry.source == id)
             .map(|entry| entry.finder)
@@ -38,8 +39,8 @@ impl Session {
     }
 
     /// The extensions with an own part of a module, a mode of the window, a profile given for a
-    /// document or an attendant, and the attendants of the program, that are stopped and whose work
-    /// has not ended; one id may come twice.
+    /// document or for the files opened, or an attendant, and the attendants of the program, that
+    /// are stopped and whose work has not ended; one id may come twice.
     pub(super) fn stopped_to_end(&self) -> impl Iterator<Item = Border> {
         (self.listing.guests.iter())
             .filter_map(|guest| {

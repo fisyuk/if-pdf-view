@@ -126,15 +126,15 @@ pub(crate) fn read(bytes: &[u8]) -> Result<KeyFile, Refused> {
     })
 }
 
-/// The name suggested for the file of the set `name`.
-pub(crate) fn file_name(name: &str) -> String {
+/// The name suggested for the file of the set `name` by the program `id`.
+pub(crate) fn file_name(id: &str, name: &str) -> String {
     let safe = |c: char| match c {
         '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
         c if c.is_control() => '-',
         c => c,
     };
     let name: String = name.chars().map(safe).collect();
-    format!("ifpdf-view-keys-{name}.json")
+    format!("{id}-keys-{name}.json")
 }
 
 #[cfg(test)]

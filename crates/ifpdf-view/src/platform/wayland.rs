@@ -299,6 +299,8 @@ struct Offer {
     window: Option<WindowId>,
     /// The type accepted for it.
     kind: Option<&'static str>,
+    /// Where the drag is in that window, logical.
+    at: (f64, f64),
 }
 
 impl Default for Offer {
@@ -309,6 +311,7 @@ impl Default for Offer {
             action: DndAction::empty(),
             window: None,
             kind: None,
+            at: (0.0, 0.0),
         }
     }
 }
@@ -349,6 +352,7 @@ struct Reading {
     pipe: PipeReader,
     bytes: Vec<u8>,
     window: WindowId,
+    at: (f64, f64),
     kind: &'static str,
 }
 
@@ -931,7 +935,8 @@ impl Worker {
                 finish = finished,
                 "a drop through the file transfer portal"
             );
-            retrieve(self.proxy.clone(), reading.window, &reading.bytes);
+            let place = (reading.window, reading.at);
+            retrieve(self.proxy.clone(), place, &reading.bytes);
             return;
         }
         let (paths, ignored) = uri_list_paths(&reading.bytes);
@@ -955,7 +960,8 @@ impl Worker {
             let came = Came {
                 paths,
                 lost: lost.collect(),
-                from: OpenFrom::Drop,
+                at: Some(reading.at.into()),
+                ..Came::new(Vec::new(), OpenFrom::Drop)
             };
             send(&self.proxy, reading.window, Signal::Paths(came));
         }
@@ -1103,7 +1109,7 @@ impl Worker {
         &mut self,
         device: &WlDataDevice,
         serial: u32,
-        surface: &WlSurface,
+        (surface, at): (&WlSurface, (f64, f64)),
         offer: Option<WlDataOffer>,
     ) {
         let window = self.window_of(surface);
@@ -1126,6 +1132,7 @@ impl Worker {
                 .filter(|_| window.is_some())
                 .filter(|_| !actions || state.source.contains(DndAction::Copy));
             state.kind = kind;
+            state.at = at;
             state.window = window.filter(|_| kind.is_some());
             kind
         })
@@ -1151,10 +1158,11 @@ impl Worker {
             state
                 .window
                 .zip(state.kind)
+                .map(|(window, kind)| (window, kind, state.at))
                 .filter(|_| !actions || state.action == DndAction::Copy)
         })
         .flatten();
-        let Some((window, kind)) = taken else {
+        let Some((window, kind, at)) = taken else {
             tracing::info!("a drop refused: not a file list taken by copy");
             offer.destroy();
             return;
@@ -1178,6 +1186,7 @@ impl Worker {
             pipe,
             bytes: Vec::new(),
             window,
+            at,
             kind,
         });
     }
@@ -1247,7 +1256,7 @@ fn taken_type(types: &[String], sandboxed: bool) -> Option<&'static str> {
 
 /// Asks the file transfer portal for the files of the dropped `key` on a thread of its own, so a
 /// slow portal never holds the worker, and sends them to `window`.
-fn retrieve(proxy: EventLoopProxy, window: WindowId, key: &[u8]) {
+fn retrieve(proxy: EventLoopProxy, (window, at): (WindowId, (f64, f64)), key: &[u8]) {
     // The data is the key as text; a terminating NUL or line end is not part
     // of it.
     let key = match std::str::from_utf8(key) {
@@ -1269,7 +1278,8 @@ fn retrieve(proxy: EventLoopProxy, window: WindowId, key: &[u8]) {
                 tracing::info!(?window, paths = files.len(), "a drop: the portal's files");
                 if !files.is_empty() {
                     let paths = files.into_iter().map(PathBuf::from).collect();
-                    let came = Came::new(paths, OpenFrom::Drop);
+                    let mut came = Came::new(paths, OpenFrom::Drop);
+                    came.at = Some(at.into());
                     send(&proxy, window, Signal::Paths(came));
                 }
             }
@@ -1525,9 +1535,15 @@ impl Dispatch<WlDataDevice, ()> for Worker {
             wl_data_device::Event::Enter {
                 serial,
                 surface,
+                x,
+                y,
                 id,
-                ..
-            } => worker.enter(device, serial, &surface, id),
+            } => worker.enter(device, serial, (&surface, (x, y)), id),
+            wl_data_device::Event::Motion { x, y, .. } => {
+                if let Some(offer) = worker.seat(device).and_then(|seat| seat.drag.as_ref()) {
+                    offer_state(offer, |state| state.at = (x, y));
+                }
+            }
             wl_data_device::Event::Leave => {
                 // Never a dropped offer: `drop` took it.
                 if let Some(offer) = worker.seat(device).and_then(|seat| seat.drag.take()) {

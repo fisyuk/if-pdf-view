@@ -1151,6 +1151,7 @@ fn the_bar_of_the_sets() {
         invocation: Invocation::bare(KEYS_IMPORT.as_str()),
         key: "path",
         extensions: &["json"],
+        several: false,
     };
     assert_eq!(bench.asked(), [import]);
 

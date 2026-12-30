@@ -152,7 +152,14 @@ fn the_mix_is_last() {
         for substrate in [board, clear] {
             let shown = both(overlay, opacity, substrate);
             let tile = Arc::new(tile(255, true));
-            let there = picture(&tile, &shown);
+            // The lines of a far drawing have no curve on a dark ground, here nor
+            // while a color is tried. Defect: they grow for as long as it is.
+            let weights = [LineWeight::default(), LineWeight::new(2).finer(1.5)];
+            let there = weights.map(|weight| {
+                let made = compose_lined(&EngineRender, &document, &tile, (&shown, &shown), weight);
+                row(&made.unwrap_or_else(|_| panic!("the picture")).rgba)
+            });
+            assert_ne!(there[0][HALF], there[1][HALF], "the curve");
             for tried in ["Cyan", "Black"] {
                 let what = format!("{tried}, {overlay:?}, {:?}", substrate.kind);
                 let (base, fold) = trial_split(&shown, tried).expect("a split");
@@ -179,21 +186,31 @@ fn the_mix_is_last() {
                     substrate: &substrate,
                     back: false,
                 };
-                let mut band = vec![u8::MAX; WIDTH as usize * 4];
                 let colors = made.grounds(&grounds);
                 let of = (&planes, levels.as_ref());
-                made.over(&base, of, &colors, &mut band, (0, 0), WIDTH);
-                assert_eq!(row(&band), there, "{what}");
+                for (weight, there) in weights.into_iter().zip(&there) {
+                    let mut band = vec![u8::MAX; WIDTH as usize * 4];
+                    let colors = (&colors[..], weight);
+                    made.over(&base, of, colors, &mut band, (0, 0), WIDTH);
+                    assert_eq!(row(&band), *there, "{what}, {weight:?}");
+                }
             }
-            the_comments_go_with_the_trial(&document, &tile, &shown);
+            for weight in weights {
+                the_comments_go_with_the_trial(&document, &tile, &shown, weight);
+            }
         }
     }
 }
 
 /// The page's comments over `tile`, one that covers and one that lets the artwork through: a trial's
-/// apply over its base is the composite made after OK, faded the same. Defect: the comments left out
-/// of an apply, or laid once the artwork is faded.
-fn the_comments_go_with_the_trial(document: &Document, tile: &Arc<Tile>, shown: &ShownInks) {
+/// apply over its base is the composite made after OK, faded the same, its lines of `weight`. Defect: the
+/// comments left out of an apply, or laid once the artwork is faded; the weight lost on the way.
+fn the_comments_go_with_the_trial(
+    document: &Document,
+    tile: &Arc<Tile>,
+    shown: &ShownInks,
+    weight: LineWeight,
+) {
     const FADE: u8 = 40;
     let raster = (tile.region.width, tile.region.height);
     let samples = |cyan: [u8; 4]| Tile {
@@ -240,6 +257,7 @@ fn the_comments_go_with_the_trial(document: &Document, tile: &Arc<Tile>, shown: 
             areas: None,
             wire: None,
             comments: over,
+            weight,
         };
         let render: Arc<dyn Render> = Arc::new(EngineRender);
         let job = composite_job(render, document.clone(), cells, None, shown, purpose, false);

@@ -502,10 +502,13 @@ impl Session {
     /// Whether a frame has something to draw or to read: the ring, the deeper zoom and the
     /// searches wait for it.
     pub(crate) fn tool_reads(&self) -> bool {
-        self.views.values().any(|view| {
-            (view.held_frame.frame.as_ref())
-                .is_some_and(|frame| matches!(frame.state, FrameState::Reading { .. }))
-        })
+        // One in a hidden tab is read once that is shown.
+        (self.views.values())
+            .filter(|view| !view.hidden)
+            .any(|view| {
+                (view.held_frame.frame.as_ref())
+                    .is_some_and(|frame| matches!(frame.state, FrameState::Reading { .. }))
+            })
     }
 
     /// When the loop wakes for a frame: "Reading…" shows [`READING`] after its
@@ -531,7 +534,8 @@ impl Session {
             let rest = rest.filter(|_| due && !view.held_frame.in_flight);
             shown.into_iter().chain(rest).filter(|at| *at > now).min()
         };
-        self.windows.iter().filter_map(of).min()
+        let shown = (self.windows.iter()).filter(|window| !self.hidden(**window));
+        shown.filter_map(of).min()
     }
 
     /// Whether a frame of `finder` in the document has a call left through that finder's own
@@ -596,7 +600,7 @@ impl Session {
                 || view.in_flight.is_some()
                 || view.composing.is_some()
                 || view.ground.in_flight.is_some();
-            if view.held_frame.in_flight || view.stands_still() || (drawing && !stopped) {
+            if view.held_frame.in_flight || view.asks_nothing() || (drawing && !stopped) {
                 continue;
             }
             if let Some(find) = self.find(finder) {
@@ -1192,11 +1196,11 @@ impl Session {
     }
 
     /// Whether a piece of a window's search may start now, by the gates of the core's finders: a
-    /// search may start ([`Session::search_ready`]), none is in flight in the window, and no
-    /// file is being read in its document's place.
+    /// search may start ([`Session::search_ready`]), none is in flight in the window, and its
+    /// document does not stand still ([`crate::View::stands_still`]).
     pub(crate) fn search_may_start(&self, window: WindowId) -> bool {
         self.views.get(&window).is_some_and(|view| {
-            view.search.in_flight.is_none() && !view.stands_still() && self.search_ready()
+            view.search.in_flight.is_none() && !view.asks_nothing() && self.search_ready()
         })
     }
 }

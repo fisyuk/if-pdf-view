@@ -274,17 +274,29 @@ impl Session {
         self.listing.lacking.left_out.withheld_formats.contains(id)
     }
 
-    /// The program leaves the command `id` out: now ([`Availability::withheld`]), or, `help.site`,
-    /// for want of a site ([`Session::set_site`]).
+    /// The program leaves the command `id` out: now ([`Availability::withheld`]), or for want
+    /// of what it opens ([`Session::set_site`], [`Session::set_licenses`]).
     pub(crate) fn withheld(&self, id: &str) -> bool {
-        self.listing.lacking.left_out.withheld.contains(id)
-            || (self.without_site && id == crate::HELP_SITE.as_str())
+        self.listing.lacking.left_out.withheld.contains(id) || self.without.contains(id)
     }
 
     /// Whether the program has a site of its own, told at its start; without one, `help.site` is
     /// a command the program leaves out. A session offers it until told otherwise.
     pub fn set_site(&mut self, present: bool) {
-        self.without_site = !present;
+        self.set_offered(crate::HELP_SITE, present);
+    }
+
+    /// The same of the list of licenses and `help.licenses`.
+    pub fn set_licenses(&mut self, present: bool) {
+        self.set_offered(crate::HELP_LICENSES, present);
+    }
+
+    /// Whether the program has what the command `id` opens.
+    fn set_offered(&mut self, id: crate::CommandId, present: bool) {
+        match present {
+            true => self.without.remove(id.as_str()),
+            false => self.without.insert(id.as_str()),
+        };
     }
 
     /// What the help is to know of what the program offers now: what [`Availability`] leaves out,
@@ -297,9 +309,7 @@ impl Session {
                 .filter(|(_, owner)| self.unavailable(owner).is_some())
                 .map(|(id, _)| *id),
         );
-        if self.without_site {
-            away.insert(crate::HELP_SITE.as_str());
-        }
+        away.extend(&self.without);
         away.extend(self.not_here().iter().map(|id| id.as_str()));
         let behind = (self.registered.iter().copied())
             .filter(|id| !self.extension_on(id) || left_out.pages_of_view.contains(id));

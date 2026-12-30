@@ -31,7 +31,7 @@ use masonry::widgets::{Button, ButtonPress, Label};
 use tracing::{Span, trace_span};
 
 use crate::content::{self, SECONDARY};
-use crate::logo::{self, Logo};
+use crate::logo;
 use crate::settings_window::WINDOW;
 use crate::view::Tree;
 use crate::widgets::icon::CURRENT;
@@ -47,6 +47,9 @@ const MARGIN: f64 = 24.0;
 /// Where things stand from the top: the icon, the baselines of the three centered lines and of
 /// the first row, the buttons with every row on one line.
 const LOGO: f64 = 24.0;
+/// How much higher everything under the icon stands where the program has none: the name is in its
+/// place.
+const NO_ICON: f64 = 100.0;
 const HEAD: [f64; 3] = [148.0, 177.0, 198.0];
 const ROWS: f64 = 234.5;
 /// From a row's baseline to the next one's; from the last one's to the buttons.
@@ -261,6 +264,7 @@ pub(crate) fn of_the_file(identity: &Identity, texts: &Texts) -> String {
 
 /// What the window shows, the same from its making to its closing.
 pub(crate) struct About {
+    pub(crate) icon: Option<crate::Icon>,
     pub(crate) name: String,
     pub(crate) version: String,
     pub(crate) build: Option<Build>,
@@ -295,6 +299,7 @@ impl About {
             format!("{}, {interface}", graphics.adapter)
         });
         About {
+            icon: identity.icon,
             name: identity.name.clone(),
             version: identity.version.clone(),
             build: identity.build.clone(),
@@ -325,7 +330,7 @@ impl About {
 }
 
 /// The window's first inner size, its least too: `SIZE` and what the author's and the link's
-/// lines take, in every language alike.
+/// lines take, less the icon's room for a program without one, in every language alike.
 pub(crate) fn size(about: &About) -> (f64, f64) {
     let lines = [about.author.is_some(), about.site.is_some()];
     let lines = lines.into_iter().filter(|line| *line).count();
@@ -333,7 +338,8 @@ pub(crate) fn size(about: &About) -> (f64, f64) {
         0 => UNDER_ROWS,
         lines => TO_LINES + LINE * (lines - 1) as f64 + UNDER_LINES,
     };
-    (SIZE.0, SIZE.1 + under - UNDER_ROWS)
+    let icon = if about.icon.is_some() { 0.0 } else { NO_ICON };
+    (SIZE.0, SIZE.1 + under - UNDER_ROWS - icon)
 }
 
 /// What Copy puts on the clipboard: every line, in English whatever the interface's language,
@@ -349,7 +355,9 @@ pub(crate) fn plain(about: &About, texts: &Texts) -> String {
 
 /// The window's root: the window's color, everything centered on it.
 pub(crate) struct AboutRoot {
-    logo: WidgetPod<Logo>,
+    logo: Option<WidgetPod<dyn Widget>>,
+    /// Whether the icon has its room.
+    icon: bool,
     head: [WidgetPod<Label>; 3],
     rows: Vec<(WidgetPod<Label>, WidgetPod<Label>)>,
     author: Option<Credit>,
@@ -399,7 +407,9 @@ impl Widget for AboutRoot {
     type Action = ();
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
-        ctx.register_child(&mut self.logo);
+        if let Some(logo) = &mut self.logo {
+            ctx.register_child(logo);
+        }
         for label in &mut self.head {
             ctx.register_child(label);
         }
@@ -448,8 +458,11 @@ impl Widget for AboutRoot {
             ctx.run_layout(label, fit);
             (fit.width, ctx.child_layout_baselines(label))
         };
-        ctx.run_layout(&mut self.logo, Size::new(logo::SIDE, logo::SIDE));
-        ctx.place_child(&mut self.logo, Point::new(left(logo::SIDE), top + LOGO));
+        if let Some(logo) = &mut self.logo {
+            ctx.run_layout(logo, Size::new(logo::SIDE, logo::SIDE));
+            ctx.place_child(logo, Point::new(left(logo::SIDE), top + LOGO));
+        }
+        let top = if self.icon { top } else { top - NO_ICON };
         for (label, baseline) in self.head.iter_mut().zip(HEAD) {
             let (wide, (first, _)) = lay(ctx, label, width);
             ctx.place_child(label, Point::new(left(wide), top + baseline - first));
@@ -547,7 +560,7 @@ impl Widget for AboutRoot {
             None => Vec::new(),
         };
         let link = self.link.as_ref().map(WidgetPod::id);
-        ([self.logo.id()].into_iter())
+        (self.logo.iter().map(WidgetPod::id))
             .chain(self.head.iter().map(WidgetPod::id))
             .chain(rows)
             .chain(author)
@@ -821,7 +834,8 @@ pub(crate) fn root(about: About, texts: &Texts, now: Instant) -> (NewWidget<Abou
     let link = (about.site).map(|site| NewWidget::new(Link::new(shown(site), site)));
     let link = link.map(|link| link.with_tag(LINK_BUTTON).to_pod());
     let root = AboutRoot {
-        logo: NewWidget::new(Logo::new()).to_pod(),
+        logo: about.icon.and_then(|icon| logo::widget(icon.0)),
+        icon: about.icon.is_some(),
         head: [
             name.to_pod(),
             label(version, VERSION_SIZE, TEXT_COLOR).to_pod(),
@@ -960,14 +974,14 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AUTHOR_LINK, About, AboutRoot, Asked, CLOSE, LINK_BUTTON, State, act, dress, head,
+        AUTHOR_LINK, About, AboutRoot, Asked, CLOSE, LINK_BUTTON, LOGO, State, act, dress, head,
         of_the_file, refresh, root, size,
     };
     use crate::settings_window::WINDOW;
     use crate::shell::Shell;
     use crate::testing::default_property_set;
     use crate::view::tests::Stub;
-    use crate::{Build, Identity};
+    use crate::{App, Build, Icon, Identity, RunError};
 
     /// The invented program's lines, in English, then View's author and site.
     const LINES: [&str; 9] = [
@@ -992,6 +1006,7 @@ mod tests {
 
     fn about(build: Option<Build>) -> About {
         About {
+            icon: Identity::view().icon,
             name: "ifPDF View".to_string(),
             version: "9.8.7".to_string(),
             build,
@@ -1085,6 +1100,66 @@ mod tests {
         let ends = (close.ctx().window_transform()).transform_rect_bbox(close.ctx().border_box());
         let height = size(&about(build())).1;
         assert!(ends.y1 <= height, "Close ends at {} of {height}", ends.y1);
+    }
+
+    /// The PNG of a red square of `width` × `height`.
+    fn png(width: u32, height: u32) -> &'static [u8] {
+        let mut file = Vec::new();
+        let mut encoder = png::Encoder::new(&mut file, width, height);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut writer = encoder.write_header().expect("the header");
+        let pixels = [255, 0, 0].repeat((width * height) as usize);
+        writer.write_image_data(&pixels).expect("the pixels");
+        writer.finish().expect("the file");
+        file.leak()
+    }
+
+    /// the window of a program shows its own PNG, View's shows the logo, and that of a
+    /// program without an icon neither, with the name in its place. An icon that is not a square PNG
+    /// of the sides allowed refuses the start.
+    #[test]
+    fn a_program_shows_its_own_icon_or_none() {
+        // The kinds of the icon's widgets, and where the name begins from the top.
+        let shown = |icon: Option<Icon>| {
+            let about = About {
+                icon,
+                ..about(build())
+            };
+            let bench = bench(about);
+            let root = bench.harness.root_widget();
+            let kinds: Vec<&str> = (root.children().iter())
+                .map(|child| child.short_type_name())
+                .filter(|kind| *kind != "Label" && *kind != "Link" && *kind != "Button")
+                .collect();
+            let name = &root.inner().head[0];
+            let name = bench.harness.get_widget_with_id(name.id());
+            (
+                kinds.join(" "),
+                name.ctx().window_transform().translation().y,
+            )
+        };
+        let (view, under) = shown(Identity::view().icon);
+        assert_eq!(view, "Logo");
+        assert_eq!(shown(Some(Icon::png(png(176, 176)))), ("Own".into(), under));
+        let (none, top) = shown(None);
+        assert_eq!(none, "");
+        assert!((LOGO - 4.0..LOGO + 8.0).contains(&top), "the name at {top}");
+
+        for (file, reason) in [
+            (&b"GIF89a, and what follows it"[..], "is no PNG"),
+            (png(200, 180), "is 200 × 180 pixels, not square"),
+            (png(175, 175), "has 175 pixels a side, not 176 to 1024"),
+        ] {
+            let mut identity = Identity::new("acme-proof", "Acme Proof", "1.2.3");
+            identity.icon = Some(Icon::png(file));
+            let launch = App::new(identity).launch([].into_iter(), &mut Vec::new());
+            let Some(RunError::Start(error)) = launch.err() else {
+                panic!("no refusal: {reason}");
+            };
+            let told = ["id", "reason"].map(|arg| error.get(arg).unwrap_or_default());
+            assert_eq!((error.code, told[0]), ("extension.failed", "acme-proof"));
+            assert!(told[1].ends_with(reason), "{}", told[1]);
+        }
     }
 
     /// Return pressed and released on what has the focus.

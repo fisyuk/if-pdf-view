@@ -77,6 +77,9 @@ pub(crate) struct TextEdit {
     /// The width the editor breaks its lines at now.
     width: Option<f32>,
     newline: InsertNewline,
+    /// Enter with the main modifier of the system says the text of many lines, as Enter alone does of
+    /// one.
+    says: bool,
     history: History,
     /// The caret is in the lit half of its blink, and the end of the blinking.
     lit: bool,
@@ -286,10 +289,15 @@ enum Does {
     Cancel,
 }
 
-/// What the key pressed does; `None` for one that is not the text's. `newline`: what Enter does.
+/// What the key pressed does; `None` for one that is not the text's. `newline`: what Enter does, and
+/// whether it says the text with the main modifier held whatever it does alone.
 /// The keys are those of `platform`'s own text fields: macOS goes by a word with Option and
 /// to the ends of the line and of the text with Command, the others by a word with Ctrl.
-fn asked(event: &KeyboardEvent, newline: InsertNewline, platform: Platform) -> Option<Does> {
+fn asked(
+    event: &KeyboardEvent,
+    (newline, says): (InsertNewline, bool),
+    platform: Platform,
+) -> Option<Does> {
     let held = event.modifiers;
     let shift = held.shift();
     let mac = platform == Platform::MacOs;
@@ -340,6 +348,7 @@ fn asked(event: &KeyboardEvent, newline: InsertNewline, platform: Platform) -> O
         }
         NamedKey::Enter => {
             let breaks = match newline {
+                _ if says && primary => false,
                 InsertNewline::OnEnter => true,
                 InsertNewline::OnShiftEnter => shift,
                 InsertNewline::Never => false,
@@ -417,6 +426,7 @@ impl TextEdit {
             tells: false,
             width: None,
             newline: InsertNewline::Never,
+            says: false,
             history: History::default(),
             lit: true,
             until: None,
@@ -466,6 +476,12 @@ impl TextEdit {
 
     pub(crate) fn with_insert_newline(mut self, newline: InsertNewline) -> Self {
         self.newline = newline;
+        self
+    }
+
+    /// Of many lines, it is said by Enter with Command, on the other systems with Ctrl.
+    pub(crate) fn said_by_chord(mut self) -> Self {
+        self.says = true;
         self
     }
 
@@ -551,7 +567,9 @@ impl TextEdit {
             return;
         }
         Self::take_back(this);
-        let menu = NewWidget::new(ToolMenu::of_text(rows, at, this.ctx.widget_id()));
+        let menu = NewWidget::new(
+            ToolMenu::of_text(rows, at, this.ctx.widget_id()).named(this.widget.name.clone()),
+        );
         this.widget.lent = Some(Borrower::Menu(menu.id()));
         (this.ctx).create_attached_subwindow(SubwindowType::Other, menu, Point::ZERO);
     }
@@ -881,7 +899,7 @@ impl TextEdit {
         if event.state != KeyState::Down || self.editor.is_composing() {
             return;
         }
-        let Some(does) = asked(event, self.newline, self.platform) else {
+        let Some(does) = asked(event, (self.newline, self.says), self.platform) else {
             return;
         };
         ctx.set_handled();

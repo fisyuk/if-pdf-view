@@ -1045,12 +1045,24 @@ fn the_census_count_is_the_engines_spot_ceiling() {
     assert_eq!(retried, at_count[0], "the plates of the retry");
 }
 
-/// the tiles of a finer level at k 1 reduced to a level 2 or 4 times coarser are
-/// the engine's own pass there at `max_k` 2 or 4, every plate and the raster's edges too, also
-/// where the two rasters' tops stand a pixel or two apart.
+/// the tiles of a finer level at k 1 reduced to a level 2 or 4 times coarser
+/// are the engine's own pass there at `max_k` 2 or 4, every plate, on a page whose sides are whole
+/// pixels. On another, where the two rasters' tops stand a pixel or two apart, a pixel is a sample
+/// away at most, for a slanted line whose edge touches no more than the corner of that sample; but
+/// for the last column and the first row, in which the sides of the page end: they are whole or
+/// empty in the engine's pass alone.
 #[test]
 fn finer_tiles_reduce_to_the_engines_own_pass() {
-    for (height, from, ceiling) in [(40.2, 288, 2), (40.3, 288, 2), (40.2, 576, 4)] {
+    for (width, height, from, ceiling) in [
+        (60.0, 40.0, 288, 2),
+        (60.0, 40.0, 576, 4),
+        (60.0, 40.2, 288, 2),
+        (60.0, 40.3, 288, 2),
+        (60.0, 40.2, 576, 4),
+        (60.3, 40.4, 288, 2),
+        (60.3, 40.4, 576, 4),
+    ] {
+        let whole_sides = [width, height].iter().all(|side| side * 2.0 % 1.0 == 0.0);
         let mut content = String::from("/GS0 gs\n");
         for n in 0..12 {
             let (x, width) = (2.0 + 4.7 * f64::from(n), 0.1 + 0.11 * f64::from(n));
@@ -1063,7 +1075,7 @@ fn finer_tiles_reduce_to_the_engines_own_pass() {
             .collect::<String>();
         content += ">\nEI Q\n";
         let resources = format!("<< {OVERPRINT} {} >>", spots());
-        let pdf = pages_pdf(60.0, height, &[(resources, content.into_bytes())]);
+        let pdf = pages_pdf(width, height, &[(resources, content.into_bytes())]);
         let document = Document::open(pdf).expect("the page opens");
         let raster = |ppi| EngineRender.raster(&document, 1, ppi).expect("a raster");
         let of = |ppi, max_k| PlatesRequest {
@@ -1102,9 +1114,21 @@ fn finer_tiles_reduce_to_the_engines_own_pass() {
         );
         for plate in &own.plates {
             let made = made.plate(&plate.name).expect("the plate");
-            let pairs = made.samples.iter().zip(&plate.samples);
-            let differ = pairs.filter(|(a, b)| a != b).count();
-            assert_eq!(differ, 0, "{height} pt, {from} ppi, {}", plate.name);
+            let at = format!("{width} × {height} pt, {from} ppi, {}", plate.name);
+            if whole_sides {
+                let pairs = made.samples.iter().zip(&plate.samples);
+                assert_eq!(pairs.filter(|(a, b)| a != b).count(), 0, "{at}");
+                continue;
+            }
+            // A sample of the pixel's, of a plate at its full 255, rounded up.
+            let sample = 255u8.div_ceil(ceiling * ceiling);
+            let across = own.region.width as usize;
+            let rows = (made.samples.chunks(across)).zip(plate.samples.chunks(across));
+            for (y, (made, own)) in rows.enumerate().skip(1) {
+                for (x, (a, b)) in made.iter().zip(own).enumerate().take(across - 1) {
+                    assert!(a.abs_diff(*b) <= sample, "{at}, {x}, {y}: {a} for {b}");
+                }
+            }
         }
     }
 }
@@ -1426,11 +1450,7 @@ fn pages_the_engine_does_not_draw_in_full_now_draw_with_a_record() {
         panic!("page 2: {notes:?}");
     };
     assert_eq!(annotation.kind(), Kind::Annotation, "{annotation:?}");
-    assert_eq!(
-        annotation.reason_id(),
-        "annotation_appearance",
-        "{annotation:?}"
-    );
+    assert_eq!(annotation.reason(), Reason::Unmodeled, "{annotation:?}");
     assert_eq!(annotation.code(), NOT_DRAWN_YET_CODE, "{annotation:?}");
     assert!(annotation.not_drawn_yet(), "{annotation:?}");
     assert!(

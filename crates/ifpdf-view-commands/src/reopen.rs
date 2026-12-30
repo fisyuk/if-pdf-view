@@ -14,8 +14,10 @@ use crate::Error;
 use crate::extension::Text;
 use crate::history::Spot;
 use crate::problem::{Pdf, State};
+use crate::session::simulation::Gift;
 use crate::session::{Session, WindowId};
 use crate::substrate::ViewSubstrate;
+use crate::tabs::RowId;
 use crate::texts::TextKey;
 use crate::view::Zoom;
 
@@ -43,7 +45,17 @@ pub struct WindowPlace {
     pub full_screen: bool,
 }
 
-/// One document window.
+/// Where a document stands among the tabs of its window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptTab {
+    /// The number of its row: the same for the documents of one window.
+    row: u64,
+    /// The place in the row, from 0, as the row stood when this was written.
+    place: usize,
+    shown: bool,
+}
+
+/// One document: a window of its own, or a tab of one.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KeptWindow {
     pub place: Option<WindowPlace>,
@@ -51,9 +63,12 @@ pub struct KeptWindow {
     pub file: Option<PathBuf>,
     /// None while the document is still being opened.
     pub(crate) spot: Option<Spot>,
+    /// None in a list of a program without tabs: a window of its own.
+    #[serde(default)]
+    pub(crate) tab: Option<KeptTab>,
 }
 
-/// The windows, the front one last.
+/// The documents by when they were last in front, the front one last.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Reopen {
     version: u32,
@@ -65,11 +80,54 @@ pub struct Reopen {
 /// What the next start makes of a [`Reopen`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Again {
-    /// The windows to make, the front one last, each with a file that is there. With none such, one
-    /// empty window at the front one's place, so never none.
+    /// The documents to open, the front one last, each with a file that is there. With none such,
+    /// one empty window at the front one's place, so never none.
     pub windows: Vec<KeptWindow>,
     /// The names of the files that are gone, the front window's first.
     pub gone: Vec<String>,
+}
+
+/// One window to make of an [`Again`]: its tabs in their order, by their places in
+/// [`Again::windows`], never none; and the one it shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgainRow {
+    pub tabs: Vec<usize>,
+    pub shown: usize,
+}
+
+impl Again {
+    /// The windows to make, the front one last. Tabs closed one by one were each written by the row
+    /// of its time: of two at one place the one closed first stands first, of several shown the one
+    /// closed last counts.
+    pub fn rows(&self) -> Vec<AgainRow> {
+        let tab_of = |at: usize| self.windows.get(at).and_then(|kept| kept.tab);
+        let mut rows: Vec<(Option<u64>, AgainRow)> = Vec::new();
+        for (at, kept) in self.windows.iter().enumerate() {
+            let number = kept.tab.map(|tab| tab.row);
+            let same = |(row, _): &(Option<u64>, _)| number.is_some() && *row == number;
+            let (mut tabs, was) = match rows.iter().position(same) {
+                Some(place) => {
+                    let (_, row) = rows.remove(place);
+                    (row.tabs, Some(row.shown))
+                }
+                None => (Vec::new(), None),
+            };
+            tabs.push(at);
+            let is_shown = |at: &usize| tab_of(*at).is_none_or(|tab| tab.shown);
+            // With the one shown gone, the one last in front.
+            let shown = was
+                .filter(|was| is_shown(was) && !is_shown(&at))
+                .unwrap_or(at);
+            rows.push((number, AgainRow { tabs, shown }));
+        }
+        (rows.into_iter().map(|(_, row)| row))
+            .map(|mut row| {
+                let place = |at: &usize| tab_of(*at).map_or(0, |tab| tab.place);
+                row.tabs.sort_by_key(place);
+                row
+            })
+            .collect()
+    }
 }
 
 impl Reopen {
@@ -97,6 +155,7 @@ impl Reopen {
                 place,
                 file: None,
                 spot: None,
+                tab: None,
             });
         }
         Again { windows, gone }
@@ -167,10 +226,45 @@ fn take(path: &Path, lock: impl Fn(&File) -> Result<(), TryLockError>) -> io::Re
     Ok(bytes)
 }
 
+/// Where the report of a problem stands at the program's end, one at most.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportRisk {
+    /// Typed, neither sent nor saved, nor a zip of it as it stands on its way.
+    Typed,
+    Sending,
+    /// The report is sent, its PDF on its way.
+    Uploading,
+    /// The report is sent, its PDF stopped on the way.
+    Interrupted,
+}
+
+/// What of a person's work the program's end would cut or lose, beside the values set by hand
+/// that [`Session::not_kept`] names: the one answer for the question at the end and for the
+/// Update window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AtRisk {
+    pub report: Option<ReportRisk>,
+    /// A file is being saved: a report's zip, a timing log, a key set.
+    pub file: bool,
+    /// An append writes a document's file: it hears no stop, so the end waits for it.
+    pub append: bool,
+}
+
+/// Where the error of a save that failed is told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailedSave {
+    /// In the Report window.
+    Report,
+    /// In the Settings window, at the keyboard's part of Controls.
+    Keys,
+    /// In a document window.
+    Window(WindowId),
+}
+
 /// What the session keeps for it.
 #[derive(Default)]
 pub(crate) struct Reopening {
-    places: HashMap<WindowId, WindowPlace>,
+    places: HashMap<RowId, WindowPlace>,
     /// The spot a window goes to once the opening of that generation shows its document.
     spots: HashMap<WindowId, (u64, Spot)>,
     /// The files that did not open again, told in the window once it opens nothing.
@@ -178,6 +272,8 @@ pub(crate) struct Reopening {
     /// The windows closed since the person has the command that installs the update by hand, the
     /// last one last; none before that.
     closed: Option<Vec<KeptWindow>>,
+    /// The documents about to close that are among those already ([`Session::keep_row`]).
+    kept: Vec<WindowId>,
 }
 
 impl Reopening {
@@ -191,10 +287,22 @@ impl Reopening {
     }
 }
 
+/// The text of an append under way among the work that runs: it hears no stop.
+pub const WRITING: &str = "update-work-writing";
+
+impl Reopening {
+    /// The window of the system is gone.
+    pub(crate) fn forget_place(&mut self, row: RowId) {
+        self.places.remove(&row);
+    }
+}
+
 impl Session {
     /// The place of a document window, told by the Window.
     pub fn set_window_place(&mut self, window: WindowId, place: WindowPlace) {
-        self.reopening_mut().places.insert(window, place);
+        if let Some(row) = self.row(window) {
+            self.reopening_mut().places.insert(row, place);
+        }
     }
 
     /// The windows by when they were last in front, the front one last.
@@ -224,9 +332,18 @@ impl Session {
         let opens = other.then(|| self.opening_path(window)).flatten();
         let shown = || self.source_path(view.document()?);
         Some(KeptWindow {
-            place: self.reopening_ref().places.get(&window).copied(),
+            place: (self.row(window))
+                .and_then(|row| self.reopening_ref().places.get(&row).copied()),
             spot: view.spot().filter(|_| opens.is_none()),
             file: opens.or_else(shown).map(Path::to_path_buf),
+            tab: self.row(window).and_then(|row| {
+                let place = (self.tabs(window).iter()).position(|tab| *tab == window)?;
+                Some(KeptTab {
+                    row: row.number(),
+                    place,
+                    shown: self.is_shown(window),
+                })
+            }),
         })
     }
 
@@ -236,9 +353,20 @@ impl Session {
         self.reopening_mut().closed.get_or_insert_default();
     }
 
-    /// The window is about to close.
+    /// The window of the system `window` stands in is about to close with all its documents: each is
+    /// kept as the row stands now, before the first leaves it.
+    pub fn keep_row(&mut self, window: WindowId) {
+        let mut tabs = self.tabs(window).to_vec();
+        tabs.sort_by_key(|tab| self.front_order(*tab));
+        for tab in &tabs {
+            self.keep_closed(*tab);
+        }
+        self.reopening_mut().kept = tabs;
+    }
+
+    /// The document is about to close.
     pub(crate) fn keep_closed(&mut self, window: WindowId) {
-        if self.reopening_ref().closed.is_none() {
+        if self.reopening_ref().closed.is_none() || self.reopening_ref().kept.contains(&window) {
             return;
         }
         let kept = self.window_as_is(window);
@@ -255,7 +383,7 @@ impl Session {
     }
 
     /// The list of the windows kept at their closing, taken at the program's end; none without any.
-    pub(crate) fn take_closed(&mut self, at: u64) -> Option<Reopen> {
+    pub fn take_closed(&mut self, at: u64) -> Option<Reopen> {
         let windows = self.reopening_mut().closed.take()?;
         (!windows.is_empty()).then_some(Reopen {
             version: VERSION,
@@ -340,12 +468,16 @@ impl Session {
             let layers = self.layers_of(*window).and_then(Result::ok);
             let configuration = layers.and_then(|layers| view.layers.picked(layers));
             // An extension's own: the profile it gave, which View stores nowhere. One the same as
-            // the file's replaces nothing, and nothing is lost with it.
-            let given = matches!(
-                self.picture_profile(document),
-                Some(PictureProfile::Given { .. })
-            );
-            let profile = view.given().filter(|_| given).map(|gift| {
+            // the file's replaces nothing, and nothing is lost with it. Nor is one that stands for
+            // the files opened, this one among them: the file opens again under it.
+            let picture = self.picture_profile(document);
+            let goes = |gift: &&Gift| {
+                picture.is_some_and(|picture| {
+                    matches!(picture, PictureProfile::Given { .. })
+                        && !self.given_on_open(gift, picture)
+                })
+            };
+            let profile = view.given().filter(goes).map(|gift| {
                 let name = crate::remarks::named(&gift.profile.name).unwrap_or_default();
                 let giver = self.guest(gift.by).map_or_else(
                     || plain(gift.by),
@@ -370,7 +502,11 @@ impl Session {
                 count("update-lost-points", view.meter.points().len()),
                 host.then(|| Text::Key(TextKey::message("update-lost-host"))),
             ];
-            let lost: Vec<Text> = lost.into_iter().flatten().collect();
+            let unsaved = self.unsaved_work(*window).into_iter().map(|what| {
+                let lead = Text::Key(TextKey::message("update-lost-unsaved"));
+                Text::Join(vec![lead, plain(" "), what])
+            });
+            let lost: Vec<Text> = lost.into_iter().flatten().chain(unsaved).collect();
             let name = plain(view.document_name()?);
             let mut line = vec![name, plain(": ")];
             for (at, text) in lost.into_iter().enumerate() {
@@ -380,22 +516,68 @@ impl Session {
             (line.len() > 2).then_some(Text::Join(line))
         });
         let mut lines: Vec<Text> = windows.collect();
-        let draft = self.report_draft();
-        let typed = [&draft.title, &draft.description];
-        let typed = typed.iter().any(|text| !text.trim().is_empty()) || !draft.pictures.is_empty();
-        if typed && !matches!(draft.state, State::Sent { .. }) && !draft.is_saved() {
-            lines.push(Text::Key(TextKey::message("update-lost-report")));
-        }
+        let report = match self.at_risk().report {
+            Some(ReportRisk::Typed) => Some("update-lost-report"),
+            Some(ReportRisk::Interrupted) => Some("update-lost-pdf"),
+            _ => None,
+        };
+        lines.extend(report.map(|id| Text::Key(TextKey::message(id))));
         lines
     }
 
-    /// The work a person started and the program's end would cut, by its text.
-    pub(crate) fn running_work(&self) -> Option<&'static str> {
+    /// The report and the files the program's end would cut or lose now.
+    pub fn at_risk(&self) -> AtRisk {
         let draft = self.report_draft();
-        if draft.sending() || matches!(draft.pdf, Pdf::Uploading { .. }) {
-            return Some("update-work-report");
+        let words = [&draft.title, &draft.description];
+        let typed = words.iter().any(|text| !text.trim().is_empty()) || !draft.pictures.is_empty();
+        let sent = matches!(draft.state, State::Sent { .. });
+        let kept = sent || draft.is_saved() || draft.taken() || self.report_ref().saves_it();
+        let report = match draft.pdf {
+            _ if draft.sending() => Some(ReportRisk::Sending),
+            Pdf::Uploading { .. } => Some(ReportRisk::Uploading),
+            Pdf::Interrupted { .. } => Some(ReportRisk::Interrupted),
+            _ => (typed && !kept).then_some(ReportRisk::Typed),
+        };
+        AtRisk {
+            report,
+            file: self.log_saving() || self.report_saving() || self.exporting_keys(),
+            append: self.append_writes(None),
         }
-        (self.log_saving() || self.report_saving()).then_some("update-work-file")
+    }
+
+    /// The draft's changes, where [`Session::not_kept`] has a line on the report.
+    pub(crate) fn report_named(&self) -> Option<u64> {
+        let report = self.at_risk().report;
+        matches!(report, Some(ReportRisk::Typed | ReportRisk::Interrupted))
+            .then(|| self.report_draft().changes())
+    }
+
+    /// The save that failed since the last call: the program's end is called off for it.
+    pub fn take_failed_save(&mut self) -> Option<FailedSave> {
+        let window = self.take_failed_log(None).map(FailedSave::Window);
+        let keys = self.take_failed_export().then_some(FailedSave::Keys);
+        let report = self.take_failed_zip().then_some(FailedSave::Report);
+        report.or(keys).or(window)
+    }
+
+    /// [`Session::take_failed_save`] of the saves of `window` alone: its close, or another file in it,
+    /// is called off.
+    pub fn take_failed_save_of(&mut self, window: WindowId) -> Option<FailedSave> {
+        self.take_failed_log(Some(window)).map(FailedSave::Window)
+    }
+
+    /// The work a person started and the program's end would cut, by its text. First of all an append
+    /// that writes, which nobody can stop ([`WRITING`]): the end would wait for it, and the update's
+    /// helper for the end.
+    pub(crate) fn running_work(&self) -> Option<&'static str> {
+        let risk = self.at_risk();
+        if risk.append {
+            return Some(WRITING);
+        }
+        match risk.report {
+            Some(ReportRisk::Sending | ReportRisk::Uploading) => Some("update-work-report"),
+            _ => risk.file.then_some("update-work-file"),
+        }
     }
 }
 
@@ -427,6 +609,7 @@ mod tests {
                 }),
                 file: Some("/a/label.pdf".into()),
                 spot: None,
+                tab: None,
             }],
         };
         let now = 1000 + KEPT;
@@ -509,6 +692,7 @@ mod tests {
             }),
             file: file.map(Into::into),
             spot: None,
+            tab: None,
         };
         let [a, b] = [1, 2].map(|at| kept(at, Some(["/x/a.pdf", "/x/b.pdf"][at as usize - 1])));
         let lost = |at, name: &str| kept(at, Some(&format!("/gone/{name}")));

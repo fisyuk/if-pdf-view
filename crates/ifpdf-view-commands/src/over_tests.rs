@@ -23,7 +23,6 @@ use super::inks::{Latch, PANTONE, TestHost, defined, opened, points, sourced_ben
 use super::layers::on_layer;
 use super::{A4, Bench, Folder, Kind, Session, Stub, WindowId, a4_ground, pdf};
 use crate::inks::DisplayColor;
-use crate::jobs::Job;
 use crate::panels::lines;
 use crate::view::{DrawState, Marking};
 use crate::{
@@ -2252,15 +2251,8 @@ fn the_check_gives_way_to_every_move() {
         };
         let mut held = Vec::new();
         if kind == Some(Kind::Opening) {
-            // Every worker of the pool, before the opening asks for one.
-            for _ in 0..4 {
-                let (hold, held_by) = std::sync::mpsc::channel::<()>();
-                let job = Job::new(move |_| {
-                    let _ = held_by.recv();
-                    Ok(Box::new(()))
-                });
-                held.push((hold, bench.jobs.spawn(job)));
-            }
+            // Every place of the readings' lane, before the opening asks for one.
+            held = bench.hold_readings();
         } else if kind.is_none() {
             bench.session.set_rest(Duration::from_secs(100));
         }

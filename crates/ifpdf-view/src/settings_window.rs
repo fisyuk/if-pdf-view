@@ -31,8 +31,8 @@ use masonry::core::keyboard::{Key, NamedKey};
 use masonry::core::{
     AccessCtx, AccessEvent, ChildrenIds, CollectionWidget, ErasedAction, EventCtx, KeyboardEvent,
     LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PointerButton, PointerEvent, PropertiesMut,
-    PropertiesRef, RegisterCtx, TextEvent, Update, UpdateCtx, Widget, WidgetId, WidgetMut,
-    WidgetPod, WidgetTag,
+    PropertiesRef, RegisterCtx, Subwindow, TextEvent, Update, UpdateCtx, Widget, WidgetId,
+    WidgetMut, WidgetPod, WidgetTag,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Rect, RoundedRect, Size};
@@ -47,6 +47,8 @@ use crate::content::{self, Bound, ROW_GAP, Read};
 use crate::frame::{
     Focus, areas, asked_by, closing_run, field_chord, of_field, step_in, stepped, typed_run,
 };
+use crate::hold::Pointer;
+use crate::menu::{RowAsked, RowMenu};
 use crate::shell::Input;
 use crate::shortcuts_page::{self, KeysFocus, Page};
 use crate::view::Tree;
@@ -59,6 +61,7 @@ use crate::widgets::listing::{Lay, Listing};
 use crate::widgets::menu_bar::Row;
 use crate::widgets::ring;
 use crate::widgets::scroll::Scroll;
+use crate::widgets::tool_menu::Closed;
 use crate::widgets::zoom_field::{ZoomAct, ZoomField, opens_list};
 
 /// The window's first inner size and its least: as wide as the row of View's own tabs in
@@ -432,6 +435,20 @@ pub(crate) struct SettingsRoot {
     tabs: WidgetPod<TabRow>,
     head: WidgetPod<Flex>,
     body: WidgetPod<Scroll<Flex>>,
+    /// Tells the body that the pointer is over it.
+    pointer: Pointer,
+}
+
+/// Sees where the pointer is before the widget under it.
+impl Subwindow for SettingsRoot {
+    fn capture_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        self.pointer.capture(ctx, event);
+    }
 }
 
 impl Widget for SettingsRoot {
@@ -472,6 +489,8 @@ impl Widget for SettingsRoot {
         let body = Size::new(size.width, (size.height - over).max(0.0));
         ctx.run_layout(&mut self.body, body);
         ctx.place_child(&mut self.body, Point::new(0.0, over));
+        let place = Rect::from_origin_size((0.0, over), body);
+        self.pointer.placed(ctx, vec![(self.body.id(), place)]);
     }
 
     fn paint(
@@ -495,6 +514,10 @@ impl Widget for SettingsRoot {
 
     fn make_trace_span(&self, id: WidgetId) -> Span {
         trace_span!("SettingsRoot", id = id.trace())
+    }
+
+    fn as_subwindow(&mut self) -> Option<&mut dyn Subwindow> {
+        Some(self)
     }
 }
 
@@ -534,6 +557,8 @@ pub(crate) struct State {
     field: Option<WidgetId>,
     /// A field that took the focus, to be scrolled into view ([`into_view`]).
     focused: Option<WidgetId>,
+    /// The menu of a row, by the menu key.
+    menu: RowMenu,
     /// The session's count of shows of the window this one has seen.
     asked: u64,
     /// What the tab row shows.
@@ -593,6 +618,7 @@ pub(crate) fn root(now: Instant) -> (NewWidget<SettingsRoot>, State) {
         tabs: row.to_pod(),
         head: NewWidget::new(Flex::column()).with_tag(HEAD).to_pod(),
         body: NewWidget::new(Scroll::new(body)).with_tag(SCROLL).to_pod(),
+        pointer: Pointer::default(),
     };
     let mut state = State::default();
     fronted(&mut state, now);
@@ -642,6 +668,7 @@ pub(crate) fn round(
         shell.session_mut().put_keys_note_away();
     }
     refresh(tree, state, shell.session(), shell.texts());
+    state.menu.refresh(tree, ROOT, shell.texts());
     if state.page.as_ref().is_some_and(Page::is_noted) {
         shell.session_mut().keys_note_shown();
     }
@@ -766,6 +793,7 @@ pub(crate) fn refresh(
     // The place is of the list the shown page stands for.
     state.place = place.filter(|_| page.is_some());
     let place = place.filter(|_| page.is_none() && state.tab == SettingsTab::Extensions);
+    let from_extensions = matches!(&last, Some((SettingsTab::Extensions, ..)));
     let mut focused = None;
     if let Some((_, _, old)) = last.as_ref().filter(|_| same_tab && !same_language) {
         focused = focused_control(tree, &state.bound, &controls(texts, old, &state.bound));
@@ -848,6 +876,9 @@ pub(crate) fn refresh(
         );
     } else if held && let Some(head) = &state.head {
         tree.focus(head.back.0);
+    } else if held && from_extensions && state.tab == SettingsTab::Color {
+        // The button of an extension's rows there; the tab has no head to take the focus.
+        focus_tab(tree, SettingsTab::Color);
     }
     if let Some(left) = left.filter(|_| state.tab == SettingsTab::Extensions) {
         // The body is laid out by its own edit: the list has its height again.
@@ -1011,8 +1042,12 @@ fn focus_back(
             return;
         }
     }
-    let tab = tree.edit(TABS, |row| row.widget.button(SettingsTab::Extensions.id()));
-    if let Some(tab) = tab {
+    focus_tab(tree, SettingsTab::Extensions);
+}
+
+/// The focus given to the button of `tab` in the row of tabs.
+fn focus_tab(tree: &mut (impl Tree + Focus), tab: SettingsTab) {
+    if let Some(tab) = tree.edit(TABS, |row| row.widget.button(tab.id())) {
         tree.focus(tab);
     }
 }
@@ -1216,6 +1251,12 @@ pub(crate) fn act(
         }
         return None;
     }
+    if let Some(Closed(run)) = action.downcast_ref() {
+        if let Some(row) = state.menu.closed() {
+            tree.focus(row);
+        }
+        return run.clone().map(Input::Run);
+    }
     let part =
         (state.switch.as_ref()).and_then(|switch| switch.ids.iter().position(|id| *id == widget));
     if let Some(part) = part {
@@ -1293,13 +1334,14 @@ pub(crate) fn act(
             context,
             tree: branch,
             eye,
+            fold,
             ..
         } => match *action.downcast::<RowAct>().ok()? {
             RowAct::Click(click) => {
                 let secondary = click.secondary || (click.control && cfg!(target_os = "macos"));
                 match context.filter(|_| secondary) {
                     Some(context) => Some(Input::Run(context)),
-                    None => content::clicked(click, run, branch, eye),
+                    None => content::clicked(click, run, branch, (eye, fold)),
                 }
             }
             RowAct::Focused => {
@@ -1316,7 +1358,16 @@ pub(crate) fn act(
                     Err(fold) => Some(Input::Run(fold)),
                 }
             }
-            RowAct::Hover(_) => None,
+            RowAct::Menu(of, selected) => {
+                state.menu.ask(RowAsked {
+                    row: widget,
+                    of,
+                    context: context?,
+                    selected,
+                });
+                None
+            }
+            RowAct::Hover(_) | RowAct::Left => None,
         },
         _ => None,
     }
@@ -1439,8 +1490,8 @@ enum Slot {
     Run(Invocation),
     /// A toggle's state and what it runs.
     Toggle(bool, Invocation),
-    /// A field's text, what it runs and at which key.
-    Field(String, Invocation, String),
+    /// A field's text, and what it runs at which key.
+    Field(String, Bound),
     /// A note's or a warning's text.
     Note(String),
     /// An entry's given text, with what it runs ([`content::entry_bound`]), and whether it asks for
@@ -1464,9 +1515,9 @@ impl Slot {
             Slot::Chosen(_) => Bound::Choice,
             Slot::Pick(..) => Bound::Pick,
             Slot::Run(run) | Slot::Toggle(_, run) => Bound::Run(run),
-            Slot::Field(_, run, key) => Bound::Field { run, key },
             Slot::Note(_) => Bound::Note,
-            Slot::Entry(_, bound, _)
+            Slot::Field(_, bound)
+            | Slot::Entry(_, bound, _)
             | Slot::Amount(bound)
             | Slot::Stepped(_, bound)
             | Slot::Row(bound) => bound,
@@ -1530,6 +1581,7 @@ fn slots(texts: &Texts, item: &Content, out: &mut Vec<Slot>) {
                 // Its keys run nothing in this window.
                 tree: None,
                 eye: None,
+                fold: None,
                 under: false,
             }));
         }
@@ -1540,7 +1592,14 @@ fn slots(texts: &Texts, item: &Content, out: &mut Vec<Slot>) {
                 serde_json::Value::String(text) => text.clone(),
                 other => other.to_string(),
             };
-            out.push(Slot::Field(shown, run.clone(), key.clone()));
+            let (run, key, many) = (run.clone(), key.clone(), false);
+            out.push(Slot::Field(shown, Bound::Field { run, key, many }));
+        }
+        Content::Lines {
+            value, run, key, ..
+        } => {
+            let (run, key, many) = (run.clone(), key.clone(), true);
+            out.push(Slot::Field(value.clone(), Bound::Field { run, key, many }));
         }
         // One with a tooltip is bound twice: its button, and what tells the tooltip.
         Content::Button { run, tip, .. } => {
@@ -1619,6 +1678,10 @@ fn blank(item: &Content) -> Content {
             *value = serde_json::Value::Null;
             run.settings = serde_json::Value::Null;
         }
+        Content::Lines { value, run, .. } => {
+            value.clear();
+            run.settings = serde_json::Value::Null;
+        }
         Content::Entry {
             value, run, focus, ..
         } => {
@@ -1684,6 +1747,9 @@ fn set_in_place(
                 }
                 Slot::Note(text) => {
                     tree.edit_id(id, |mut widget| {
+                        if let Some(mut cut) = widget.try_downcast::<Elided>() {
+                            return Elided::set_text(&mut cut, text.clone());
+                        }
                         Label::set_text(&mut widget.downcast::<Label>(), text.clone());
                     });
                 }
@@ -1703,8 +1769,8 @@ mod tests {
     use ifpdf_view_commands::log_rows::EVERY;
     use ifpdf_view_commands::{
         AbsentRow, Action, Availability, Display, GuestMaker, Invocation, MethodKind, Origin,
-        Platform, Refused, Registrar, SettingsTab, Text, Unavailable, ViewExtension, WindowId,
-        WindowRequest,
+        Platform, Refused, Registrar, SettingsTab, Text, Unavailable, ViewExtension, ViewWithout,
+        WindowId, WindowRequest,
     };
     use ifpdf_view_extension as wire;
     use masonry::accesskit::Role;
@@ -1792,11 +1858,21 @@ mod tests {
         bench
     }
 
-    /// [`bench`] with an extension that opens the library of printing methods.
+    /// [`bench`] with Custom Ink Opacity switched off: the library of printing methods is read.
+    fn read_methods_bench() -> Bench {
+        let mut bench = bench();
+        let off = json!({ "id": "view.opacity", "on": false });
+        bench.shell.run(bench.window, run("app.extension", off));
+        round(&mut bench);
+        bench
+    }
+
+    /// [`bench`] with an extension that opens the library of printing methods, in the place of
+    /// View's own.
     fn methods_bench() -> Bench {
         let mut registrar = Registrar::new();
         registrar
-            .add(&ViewExtension)
+            .add(&ViewWithout(&["view.opacity"]))
             .expect("View's extension registers");
         (registrar.guest_module(Dye::made().0)).expect("the dye");
         bench_of(registrar, None)
@@ -1847,7 +1923,7 @@ mod tests {
             if widget.downcast::<Segment>().is_some()
                 && (widget.children().into_iter()).any(|label| {
                     label
-                        .downcast::<Label>()
+                        .downcast::<Elided>()
                         .is_some_and(|l| &**l.text() == text)
                 })
             {
@@ -2113,6 +2189,118 @@ mod tests {
         assert_render_snapshot!(bench.harness, "settings_22_color_russian");
     }
 
+    /// [`Own`] with rows on the Color tab: a choice of three with a note, a list, a button under it.
+    struct Colored(Own);
+
+    impl wire::Guest for Colored {
+        fn declare(&self) -> wire::Declaration {
+            let mut declaration = self.0.declare();
+            declaration.commands = vec![wire::CommandDecl {
+                id: "sample.paper".to_string(),
+                settings: json!({ "type": "object" }),
+                output: json!({ "type": "object" }),
+                ..Default::default()
+            }];
+            declaration.texts[0].ftl += "command-sample-paper = Paper\nsample-paper = Paper:\n";
+            declaration.texts.push(wire::TextTable {
+                language: "ru".to_string(),
+                ftl: "sample-paper = Бумага:\nsample-paper-about = Цвет бумаги под точками.\n\
+                      sample-white = Белая\nsample-cream = Кремовая\nsample-gray = Серая\n\
+                      sample-size = Размер точек:\nsample-small = Мелкие\nsample-large = Крупные\n\
+                      sample-back = Вернуть белую бумагу\n"
+                    .to_string(),
+            });
+            declaration.settings_tabs = vec![wire::SettingsTabDecl {
+                id: "sample.colors".to_string(),
+                title: "sample-name".to_string(),
+                place: wire::SettingsPlace::Color,
+            }];
+            declaration
+        }
+
+        fn handle(
+            &mut self,
+            _: &mut dyn wire::Reach,
+            request: wire::Request,
+        ) -> Result<wire::Response, wire::Failure> {
+            let wire::Request::SettingsTab { .. } = request else {
+                return Ok(wire::Response::Done);
+            };
+            let text = |id: &str| wire::Text::Key(format!("sample-{id}"));
+            let run = |to: &str| wire::Invocation {
+                id: "sample.paper".to_string(),
+                settings: json!({ "to": to }),
+            };
+            let row = |label, control, note: Option<&str>| wire::Content::Setting {
+                label,
+                control: Box::new(control),
+                note: note.map(text),
+            };
+            let option = |id: &str| wire::PickOption {
+                name: text(id),
+                note: wire::Text::Plain(String::new()),
+                enabled: true,
+                run: run(id),
+            };
+            let rows = vec![
+                row(
+                    text("paper"),
+                    wire::Content::Choice {
+                        label: text("paper"),
+                        options: (["white", "cream", "gray"].map(|id| (text(id), run(id)))).into(),
+                        chosen: Some(1),
+                    },
+                    Some("paper-about"),
+                ),
+                row(
+                    text("size"),
+                    wire::Content::Pick {
+                        label: text("size"),
+                        options: vec![option("small"), option("large")],
+                        chosen: 0,
+                    },
+                    None,
+                ),
+                row(
+                    wire::Text::Plain(String::new()),
+                    wire::Content::Button {
+                        label: text("back"),
+                        run: run("white"),
+                        enabled: true,
+                        tip: None,
+                    },
+                    None,
+                ),
+            ];
+            Ok(wire::Response::Content(Some(wire::Content::List(rows))))
+        }
+    }
+
+    /// the rows of an extension stand on the Color tab as View's own; the button of
+    /// them in the extension's row opens the tab and gives the focus to its button in the row of tabs.
+    #[test]
+    fn an_extensions_rows_stand_as_views_own() {
+        let mut registrar = Registrar::new();
+        (registrar.add(&ViewExtension)).expect("View's extension registers");
+        registrar
+            .guest_module(Arc::new(|| Box::new(Colored(Own("sample", "Sample Dots")))))
+            .expect("the module's registers");
+        let mut bench = bench_of(registrar, None);
+        bench.shell.session_mut().set_platform(Platform::Windows);
+        let russian = run("app.language", json!({ "language": "ru" }));
+        bench.shell.run(bench.window, russian);
+        (bench.shell).run(bench.window, run("app.extensions", json!({})));
+        round(&mut bench);
+        let opens = page_button(&bench, "sample.colors").expect("its button");
+        bench.state.focused = Some(opens);
+        into_view(bench.harness.render_root(), &mut bench.state);
+        click(&mut bench, opens);
+        assert_eq!(bench.state.tab, SettingsTab::Color);
+        let color = tab(&bench, SettingsTab::Color);
+        assert_eq!(bench.harness.focused_widget_id(), Some(color));
+        assert_render_snapshot!(bench.harness, "settings_24_color_rows");
+    }
+
     /// the open list of Memory Cache; a click on a row runs it and closes the list.
     #[test]
     fn the_cache_list_by_the_pointer() {
@@ -2224,7 +2412,8 @@ mod tests {
         );
         round(&mut bench);
         fn cut(widget: WidgetRef<'_, dyn Widget>) -> usize {
-            let own = usize::from(widget.downcast::<Elided>().is_some());
+            let own = widget.downcast::<Elided>();
+            let own = usize::from(own.is_some_and(|text| text.is_cut()));
             own + (widget.children().into_iter()).map(cut).sum::<usize>()
         }
         let body = bench.harness.get_widget(super::BODY);
@@ -2293,18 +2482,18 @@ mod tests {
     }
 
     /// [`Own`] with a page of settings, its title given, in the row of tabs or behind its button.
-    struct Paged(Own, &'static str, bool);
+    struct Paged(Own, &'static str, wire::SettingsPlace);
 
     impl wire::Guest for Paged {
         fn declare(&self) -> wire::Declaration {
-            let Paged(own, title, own_tab) = self;
+            let Paged(own, title, place) = self;
             let id = own.0;
             let mut declaration = own.declare();
             declaration.texts[0].ftl += &format!("{id}-tab = {title}\n");
             declaration.settings_tabs = vec![wire::SettingsTabDecl {
                 id: format!("{id}.settings"),
                 title: format!("{id}-tab"),
-                own_tab: *own_tab,
+                place: *place,
             }];
             declaration
         }
@@ -2391,7 +2580,9 @@ mod tests {
         ];
         for (id, name, has_page) in extensions {
             let make: GuestMaker = match has_page {
-                true => Arc::new(move || Box::new(Paged(Own(id, name), "Dots", false))),
+                true => Arc::new(move || {
+                    Box::new(Paged(Own(id, name), "Dots", wire::SettingsPlace::Page))
+                }),
                 false => Arc::new(move || Box::new(Own(id, name))),
             };
             registrar
@@ -2459,7 +2650,7 @@ mod tests {
                 declaration.settings_tabs.push(wire::SettingsTabDecl {
                     id: format!("{id}.settings{at}"),
                     title: format!("{id}-tab-{at}"),
-                    own_tab: false,
+                    place: wire::SettingsPlace::Page,
                 });
             }
             declaration
@@ -2574,7 +2765,7 @@ mod tests {
     fn button_of(bench: &Bench, label: &str) -> WidgetId {
         fn find(widget: WidgetRef<'_, dyn Widget>, text: &str) -> Option<WidgetId> {
             let says = |child: WidgetRef<'_, dyn Widget>| {
-                (child.downcast::<Label>()).is_some_and(|label| &**label.text() == text)
+                (child.downcast::<Elided>()).is_some_and(|label| &**label.text() == text)
             };
             if widget.downcast::<masonry::widgets::Button>().is_some()
                 && widget.children().into_iter().any(says)
@@ -3229,6 +3420,25 @@ mod tests {
         assert!(thumb.y0.is_finite() && thumb.y1.is_finite(), "{thumb:?}");
     }
 
+    /// a page at its end gets shorter by the button under the pointer, and the button
+    /// stays there; the page goes to its end as the pointer leaves it.
+    #[test]
+    fn a_page_shorter_at_its_end_stays_under_the_pointer() {
+        let mut bench = bench_on(Some(test_display(96.0)));
+        measure(&mut bench);
+        bench.harness.mouse_wheel(Vec2::new(0.0, -10_000.0));
+        let offset = |bench: &Bench| bench.harness.get_widget(SCROLL).inner().offset();
+        let (end, stood) = (offset(&bench), placed(&bench, calibrate(&bench).0));
+        assert!(end > 0.0, "the page is higher than the window");
+        measure(&mut bench);
+        assert!(measured(&bench).is_none(), "it is shorter");
+        let stands = placed(&bench, calibrate(&bench).0);
+        assert_eq!((offset(&bench), stands.y0), (end, stood.y0));
+        let tab = placed(&bench, tab(&bench, SettingsTab::View));
+        bench.harness.mouse_move(tab.center());
+        assert!(offset(&bench) < end, "left at {end}");
+    }
+
     /// The widget of type `W` that stands first under the window's root.
     fn first<W: Widget>(bench: &Bench) -> Option<WidgetId> {
         fn find<W: Widget>(widget: WidgetRef<'_, dyn Widget>) -> Option<WidgetId> {
@@ -3425,10 +3635,9 @@ mod tests {
     /// The box of the label that says `text`, in the window's coordinates.
     fn label_box(bench: &Bench, text: &str) -> Option<masonry::kurbo::Rect> {
         fn find(widget: WidgetRef<'_, dyn Widget>, text: &str) -> Option<WidgetId> {
-            if widget
-                .downcast::<Label>()
-                .is_some_and(|label| &**label.text() == text)
-            {
+            let label = widget.downcast::<Label>().map(|label| label.text().clone());
+            let cut = || (widget.downcast::<Elided>()).map(|cut| cut.text().clone());
+            if label.or_else(cut).is_some_and(|own| *own == *text) {
                 return Some(widget.id());
             }
             (widget.children().into_iter()).find_map(|child| find(child, text))
@@ -3537,7 +3746,7 @@ mod tests {
             let off = own.y1 - remove.y1;
             assert!(off.abs() < 1.0, "the name {off} off its button's");
         };
-        let mut read = bench();
+        let mut read = read_methods_bench();
         let _file = shown_methods(&mut read);
         level(&read);
         assert_render_snapshot!(read.harness, "settings_9_methods");
@@ -3581,7 +3790,7 @@ mod tests {
     /// the row is as high as its name. Catches a name on one line under its value.
     #[test]
     fn a_long_name_of_a_setting_wraps_in_its_column() {
-        for (open, mut bench) in [(false, bench()), (true, methods_bench())] {
+        for (open, mut bench) in [(false, read_methods_bench()), (true, methods_bench())] {
             let russian = run("app.language", json!({ "language": "ru" }));
             bench.shell.run(bench.window, russian);
             round(&mut bench);
@@ -3589,12 +3798,12 @@ mod tests {
             click(&mut bench, widget);
             let names =
                 ["сухой", "жидкий"].map(|kind| format!("Электрофотографическая, {kind} тонер:"));
-            // The label, its line, the column, the row.
+            // The label, the column, the row.
             let rows = names.map(|name| {
                 let root = bench.harness.root_widget();
                 let path = path_to(root.as_dyn(), &name).unwrap_or_else(|| panic!("{name}"));
                 let at = path.len() - 1;
-                [path[at], path[at - 2], path[at - 3]]
+                [path[at], path[at - 1], path[at - 2]]
             });
             bench.state.focused = Some(rows[1][2]);
             into_view(bench.harness.render_root(), &mut bench.state);
@@ -3626,7 +3835,8 @@ mod tests {
 
         const SET: &str = Dye::SET;
         let mut registrar = Registrar::new();
-        registrar.add(&ViewExtension).expect("View registers");
+        let view = ViewWithout(&["view.opacity"]);
+        registrar.add(&view).expect("View registers");
         (registrar.guest_module(Dye::made().0)).expect("the dye");
         let mut bench = bench_at("View", registrar, Arc::new(Stub), (900, 600), 1.0, None);
         bench.run("app.settings", json!({ "tab": "methods" }));
@@ -3907,7 +4117,10 @@ mod tests {
                 declaration.settings_tabs = vec![wire::SettingsTabDecl {
                     id: format!("{id}.settings"),
                     title: format!("{id}-tab"),
-                    own_tab: !is_inside,
+                    place: match is_inside {
+                        true => wire::SettingsPlace::Page,
+                        false => wire::SettingsPlace::Tab,
+                    },
                 }];
                 declaration
             }
@@ -4291,8 +4504,13 @@ mod tests {
 
             let mut registrar = Registrar::new();
             (registrar.add(&ViewExtension)).expect("View's extension registers");
-            let make: GuestMaker =
-                Arc::new(move || Box::new(Paged(Own("sample", longest), "Точки", false)));
+            let make: GuestMaker = Arc::new(move || {
+                Box::new(Paged(
+                    Own("sample", longest),
+                    "Точки",
+                    wire::SettingsPlace::Page,
+                ))
+            });
             registrar.guest_module(make).expect("the module registers");
             let mut bench = bench_of(registrar, None);
             bench.shell.run(bench.window, russian);
@@ -4380,8 +4598,13 @@ mod tests {
                 let mut registrar = Registrar::new();
                 (registrar.add(&ViewExtension)).expect("View's extension registers");
                 if let Some(title) = title {
-                    let make: GuestMaker =
-                        Arc::new(move || Box::new(Paged(Own("sample", "Sample"), title, true)));
+                    let make: GuestMaker = Arc::new(move || {
+                        Box::new(Paged(
+                            Own("sample", "Sample"),
+                            title,
+                            wire::SettingsPlace::Tab,
+                        ))
+                    });
                     registrar.guest_module(make).expect("the module registers");
                 }
                 let mut bench = bench_of(registrar, None);

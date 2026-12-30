@@ -14,7 +14,7 @@ use ifpdf_view_extension as wire;
 use super::hand;
 use crate::extension::{
     Aim, Content, Invocation, KeyEvent, Overlay, PointerEvent, PointerShape, Popup, Reply, Tag,
-    Tool, ToolContext, ToolFactory, ToolGate, ToolSpec, ToolView,
+    ThingMenu, Tool, ToolContext, ToolFactory, ToolGate, ToolSpec, ToolView,
 };
 use crate::jobs::panic_message;
 use crate::session::quality::ColorPick;
@@ -277,5 +277,9 @@ impl Tool for OwnTool {
 
     fn popup(&self, cx: &ToolView<'_>) -> Option<Popup> {
         self.ask("tool.popup", |tool| tool.popup(cx)).flatten()
+    }
+
+    fn menu(&self, cx: &ToolView<'_>) -> Option<ThingMenu> {
+        self.ask("tool.menu", |tool| tool.menu(cx)).flatten()
     }
 }

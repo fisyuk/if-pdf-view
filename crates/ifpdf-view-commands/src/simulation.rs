@@ -1,15 +1,18 @@
 //! The profile an extension gives for the document of a window, in place of that of the file's output
 //! intent: read by a job, put in force, taken back. View keeps it
-//! while its document is shown in that window and stores it nowhere.
+//! while its document is shown in that window and stores it nowhere. And the one given for the files
+//! opened from then on: it stands in the program and is laid on as a document comes into its
+//! window, from where on it is that window's gift.
 
 use std::sync::Arc;
 
-use ifpdf_view_document::{GivenProfile, ProfileRefused};
+use ifpdf_view_document::{Document, GivenProfile, ProfileRefused};
 use ifpdf_view_drawing::{PictureProfile, file_sha256, output_key, prepare, simulation_sha256};
 use ifpdf_view_extension as wire;
 
 use super::{
-    DocumentId, Job, JobError, JobHandle, Jobs, Open, Opened, Session, View, Way, WindowId,
+    DocumentId, Job, JobError, JobHandle, JobResult, Jobs, Open, Opened, Session, View, Way,
+    WindowId,
 };
 use crate::InfoState;
 use crate::extension::Text;
@@ -23,10 +26,37 @@ pub(crate) struct Gift {
     pub profile: Arc<GivenProfile>,
 }
 
-/// A gift being read, the window's one.
+/// The profile the files opened are seen through, those of `files`.
+pub(super) struct Standing {
+    gift: Gift,
+    files: wire::OpenedFiles,
+}
+
+/// What a gift is given for, each with one reading at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum GiftFor {
+    /// The document of a window.
+    Window(WindowId),
+    /// The files opened from then on.
+    Opened,
+}
+
+impl GiftFor {
+    /// The window of its lines in the job log.
+    fn window(self) -> Option<WindowId> {
+        match self {
+            GiftFor::Window(window) => Some(window),
+            GiftFor::Opened => None,
+        }
+    }
+}
+
+/// A gift being read.
 pub(super) struct GiftJob {
     by: &'static str,
     name: String,
+    /// Of one [`GiftFor::Opened`]: the files it is for once it stands.
+    files: wire::OpenedFiles,
     reading: Reading,
 }
 
@@ -38,6 +68,19 @@ enum Reading {
 
 /// What its job gives.
 type Read = Result<Arc<GivenProfile>, ProfileRefused>;
+
+/// Whether a profile for `files` is for the file with `picture`: by what the file is seen through
+/// without any gift, for the job that opened it may have laid one on.
+fn is_for(files: wire::OpenedFiles, picture: &PictureProfile) -> bool {
+    let file = match picture {
+        PictureProfile::Given { file, .. } => file.as_ref(),
+        file => file,
+    };
+    match files {
+        wire::OpenedFiles::Every => true,
+        wire::OpenedFiles::WithoutOwn => matches!(file, PictureProfile::BuiltIn(_)),
+    }
+}
 
 impl View {
     /// The profile given for the window's document, in force or the same as the file's.
@@ -83,16 +126,48 @@ impl Session {
         name: String,
         bytes: Arc<[u8]>,
     ) {
-        self.end_gift(window);
-        let reading = Reading::Due(bytes);
-        self.gifts.insert(window, GiftJob { by, name, reading });
+        self.read_gift(
+            GiftFor::Window(window),
+            GiftJob {
+                by,
+                name,
+                files: wire::OpenedFiles::Every,
+                reading: Reading::Due(bytes),
+            },
+        );
+    }
+
+    /// `by` gives the profile of `bytes`, called `name`, for those of the files opened from now on
+    /// that `files` says: it takes the place of the one that stands once it is read. The windows that
+    /// show a document keep theirs.
+    pub(crate) fn give_on_open(
+        &mut self,
+        by: &'static str,
+        name: String,
+        bytes: Arc<[u8]>,
+        files: wire::OpenedFiles,
+    ) {
+        self.read_gift(
+            GiftFor::Opened,
+            GiftJob {
+                by,
+                name,
+                files,
+                reading: Reading::Due(bytes),
+            },
+        );
+    }
+
+    fn read_gift(&mut self, of: GiftFor, job: GiftJob) {
+        self.end_gift(of);
+        self.gifts.insert(of, job);
     }
 
     /// `by` takes back what it gave for `window`, read or not: the file's own profile is in force
     /// again. Nothing where the last gift there is another's.
     pub(crate) fn take_back_profile(&mut self, window: WindowId, by: &str) {
-        if self.gifts.get(&window).is_some_and(|job| job.by == by) {
-            self.end_gift(window);
+        if self.reads_gift(window, by) {
+            self.end_gift(GiftFor::Window(window));
         }
         let given = self.views.get(&window).and_then(View::given);
         if given.is_some_and(|gift| gift.by == by) {
@@ -100,15 +175,40 @@ impl Session {
         }
     }
 
+    /// `by` takes back what it gave for the files opened, read or not. Nothing where the last one is
+    /// another's.
+    pub(crate) fn take_back_on_open(&mut self, by: &str) {
+        let read = self.gifts.get(&GiftFor::Opened);
+        if read.is_some_and(|job| job.by == by) {
+            self.end_gift(GiftFor::Opened);
+        }
+        if (self.standing.take_if(|standing| standing.gift.by == by)).is_some() {
+            tracing::info!(extension = by, "no profile for the files opened any more");
+        }
+    }
+
     /// The profile a document that comes into `window` by `way` is seen through: the one given for
-    /// the document it takes the place of, but where the person opens a file. A gift still being
-    /// read goes with it, or ends there.
-    pub(super) fn gift_for(&mut self, window: WindowId, way: &Way) -> Option<Gift> {
+    /// the document it takes the place of; where the person opens a file, whose picture is `picture`,
+    /// the one that stands for the files opened, if it is for this one. A gift still being read for
+    /// the window goes with it, or ends there.
+    pub(super) fn gift_for(
+        &mut self,
+        window: WindowId,
+        way: &Way,
+        picture: &PictureProfile,
+    ) -> Option<Gift> {
         if matches!(way, Way::Opening) {
-            self.end_gift(window);
-            return None;
+            self.end_gift(GiftFor::Window(window));
+            let standing = self.standing.as_ref()?;
+            return is_for(standing.files, picture).then(|| standing.gift.clone());
         }
         self.views.get(&window)?.given.clone()
+    }
+
+    /// Whether a file seen through `gift`, with `picture`, would be so again as it is opened anew.
+    pub(crate) fn given_on_open(&self, gift: &Gift, picture: &PictureProfile) -> bool {
+        (self.standing.as_ref())
+            .is_some_and(|standing| standing.gift == *gift && is_for(standing.files, picture))
     }
 
     /// The status line's part, in yellow: the picture of `window` is shown through a profile an
@@ -131,53 +231,105 @@ impl Session {
 
     /// Whether a gift of `by` is being read for `window`.
     pub(crate) fn reads_gift(&self, window: WindowId, by: &str) -> bool {
-        self.gifts.get(&window).is_some_and(|job| job.by == by)
+        let read = self.gifts.get(&GiftFor::Window(window));
+        read.is_some_and(|job| job.by == by)
     }
 
-    /// Whether `id` has a profile in a window, or one being read.
+    /// Whether `id` has a profile in a window, one that stands for the files opened, or one being
+    /// read.
     pub(super) fn gives_profile(&self, id: &str) -> bool {
         (self.gifts.values()).any(|job| job.by == id)
+            || (self.standing.as_ref()).is_some_and(|standing| standing.gift.by == id)
             || (self.views.values()).any(|view| view.given().is_some_and(|gift| gift.by == id))
     }
 
-    /// Ends the reading of a gift for `window`, with no news.
-    pub(super) fn end_gift(&mut self, window: WindowId) {
-        if let Some(job) = self.gifts.remove(&window)
+    /// Ends the reading of a gift for `of`, with no news.
+    pub(super) fn end_gift(&mut self, of: GiftFor) {
+        if let Some(job) = self.gifts.remove(&of)
             && let Reading::Runs(handle, log) = job.reading
         {
             handle.stop();
-            self.gift_read(window, &handle, &log, "stopped");
+            self.gift_read(of, &handle, &log, "stopped");
         }
     }
 
-    fn gift_read(
-        &mut self,
-        window: WindowId,
-        handle: &JobHandle,
-        log: &JobLog,
-        outcome: &'static str,
-    ) {
+    fn gift_read(&mut self, of: GiftFor, handle: &JobHandle, log: &JobLog, outcome: &'static str) {
         let (call, now) = (CallLog::ran(handle, outcome), std::time::Instant::now());
         let ended = (outcome, None);
-        self.job_ended(Some(window), "profile", log, ended, call.as_ref(), now);
+        self.job_ended(of.window(), "profile", log, ended, call.as_ref(), now);
     }
 
-    /// Starts the reading of the gifts due and takes those read; whether anything shown changed.
+    /// Whether an opening of `window` that ended with `result` waits with it: a profile for the files
+    /// opened may come that is for this one, and laid on later it would have the page drawn twice.
+    /// Such a profile is being read, and that one or the one in force meanwhile, which stays where that
+    /// one is refused, is for this file; or an extension that may give one has not heard that it is on.
+    /// An error waits for nothing, nor does a document made anew, which keeps its window's profile.
+    pub(super) fn waits_at_door(&self, window: WindowId, result: &JobResult) -> bool {
+        let opened = (result.as_ref().ok()).and_then(|value| value.downcast_ref::<Opened>());
+        let Some(opened) = opened else {
+            return false;
+        };
+        let is_read = || {
+            let read = self.gifts.get(&GiftFor::Opened);
+            read.is_some_and(|job| {
+                let meanwhile = self.standing.as_ref().map(|standing| standing.files);
+                (meanwhile.into_iter().chain([job.files]))
+                    .any(|files| is_for(files, &opened.picture))
+            })
+        };
+        !self.makes_anew(window) && (is_read() || self.on_to_be_told())
+    }
+
+    /// Whether one of the openings that wait has nothing to wait for any more: nothing else is sure
+    /// to bring the next poll. While a profile is read its job does.
+    pub(super) fn door_opens(&self) -> bool {
+        (self.at_door.iter()).any(|(job, result)| !self.waits_at_door(job.window, result))
+    }
+
+    /// Shows the documents opened that have nothing to wait for any more; those of an opening
+    /// stopped or replaced since go. Whether anything shown changed.
+    fn poll_door(&mut self) -> bool {
+        let mut changed = false;
+        for (job, result) in std::mem::take(&mut self.at_door) {
+            let (window, generation) = (job.window, job.generation);
+            if !self.awaits(window, generation) {
+                self.drop_result(result);
+            } else if self.waits_at_door(window, &result) {
+                self.at_door.push((job, result));
+            } else {
+                if !self.touched.contains(&window) {
+                    self.touched.push(window);
+                }
+                changed |= self.apply_opening(window, generation, result);
+            }
+        }
+        changed
+    }
+
+    /// Starts the reading of the gifts due and takes those read, then the openings that waited for
+    /// one; whether anything shown changed.
     pub(super) fn poll_gifts(&mut self, jobs: &Jobs) -> bool {
         let mut changed = false;
-        for window in self.windows.clone() {
-            let Some(job) = self.gifts.get_mut(&window) else {
+        let windows = self.windows.iter().copied().map(GiftFor::Window);
+        let every: Vec<_> = windows.chain([GiftFor::Opened]).collect();
+        for of in every {
+            let Some(job) = self.gifts.get(&of) else {
                 continue;
             };
             match &job.reading {
                 Reading::Due(bytes) => {
                     let (name, bytes) = (job.name.clone(), Arc::clone(bytes));
-                    let handle = jobs.spawn_apart(Job::new(move |_| {
+                    let read = Job::new(move |_| {
                         let read: Read = ifpdf_view_drawing::given(&name, bytes);
                         Ok(Box::new(read))
-                    }));
-                    let log = self.job_spawned(Some(window), "profile", Vec::new());
-                    if let Some(job) = self.gifts.get_mut(&window) {
+                    });
+                    let handle = match of {
+                        GiftFor::Window(_) => jobs.spawn_apart(read),
+                        // The openings wait for it: behind no other work.
+                        GiftFor::Opened => jobs.spawn_alone(read),
+                    };
+                    let log = self.job_spawned(of.window(), "profile", Vec::new());
+                    if let Some(job) = self.gifts.get_mut(&of) {
                         job.reading = Reading::Runs(handle, log);
                     }
                     self.stages.spawned = true;
@@ -186,14 +338,20 @@ impl Session {
                     let Some(result) = handle.try_result() else {
                         continue;
                     };
-                    let Some(GiftJob { by, name, reading }) = self.gifts.remove(&window) else {
+                    let Some(GiftJob {
+                        by,
+                        name,
+                        files,
+                        reading,
+                    }) = self.gifts.remove(&of)
+                    else {
                         continue;
                     };
                     // The giver's `reading` is over, whatever came of it.
                     changed = true;
                     if let Reading::Runs(handle, log) = &reading {
                         let outcome = if result.is_ok() { "finished" } else { "failed" };
-                        self.gift_read(window, handle, log, outcome);
+                        self.gift_read(of, handle, log, outcome);
                     }
                     let read = match result.map(|value| value.downcast::<Read>()) {
                         Ok(Ok(read)) => *read,
@@ -205,26 +363,38 @@ impl Session {
                         }
                         Ok(Err(_)) => Err(ProfileRefused::Damaged),
                     };
-                    match read {
-                        Ok(profile) => {
+                    match (read, of) {
+                        (Ok(profile), GiftFor::Window(window)) => {
                             self.put_in_force(window, Some(Gift { by, profile }));
                         }
-                        Err(reason) => self.refuse_gift(window, by, &name, &reason),
+                        (Ok(profile), GiftFor::Opened) => {
+                            tracing::info!(
+                                extension = by,
+                                ?files,
+                                "a profile for the files opened"
+                            );
+                            let gift = Gift { by, profile };
+                            self.standing = Some(Standing { gift, files });
+                        }
+                        (Err(reason), of) => self.refuse_gift(of, by, name, &reason),
                     }
                 }
             }
         }
-        changed
+        changed | self.poll_door()
     }
 
     /// Tells the giver alone why its profile is not taken; the one before it stays.
-    fn refuse_gift(&self, window: WindowId, by: &str, name: &str, reason: &ProfileRefused) {
-        let why = wire_reason(reason);
-        tracing::info!(window = window.0, extension = by, reason = ?why, "a given profile is refused");
-        let news = wire::Request::SimulationRefused {
-            window: window.0,
-            name: name.to_string(),
-            reason: why,
+    fn refuse_gift(&self, of: GiftFor, by: &str, name: String, reason: &ProfileRefused) {
+        let reason = wire_reason(reason);
+        tracing::info!(of = ?of, extension = by, ?reason, "a given profile is refused");
+        let news = match of {
+            GiftFor::Window(window) => wire::Request::SimulationRefused {
+                window: window.0,
+                name,
+                reason,
+            },
+            GiftFor::Opened => wire::Request::SimulationOnOpenRefused { name, reason },
         };
         self.tell_guest(by, news);
     }
@@ -245,13 +415,7 @@ impl Session {
         let by = gift.as_ref().or(view.given.as_ref()).map(|gift| gift.by);
         open.see_through(gift.as_ref());
         let output = output_key(&open.document);
-        tracing::info!(
-            window = window.0,
-            extension = by,
-            in_force = %hex(&simulation_sha256(&open.document)),
-            file = %hex(&file_sha256(&open.document)),
-            "the simulation profile"
-        );
+        log_in_force(window, by, &open.document);
         // The warnings name the profile, the same bytes by another name too.
         if let Some(InfoState::Ready(info)) = self.info.get(&id) {
             open.warn_of_colors(info);
@@ -285,6 +449,18 @@ impl Session {
         self.let_store_go(codes);
         self.drop_and_reclaim(small, true);
     }
+}
+
+/// The log's line of the profile the document of `window` is seen through from now on, given or
+/// taken back by `by`.
+pub(super) fn log_in_force(window: WindowId, by: Option<&str>, document: &Document) {
+    tracing::info!(
+        window = window.0,
+        extension = by,
+        in_force = %hex(&simulation_sha256(document)),
+        file = %hex(&file_sha256(document)),
+        "the simulation profile"
+    );
 }
 
 /// The reason as the extension's.

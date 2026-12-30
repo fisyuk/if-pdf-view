@@ -133,19 +133,31 @@ pub struct PageColors {
     pub headers_time: Duration,
 }
 
-/// The facts of the pages walked, joined: what the warnings are made of.
+/// The facts of the pages walked, joined: what the warnings are made of. The pages of each are
+/// ranges, sorted and joined once, by the job of the walk: the warnings are made on the interface's
+/// thread, of a document of millions of pages too.
 #[derive(Clone, Debug, Default)]
 pub struct ColorFacts {
-    kinds: BTreeMap<ColorClass, BTreeMap<ObjectKind, BTreeSet<u32>>>,
-    rgb_group: BTreeSet<u32>,
-    gray_group: BTreeSet<u32>,
-    profiles: BTreeMap<[u8; 32], (Arc<WalkProfile>, BTreeSet<u32>)>,
-    unread_profiles: BTreeMap<UnreadProfile, BTreeSet<u32>>,
+    kinds: BTreeMap<ColorClass, Kinds>,
+    rgb_group: Pages,
+    gray_group: Pages,
+    profiles: BTreeMap<[u8; 32], (Arc<WalkProfile>, Pages)>,
+    unread_profiles: BTreeMap<UnreadProfile, Pages>,
+}
+
+/// The kinds of the objects of a class.
+#[derive(Clone, Debug, Default)]
+struct Kinds {
+    /// The pages with any of them.
+    known: Pages,
+    of: BTreeMap<ObjectKind, Pages>,
 }
 
 impl ColorFacts {
     /// Of `pages`, by their numbers; one refused or stopped gives nothing.
     pub fn of<'a>(pages: impl IntoIterator<Item = (u32, &'a WalkEnd)>) -> ColorFacts {
+        let mut pages: Vec<_> = pages.into_iter().collect();
+        pages.sort_unstable_by_key(|(page, _)| *page);
         let mut facts = ColorFacts::default();
         for (page, end) in pages {
             let WalkEnd::Walked(colors) = end else {
@@ -154,23 +166,23 @@ impl ColorFacts {
             for (class, kinds) in &colors.kinds {
                 let of_class = facts.kinds.entry(*class).or_default();
                 for kind in kinds {
-                    of_class.entry(*kind).or_default().insert(page);
+                    add(&mut of_class.known, page);
+                    add(of_class.of.entry(*kind).or_default(), page);
                 }
             }
             if colors.in_rgb_group {
-                facts.rgb_group.insert(page);
+                add(&mut facts.rgb_group, page);
             }
             if colors.in_gray_group {
-                facts.gray_group.insert(page);
+                add(&mut facts.gray_group, page);
             }
             for profile in &colors.profiles {
                 let of = facts.profiles.entry(profile.sha256);
-                let (_, pages) = of.or_insert_with(|| (Arc::clone(profile), BTreeSet::new()));
-                pages.insert(page);
+                let (_, pages) = of.or_insert_with(|| (Arc::clone(profile), Pages::new()));
+                add(pages, page);
             }
             for unread in &colors.unread_profiles {
-                let pages = facts.unread_profiles.entry(*unread).or_default();
-                pages.insert(page);
+                add(facts.unread_profiles.entry(*unread).or_default(), page);
             }
         }
         facts
@@ -178,47 +190,58 @@ impl ColorFacts {
 
     /// The CMYK profiles found, each with its pages.
     pub fn profiles(&self) -> impl Iterator<Item = (&WalkProfile, Pages)> {
-        (self.profiles.values()).map(|(profile, pages)| (profile.as_ref(), ranges(pages)))
+        (self.profiles.values()).map(|(profile, pages)| (profile.as_ref(), pages.clone()))
     }
 
     /// The profiles that were not read ([`PageColors::unread_profiles`]), each with its pages.
     pub fn unread_profiles(&self) -> impl Iterator<Item = (UnreadProfile, Pages)> {
-        (self.unread_profiles.iter()).map(|(unread, pages)| (*unread, ranges(pages)))
+        (self.unread_profiles.iter()).map(|(unread, pages)| (*unread, pages.clone()))
     }
 
     /// The pages with CMYK, gray or process inks in an RGB group, and with CMYK or process inks in a
     /// gray one.
     pub(crate) fn groups(&self) -> [Pages; 2] {
-        [ranges(&self.rgb_group), ranges(&self.gray_group)]
+        [self.rgb_group.clone(), self.gray_group.clone()]
     }
 
     /// The kinds of the objects of `class`, each with its pages, in the order of [`ObjectKind`];
     /// empty where a page of `named`, those the information names for the class, has none known: a
     /// list told by half would read as the whole.
     pub(crate) fn kinds_on(&self, class: ColorClass, named: &Pages) -> Vec<(ObjectKind, Pages)> {
-        let Some(kinds) = self.kinds.get(&class) else {
+        let known = self.kinds.get(&class);
+        let Some(kinds) = known.filter(|kinds| covers(&kinds.known, named)) else {
             return Vec::new();
         };
-        let known: BTreeSet<u32> = kinds.values().flatten().copied().collect();
-        if !numbers(named).is_subset(&known) {
-            return Vec::new();
-        }
-        (kinds.iter())
-            .map(|(kind, pages)| (*kind, ranges(pages)))
+        (kinds.of.iter())
+            .map(|(kind, pages)| (*kind, pages.clone()))
             .collect()
     }
 }
 
-/// The ranges of the numbers.
-pub(crate) fn ranges(numbers: &BTreeSet<u32>) -> Pages {
-    let mut out: Pages = Vec::new();
-    for &page in numbers {
-        match out.last_mut() {
-            Some([_, last]) if *last + 1 == page => *last = page,
-            _ => out.push([page; 2]),
-        }
+/// Adds `page` to `pages`, none of which is after it.
+fn add(pages: &mut Pages, page: u32) {
+    match pages.last_mut() {
+        Some([_, last]) if page <= last.saturating_add(1) => *last = page,
+        _ => pages.push([page; 2]),
     }
-    out
+}
+
+/// Whether `known`, sorted and joined, has every page of `named`.
+fn covers(known: &Pages, named: &Pages) -> bool {
+    // Those named are mostly sorted too: the range looked for is the last one found or the next.
+    let mut at = 0;
+    named.iter().filter(|[from, to]| from <= to).all(|range| {
+        let holds = |at: usize| known.get(at).is_some_and(|of| within(of, range));
+        at = match [at, at + 1].into_iter().find(|at| holds(*at)) {
+            Some(at) => at,
+            None => known.partition_point(|[_, last]| *last < range[0]),
+        };
+        holds(at)
+    })
+}
+
+fn within([first, last]: &[u32; 2], [from, to]: &[u32; 2]) -> bool {
+    first <= from && to <= last
 }
 
 /// How the walk of a page ended.

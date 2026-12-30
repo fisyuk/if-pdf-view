@@ -144,6 +144,8 @@ pub(crate) struct KeyFiles {
     /// The import's read, and its file's name.
     import: Option<(String, JobHandle)>,
     exports: Vec<JobHandle>,
+    /// An export failed, and the program's end has not asked yet ([`Session::take_failed_save`]).
+    failed: bool,
     note: Option<KeysNote>,
     /// The Settings window has shown the note.
     shown: bool,
@@ -444,9 +446,10 @@ impl Session {
     fn export_keys(&mut self, (at, set): (usize, KeySet), path: PathBuf, jobs: &Jobs) {
         let keys = entries(&self.start.key_sets, at).to_vec();
         let open = self.open_files();
-        let handle = jobs.spawn(Job::new(move |_| {
+        let handle = jobs.spawn(Job::new(move |stop| {
             let text = key_file::write(&set.name, &keys);
-            write_whole(&open, &path, text.as_bytes(), "keys.write").map_err(JobError::Failed)?;
+            write_whole(&open, &path, text.as_bytes(), "keys.write", stop)
+                .map_err(JobError::Failed)?;
             Ok(Box::new(keys.len()))
         }));
         self.key_files.exports.push(handle);
@@ -461,6 +464,26 @@ impl Session {
         let name = name.to_string_lossy().into_owned();
         let handle = jobs.spawn(Job::new(move |_| Ok(Box::new(read_file(&path)))));
         self.key_files.import = Some((name, handle));
+    }
+
+    /// The key sets being written to files, taken out: the program ends.
+    pub(crate) fn take_key_exports(&mut self) -> Vec<JobHandle> {
+        std::mem::take(&mut self.key_files.exports)
+    }
+
+    /// The key sets being written to files.
+    pub(crate) fn key_exports(&self) -> &[JobHandle] {
+        &self.key_files.exports
+    }
+
+    /// Whether an export failed since the last call.
+    pub(crate) fn take_failed_export(&mut self) -> bool {
+        std::mem::take(&mut self.key_files.failed)
+    }
+
+    /// Whether a key set is being written to a file.
+    pub(crate) fn exporting_keys(&self) -> bool {
+        !self.key_files.exports.is_empty()
     }
 
     /// Takes the files that are read or written.
@@ -480,6 +503,7 @@ impl Session {
                 Err(error) => {
                     let error = error.to_error();
                     tracing::warn!(code = error.code, "a key set is not exported");
+                    self.key_files.failed = true;
                     self.key_files.tell(KeysNote::Failed(error));
                 }
             }
@@ -644,6 +668,7 @@ impl Command for Export {
         } else if let Some(window) = cx.window() {
             // The set the dialog names is the one written, whatever is chosen by its answer.
             let (_, set) = set;
+            let name = key_file::file_name(cx.session().program(), &set.name);
             cx.request(WindowRequest::SaveFile {
                 window,
                 invocation: Invocation {
@@ -651,7 +676,7 @@ impl Command for Export {
                     settings: json!({ "id": set.id }),
                 },
                 key: "path",
-                name: key_file::file_name(&set.name),
+                name,
             });
         }
         Ok(NoOutput {})
@@ -678,6 +703,7 @@ impl Command for Import {
                 invocation: Invocation::bare(KEYS_IMPORT.as_str()),
                 key: "path",
                 extensions: &["json"],
+                several: false,
             });
         }
         Ok(NoOutput {})

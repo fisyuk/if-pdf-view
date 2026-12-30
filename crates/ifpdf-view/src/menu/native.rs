@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 
-use ifpdf_view_commands::{Chord, Invocation, Key, LINK, Layout, Shortcuts, WindowId};
+use ifpdf_view_commands::{Chord, Invocation, Key, LINK, Layout, Shortcuts, TAB_MOVE, WindowId};
 
 use super::{Item, Menu, Platform, System, SystemItem};
 
@@ -82,20 +82,21 @@ pub(crate) struct NativeMenu {
 }
 
 /// The native tree of a window's menus: ids unique across the tree, made from the item's path
-/// (its menu, the places of its submenus, its invocation) and on Windows the window's number. A row
+/// (its menu, the places of its submenus, its invocation) and on Windows the number `of`. A row
 /// of Link With has for its settings the windows of the list, `window` with them, and its place:
 /// its settings hold the other window's number alone, and on macOS each change of the focus between
 /// two documents would make the whole bar again. Once a window joins or leaves the list, an id from
 /// before is no row's.
 /// The keys are named by the map `keys`.
-pub(crate) fn tree(
+fn tree_of(
+    of: WindowId,
     window: WindowId,
     menus: &[Menu],
     keys: &Shortcuts,
     platform: Platform,
 ) -> Vec<NativeMenu> {
     let prefix = match platform {
-        Platform::Windows => format!("{}:", window.0),
+        Platform::Windows => format!("{}:", of.0),
         _ => String::new(),
     };
     let mut ids = HashSet::new();
@@ -138,11 +139,21 @@ fn escaped(title: &str) -> String {
     title.replace('&', "&&")
 }
 
-/// The numbers of the windows that the rows of Link With among `items` name, and of `window`, whose
-/// menu it is, in their order: the same list whichever of them is in front.
+/// The window that a row of Link With or of Move Tab to Window names.
+fn named(run: &Invocation) -> Option<u64> {
+    let of = match run.id.as_str() {
+        id if id == LINK.as_str() => "window",
+        id if id == TAB_MOVE.as_str() => "to",
+        _ => return None,
+    };
+    run.settings.get(of)?.as_u64()
+}
+
+/// The numbers of the windows that those rows among `items` name, and of `window`, whose menu it is,
+/// in their order: the same list whichever of them is in front.
 fn listed(items: &[Item], window: WindowId) -> String {
     let named = items.iter().filter_map(|item| match item {
-        Item::Run { run, .. } if run.id == LINK.as_str() => run.settings.get("window")?.as_u64(),
+        Item::Run { run, .. } => named(run),
         _ => None,
     });
     let mut numbers: Vec<u64> = named.chain([window.0]).collect();
@@ -179,7 +190,7 @@ fn nodes(
                     }
                     _ => Shortcut::None,
                 };
-                let id = if run.id == LINK.as_str() {
+                let id = if named(run).is_some() {
                     format!("{parent}/{}/{listed}/{index}", run.id)
                 } else {
                     format!("{parent}/{}{}", run.id, run.settings)
@@ -252,6 +263,8 @@ pub(crate) trait Backend {
 /// A window's installed tree.
 struct Installed {
     window: WindowId,
+    /// The number its ids are made with on Windows.
+    of: WindowId,
     menus: Vec<NativeMenu>,
     /// Checks to set from the model at the next update: a menu event flipped one.
     stale_checks: bool,
@@ -259,6 +272,17 @@ struct Installed {
     stale_titles: bool,
     /// macOS: its window closed; the tree stays installed until the focused window's comes.
     orphan: bool,
+}
+
+/// [`tree_of`] a window whose bar was made for it.
+#[cfg(test)]
+pub(crate) fn tree(
+    window: WindowId,
+    menus: &[Menu],
+    keys: &Shortcuts,
+    platform: Platform,
+) -> Vec<NativeMenu> {
+    tree_of(window, window, menus, keys, platform)
 }
 
 /// The installed menus: one tree per window on Windows, one on macOS (the focused window's).
@@ -291,8 +315,15 @@ impl Native {
         keys: &Shortcuts,
         backend: &mut dyn Backend,
     ) {
-        let next = tree(window, model, keys, self.platform);
         let mac = self.platform == Platform::MacOs;
+        // The ids stand in the system's menu and outlive a turn, so a bar made for a document that
+        // stood in another window's before takes a number no window has.
+        let of = (self.trees.iter().find(|tree| tree.window == window)).map(|tree| tree.of);
+        let free = |of: &WindowId| !self.trees.iter().any(|tree| tree.of == *of);
+        let spare = (0..).map(|n| WindowId(u64::MAX - n));
+        let of = of.or_else(|| std::iter::once(window).chain(spare).find(free));
+        let of = of.unwrap_or(window);
+        let next = tree_of(of, window, model, keys, self.platform);
         let found = self
             .trees
             .iter_mut()
@@ -301,6 +332,7 @@ impl Native {
             backend.install(window, &next);
             self.trees.push(Installed {
                 window,
+                of,
                 menus: next,
                 stale_checks: false,
                 stale_titles: false,
@@ -343,6 +375,21 @@ impl Native {
                 tree.stale_checks = true;
                 Some((tree.window, run))
             })
+    }
+
+    /// The windows of the system show other documents of theirs each:
+    /// their menus stay and are brought to the new model at the next update, as macOS has it
+    /// when another window comes to the front.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn turned(&mut self, turned: &[(WindowId, WindowId)]) {
+        for tree in &mut self.trees {
+            let now = crate::windows::now_of(turned, tree.window);
+            if now != tree.window {
+                tree.window = now;
+                tree.stale_checks = true;
+                tree.stale_titles = true;
+            }
+        }
     }
 
     /// Forgets a closing window's tree; on Windows its bar is taken off first.

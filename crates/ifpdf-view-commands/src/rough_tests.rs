@@ -20,6 +20,7 @@ use super::modes::points_with_shop;
 use super::over::pick;
 use super::{A4, Bench, Folder, Stub, to_corner};
 use crate::milestones::{Inputs, Rule, Tracker};
+use crate::view::contains;
 use crate::{COVERAGE, FLEXO, Live, MISREGISTRATION, Origin};
 
 /// The modes with the k of their exact picture.
@@ -260,6 +261,118 @@ fn a_drag_over_the_exact_pass_shows_new_cells_rough() {
         assert_eq!(uncovered, 3, "{mode}: 640 pixels over cells of 256");
         bench.drain(&stub);
         assert_eq!(bench.view().shown_k(), k, "{mode}");
+    }
+}
+
+/// a slow drag under a tool with marks, which goes by exact tiles alone, the sharp call
+/// shut: a step that uncovers a cell with no tile has its k 1 picture while the sharp pass still
+/// waits, and drops that pass once; a step over the cells there asks nothing. Defect: a coarse edge
+/// without marks until the hand rests. With smoothing off nothing lies under the pass, and the same
+/// drag leaves it be. Defect: a pass begun anew at every step.
+#[test]
+fn a_drag_under_marks_shows_new_cells_plain() {
+    for (mode, k) in MODES {
+        let folder = Folder::new(&format!("359-drag-{mode}"));
+        let (mut bench, stub, _) = bench(&folder, mode, true);
+        let window = bench.window;
+        // One call for the screen's cells, and the margin costs more than its strips: `split_bench`.
+        bench.session.set_area(window, 800.0, 600.0, 1.0);
+        bench.session.set_call_rule(crate::CallRule::Measured);
+        bench.run("check.pick", pick(COVERAGE, true));
+        bench.drain(&stub);
+        // Until the sharp call is asked, over a k 1 picture where it is above k 1: its index.
+        let sharp_waits = |bench: &mut Bench, from: usize| {
+            let (start, given) = (crate::hang_tests::start(), bench.jobs.given());
+            loop {
+                bench.session.poll(&bench.jobs);
+                stub.open_composites();
+                let calls = from..stub.calls();
+                let (sharp, quick): (Vec<_>, Vec<_>) =
+                    calls.partition(|index| stub.max_k(*index) == k);
+                quick.into_iter().for_each(|index| stub.open(index));
+                if let Some(&index) = sharp.last()
+                    && (k == 1 || bench.view().shown_k() == 1)
+                {
+                    return index;
+                }
+                start.check("the sharp call comes");
+                assert!(
+                    bench.jobs.given() < given + 500,
+                    "{mode}: asked without end"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let from = stub.calls();
+        zoom(&mut bench, 8.0);
+        let ppi = bench.view().ppi();
+        for max_k in [1, k] {
+            (bench.session).set_estimate(window, (1, max_k, ppi), 0.005, 0.020);
+        }
+        let mut sharp = sharp_waits(&mut bench, from);
+        let mut uncovered = 0;
+        for step in 0..12 {
+            let at = format!("{mode}, step {step}");
+            let from = stub.calls();
+            let view = bench.view();
+            let held = view.held.as_ref().expect("held");
+            let under = view.under(held);
+            let scoped = under.is_some_and(|under| under.scope.is_some());
+            assert_eq!(
+                scoped,
+                k > 1,
+                "{at}: a quick pass that ended with the screen"
+            );
+            let tiles = (held.tiles.iter()).chain(under.iter().flat_map(|under| &under.tiles));
+            let need = held.need.clone();
+            let mut there: HashSet<(u32, u32)> =
+                tiles.map(|tile| (tile.key.column, tile.key.row)).collect();
+            there.extend(tile_cells(stub.call(sharp).2, need.field.raster).unwrap());
+            let mut tracker = Tracker::new(&bench.session, window, Rule::Pan);
+            bench.run("view.pan", json!({ "dx": -32.0 }));
+            let visible = bench.view().visible(&need.field, ppi).expect("seen");
+            assert!(contains(need.region, visible), "{at}");
+            let cells = need.cells_of(visible);
+            let new: Vec<_> = (cells.iter())
+                .filter(|cell| !there.contains(cell))
+                .collect();
+            for _ in 0..5 {
+                bench.session.poll(&bench.jobs);
+            }
+            if k == 1 || new.is_empty() {
+                assert_eq!(stub.calls(), from, "{at}: nothing asked");
+                assert!(!stub.canceled(sharp), "{at}: the pass goes on");
+                uncovered += usize::from(!new.is_empty());
+                continue;
+            }
+            uncovered += 1;
+            assert!(stub.canceled(sharp), "{at}: its call gives way");
+            let next = sharp_waits(&mut bench, from);
+            // Its worker is free again, as the engine's is after a cancel.
+            stub.open(sharp);
+            sharp = next;
+            assert_eq!(
+                asked(&stub, from),
+                [(ppi, 1, false), (ppi, k, false)],
+                "{at}"
+            );
+            let quick = tile_cells(stub.call(from).2, need.field.raster).unwrap();
+            assert!(quick.iter().eq(new), "{at}: {quick:?}");
+            let inputs = Inputs {
+                raster: need.field.raster,
+                visible,
+                full_k: Some(k),
+            };
+            tracker.update(&bench.session, window, 1.0, Some(inputs));
+            let reached = tracker.milestones();
+            assert_eq!((reached.k_screen, reached.sharp), (Some(1), None), "{at}");
+        }
+        assert!(uncovered > 0, "{mode}: 384 pixels over cells of 256");
+        bench.drain(&stub);
+        let view = bench.view();
+        assert_eq!(view.shown_k(), k, "{mode}");
+        assert!(view.held.as_ref().expect("held").complete(), "{mode}");
+        assert!(held(&bench).values().all(|(of, _)| *of == k), "{mode}");
     }
 }
 

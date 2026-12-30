@@ -15,7 +15,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 use ifpdf_view_drawing::{LineWeight, Overlay};
-use ifpdf_view_extension::Level;
+use ifpdf_view_extension::{Level, SettingsPlace};
 use serde_json::json;
 
 use super::object_profiles::APP_PROFILES;
@@ -24,7 +24,7 @@ use crate::arrangement::{Arrangement, NO_TILE_MEMORY, TILE_DISK_GIB, TILE_MEMORY
 use crate::availability::Lacking;
 use crate::display::{DisplayShown, Measure};
 use crate::extension::{LengthField, PickOption, SettingNote, Takes};
-use crate::guest::{Hosted, OpacityField, Origin};
+use crate::guest::{GuestTab, Hosted, OpacityField, Origin};
 use crate::info::UNITS;
 use crate::methods::{Brought, MethodKind, MethodName, Methods, built_in_methods};
 use crate::registry::{Command, CommandId, Icon, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
@@ -75,7 +75,7 @@ pub const APP_OVERLAY: CommandId = CommandId::new("app.overlay");
 /// `app.process`: "Process Inks in the List", on or off, off at
 /// first; no menu place, no chord, no MCP tool.
 pub const APP_PROCESS: CommandId = CommandId::new("app.process");
-/// `app.cache.clear`: drops the drawn pieces no window shows, in memory and on disk.
+/// `app.cache.clear`: drops the drawn tiles no window shows, in memory and on disk.
 pub const APP_CACHE_CLEAR: CommandId = CommandId::new("app.cache.clear");
 /// `app.cache.free`: whether closing a document's last window drops its cached tiles.
 pub const APP_CACHE_FREE: CommandId = CommandId::new("app.cache.free");
@@ -430,8 +430,11 @@ pub struct WheelSettings {
 /// program's icon, another program.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum FilesIn {
-    /// An empty document window, else a new one.
+    /// A tab beside the documents of the window in front.
     #[default]
+    #[serde(rename = "new-tab")]
+    NewTab,
+    /// An empty document window, else a new one.
     #[serde(rename = "new-window")]
     NewWindow,
     /// The document window in front, in place of its document.
@@ -441,10 +444,11 @@ pub enum FilesIn {
 
 impl FilesIn {
     /// The options' order in the row.
-    pub const ALL: [FilesIn; 2] = [FilesIn::NewWindow, FilesIn::FrontWindow];
+    pub const ALL: [FilesIn; 3] = [FilesIn::NewTab, FilesIn::NewWindow, FilesIn::FrontWindow];
 
     pub fn name(self) -> &'static str {
         match self {
+            FilesIn::NewTab => "new-tab",
             FilesIn::NewWindow => "new-window",
             FilesIn::FrontWindow => "front-window",
         }
@@ -502,8 +506,11 @@ pub struct CacheInSettings {
 /// document window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum FilesInside {
-    /// The window it was opened in, in place of its document.
+    /// A tab beside the document it was opened over.
     #[default]
+    #[serde(rename = "new-tab")]
+    NewTab,
+    /// The window it was opened in, in place of its document.
     #[serde(rename = "this-window")]
     ThisWindow,
     /// That window if it is empty, else a new one.
@@ -513,10 +520,15 @@ pub enum FilesInside {
 
 impl FilesInside {
     /// The options' order in the row.
-    pub const ALL: [FilesInside; 2] = [FilesInside::ThisWindow, FilesInside::NewWindow];
+    pub const ALL: [FilesInside; 3] = [
+        FilesInside::NewTab,
+        FilesInside::ThisWindow,
+        FilesInside::NewWindow,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
+            FilesInside::NewTab => "new-tab",
             FilesInside::ThisWindow => "this-window",
             FilesInside::NewWindow => "new-window",
         }
@@ -929,11 +941,11 @@ impl Session {
     }
 
     /// Whether the disk store's thread has work in hand (a Clear, a new bound, writes): the
-    /// Memory tab's in-use line may still change with no event of its own.
+    /// Memory tab's in-use line may still change with no event of its own; so it may while another
+    /// copy of the program has the cache's folder, which comes with none either.
     pub fn disk_settling(&self) -> bool {
-        self.cache
-            .store()
-            .is_some_and(ifpdf_view_drawing::TileStore::busy)
+        let store = self.cache.store();
+        store.is_some_and(|store| store.busy() || store.shut())
     }
 
     /// The stored Piece Size.
@@ -1217,8 +1229,8 @@ impl Session {
 #[serde(deny_unknown_fields)]
 pub struct TabSettings {
     /// The tab to show: `view`, `log`, `memory`, `methods`, `extensions`, or the id of a page of an
-    /// extension's settings; `language` is the top of `view`. Left out, the window opens on its
-    /// first and keeps the one it shows.
+    /// extension's settings, for one on the Color tab that tab; `language` is the top of `view`. Left
+    /// out, the window opens on its first and keeps the one it shows.
     #[serde(default)]
     pub tab: Option<String>,
 }
@@ -1355,15 +1367,31 @@ impl Session {
     /// What the extensions `gone` have in hand and on gives way in every window: a tool to the
     /// Hand, a quality control tool goes off.
     pub(crate) fn give_way(&mut self, gone: impl Fn(&str) -> bool) {
-        for window in self.windows.clone() {
-            let tool = self.tool(window).and_then(|tool| self.owner(tool));
+        for row in self.rows() {
+            let Some(shown) = self.row_shown(row) else {
+                continue;
+            };
+            let tabs = self.row_tabs(row).to_vec();
+            let tool = self.tool(shown).and_then(|tool| self.owner(tool));
             if tool.is_some_and(&gone) {
-                let _ = self.pick_tool(window, crate::viewing::HAND);
+                let _ = self.pick_tool(shown, crate::viewing::HAND);
+                for tab in tabs.iter().filter(|tab| **tab != shown) {
+                    self.clear_frame(*tab);
+                }
             }
-            let check = self.views.get(&window).and_then(|view| view.check);
-            if (check.and_then(|check| self.owner(check))).is_some_and(&gone) {
-                self.with_view(window, |view| view.check = None);
-                self.sync_over(window);
+            // The row's own first: the tab shown may have it off by its mode.
+            let off = |check: Option<&'static str>| {
+                (check.and_then(|check| self.owner(check))).is_some_and(&gone)
+            };
+            let hand = off(self.hand(shown).and_then(|hand| hand.check));
+            let of = |tab: &WindowId| off(self.view(*tab).and_then(|view| view.check));
+            let ends: Vec<_> = tabs.into_iter().filter(of).collect();
+            if hand && let Some(hand) = self.hand_mut(shown) {
+                hand.check = None;
+            }
+            for tab in ends {
+                self.set_check(tab, None);
+                self.sync_over(tab);
             }
         }
     }
@@ -1453,24 +1481,23 @@ impl Session {
         }
     }
 
-    /// The tab shown, if the extension `id` declared it.
+    /// The page shown of the extension `id`; the one it has on the Color tab while that tab shows,
+    /// with rows of it or none.
     pub(crate) fn shown_tab_of(&self, id: &str) -> Option<&'static str> {
-        let SettingsTab::Module(tab) = self.settings_shown? else {
-            return None;
-        };
-        let (guest, tab) = self.tab_guest(tab)?;
-        (guest.id() == id).then_some(tab)
+        let shown = self.settings_shown?;
+        let shows = |tab: &&GuestTab| tab.shown_as() == shown;
+        Some(self.guest(id)?.tabs().iter().find(shows)?.id)
     }
 
     /// The Settings window's row of tabs with their titles: View's own, then those that ask to stand
-    /// there ([`ifpdf_view_extension::SettingsTabDecl::own_tab`]) of the extensions that are on, in the
-    /// order they registered. One stopped keeps its tab: there the user reads why.
+    /// there ([`SettingsPlace::Tab`]) of the extensions that are on, in the order they registered. One
+    /// stopped keeps its tab: there the user reads why.
     pub fn settings_tabs(&self) -> Vec<(SettingsTab, Text)> {
         let own = self.own_tabs().map(|tab| (tab, tab.title()));
         let on = (self.listing.guests.iter()).filter(|guest| self.extension_on(guest.id()));
         let modules = on.flat_map(|guest| {
             (guest.tabs().iter())
-                .filter(|tab| tab.own)
+                .filter(|tab| tab.place == SettingsPlace::Tab)
                 .map(|tab| (SettingsTab::Module(tab.id), tab.title.clone()))
         });
         own.chain(modules).collect()
@@ -1482,7 +1509,8 @@ impl Session {
         (self.listing.guests.iter())
             .flat_map(|guest| {
                 let on = self.extension_on(guest.id());
-                (guest.tabs().iter().filter(|tab| !tab.own)).map(move |tab| SettingsPage {
+                let behind = |tab: &&GuestTab| tab.place == SettingsPlace::Page;
+                (guest.tabs().iter().filter(behind)).map(move |tab| SettingsPage {
                     tab: SettingsTab::Module(tab.id),
                     extension: guest.id(),
                     name: Text::Key(TextKey::message(&guest.about().name)),
@@ -1519,8 +1547,8 @@ impl Session {
     }
 
     /// The tab `id` whether it can be shown or not, with the guest it is of; one of View's own has
-    /// none. The language, a tab of its own once, is the first row of View; the keys, once the tab
-    /// Shortcuts, stand on Controls.
+    /// none, but the Color tab asked for by the page a guest has on it. The language, a tab of its
+    /// own once, is the first row of View; the keys, once the tab Shortcuts, stand on Controls.
     fn asked_tab(&self, id: &str) -> Option<(SettingsTab, Option<&Arc<Hosted>>)> {
         if let Some(own) = (SettingsTab::ALL.into_iter()).find(|tab| tab.id() == id) {
             return Some((own, None));
@@ -1531,15 +1559,28 @@ impl Session {
         if id == SHORTCUTS {
             return Some((SettingsTab::Controls, None));
         }
-        let (guest, id) = self.tab_guest(id)?;
-        Some((SettingsTab::Module(id), Some(guest)))
+        let (guest, tab) = self.tab_guest(id)?;
+        Some((tab.shown_as(), Some(guest)))
     }
 
-    /// The guest whose tab `id` is, with the id as it keeps it.
-    fn tab_guest(&self, id: &str) -> Option<(&Arc<Hosted>, &'static str)> {
+    /// The guest whose tab `id` is, with the tab.
+    fn tab_guest(&self, id: &str) -> Option<(&Arc<Hosted>, &GuestTab)> {
         (self.listing.guests.iter()).find_map(|guest| {
             let own = guest.tabs().iter().find(|tab| tab.id == id)?;
-            Some((guest, own.id))
+            Some((guest, own))
+        })
+    }
+
+    /// The rows the extensions that are on have on the Color tab ([`SettingsPlace::Color`]), in the
+    /// order they registered.
+    fn guests_color_rows(&self) -> impl Iterator<Item = Content> {
+        let on = (self.listing.guests.iter()).filter(|guest| self.extension_on(guest.id()));
+        on.flat_map(|guest| {
+            let own = guest
+                .tabs()
+                .iter()
+                .filter(|tab| tab.place == SettingsPlace::Color);
+            own.flat_map(|tab| guest.color_rows(self, tab.id))
         })
     }
 
@@ -1674,12 +1715,15 @@ impl Session {
     }
 
     /// The buttons of the pages of settings of the extension `id`, dimmed while it is off: "Settings…"
-    /// for the only one, the page's title for each of more.
+    /// for the only one, the page's title for each of more. One that is a tab of the window has none;
+    /// one on the Color tab has it whatever the extension answers now.
     fn page_buttons(&self, id: &str) -> Vec<Content> {
         let Some(guest) = self.guest(id) else {
             return Vec::new();
         };
-        let pages: Vec<_> = guest.tabs().iter().filter(|tab| !tab.own).collect();
+        let pages: Vec<_> = (guest.tabs().iter())
+            .filter(|tab| tab.place != SettingsPlace::Tab)
+            .collect();
         let only = pages.len() == 1;
         (pages.into_iter())
             .map(|page| Content::Button {
@@ -2750,7 +2794,8 @@ impl Session {
     /// window's own mode.
     /// `display` is the Settings window's own, as the Window reports it,
     /// for the View tab's Display Size, with whether it is being measured there. An extension's
-    /// tab is its guest's answer ([`Hosted::settings_tab`]), nothing while the extension is off.
+    /// tab is its guest's answer ([`Hosted::settings_tab`]), nothing while the extension is off; under
+    /// View's own rows of the Color tab stand those of the extensions ([`Hosted::color_rows`]).
     pub fn settings_content(&self, tab: SettingsTab, display: Option<DisplayShown<'_>>) -> Content {
         let start = &self.start;
         let rows = match tab {
@@ -2858,7 +2903,11 @@ impl Session {
                 ]);
                 rows
             }
-            SettingsTab::Color => self.color_rows(),
+            SettingsTab::Color => {
+                let mut rows = self.color_rows();
+                rows.extend(self.guests_color_rows());
+                rows
+            }
             // The rows of the mouse; the Window makes the page of the keys under them itself.
             SettingsTab::Controls => self.wheel_rows(),
             SettingsTab::Log => {
@@ -2937,7 +2986,7 @@ impl Session {
                 });
                 let cache_in = CacheIn::of(&start.tile_disk_place);
                 let placed = CacheIn::ALL.iter().position(|one| *one == cache_in);
-                let on_disk = self.cache.store().map(|store| store.used());
+                let on_disk = self.cache.store().and_then(|store| store.in_use());
                 let in_use = in_use(self.cache.stats().bytes, on_disk);
                 // Its line stands under every size where Unlimited is offered, so that nothing
                 // moves with the choice.
@@ -3028,7 +3077,7 @@ impl Session {
                 let guest = (self.tab_guest(id)).filter(|(guest, _)| self.extension_on(guest.id()));
                 return guest.map_or_else(
                     || Content::List(Vec::new()),
-                    |(guest, id)| guest.settings_tab(self, id),
+                    |(guest, tab)| guest.settings_tab(self, tab.id),
                 );
             }
         };

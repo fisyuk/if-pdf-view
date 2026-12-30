@@ -12,7 +12,7 @@ The {panel:view.objects} drawer lists the page's Form XObjects (parts kept in th
 ## How to use
 
 1. Open {panel:view.objects} (1) from the left edge. The first line tells the page; the tree appears once the objects are read.
-2. Move the pointer over a row: the box of its object is outlined on the page.
+2. Move the pointer over a row, or come to it by the keys: the box of its object is outlined on the page.
 3. Click a row to select it. Its box (2) stays outlined while {panel:view.objects} is open and the pointer is on no other row, and its properties show under the tree. In the picture the copy **10 of 12** is selected.
 4. Fold or unfold an object's row by its arrow or by a double click on the row. A group opens at first, unless it is a grid of copies; every other object with objects inside starts folded.
 5. Under the properties, click {cmd:objects.show} (3): the box of the selected object fills the window.
@@ -24,7 +24,7 @@ The {panel:view.objects} drawer lists the page's Form XObjects (parts kept in th
 - The properties show only what the object has: **Name**, **Alias**, **Content name**, **Position**, **Size**, **Rotation**, **Trim size**, **Bleed**, **Die shape**, **Margins**, **Page**, **Time stamp** and **Source file**. **Position** is measured as {tool:view.tape} measures, from the top left of the crop box, downward; left of it or above it, where {cmd:view.media} shows the page, the numbers are negative. **Rotation** is 0° to 360°, **mirrored** when the object is flipped.
 - A value that is read as the file writes it, its meaning not checked yet, shows **not checked** after it.
 - Objects on hidden layers are rows too. While the layers shown hide an object, its row is dimmed: point at its name to read **Hidden by layers**. A dimmed row works as the others do.
-- Some objects show by a rule over layers. After you switch one of those layers, or while a layer configuration other than the default is picked, such a row is not dimmed.
+- Some objects show by a rule over layers. Their rows are dimmed by that rule, also after you switch one of those layers or pick another layer configuration. Where the file writes the rule inside the object itself, such a row is not dimmed then.
 - Rows of one list go in reading order, from the top of their boxes to the left, not in painting order.
 - A note under the tree tells what was not read: an object whose data could not be read, a page with too many objects or levels, a text cut short.
 - The tree also works from the keyboard: see {page:the-window}.

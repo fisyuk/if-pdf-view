@@ -5,16 +5,18 @@
 //! render, the host's stop flag of a read), so one stop reaches every flag, and this crate
 //! depends on neither.
 //!
-//! Beside the workers that draw stands a lane apart ([`Jobs::spawn_apart`]) for work that would hold
-//! them long: the makings of PDFs. A short job that the
-//! pointer waits for runs on a thread of its own at once ([`Jobs::spawn_alone`]).
+//! Beside the workers that draw stand two lanes for work that would hold them long: one apart
+//! ([`Jobs::spawn_apart`]) for the makings of PDFs, and one
+//! for the readings of the files being opened ([`Jobs::spawn_reading`]), which would else wait behind
+//! two makings of a minute. A short job that the pointer waits for, or every opening, the reading of
+//! a profile given for the files opened, runs on a thread of its own at once ([`Jobs::spawn_alone`]).
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::Error;
 
@@ -155,6 +157,40 @@ impl JobHandle {
     }
 }
 
+/// How long before its deadline [`finish`] tells the jobs to stop: the time for one piece of a file
+/// and the removal of the temporary one.
+const STOP_BEFORE: Duration = Duration::from_millis(300);
+
+/// Lets `saves` end by themselves until 300 ms before `deadline`, then tells the rest to stop and
+/// waits for them until `deadline`. A save that fails or does not end is told in the
+/// program's log alone, for no window is left.
+pub(crate) fn finish(mut saves: Vec<JobHandle>, deadline: Instant) {
+    let ended = |save: &JobHandle, by: Instant| {
+        let left = by.saturating_duration_since(Instant::now());
+        let error = match save.result.recv_timeout(left) {
+            Ok(Ok(_)) => return true,
+            Ok(Err(error)) => error.to_error(),
+            Err(RecvTimeoutError::Timeout) => return false,
+            Err(RecvTimeoutError::Disconnected) => Error::new("job.stopped"),
+        };
+        tracing::warn!(
+            code = error.code,
+            "a file is not saved at the program's end"
+        );
+        true
+    };
+    let by = deadline.checked_sub(STOP_BEFORE).unwrap_or(deadline);
+    saves.retain(|save| !ended(save, by));
+    for save in &saves {
+        save.stop();
+    }
+    saves.retain(|save| !ended(save, deadline));
+    if !saves.is_empty() {
+        let files = saves.len();
+        tracing::warn!(files, "files are still being saved at the program's end");
+    }
+}
+
 /// What a worker is given: the job, its stop, where its result and its time go and its key among
 /// the live jobs of the pool.
 type Task = (Job, JobStop, Sender<JobResult>, Ran, u64);
@@ -178,19 +214,35 @@ struct Live {
 /// making counts twice at most.
 const APART: usize = 2;
 
-/// The stack of a thread that calls an extension's maker of PDFs: an overflow is no panic, but ends
+/// The stack of a thread of a lane, which calls an extension's maker of PDFs: an overflow is no panic, but ends
 /// the program, and the default is 2 MiB (<https://doc.rust-lang.org/std/thread/#stack-size>).
 pub(crate) const STACK: usize = 8 << 20;
 
-/// The lane apart: its queue, and the threads that run it, which end when nothing is queued.
-#[derive(Default)]
-struct Apart {
+/// A lane beside the pool: its queue, and the threads that run it, which end when nothing is queued.
+struct Lane {
+    /// What its jobs are, for the log.
+    of: &'static str,
+    /// The most threads at once.
+    most: usize,
     tasks: VecDeque<Task>,
     /// The threads that have not decided to end.
     threads: usize,
     /// The stops of the jobs that run.
     running: Vec<JobStop>,
     closed: bool,
+}
+
+impl Lane {
+    fn new(of: &'static str, most: usize) -> Arc<Mutex<Lane>> {
+        Arc::new(Mutex::new(Lane {
+            of,
+            most,
+            tasks: VecDeque::new(),
+            threads: 0,
+            running: Vec::new(),
+            closed: false,
+        }))
+    }
 }
 
 struct Queue {
@@ -250,7 +302,8 @@ impl ReclaimHandle {
 /// its stop.
 pub struct Jobs {
     shared: Arc<Shared>,
-    apart: Arc<Mutex<Apart>>,
+    apart: Arc<Mutex<Lane>>,
+    readings: Arc<Mutex<Lane>>,
     live: Arc<Mutex<Live>>,
     wake: Option<Wake>,
     collect: Option<Wake>,
@@ -307,15 +360,16 @@ impl Jobs {
             });
         }
         Jobs {
+            apart: Lane::new("making", APART),
+            readings: Lane::new("reading", shared.workers),
             shared,
-            apart: Arc::default(),
             live,
             wake,
             collect,
         }
     }
 
-    /// The pool's workers, those of the lane apart not among them: they draw nothing.
+    /// The pool's workers, the threads of the lanes not among them: they draw nothing.
     pub fn workers(&self) -> usize {
         self.shared.workers
     }
@@ -346,7 +400,7 @@ impl Jobs {
         (stop, key)
     }
 
-    /// The jobs given so far, those of the lane apart among them.
+    /// The jobs given so far, those of the lanes among them.
     #[cfg(test)]
     pub(crate) fn given(&self) -> u64 {
         let live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
@@ -359,6 +413,17 @@ impl Jobs {
     /// that sleeps, whose memory no [`ReclaimHandle`] asks for. Where the system gives no thread and
     /// none runs, the handle answers as for a worker that ended.
     pub fn spawn_apart(&self, job: Job) -> JobHandle {
+        self.spawn_in(&self.apart, job)
+    }
+
+    /// Gives the reading of a file to a lane of its own, as [`Jobs::spawn_apart`] gives a making: at
+    /// most as many run at once as the pool has workers, for each may take gigabytes, and none waits
+    /// for a making.
+    pub fn spawn_reading(&self, job: Job) -> JobHandle {
+        self.spawn_in(&self.readings, job)
+    }
+
+    fn spawn_in(&self, to: &Arc<Mutex<Lane>>, job: Job) -> JobHandle {
         let (stop, key) = self.enter();
         let (sender, result) = mpsc::channel();
         let ran = Ran::default();
@@ -367,27 +432,30 @@ impl Jobs {
             result,
             ran: Arc::clone(&ran),
         };
-        let mut lane = self.apart.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut lane = to.lock().unwrap_or_else(PoisonError::into_inner);
         if lane.closed {
             return handle;
         }
         lane.tasks.push_back((job, stop, sender, ran, key));
-        if lane.threads >= APART {
-            if lane.running.iter().filter(|stop| stop.is_stopped()).count() >= APART {
-                tracing::warn!("a making waits: those stopped before it have not returned");
+        if lane.threads >= lane.most {
+            if lane.running.iter().filter(|stop| stop.is_stopped()).count() >= lane.most {
+                tracing::warn!(
+                    of = lane.of,
+                    "a job waits: those stopped before it have not returned"
+                );
             }
             return handle;
         }
-        let (apart, live) = (Arc::clone(&self.apart), Arc::clone(&self.live));
+        let (own, live) = (Arc::clone(to), Arc::clone(&self.live));
         let (wake, collect) = (self.wake.clone(), self.collect.clone());
         // The handle is dropped: the thread is detached and ends when nothing is queued.
         let started = std::thread::Builder::new()
             .stack_size(STACK)
-            .spawn(move || work_apart(&apart, &live, wake.as_deref(), collect.as_deref()));
+            .spawn(move || work_lane(&own, &live, wake.as_deref(), collect.as_deref()));
         match started {
             Ok(_) => lane.threads += 1,
             Err(error) => {
-                tracing::warn!(%error, "no thread for a making");
+                tracing::warn!(%error, of = lane.of, "no thread for a job");
                 if lane.threads == 0 {
                     let tasks = std::mem::take(&mut lane.tasks);
                     drop(lane);
@@ -400,6 +468,7 @@ impl Jobs {
 
     /// Runs a job at once on a thread of its own, without a queue and without a collect after it: for
     /// work of some milliseconds that is to stand behind neither the tiles nor a making.
+    ///
     /// It wakes the loop, and closing the pool stops it.
     /// Where the system gives no thread, the handle answers as for a worker that ended.
     pub fn spawn_alone(&self, job: Job) -> JobHandle {
@@ -471,8 +540,8 @@ impl Drop for Jobs {
             self.shared.wake_workers.notify_all();
             std::mem::take(&mut q.tasks)
         };
-        {
-            let mut lane = self.apart.lock().unwrap_or_else(PoisonError::into_inner);
+        for lane in [&self.apart, &self.readings] {
+            let mut lane = lane.lock().unwrap_or_else(PoisonError::into_inner);
             lane.closed = true;
             tasks.append(&mut lane.tasks);
         }
@@ -582,18 +651,18 @@ fn call(hook: Option<&(dyn Fn() + Send + Sync)>) {
     }
 }
 
-/// A thread of the lane apart. After each job it wakes the loop and only then collects: on a heap of
+/// A thread of a lane. After each job it wakes the loop and only then collects: on a heap of
 /// a gigabyte that takes a quarter of a second, which nobody should wait for. It decides to end under
 /// the queue's lock, so no job stays behind it.
-fn work_apart(
-    apart: &Mutex<Apart>,
+fn work_lane(
+    lane: &Mutex<Lane>,
     live: &Mutex<Live>,
     wake: Option<&(dyn Fn() + Send + Sync)>,
     collect: Option<&(dyn Fn() + Send + Sync)>,
 ) {
     loop {
         let task = {
-            let mut lane = apart.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut lane = lane.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(task) = lane.tasks.pop_front() else {
                 lane.threads = lane.threads.saturating_sub(1);
                 return;
@@ -603,7 +672,7 @@ fn work_apart(
         };
         let stop = task.1.clone();
         run(task, live);
-        (apart.lock().unwrap_or_else(PoisonError::into_inner).running)
+        (lane.lock().unwrap_or_else(PoisonError::into_inner).running)
             .retain(|running| !Arc::ptr_eq(&running.0, &stop.0));
         drop(stop);
         call(wake);
@@ -864,6 +933,49 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Disconnected),
             "the third never runs"
         );
+    }
+
+    /// a reading keeps no worker from its jobs and waits for no making; past as many as the
+    /// pool has workers the next one waits.
+    #[test]
+    fn a_reading_waits_for_neither_the_pool_nor_a_making() {
+        let jobs = Jobs::new(1, None);
+        let (told, tells) = mpsc::channel::<&str>();
+        let held = |name: &'static str| {
+            let told = told.clone();
+            let (go, wait) = mpsc::channel::<()>();
+            let job = Job::new(move |_| {
+                let _ = told.send(name);
+                let _ = wait.recv_timeout(TIMEOUT);
+                Ok(Box::new(()))
+            });
+            (job, go)
+        };
+        let mut goes = Vec::new();
+        for _ in 0..2 {
+            let (job, go) = held("a making");
+            goes.push((jobs.spawn_apart(job), go));
+            assert_eq!(tells.recv_timeout(TIMEOUT), Ok("a making"));
+        }
+        let (job, go) = held("a reading");
+        let reading = jobs.spawn_reading(job);
+        assert_eq!(tells.recv_timeout(TIMEOUT), Ok("a reading"));
+        let (job, go_next) = held("the next reading");
+        goes.push((jobs.spawn_reading(job), go_next));
+        let (job, go_drawn) = held("the pool");
+        goes.push((jobs.spawn(job), go_drawn));
+        assert_eq!(tells.recv_timeout(TIMEOUT), Ok("the pool"));
+        assert!(
+            tells.recv_timeout(Duration::from_millis(50)).is_err(),
+            "one reading more than the workers"
+        );
+        go.send(()).expect("it waits");
+        assert!(reading.wait().is_ok());
+        assert_eq!(tells.recv_timeout(TIMEOUT), Ok("the next reading"));
+        for (handle, go) in goes {
+            go.send(()).expect("it waits");
+            assert!(handle.wait().is_ok());
+        }
     }
 
     /// a job alone waits for no worker, and wakes the loop;

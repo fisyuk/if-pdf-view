@@ -8,7 +8,9 @@
 //! always the document window that gets the answer. On macOS it is not: `rfd` makes a sheet of the
 //! front window there by itself.
 
-use ifpdf_view_commands::Source;
+use std::path::{Path, PathBuf};
+
+use ifpdf_view_commands::{Error, Invocation, Source, WindowId as SessionId};
 use masonry_winit::app::{EventLoopProxy, WindowId};
 use masonry_winit::winit::window::Window;
 
@@ -32,14 +34,14 @@ fn over_window(over: &Window) -> rfd::AsyncFileDialog {
 /// completes a name typed without one; on Linux that is the desktop's affair.
 pub(crate) fn save(
     proxy: EventLoopProxy,
-    window: WindowId,
+    to: (WindowId, SessionId),
     over: &Window,
-    (invocation, document): (ifpdf_view_commands::Invocation, Option<Source>),
+    (invocation, document): (Invocation, Option<Source>),
     key: &'static str,
     name: String,
 ) {
     let dialog = over_window(over);
-    let extension = std::path::Path::new(&name).extension();
+    let extension = Path::new(&name).extension();
     let dialog = match extension.and_then(|extension| extension.to_str()) {
         Some(extension) if !cfg!(target_os = "linux") => {
             let (kind, patterns) = filter(&[extension], &[extension], false);
@@ -48,23 +50,31 @@ pub(crate) fn save(
         _ => dialog,
     };
     let dialog = dialog.set_file_name(name).save_file();
-    answer(dialog, proxy, window, (invocation, document), key);
+    let dialog = async move { dialog.await.map(|file| vec![file]) };
+    answer(dialog, proxy, to, (invocation, document), (key, false));
 }
 
 /// Asks for a file to open for `window` by the system's dialog, of the `extensions` given, in
 /// capitals too; a chosen path runs `invocation` again with it as the setting `key`, as
-/// [`save`]'s does.
+/// [`save`]'s does. With `several` the person may pick more than one, and
+/// the setting is the array of them.
 pub(crate) fn open(
     proxy: EventLoopProxy,
-    window: WindowId,
+    to: (WindowId, SessionId),
     over: &Window,
-    (invocation, document): (ifpdf_view_commands::Invocation, Option<Source>),
+    (invocation, document): (Invocation, Option<Source>),
     key: &'static str,
-    extensions: &'static [&'static str],
+    (extensions, several): (&'static [&'static str], bool),
 ) {
     let (name, patterns) = filter(extensions, extensions, cfg!(target_os = "linux"));
-    let dialog = over_window(over).add_filter(name, &patterns).pick_file();
-    answer(dialog, proxy, window, (invocation, document), key);
+    let dialog = over_window(over).add_filter(name, &patterns);
+    let run = (invocation, document);
+    if several {
+        return answer(dialog.pick_files(), proxy, to, run, (key, true));
+    }
+    let dialog = dialog.pick_file();
+    let dialog = async move { dialog.await.map(|file| vec![file]) };
+    answer(dialog, proxy, to, run, (key, false));
 }
 
 /// A dialog's filter: its name of `names`, and a pattern of each extension, for `linux` or not. The
@@ -99,42 +109,84 @@ fn both_cases(extension: &str) -> String {
     extension.chars().map(letter).collect()
 }
 
-/// Awaits a dialog on a thread of its own; a chosen path runs `invocation` with it at `key`.
+/// `invocation` with the `paths` a dialog gave as its setting `key`: the array of them with
+/// `several`, else the one path. None where none was given, and where one is not Unicode, for a
+/// command's settings are JSON: nothing runs with a part of what the person picked, and the log says
+/// how many are not.
+pub(crate) fn chosen(
+    mut invocation: Invocation,
+    (key, several): (&str, bool),
+    paths: &[PathBuf],
+) -> Option<Invocation> {
+    let texts: Vec<&str> = paths.iter().filter_map(|path| path.to_str()).collect();
+    let lost = paths.len() - texts.len();
+    if lost > 0 {
+        tracing::warn!(lost, chosen = paths.len(), "a chosen path is not Unicode");
+        return None;
+    }
+    let first = *texts.first()?;
+    let value = match several {
+        true => serde_json::Value::from(texts),
+        false => serde_json::Value::from(first),
+    };
+    if !invocation.settings.is_object() {
+        invocation.settings = serde_json::json!({});
+    }
+    if let Some(settings) = invocation.settings.as_object_mut() {
+        settings.insert(key.to_string(), value);
+    }
+    Some(invocation)
+}
+
+/// What a window says of a dialog's answer that does not run: `one` with the name of the file chosen,
+/// the setting `key`, or `several` with their number where it is an array of more than one.
+pub(crate) fn not_run(
+    one: &'static str,
+    several: &'static str,
+    invocation: &Invocation,
+    key: &str,
+) -> Error {
+    let given = invocation.settings.get(key);
+    let path = match given.and_then(|given| given.as_array()) {
+        Some(paths) if paths.len() > 1 => return Error::new(several).arg("number", paths.len()),
+        Some(paths) => paths.first(),
+        None => given,
+    };
+    let path = path.and_then(|path| path.as_str());
+    let name = path.and_then(|path| Path::new(path).file_name());
+    Error::new(one).arg("name", name.unwrap_or_default().to_string_lossy())
+}
+
+/// Awaits a dialog on a thread of its own; what was chosen runs `invocation` with it at `key`
+/// ([`chosen`]). Closed without a file, it says so ([`Signal::Unnamed`]): something may wait for the
+/// file.
 fn answer(
-    dialog: impl std::future::Future<Output = Option<rfd::FileHandle>> + Send + 'static,
+    dialog: impl std::future::Future<Output = Option<Vec<rfd::FileHandle>>> + Send + 'static,
     proxy: EventLoopProxy,
-    window: WindowId,
-    (invocation, document): (ifpdf_view_commands::Invocation, Option<Source>),
-    key: &'static str,
+    (window, asked): (WindowId, SessionId),
+    (invocation, document): (Invocation, Option<Source>),
+    (key, several): (&'static str, bool),
 ) {
+    let unnamed = proxy.clone();
     let spawned = std::thread::Builder::new()
         .name("file dialog".to_string())
         .spawn(move || {
-            let Some(file) = pollster::block_on(dialog) else {
-                return;
-            };
-            let Some(path) = file.path().to_str() else {
-                tracing::warn!("the chosen path is not Unicode");
-                return;
-            };
-            let mut invocation = invocation;
-            if !invocation.settings.is_object() {
-                invocation.settings = serde_json::json!({});
-            }
-            if let Some(settings) = invocation.settings.as_object_mut() {
-                settings.insert(key.to_string(), serde_json::Value::from(path));
-            }
-            let asked = window;
-            let signal = Signal::Run {
-                invocation,
-                key,
-                asked,
-                document,
+            let files = pollster::block_on(dialog).unwrap_or_default();
+            let paths: Vec<_> = files.iter().map(|file| file.path().to_path_buf()).collect();
+            let signal = match chosen(invocation, (key, several), &paths) {
+                Some(invocation) => Signal::Run {
+                    invocation,
+                    key,
+                    asked,
+                    document,
+                },
+                None => Signal::Unnamed(asked),
             };
             send(&proxy, window, signal);
         });
     if let Err(error) = spawned {
         tracing::warn!(%error, "the file dialog's thread did not start");
+        send(&unnamed, window, Signal::Unnamed(asked));
     }
 }
 
@@ -165,6 +217,40 @@ pub(crate) fn choose(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use ifpdf_view_commands::Invocation;
+    use serde_json::json;
+
+    /// what a dialog's answer runs. One file is a string, of a dialog for several an array in
+    /// the order given, one file too; the command's own settings stay. None picked, or one of them no
+    /// Unicode: nothing runs.
+    #[test]
+    fn the_settings_of_the_chosen_files() {
+        let asks = Invocation {
+            id: "stock.load".to_string(),
+            settings: json!({ "sheet": 2 }),
+        };
+        let of = |several: bool, paths: &[PathBuf]| {
+            super::chosen(asks.clone(), ("path", several), paths).map(|run| run.settings)
+        };
+        let files = ["/b.csv", "/a.csv"].map(PathBuf::from);
+        let given = json!({ "sheet": 2, "path": ["/b.csv", "/a.csv"] });
+        assert_eq!(of(true, &files), Some(given));
+        let one = json!({ "sheet": 2, "path": ["/b.csv"] });
+        assert_eq!(of(true, &files[..1]), Some(one));
+        let one = json!({ "sheet": 2, "path": "/b.csv" });
+        assert_eq!(of(false, &files[..1]), Some(one));
+        assert_eq!([of(true, &[]), of(false, &[])], [None, None]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let foreign = PathBuf::from(std::ffi::OsString::from_vec(b"/\xff.csv".to_vec()));
+            let some = [files[0].clone(), foreign.clone()];
+            assert_eq!([of(true, &some), of(false, &[foreign])], [None, None]);
+        }
+    }
+
     /// on Linux, whose filter compares the letters as they are, File > Open takes
     /// each extension in both cases, a format's too; elsewhere as given. The name lists PDF, then
     /// the formats that have an extension.

@@ -20,7 +20,7 @@ use super::timing::{CallLog, JobLog};
 use super::{Kind, Pressure, Session, guarded, omitted};
 use crate::info::InfoState;
 use crate::jobs::{Job, JobError, JobHandle, Jobs};
-use crate::view::DocumentId;
+use crate::view::{DocumentId, View};
 use crate::{Icon, PAGES, Text, WindowId};
 
 /// What a document's pictures take at most, and its store of the engine's.
@@ -107,8 +107,8 @@ pub struct Signs {
 }
 
 /// The content of the grid ([`crate::Content::Thumbnails`]), compared by the frame at every refresh
-/// and set in place. The frame tells by a blank one, without a page (0), whether the widget stays:
-/// another document's is another grid, the same one's with other shapes is not.
+/// and set in place. The frame tells by a blank one, without shapes and a page, whether the widget
+/// stays: another document's is another grid, the same one's with other shapes is not.
 #[derive(Clone, Debug)]
 pub struct Thumbnails {
     pub document: DocumentId,
@@ -128,7 +128,7 @@ impl PartialEq for Thumbnails {
     fn eq(&self, other: &Self) -> bool {
         self.document == other.document
             && self.page == other.page
-            && (self.page == 0 || Arc::ptr_eq(&self.shapes, &other.shapes))
+            && Arc::ptr_eq(&self.shapes, &other.shapes)
             && self.size == other.size
             && self.signs == other.signs
             && self.pictures.len() == other.pictures.len()
@@ -196,6 +196,31 @@ pub(super) struct Picture {
     overlay: Overlay,
     /// Begun before the file information: every ink as a Normal one.
     early: bool,
+}
+
+impl Picture {
+    /// Whether it is as the file has the page, read by the mode `overlay` of Ink Opacity: not where it
+    /// was begun before the file information, which has come (`facts`) and gives some ink a kind that is
+    /// not Normal (`special`).
+    fn good(&self, overlay: Overlay, facts: bool, special: impl FnOnce() -> bool) -> bool {
+        self.overlay == overlay && !(facts && self.early && special())
+    }
+}
+
+/// Whether the file gives some ink of `inks` ([`Inks::filed`](crate::inks::Inks::filed)) a kind that
+/// is not Normal.
+fn has_special(inks: &ShownInks) -> bool {
+    inks.inks.iter().any(|ink| ink.kind != InkKind::Normal)
+}
+
+/// How a page of `document` is drawn in small: with the file's own layers and the profiles of its
+/// objects, by the document's simulation profile and area.
+fn filed(document: &Document) -> Drawn {
+    Drawn {
+        output: output_key(document),
+        media: document.shows_media(),
+        ..Drawn::default()
+    }
 }
 
 /// A document's pages in small.
@@ -394,7 +419,41 @@ fn drawing(
     })
 }
 
+impl View {
+    /// Whether the window shows its page as the file has it, which is how a page is drawn in small of
+    /// the view's document, `document`: every ink as the file gives it, on white, from the front, with
+    /// the file's layers and profiles, and nothing made of the picture. The weight of lines is a look
+    /// and does not count.
+    fn as_filed(&self, document: &Document) -> bool {
+        if self.treatment.is_some()
+            || self.trial.is_some()
+            || self.repeats()
+            || self.read_as() != filed(document)
+        {
+            return false;
+        }
+        // While no ink is listed the lists are alike whatever the person chose.
+        if self.inks.every().is_empty() && !self.inks.untouched() {
+            return false;
+        }
+        self.shown_inks() == self.inks.filed()
+    }
+}
+
 impl Session {
+    /// The page of `view` in small, where it is at hand and of the state the window shows: what stands
+    /// in the window from a turn to the page until its first pictures.
+    /// In another state the page is paper, which cannot be taken for an answer. It is no picture
+    /// of the view's: it is asked at each drawing and written nowhere.
+    pub(super) fn bridge(&self, view: &View) -> Option<&Arc<ViewImage>> {
+        let id = view.document()?;
+        let open = self.documents.get(&id)?;
+        let one = open.small.at_hand.get(&view.page())?;
+        let special = || has_special(&view.inks.filed());
+        let good = one.good(view.inks().overlay(), self.facts_came(id), special);
+        (good && view.as_filed(&open.document)).then_some(&one.image)
+    }
+
     /// Sets how many pages are drawn in small at once (`tile_time`'s `--thumbnail-calls`).
     pub fn set_thumbnail_calls(&mut self, calls: usize) {
         self.thumbnailing.calls = calls.max(1);
@@ -422,13 +481,14 @@ impl Session {
 
     /// The pages in view of the windows whose Pages is open, with their document, the front window's
     /// first.
-    fn nears(&self) -> Vec<(WindowId, DocumentId, &Near)> {
+    pub(super) fn nears(&self) -> Vec<(WindowId, DocumentId, &Near)> {
         let mut windows = self.windows.clone();
         windows.sort_by_key(|window| {
             std::cmp::Reverse(self.front.iter().rposition(|front| front == window))
         });
         let near = |window: WindowId| {
-            let near = self.near.get(&window).filter(|_| self.pages_open(window))?;
+            let asks = !self.hidden(window) && self.pages_open(window);
+            let near = self.near.get(&window).filter(|_| asks)?;
             Some((window, self.view(window)?.document()?, near))
         };
         windows.into_iter().filter_map(near).collect()
@@ -465,13 +525,7 @@ impl Session {
             }
             // Drawn before the facts, a picture is another with an ink that is not Normal.
             let facts = self.facts_came(id);
-            let mut special: Option<bool> = None;
-            let mut stale = |one: &Picture| {
-                let normal = |ink: &ShownInk| ink.kind == InkKind::Normal;
-                facts
-                    && one.early
-                    && *special.get_or_insert_with(|| !view.inks.filed().inks.iter().all(normal))
-            };
+            let mut specials: Option<bool> = None;
             let middle = near.pages.start() + near.pages.end();
             let mut pages: Vec<usize> = near.pages.clone().collect();
             pages.sort_by_key(|page| ((2 * page).abs_diff(middle), *page));
@@ -494,8 +548,9 @@ impl Session {
                 let shown = open.small.at_hand.get(&page);
                 // Read by the other mode of Ink Opacity, or by none of the kinds the file gives its
                 // inks, it is due whatever its width.
-                let good = shown.filter(|one| one.overlay == view.inks().overlay());
-                let good = good.filter(|one| !stale(one));
+                let mut special =
+                    || *specials.get_or_insert_with(|| has_special(&view.inks.filed()));
+                let good = shown.filter(|one| one.good(view.inks().overlay(), facts, &mut special));
                 let good = good.map(|one| &one.image);
                 let wide = good.map(|image| f64::from(image.raster.0));
                 if wide.is_some_and(|wide| (place..=2.0 * place).contains(&wide)) {
@@ -575,7 +630,8 @@ impl Session {
         }
         for window in self.windows.clone() {
             let document = self.view(window).and_then(|view| view.document());
-            let Some(id) = document.filter(|_| self.pages_open(window)) else {
+            let Some(id) = document.filter(|_| !self.hidden(window) && self.pages_open(window))
+            else {
                 continue;
             };
             let readings = &self.thumbnailing.readings;
@@ -809,7 +865,8 @@ impl Session {
             return;
         };
         let document = open.document.clone();
-        let (output, media) = (output_key(&document), document.shows_media());
+        let drawn = filed(&document);
+        let output = drawn.output;
         let kept = (!pressed).then(|| {
             // The walk of a page of lines alone is the window's.
             let made = || {
@@ -831,11 +888,7 @@ impl Session {
                 whole,
                 (k, k),
                 &open.kept,
-                Drawn {
-                    output,
-                    media,
-                    ..Drawn::default()
-                },
+                drawn,
                 Cancel::new(),
             )
         };

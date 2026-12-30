@@ -1,18 +1,30 @@
 //! The draggable boundary of a panel: 4 logical pixels wide, a hairline in it. It says where the
-//! pointer that pressed it goes; the frame moves it, so it holds no width and no place of its own.
+//! pointer that pressed it goes; the frame moves it, so it holds no width and no place of its own, but
+//! for what a screen reader is told. It is a stop of Tab beside its panel: Left and Right move it
+//! by [`STEP`], Home to the panel's least width, End to its greatest; its line is then thicker and in the
+//! ring's color. A press of the pointer gives it no focus.
 
-use masonry::accesskit::{Node, Role};
+use masonry::accesskit::{Action, Node, Role};
+use masonry::core::keyboard::{Key, NamedKey};
 use masonry::core::{
-    AccessCtx, ChildrenIds, CursorIcon, EventCtx, LayoutCtx, MeasureCtx, PaintCtx, PointerButton,
-    PointerEvent, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx, Widget, WidgetId,
+    AccessCtx, AccessEvent, ChildrenIds, CursorIcon, EventCtx, LayoutCtx, MeasureCtx, PaintCtx,
+    PointerButton, PointerEvent, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx, TextEvent,
+    Update, UpdateCtx, Widget, WidgetId, WidgetMut,
 };
 use masonry::dpi::PhysicalPosition;
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Line, Point, Size, Stroke};
 use masonry::layout::{AsUnit, LenReq, Length};
+use masonry::theme::FOCUS_COLOR;
 use tracing::{Span, trace_span};
 
+use super::picker::number_of;
+use super::strip;
 use crate::frame::{BOUNDARY, HAIRLINE};
+use crate::keys;
+
+/// How far an arrow moves it, logical pixels.
+pub(crate) const STEP: f64 = 16.0;
 
 /// What the pointer does with the boundary, with its x in the window: the boundary moves under it,
 /// so a distance in the boundary's own coordinates would be wrong. The frame takes every one but a
@@ -24,17 +36,53 @@ pub(crate) enum Dragged {
     Released(f64),
     /// The system took the pointer away: the drag leaves nothing.
     Canceled,
+    /// A key, or a screen reader, sets the panel's width.
+    Stepped(EdgeStep),
+}
+
+/// The width a key asks for, from the one drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum EdgeStep {
+    By(f64),
+    To(f64),
+    Least,
+    Most,
 }
 
 /// The boundary; `line` is the hairline's x in it.
 pub(crate) struct Handle {
     line: f64,
+    /// Which way its panel grows: 1 to the right, −1 to the left.
+    grows: f64,
+    /// The panel's title.
+    name: String,
+    /// The panel's width as drawn, the least and the greatest.
+    width: [f64; 3],
 }
 
 impl Handle {
-    /// A boundary 4 wide.
-    pub(crate) fn new(line: f64) -> Self {
-        Handle { line }
+    /// A boundary 4 wide; whether its panel grows as it goes to the right.
+    pub(crate) fn new(line: f64, right: bool) -> Self {
+        Handle {
+            line,
+            grows: if right { 1.0 } else { -1.0 },
+            name: String::new(),
+            width: [0.0; 3],
+        }
+    }
+
+    pub(crate) fn set_name(this: &mut WidgetMut<'_, Self>, name: &str) {
+        if this.widget.name != name {
+            this.widget.name = name.to_string();
+            this.ctx.request_accessibility_update();
+        }
+    }
+
+    pub(crate) fn set_width(this: &mut WidgetMut<'_, Self>, width: [f64; 3]) {
+        if this.widget.width != width {
+            this.widget.width = width;
+            this.ctx.request_accessibility_update();
+        }
     }
 }
 
@@ -69,6 +117,54 @@ impl Widget for Handle {
         ctx.set_handled();
     }
 
+    fn on_text_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &TextEvent,
+    ) {
+        let TextEvent::Keyboard(key) = event else {
+            return;
+        };
+        let plain = key.state.is_down() && keys::mods(key.modifiers) == Default::default();
+        let step = match (strip::arrow(event, Axis::Horizontal), &key.key) {
+            (Some(right), _) => EdgeStep::By(if right { self.grows } else { -self.grows } * STEP),
+            (None, Key::Named(NamedKey::Home)) if plain => EdgeStep::Least,
+            (None, Key::Named(NamedKey::End)) if plain => EdgeStep::Most,
+            _ => return,
+        };
+        ctx.submit_action::<Dragged>(Dragged::Stepped(step));
+        ctx.set_handled();
+    }
+
+    fn on_access_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &AccessEvent,
+    ) {
+        let step = match event.action {
+            Action::Increment => Some(EdgeStep::By(STEP)),
+            Action::Decrement => Some(EdgeStep::By(-STEP)),
+            Action::SetValue => number_of(event.data.as_ref()).map(EdgeStep::To),
+            _ => return,
+        };
+        if let Some(step) = step {
+            ctx.submit_action::<Dragged>(Dragged::Stepped(step));
+        }
+        ctx.set_handled();
+    }
+
+    fn accepts_focus(&self) -> bool {
+        true
+    }
+
+    fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        if let Update::FocusChanged(_) = event {
+            ctx.request_render();
+        }
+    }
+
     fn register_children(&mut self, _ctx: &mut RegisterCtx<'_>) {}
 
     fn measure(
@@ -96,7 +192,11 @@ impl Widget for Handle {
     ) {
         let height = ctx.content_box().height();
         let line = Line::new((self.line, 0.0), (self.line, height));
-        painter.stroke(line, &Stroke::new(1.0), HAIRLINE).draw();
+        let (width, color) = match ctx.is_focus_target() {
+            true => (2.0, FOCUS_COLOR),
+            false => (1.0, HAIRLINE),
+        };
+        painter.stroke(line, &Stroke::new(width), color).draw();
     }
 
     fn get_cursor(&self, _ctx: &QueryCtx<'_>, _pos: Point) -> CursorIcon {
@@ -111,8 +211,17 @@ impl Widget for Handle {
         &mut self,
         _ctx: &mut AccessCtx<'_>,
         _props: &PropertiesRef<'_>,
-        _node: &mut Node,
+        node: &mut Node,
     ) {
+        node.set_label(self.name.clone());
+        let [width, least, most] = self.width;
+        node.set_numeric_value(width.round());
+        node.set_min_numeric_value(least);
+        node.set_max_numeric_value(most.round());
+        node.set_numeric_value_step(STEP);
+        for action in [Action::SetValue, Action::Increment, Action::Decrement] {
+            node.add_action(action);
+        }
     }
 
     fn children_ids(&self) -> ChildrenIds {

@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ifpdf_view_barcodes::{Answer, Code, Verdict};
-use ifpdf_view_extension::apply;
 
 use super::read::{
     AreaRead, CodeInk, CodeRow, Corners, Found, FoundCode, Ground, MM, PPI, RowKey, UnreadPlace,
@@ -125,6 +124,11 @@ impl<B: Beside> Record<B> {
     }
 }
 
+/// A point mapped by affine coefficients `[a, b, c, d, e, f]`, as the interface of extensions maps it.
+fn mapped(m: [f64; 6], [x, y]: [f64; 2]) -> [f64; 2] {
+    [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]]
+}
+
 /// The codes in the order of reading, in rows, with their places on the page: pixels of `ppi`,
 /// `to_page` from the points of the page as shown to its default user space.
 fn tell<B: Beside>(
@@ -134,7 +138,7 @@ fn tell<B: Beside>(
     by: &B::By,
 ) -> Told<B::Of> {
     let ppi = f64::from(ppi);
-    let points = |[x, y]: [f64; 2]| apply(to_page, [x * 72.0 / ppi, y * 72.0 / ppi]);
+    let points = |[x, y]: [f64; 2]| mapped(to_page, [x * 72.0 / ppi, y * 72.0 / ppi]);
     let mm = |corner: [f64; 2]| corner.map(|side| side * MM / ppi);
     let mut codes: Vec<(FoundCode, B::Of)> = codes
         .into_iter()
@@ -233,4 +237,26 @@ pub fn gather<'a, B: Beside + 'a>(
     to_page.map_or_else(Told::default, |to_page| {
         tell::<B>((ppi, to_page), codes, places, by)
     })
+}
+
+#[cfg(all(test, feature = "guest"))]
+mod tests {
+    use super::mapped;
+
+    /// The reader has the mapping of its own, for it knows no interface: a place stands where the
+    /// interface puts it, to the last bit, on a page moved, scaled, turned and slanted.
+    #[test]
+    fn a_point_is_mapped_as_the_interface_maps_it() {
+        let maps = [
+            [1.0, 0.0, 0.0, -1.0, 0.0, 841.89],
+            [0.0, 1.5, -1.5, 0.0, 595.28, -7.1],
+            [0.3, -1.7, 2.9, 0.7, -31.4, 15.9],
+        ];
+        for map in maps {
+            for point in [[0.0, 0.0], [12.3, 456.7], [-89.1, 0.1]] {
+                let ours = mapped(map, point);
+                assert_eq!(ours, ifpdf_view_extension::apply(map, point), "{map:?}");
+            }
+        }
+    }
 }

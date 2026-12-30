@@ -52,6 +52,12 @@ pub(crate) struct Listing {
     items: Vec<(WidgetPod<dyn Widget>, Kind)>,
     runs: Vec<Placed>,
     lay: Lay,
+    /// The least top of each item, 0 of one without: the place of the lines that went stays blank while
+    /// the pointer is over the panel, never over a row the control held is or stands under.
+    /// Empty where there is none.
+    least: Vec<f64>,
+    /// The top and the height of each item at the last layout.
+    stand: Vec<(f64, f64)>,
     /// What its runs are called: the title of the panel, the tab or the tool.
     name: String,
     /// Whether its rows know their places: told after the layout that follows a change, for a row made
@@ -112,6 +118,8 @@ impl Listing {
             items: pods(items),
             runs: Vec::new(),
             lay,
+            least: Vec::new(),
+            stand: Vec::new(),
             name,
             told: false,
         };
@@ -138,6 +146,7 @@ impl Listing {
         for (old, _) in std::mem::replace(&mut this.widget.items, pods(items)) {
             this.ctx.remove_child(old);
         }
+        this.widget.least.clear();
         Self::changed(this);
     }
 
@@ -148,6 +157,31 @@ impl Listing {
     ) -> Option<WidgetMut<'t, dyn Widget>> {
         let (item, _) = this.widget.items.get_mut(at)?;
         Some(this.ctx.get_mut(item))
+    }
+
+    /// Its items stand no higher than these, each from the list's top; what is over an item then is
+    /// blank, and no widget.
+    pub(crate) fn hold(this: &mut WidgetMut<'_, Self>, least: Vec<f64>) {
+        if this.widget.least != least {
+            this.widget.least = least;
+            this.ctx.request_layout();
+        }
+    }
+
+    /// The top of each item and its height, from the list's top, as of the last layout.
+    pub(crate) fn stand(&self) -> &[(f64, f64)] {
+        &self.stand
+    }
+
+    /// The blanks over its items, each by its top and its height.
+    pub(crate) fn blanks(&self) -> Vec<[f64; 2]> {
+        let mut under = 0.0;
+        let blanks = self.stand.iter().map(|(top, high)| {
+            let blank = [under, top - under];
+            under = top + high + self.lay.gap.get();
+            blank
+        });
+        blanks.filter(|[_, high]| *high > 0.0).collect()
     }
 
     /// Its runs are called `name` now.
@@ -272,7 +306,9 @@ impl Widget for Listing {
                     let high = ctx.compute_length(item, auto, context, axis, cross_length);
                     high.get()
                 });
-                high.sum::<f64>() + self.gaps()
+                let high: Vec<f64> = high.collect();
+                let last = self.tops(&high).last().copied().zip(high.last());
+                last.map_or(0.0, |(top, high)| top + high)
             }
             Axis::Horizontal => items
                 .map(|(item, _)| {
@@ -294,10 +330,16 @@ impl Widget for Listing {
         };
         let mut boxes = Vec::new();
         let mut lines: Option<(f64, f64)> = None;
-        let mut top = 0.0;
-        for (item, _) in &mut self.items {
-            let (auto, context) = (LenDef::MaxContent, size.into());
-            let high = ctx.compute_length(item, auto, context, Axis::Vertical, Some(width));
+        let (auto, context) = (LenDef::MaxContent, size.into());
+        let highs = self
+            .items
+            .iter_mut()
+            .map(|(item, _)| ctx.compute_length(item, auto, context, Axis::Vertical, Some(width)));
+        let highs: Vec<Length> = highs.collect();
+        let high: Vec<f64> = highs.iter().map(|high| high.get()).collect();
+        let tops = self.tops(&high);
+        self.stand = tops.iter().copied().zip(high).collect();
+        for (((item, _), high), top) in self.items.iter_mut().zip(highs).zip(tops) {
             let wide = ctx.compute_length(item, across, context, Axis::Horizontal, Some(high));
             let own = Size::new(wide.get(), high.get());
             ctx.run_layout(item, own);
@@ -307,7 +349,6 @@ impl Widget for Listing {
             let (first, last) = ctx.child_aligned_baselines(item);
             let first = lines.map_or(top + first, |(first, _)| first);
             lines = Some((first, top + last));
-            top += own.height + self.lay.gap.get();
         }
         for placed in &mut self.runs {
             let over = boxes.get(placed.over.clone()).unwrap_or_default();
@@ -361,9 +402,15 @@ impl Widget for Listing {
 }
 
 impl Listing {
-    /// The gaps between its items, together.
-    fn gaps(&self) -> f64 {
-        self.items.len().saturating_sub(1) as f64 * self.lay.gap.get()
+    /// The tops of items so `high`: each under the one before it, or at its own least top.
+    fn tops(&self, high: &[f64]) -> Vec<f64> {
+        let mut under = 0.0;
+        let tops = high.iter().enumerate().map(|(at, high)| {
+            let top = f64::max(under, self.least.get(at).copied().unwrap_or_default());
+            under = top + high + self.lay.gap.get();
+            top
+        });
+        tops.collect()
     }
 }
 

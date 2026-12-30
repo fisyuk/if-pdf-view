@@ -70,6 +70,7 @@ mod session;
 mod shortcuts;
 mod split;
 mod substrate;
+mod tabs;
 mod tape;
 mod texts;
 pub mod units;
@@ -79,17 +80,18 @@ mod viewing;
 
 pub use around::{Around, RestOrder};
 pub use arrangement::{
-    ARRANGEMENT_RESET, Arrangement, DRAWER_WIDTH, HELP_TEXT, HELP_TEXT_SIZE, HELP_TEXT_STEPS,
-    HelpTextStep, LANGUAGES, PAGE_GO, PIECE_SIZES, SECTION_FOLD, SECTION_FULL, SECTION_MOVE,
-    SIDE_WIDTH, SectionState, THUMBNAIL_SIZE, THUMBNAILS_SIZE, TILE_DISK_GIB, TILE_MEMORY_MIB,
-    TOOL_PICK, WINDOW_DRAWER, WINDOW_SECTION, WINDOW_SIDE, WINDOW_TOOLBAR, WINDOW_WIDTH,
-    visible_drawers, visible_sections,
+    ARRANGEMENT_RESET, Arrangement, BLINK_EVERY, DRAWER_WIDTH, HELP_TEXT, HELP_TEXT_SIZE,
+    HELP_TEXT_STEPS, HelpTextStep, LANGUAGES, PAGE_GO, PIECE_SIZES, SECTION_FOLD, SECTION_FULL,
+    SECTION_MOVE, SIDE_WIDTH, SectionState, THUMBNAIL_SIZE, THUMBNAILS_SIZE, TILE_DISK_GIB,
+    TILE_MEMORY_MIB, TOOL_PICK, WINDOW_COMPARISON_BAR, WINDOW_DRAWER, WINDOW_SECTION, WINDOW_SIDE,
+    WINDOW_TOOLBAR, WINDOW_WIDTH, visible_drawers, visible_sections,
 };
 pub use availability::{AbsentRow, Action, Availability, Offer, Unavailable};
 pub use builtin::{
-    ABOUT, BUILT_IN, BuiltIn, CLOSE_WINDOW, ENGLISH_TEXTS, HELP_NEWS, HELP_SHORTCUTS, HELP_SHOW,
-    HELP_SITE, HelpSettings, MINIMIZE, NEW_WINDOW, QUIT, RUSSIAN_TEXTS, ViewExtension, ViewWithout,
-    WINDOW_FRONT,
+    ABOUT, BUILT_IN, BuiltIn, CLOSE_ALL_TABS, CLOSE_WINDOW, ENGLISH_TEXTS, HELP_LICENSES,
+    HELP_NEWS, HELP_SHORTCUTS, HELP_SHOW, HELP_SITE, HelpSettings, MERGE_WINDOWS, MINIMIZE,
+    NEW_WINDOW, QUIT, RUSSIAN_TEXTS, TAB_BLINK, TAB_CLOSE_OTHERS, TAB_MOVE, TAB_NEXT, TAB_PREVIOUS,
+    TAB_SWAP, ViewExtension, ViewWithout, WINDOW_FRONT,
 };
 pub use display::{
     APP_DISPLAY_SIZE, DISPLAY_CALIBRATE, Display, DisplayShown, DisplaySizeSettings, KeptDisplay,
@@ -112,8 +114,8 @@ pub use extension::{
     PagePoint, PageRect, PaletteGroup, PaletteItem, Panel, PanelContext, PanelPlace, PanelSpec,
     PanelView, PickOption, PlaceTurn, PointerEvent, PointerKind, PointerShape, Popup, Registrar,
     Reply, Selection, SelectionKind, SettingNote, Shape, Space, Style, SurfacePoint, Tag, Takes,
-    Text, Tool, ToolContext, ToolFactory, ToolGate, ToolSpec, ToolView, TreatmentPart, TreeItem,
-    TreeNode,
+    Text, ThingMenu, Tool, ToolContext, ToolFactory, ToolGate, ToolSpec, ToolView, TreatmentPart,
+    TreeItem, TreeNode,
 };
 pub use gauge::{
     CAPITAL_SHARE, GAUGE, GAUGE_CLEAR, GAUGE_COLOR, GAUGE_DROP, GAUGE_FADING, GAUGE_KEEP,
@@ -144,7 +146,9 @@ pub use registry::{
     APPLICATION, Command, CommandId, Effect, Icon, MenuId, MenuPlace, NoOutput, NoSettings,
     Registry, Spec, ToolbarPlace,
 };
-pub use session::attend::{Attendant, Attending, JobId, JobOf, JobWhen, News, Turn};
+pub use session::attend::{
+    Answer, Attendant, Attending, JobId, JobOf, JobWhen, News, Start, Turn, Unsaved, Values,
+};
 pub use session::barcodes::{
     BARCODES, BARCODES_COPY, BARCODES_LIST, BARCODES_POPUPS, BARCODES_ROWS, BARCODES_SHOW,
 };
@@ -211,8 +215,8 @@ pub use session::smoothing::{
 pub use session::thumbnails::{Near, Shapes, Signs, Thumbnails};
 pub use session::timing;
 pub use session::{
-    AppWindow, FilePermission, PageSheet, Pressure, RunContext, Sandbox, Session, Source, WindowId,
-    WindowRequest, path_refused,
+    AppWindow, Base, FilePermission, PageSheet, Pressure, RunContext, Sandbox, Session, Source,
+    WindowId, WindowRequest, path_refused,
 };
 pub use shortcuts::{
     ByMenu, Refusal, RowId, ShortcutRow, Shortcuts, by_menu, item_title, menu_place, menu_title,
@@ -221,6 +225,7 @@ pub use split::{CallMark, CallRule, Estimate};
 pub use substrate::{
     SUBSTRATE_COLOR_LAB, SUBSTRATE_COLOR_RGB, SUBSTRATE_KIND, SUBSTRATE_RESET, ViewSubstrate,
 };
+pub use tabs::RowId as TabRowId;
 pub use tape::{
     Measure, TAPE, TAPE_CLEAR, TAPE_SET, TAPE_SHOW, angle_text, end_point, inside, measure,
 };

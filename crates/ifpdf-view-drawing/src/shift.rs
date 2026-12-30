@@ -1208,6 +1208,7 @@ mod tests {
             step: [507.0, 256.0],
             repeats: [true, false],
             faults: None,
+            bottom: true,
         };
         Field::repeat((1024, 256), [1024.0, 256.0], &repeat, 72).unwrap()
     }
@@ -1272,6 +1273,7 @@ mod tests {
                 step,
                 repeats,
                 faults: None,
+                bottom: true,
             };
             let field = Field::repeat((200, 200), [200.0, 200.0], &repeat, 72).unwrap();
             let read = printed([0, 0], field.raster, &cyan, (&field, None), &tiles);
@@ -1330,6 +1332,7 @@ mod tests {
             step,
             repeats: [true; 2],
             faults: None,
+            bottom: true,
         };
         Field::repeat((400, 300), [400.0, 300.0], &repeat, 72).unwrap()
     }
@@ -1582,6 +1585,7 @@ mod tests {
             repeats: [true; 2],
             cut: Some(std::sync::Arc::new(cut.clone())),
             faults: None,
+            bottom: true,
         }
     }
 

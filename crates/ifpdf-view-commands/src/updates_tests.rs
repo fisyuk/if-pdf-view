@@ -3,11 +3,12 @@
 
 use std::collections::VecDeque;
 use std::io::Read as _;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ed25519_dalek::{Signer as _, SigningKey};
+use ifpdf_view_host::Documents as _;
 use ifpdf_view_updates::https::Blocked;
 use ifpdf_view_updates::order::{self, LastCheck, Outcome};
 use ifpdf_view_updates::replace::{self, Failed, Own, Reason, Uninstall, Way};
@@ -22,6 +23,7 @@ use super::{
     UpdateState, UpdateStep, WAITS, answer,
 };
 use crate::jobs::Job;
+use crate::reopen::WRITING;
 use crate::{Arrangement, Error, SettingsTab, WindowRequest};
 
 type Said<T> = Result<T, SourceError>;
@@ -761,6 +763,42 @@ impl Bench {
         bench
     }
 
+    /// A title typed in the report of a problem.
+    fn types(&mut self, title: &str) {
+        self.command("report.edit", json!({ "title": title }));
+    }
+
+    fn command(&mut self, id: &str, settings: serde_json::Value) {
+        let mut cx = crate::RunContext::new(&mut self.session, None, &self.jobs);
+        (self.registrar.registry())
+            .run_json(&mut cx, id, settings)
+            .unwrap();
+    }
+
+    /// Keeps `workers` of the two that write files at rest until the sender goes.
+    fn holds(&self, workers: usize) -> std::sync::mpsc::Sender<()> {
+        let (sender, gate) = std::sync::mpsc::channel::<()>();
+        let gate = Arc::new(Mutex::new(gate));
+        for _ in 0..workers {
+            let gate = gate.clone();
+            drop(self.jobs.spawn(Job::new(move |_| {
+                let _ = gate.lock().unwrap().recv();
+                Ok(Box::new(()))
+            })));
+        }
+        sender
+    }
+
+    /// Polls until no file is saved: `Session::busy` does not count a save.
+    fn saved(&mut self) {
+        let saving = crate::hang_tests::start();
+        while self.session.running_work().is_some() {
+            saving.check("the file is saved");
+            self.session.poll(&self.jobs);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn install(&mut self) -> UpdateState {
         self.press(UPDATE_INSTALL);
         self.ended()
@@ -770,7 +808,7 @@ impl Bench {
     fn quits(&mut self) -> bool {
         let mut cx = crate::RunContext::new(&mut self.session, None, &self.jobs);
         self.registrar.registry().run_asked(&mut cx);
-        cx.take_requests().contains(&WindowRequest::Quit)
+        cx.take_requests().contains(&WindowRequest::End)
     }
 
     /// The program goes on: nothing opened, nothing to open again, the other copies see it.
@@ -796,6 +834,20 @@ fn release(lock: std::fs::File) {
     lock.unlock().unwrap();
 }
 
+/// An extension with unsaved work on every document while told so.
+struct Drafts(Arc<AtomicBool>);
+
+impl crate::Attendant for Drafts {
+    fn turn(&mut self, _: &mut crate::Attending<'_>) -> crate::Turn {
+        crate::Turn::default()
+    }
+
+    fn unsaved(&self, _: crate::WindowId, _: crate::DocumentId) -> Option<crate::Text> {
+        let unsaved = self.0.load(Ordering::Relaxed);
+        unsaved.then(|| crate::Text::Plain("1 note".to_string()))
+    }
+}
+
 /// The press opens the package once and ends the program; what holds it back opens nothing,
 /// writes nothing and leaves a way on.
 #[test]
@@ -811,6 +863,87 @@ fn the_press_of_the_installation() {
     assert_eq!(*bench.opened.lock().unwrap(), [BYTES]);
     assert!(bench.quits() && bench.folder.join("state/reopen.json").exists());
     assert!(bench.other().try_lock_shared().is_err(), "held to the end");
+
+
+
+    let mut bench = Bench::ready(newer());
+    bench.press(UPDATE_INSTALL);
+    bench.types("The page is black");
+    assert_eq!(bench.ended(), by_hand());
+    bench.stays();
+    assert_eq!(bench.install(), UpdateState::Opening);
+
+    // A zip of it on its way at the press, which then fails: no list has named the report.
+    let mut bench = Bench::ready(newer());
+    bench.types("The page is black");
+    let gate = bench.holds(1);
+    let nowhere = bench.folder.join("nowhere/report.zip");
+    bench.command("report.save", json!({ "path": nowhere }));
+    // After the zip, on the one worker left.
+    let after = bench.jobs.spawn(Job::new(|_| Ok(Box::new(()))));
+    after.wait().unwrap();
+    bench
+        .run(UPDATE_INSTALL, json!({ "stop_work": true }))
+        .unwrap();
+    assert_eq!(bench.ended(), by_hand());
+    bench.stays();
+    assert_eq!(bench.session.not_kept().len(), 1);
+    drop(gate);
+
+    // A file whose saving began after the press is not cut.
+    let mut bench = Bench::ready(newer());
+    let gate = bench.holds(2);
+    bench.press(UPDATE_INSTALL);
+    let zip = bench.folder.join("report.zip");
+    bench.command("report.save", json!({ "path": zip }));
+    let (work, only_close) = ("update-work-file", false);
+    assert_eq!(bench.ended(), UpdateState::Working { work, only_close });
+    bench.stays();
+    drop(gate);
+
+
+    let mut bench = Bench::ready(newer());
+    bench.shows_a_page();
+    let unsaved = Arc::new(AtomicBool::new(false));
+    let drafts = Box::new(Drafts(Arc::clone(&unsaved)));
+    let registrar = &mut bench.registrar;
+    registrar.program_attendant("test.drafts", drafts).unwrap();
+    bench.registrar.give_points(&mut bench.session).unwrap();
+    bench.press(UPDATE_INSTALL);
+    unsaved.store(true, Ordering::Relaxed);
+    assert_eq!(bench.ended(), by_hand());
+    bench.stays();
+    assert_eq!(bench.session.not_kept().len(), 1);
+    assert_eq!(bench.install(), UpdateState::Opening);
+
+    // An append hears no stop, so the press goes no further until it has ended.
+    let mut bench = Bench::ready(newer());
+    let window = bench.shows_a_page();
+    let (standing, stands) = std::sync::mpsc::channel();
+    let (go, waits) = std::sync::mpsc::channel::<()>();
+    let waits = Mutex::new(waits);
+    let disk = Arc::clone(bench.session.disk());
+    disk.sync_by(move |file| {
+        let _ = standing.send(());
+        let _ = waits.lock().unwrap().recv();
+        file.sync_all()
+    });
+    let document = bench.session.view(window).unwrap().document().unwrap();
+    let base = bench.session.base(document).unwrap();
+    let append = std::thread::spawn(move || {
+        let stop = ifpdf_view_host::Stop::new();
+        disk.append(&base.handle, &base.version, b"% seen\n", &stop)
+            .is_ok()
+    });
+    stands.recv().unwrap();
+    (bench.run(UPDATE_INSTALL, json!({ "stop_work": true }))).unwrap();
+    let (work, only_close) = (WRITING, false);
+    let state = bench.ended();
+    bench.stays();
+    drop(go);
+    assert_eq!(state, UpdateState::Working { work, only_close });
+    assert!(append.join().unwrap());
+    assert_eq!(bench.install(), UpdateState::Opening);
 
     // Changed on the disk, its length kept.
     let mut bench = Bench::ready(newer());
@@ -868,12 +1001,19 @@ fn the_press_of_the_installation() {
         bench.left();
         // Close ifPDF View: nothing is opened, and the files come back at the next start.
         if state == UpdateState::NoOpener {
+            let close = json!({ "only_close": true });
+            bench.types("The page is black");
+            bench.run(UPDATE_INSTALL, close).unwrap();
+            assert_eq!(*bench.session.update_state(), by_hand(), "typed since");
+            assert!(!bench.quits());
+            bench.left();
+            assert_eq!(bench.install(), UpdateState::NoOpener);
             let mut cx = crate::RunContext::new(&mut bench.session, None, &bench.jobs);
             let close = json!({ "only_close": true });
             (bench.registrar.registry())
                 .run_json(&mut cx, UPDATE_INSTALL.as_str(), close)
                 .unwrap();
-            assert!(cx.take_requests().contains(&WindowRequest::Quit));
+            assert!(cx.take_requests().contains(&WindowRequest::End));
             assert!(bench.folder.join("state/reopen.json").exists());
         }
     }
@@ -894,7 +1034,6 @@ fn started_again(source: Memory, before: &Bench, checks: Option<&str>) -> Bench 
 }
 
 fn drawn(mut bench: Bench, checks: Option<&str>) -> Bench {
-    let folder = bench.folder.clone();
     if let Some(checks) = checks {
         let stored = Arrangement {
             checks: checks.to_string(),
@@ -902,19 +1041,24 @@ fn drawn(mut bench: Bench, checks: Option<&str>) -> Bench {
         };
         bench.session.set_start_arrangement(stored);
     }
-    let file = folder.join("page.pdf");
-    std::fs::write(&file, crate::session::tests::pdf(&[[200, 200]])).unwrap();
-    let window = bench.session.open_window();
-    bench.session.set_area(window, 200.0, 200.0, 1.0);
-    bench
-        .session
-        .open(window, crate::Source::Path(file), &bench.jobs);
-    bench.session.settle(&bench.jobs);
-    assert!(bench.session.shows_a_page());
+    bench.shows_a_page();
     bench
 }
 
 impl Bench {
+    /// A window with a page drawn.
+    fn shows_a_page(&mut self) -> crate::WindowId {
+        let file = self.folder.join("page.pdf");
+        std::fs::write(&file, crate::session::tests::pdf(&[[200, 200]])).unwrap();
+        let window = self.session.open_window();
+        self.session.set_area(window, 200.0, 200.0, 1.0);
+        self.session
+            .open(window, crate::Source::Path(file), &self.jobs);
+        self.session.settle(&self.jobs);
+        assert!(self.session.shows_a_page());
+        window
+    }
+
     fn stored(&self) -> String {
         self.session.start_arrangement().checks.clone()
     }
@@ -1122,6 +1266,22 @@ fn what_is_not_kept() {
             "the problem report you have typed"
         ]
     );
+    // a zip of the report as it stands is on its way (no poll has taken its end), then
+    // the report is typed further.
+    let (typed, work) = ("the problem report you have typed", "update-work-file");
+    let zip = bench.folder.join("report.zip");
+    bench.command("report.save", json!({ "path": zip }));
+    assert_eq!(lost(&bench).len(), 1);
+    assert_eq!(bench.session.running_work(), Some(work));
+    bench.types("A wrong color on page 2");
+    assert_eq!(lost(&bench).last().map(String::as_str), Some(typed));
+    bench.saved();
+    assert_eq!(lost(&bench).last().map(String::as_str), Some(typed));
+    // A key set on its way to a file.
+    bench.command("app.keys.duplicate", json!({}));
+    let keys = bench.folder.join("keys.json");
+    bench.command("app.keys.export", json!({ "path": keys }));
+    assert_eq!(bench.session.running_work(), Some(work));
 }
 
 /// A start empties the updates folder once the build found, in whatever row, is the running one,
@@ -1163,6 +1323,75 @@ fn told(texts: &crate::Texts, text: &crate::Text) -> String {
         crate::Text::Message { key, args } => get(key, args),
         crate::Text::Plain(text) => text.clone(),
         crate::Text::Join(parts) => parts.iter().map(|text| told(texts, text)).collect(),
+    }
+}
+
+/// Every error of the updates, with the arguments the window puts before its own
+/// (`Session::update_args`), has a whole sentence in both languages: no argument stays unfilled.
+#[test]
+fn every_error_has_its_arguments() {
+    use ifpdf_view_updates::{Build, Error as Fault};
+    let build = |number| Build::new("0.1.0", number).unwrap();
+    let words = || "the system's words".to_string();
+    let faults = [
+        Fault::Network(words()),
+        Fault::Answer(words()),
+        Fault::Unavailable(words()),
+        Fault::Blocked(Blocked::ProxyPassword),
+        Fault::Blocked(Blocked::Proxy),
+        Fault::Blocked(Blocked::Certificate),
+        Fault::Signature,
+        Fault::Older {
+            seen: build(101),
+            offered: build(100),
+        },
+        Fault::Format(2),
+        Fault::Checksum,
+        Fault::Space(1),
+        Fault::Folder(words()),
+        Fault::Package(words()),
+        Fault::Exchange(words()),
+        Fault::Installed,
+        Fault::Start(words()),
+        Fault::Refused(words()),
+        Fault::StillOpen,
+        Fault::Interrupted,
+    ];
+    let mut errors: Vec<Error> = faults.iter().map(super::told).collect();
+    // The same kept by the helper, with what its file has beside the code.
+    errors.extend(faults.iter().map(|fault| {
+        let failed: Failed = serde_json::from_value(json!({
+            "format": 1, "try": "0".repeat(32), "version": "0.2.0", "number": 101,
+            "code": fault.code(),
+            "words": matches!(fault, Fault::Exchange(_) | Fault::Refused(_)).then(words),
+            "size": matches!(fault, Fault::Space(_)).then_some(1),
+        }))
+        .unwrap();
+        super::kept_error(&failed)
+    }));
+    // Those the session makes itself.
+    errors.extend([
+        Error::new("update.changed"),
+        Error::new("update.open").arg("words", words()),
+        Error::new("update.denied").arg("command", "a command"),
+    ]);
+
+    let mut texts = texts();
+    let russian = crate::Language::RUSSIAN;
+    texts
+        .add("view", &russian, crate::builtin::RUSSIAN_TEXTS)
+        .unwrap();
+    for system in [System::MacosUniversal, System::LinuxX64Archive] {
+        let mut bench = Bench::new(Memory::default());
+        bench.session.updates_mut().setup.as_mut().unwrap().system = Some(system);
+        for error in &errors {
+            let args = [bench.session.update_args(), error.args.clone()].concat();
+            for language in [crate::Language::ENGLISH, russian.clone()] {
+                let text = texts.get(&language, &crate::TextKey::error(error.code), &args);
+                let text = text.unwrap_or_else(|| panic!("no text of {error:?}"));
+                assert!(!text.contains(['{', '$']), "{error:?}: {text}");
+            }
+        }
     }
 }
 
@@ -1253,33 +1482,24 @@ fn the_press_of_a_program_that_replaces_itself() {
 
     staged(&mut bench);
     // The save waits for a free worker, so it still runs when the new version is ready.
-    let gate = Arc::new(std::sync::RwLock::new(()));
-    let shut = gate.write().unwrap();
-    for _ in 0..2 {
-        let gate = gate.clone();
-        drop(bench.jobs.spawn(Job::new(move |_| {
-            drop(gate.read());
-            Ok(Box::new(()))
-        })));
-    }
+    let shut = bench.holds(2);
     let save = json!({ "path": bench.folder.join("report.zip") });
-    let mut cx = crate::RunContext::new(&mut bench.session, None, &bench.jobs);
-    (bench.registrar.registry())
-        .run_json(&mut cx, "report.save", save)
-        .unwrap();
+    bench.command("report.save", save);
     let work = "update-work-file";
     let only_close = false;
     assert_eq!(bench.ended(), UpdateState::Working { work, only_close });
     bench.stays();
     assert_eq!(went(&bench), 0);
     drop(shut);
-    // The guard alone: `Session::busy` does not count a file's save.
-    let saving = crate::hang_tests::start();
-    while bench.session.running_work().is_some() {
-        saving.check("the file is saved");
-        bench.session.poll(&bench.jobs);
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    bench.saved();
+
+    // a report typed while it was made ready is lost unasked by no `go`.
+    staged(&mut bench);
+    bench.types("The page is black");
+    assert_eq!(bench.ended(), downloaded(itself()));
+    bench.stays();
+    assert_eq!(went(&bench), 0);
+    bench.types("");
 
     // The way that closed since the download is told in place of a press that can only fail.
     let folder = Way::ByHand(Some(Reason::Folder));
@@ -1471,6 +1691,21 @@ fn the_press_where_the_system_installs() {
     }
     assert_eq!((asked(&system), bench1.asked()[2]), (2, 0));
     assert!(!bench1.quits());
+    // a file is being saved at the press, and a report typed before the second one.
+    let gate = bench1.holds(2);
+    let zip = bench1.folder.join("report.zip");
+    bench1.command("report.save", json!({ "path": zip }));
+    bench1.press(UPDATE_INSTALL);
+    let (work, only_close) = ("update-work-file", false);
+    let working = UpdateState::Working { work, only_close };
+    assert_eq!(*bench1.session.update_state(), working);
+    bench1.types("The page is black");
+    drop(gate);
+    bench1.saved();
+    bench1.press(UPDATE_INSTALL);
+    assert_eq!(*bench1.session.update_state(), UpdateState::Installed);
+    assert_eq!(system.starts.load(Ordering::Relaxed), 0);
+    assert!(!bench1.folder.join("state/reopen.json").exists());
     bench1.press(UPDATE_INSTALL);
     // The guard alone: another thread's count, which no poll brings.
     let start = crate::hang_tests::start();

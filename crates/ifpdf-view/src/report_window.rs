@@ -1164,7 +1164,12 @@ fn lower(
     }
 
     // The state's lines.
-    let reason = |error| texts.error(language, error);
+    let reason = |error: &Error| texts.error(language, error);
+    // The report has its number: only its PDF is left to send, and no zip takes its place.
+    let pdf_reason = |error: &Error| match error.code {
+        "report.network" => say("report-pdf-network", &error.args),
+        _ => reason(error),
+    };
     match &model.state {
         problem::State::Idle => {}
         problem::State::Sending => {
@@ -1207,7 +1212,7 @@ fn lower(
                     let args = [
                         ("part", part.to_string()),
                         ("parts", parts.to_string()),
-                        ("reason", reason(error)),
+                        ("reason", pdf_reason(error)),
                     ];
                     let line = say("report-pdf-interrupted", &args);
                     let buttons = vec![
@@ -1219,7 +1224,7 @@ fn lower(
                 Pdf::Received => (Some(say("report-pdf-received", &[])), Vec::new()),
                 Pdf::Canceled => (Some(say("report-pdf-canceled", &[])), Vec::new()),
                 Pdf::Failed(error) => {
-                    let line = say("report-pdf-failed", &[("reason", reason(error))]);
+                    let line = say("report-pdf-failed", &[("reason", pdf_reason(error))]);
                     (Some(line), Vec::new())
                 }
             };
@@ -1420,6 +1425,7 @@ pub(crate) fn facts(about: &crate::about_window::About) -> (String, String) {
 
 #[cfg(test)]
 mod tests {
+    use crate::widgets::elided::Elided;
     use std::time::Instant;
 
     use ifpdf_view_commands::problem::listener::{Lines, Listener};
@@ -1918,6 +1924,49 @@ mod tests {
         }
     }
 
+    /// A report that has its number and lost only its PDF: each reason has a sentence of its own,
+    /// and none advises the zip, which is for a report that did not arrive.
+    #[test]
+    fn a_lost_pdf_advises_no_zip() {
+        let shot = picture();
+        let registrar = registrar();
+        let texts = registrar.text_tables();
+        for language in [Language::ENGLISH, Language::RUSSIAN] {
+            let mut said = Vec::new();
+            for reason in ["proxy-password", "proxy", "certificate", "timeout"] {
+                let error = Error::new("report.network").arg("reason", reason);
+                let interrupted = Pdf::Interrupted {
+                    received: 1,
+                    parts: 3,
+                    error: error.clone(),
+                };
+                for (id, pdf) in [
+                    ("report-pdf-interrupted", interrupted),
+                    ("report-pdf-failed", Pdf::Failed(error)),
+                ] {
+                    let args = [("part", "2"), ("parts", "3"), ("reason", "")];
+                    let args = args.map(|(name, value)| (name, value.to_string()));
+                    let start = super::say(texts, &language, id, &args);
+                    let model = Model {
+                        pdf,
+                        ..sent(language.clone(), &shot, true)
+                    };
+                    let found = labels(&bench(model, Some(&shot)));
+                    let line = found.iter().find_map(|(text, _)| text.strip_prefix(&start));
+                    let why = line
+                        .unwrap_or_else(|| panic!("no line {start}"))
+                        .to_string();
+                    assert!(!why.is_empty() && !why.contains("zip"), "{start}{why}");
+                    said.push(why);
+                }
+            }
+            // Both lines give a reason alike, and no two reasons read the same.
+            assert!(said.chunks(2).all(|pair| pair[0] == pair[1]), "{said:?}");
+            said.dedup();
+            assert_eq!(said.len(), 4, "{said:?}");
+        }
+    }
+
     /// what the program gives comes at any moment, so it makes no control anew: the focus
     /// stays, on Send and on Copy Link, which then give the address the program put in the link's
     /// place, as the link does; the link is laid out anew. The session's lines are the model's.
@@ -2280,7 +2329,8 @@ mod tests {
             let reads = (bench.harness.get_widget_with_id(segment).children())
                 .iter()
                 .any(|label| {
-                    (label.downcast::<Label>()).is_some_and(|label| &**label.inner().text() == text)
+                    (label.downcast::<Elided>())
+                        .is_some_and(|label| &**label.inner().text() == text)
                 });
             assert!(reads, "the segment reads {text}");
             click(&mut bench, segment);

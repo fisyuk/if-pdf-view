@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 
 use ifpdf_view_document::testing::{
     cmyk_profile, fields_for_pdf, icc_stream, made_csv, objects_pages_pdf, pale_cmyk_profile,
-    profile_of, profile_of_black, separation,
+    printed_pdf, profile_of, profile_of_black, separation,
 };
 use ifpdf_view_document::{ColorWalk, FileInfo, WalkEnd, WalkStop};
 use ifpdf_view_drawing::{
@@ -19,7 +19,7 @@ use super::over::pick;
 use super::profiles::hold;
 use super::*;
 
-use crate::{Near, Origin, PAGES};
+use crate::{Invocation, Near, Origin, PAGES, WindowRequest};
 
 /// The extension the tests give by where no guest is asked.
 const GIVER: &str = "giver";
@@ -231,9 +231,13 @@ fn sheet(intent: &[u8]) -> Vec<u8> {
 struct Desk {
     /// What its command gives; nothing takes back.
     gives: Option<wire::ProfileFile>,
+    /// What its next command answers with in place of that.
+    on_open: Option<wire::Effect>,
     panics: bool,
     /// The news of a profile, each with the answer to the query asked within it.
     news: Vec<(wire::Request, Option<wire::SimulationProfile>)>,
+    /// Whose profile it was at each news of a document opened.
+    opened: Vec<Option<wire::Giver>>,
 }
 
 /// An extension with the command `<id>.give` alone.
@@ -273,16 +277,29 @@ impl wire::Guest for Hand {
     ) -> Result<wire::Response, wire::Failure> {
         match &request {
             wire::Request::Run { .. } => {
-                let desk = self.1.lock().unwrap();
+                let mut desk = self.1.lock().unwrap();
                 if desk.panics {
                     drop(desk);
                     panic!("the guest breaks");
                 }
                 let given = desk.gives.clone();
+                let on_open = desk.on_open.take();
                 Ok(wire::Response::Ran {
                     output: json!({}),
-                    effects: vec![wire::Effect::SimulationProfile { given }],
+                    effects: vec![on_open.unwrap_or(wire::Effect::SimulationProfile { given })],
                 })
+            }
+            wire::Request::Opened { window, .. } => {
+                let told = match reach.ask(wire::Query::SimulationProfile { window: *window })? {
+                    wire::Answer::SimulationProfile(told) => told.expect("a document"),
+                    other => panic!("{other:?}"),
+                };
+                self.1.lock().unwrap().opened.push(told.given);
+                Ok(wire::Response::Done)
+            }
+            wire::Request::SimulationOnOpenRefused { .. } => {
+                self.1.lock().unwrap().news.push((request, None));
+                Ok(wire::Response::Done)
             }
             wire::Request::Simulation { window }
             | wire::Request::SimulationRefused { window, .. } => {
@@ -306,6 +323,37 @@ fn hand(bench: &mut Bench, origin: Origin, id: &'static str) -> Arc<Mutex<Desk>>
     desk
 }
 
+/// The attendant of a [`Hand`]: as it hears that its extension is on, it asks for the command of this
+/// id in no window.
+struct Asks(Option<&'static str>);
+
+impl crate::Attendant for Asks {
+    fn news(&mut self, cx: &mut crate::Attending<'_>, news: crate::News) {
+        if let (crate::News::On, Some(id)) = (news, self.0) {
+            let run = Invocation {
+                id: id.to_string(),
+                settings: json!({}),
+            };
+            cx.request(WindowRequest::Run { window: None, run });
+        }
+    }
+
+    fn turn(&mut self, _: &mut crate::Attending<'_>) -> crate::Turn {
+        crate::Turn::default()
+    }
+}
+
+/// [`hand`] of a module with the attendant [`Asks`].
+fn attended(bench: &mut Bench, id: &'static str, asks: Option<&'static str>) -> Arc<Mutex<Desk>> {
+    let desk: Arc<Mutex<Desk>> = Arc::default();
+    let of = Arc::clone(&desk);
+    let make: crate::GuestMaker = Arc::new(move || Box::new(Hand(id, Arc::clone(&of))));
+    let own = Box::new(move |r: &mut crate::Registrar| r.attendant(Box::new(Asks(asks))));
+    (bench.registrar.guest_module_with(make, own)).expect("the module registers");
+    points(bench);
+    desk
+}
+
 /// Runs the command of the guest `id`, which gives `gives`; the gift is read.
 fn gives(bench: &mut Bench, id: &str, desk: &Mutex<Desk>, gives: Option<(&str, &[u8])>) {
     desk.lock().unwrap().gives = gives.map(|(name, icc)| wire::ProfileFile {
@@ -314,6 +362,42 @@ fn gives(bench: &mut Bench, id: &str, desk: &Mutex<Desk>, gives: Option<(&str, &
     });
     bench.run(&format!("{id}.give"), json!({}));
     bench.session.settle(&bench.jobs);
+}
+
+/// Runs the command of the guest `id` in no window, which gives `gives` for the files opened; the
+/// gift is read.
+fn gives_on_open(
+    bench: &mut Bench,
+    id: &str,
+    desk: &Mutex<Desk>,
+    gives: Option<(&str, &[u8])>,
+    files: wire::OpenedFiles,
+) {
+    asks_on_open(bench, id, desk, gives, files);
+    bench.session.settle(&bench.jobs);
+}
+
+/// [`gives_on_open`], the gift due.
+fn asks_on_open(
+    bench: &mut Bench,
+    id: &str,
+    desk: &Mutex<Desk>,
+    gives: Option<(&str, &[u8])>,
+    files: wire::OpenedFiles,
+) {
+    desk.lock().unwrap().on_open = Some(on_open(gives, files));
+    let mut cx = RunContext::new(&mut bench.session, None, &bench.jobs);
+    let registry = bench.registrar.registry();
+    let ran = registry.run_json(&mut cx, &format!("{id}.give"), json!({}));
+    ran.expect("it runs in no window");
+}
+
+fn on_open(gives: Option<(&str, &[u8])>, files: wire::OpenedFiles) -> wire::Effect {
+    let given = gives.map(|(name, icc)| wire::ProfileFile {
+        name: name.to_string(),
+        icc: icc.into(),
+    });
+    wire::Effect::SimulationOnOpen { given, files }
 }
 
 fn window_of(render: &Arc<Engine>) -> Bench {
@@ -352,15 +436,18 @@ fn take_back(bench: &mut Bench) {
 
 /// The name of the profile in force in the bench's window, and who gave one.
 fn in_force(bench: &Bench) -> (String, Option<wire::Giver>) {
-    let window = bench.window.0;
-    let query = wire::Query::SimulationProfile { window };
+    in_force_in(bench, bench.window)
+}
+
+fn in_force_in(bench: &Bench, window: WindowId) -> (String, Option<wire::Giver>) {
+    let query = wire::Query::SimulationProfile { window: window.0 };
     let wire::Answer::SimulationProfile(Some(told)) = bench.session.answer_for_test(query) else {
         panic!("a document is shown");
     };
     let name = match told.simulation {
         wire::Simulation::Own { description } => description.expect("a name"),
         wire::Simulation::Given { name, .. } => name,
-        other => panic!("{other:?}"),
+        wire::Simulation::BuiltIn { .. } => "built-in".to_string(),
     };
     (name, told.given)
 }
@@ -872,6 +959,45 @@ fn a_gift_goes_with_its_giver() {
     (bench.session.set_extension("two", false)).expect("it is switched");
     bench.session.settle(&bench.jobs);
     assert_eq!(in_force(&bench), ("File".to_string(), None), "switched off");
+    (bench.session.set_extension("two", true)).expect("it is switched");
+    bench.session.settle(&bench.jobs);
+
+    // For the files opened: the one refused takes the files it was for with it.
+    let path = folder.file("sheet.pdf", &sheet(&own));
+    let opens = |bench: &mut Bench| {
+        bench.open(&path);
+        bench.session.settle(&bench.jobs);
+        name(bench)
+    };
+    let (every, without) = (wire::OpenedFiles::Every, wire::OpenedFiles::WithoutOwn);
+    gives_on_open(&mut bench, "one", &one, Some(("", &press)), every);
+    let _ = (news(&one), news(&two));
+    gives_on_open(&mut bench, "one", &one, Some(("Screen", &rgb)), without);
+    let refused = wire::Request::SimulationOnOpenRefused {
+        name: "Screen".to_string(),
+        reason: wire::ProfileRefused::NotCmyk("RGB".to_string()),
+    };
+    let told: Vec<_> = news(&one).into_iter().map(|(news, _)| news).collect();
+    assert_eq!((told, news(&two).len()), (vec![refused], 0));
+    assert_eq!(opens(&mut bench), "Press", "the one before stands");
+    gives_on_open(&mut bench, "two", &two, None, every);
+    assert_eq!(opens(&mut bench), "Press", "it is not its own to take back");
+    // Its own goes, in force and still being read.
+    asks_on_open(&mut bench, "one", &one, Some(("", &press)), every);
+    gives_on_open(&mut bench, "one", &one, None, every);
+    assert_eq!(opens(&mut bench), "File", "taken back as it is read");
+
+    // No window is under a gift of the one that breaks.
+    let (mut bench, [one, two]) = bench_of();
+    gives_on_open(&mut bench, "one", &one, Some(("", &press)), every);
+    assert_eq!(name(&bench), "File");
+    one.lock().unwrap().panics = true;
+    (bench.try_run("one.give", json!({}))).expect_err("it breaks");
+    bench.session.settle(&bench.jobs);
+    two.lock().unwrap().opened.clear();
+    assert_eq!(opens(&mut bench), "File", "stopped");
+    // Not under it for a moment, till the end of its giver takes it back.
+    assert_eq!(two.lock().unwrap().opened, [None]);
 
     let (mut bench, [one, _]) = bench_of();
     gives(&mut bench, "one", &one, Some(("", &press)));
@@ -932,7 +1058,12 @@ fn the_warnings_follow_the_given_profile() {
 fn an_extension_gives_a_profile_and_hears_of_it() {
     let folder = Folder::new("simulation-effect");
     let [press, own, _] = profiles();
-    for origin in [Origin::BuiltIn, Origin::Outside] {
+    let every = wire::OpenedFiles::Every;
+    for (origin, opening) in [
+        (Origin::BuiltIn, None),
+        (Origin::Outside, None),
+        (Origin::Outside, Some(on_open(None, every))),
+    ] {
         let mut bench = window_of(&Engine::holding(Held::Nothing));
         let desk = hand(&mut bench, origin, "one");
         points(&mut bench);
@@ -943,6 +1074,7 @@ fn an_extension_gives_a_profile_and_hears_of_it() {
             icc: press.as_slice().into(),
         });
         if origin == Origin::Outside {
+            desk.lock().unwrap().on_open = opening;
             let ran = bench.try_run("one.give", json!({}));
             assert_eq!(ran.expect_err("it is stopped").code, "extension.stopped");
             assert_eq!(in_force(&bench), ("File".to_string(), None));
@@ -1039,4 +1171,192 @@ fn the_words_name_the_given_profile() {
         let same = "converted to Other, another profile of the same name";
         assert!(said.contains(same), "{said}");
     }
+}
+
+
+
+
+#[test]
+fn a_profile_for_the_files_opened_is_there_before_their_first_picture() {
+    let folder = Folder::new("simulation-on-open");
+    let [press, own, _] = profiles();
+    let (every, without) = (wire::OpenedFiles::Every, wire::OpenedFiles::WithoutOwn);
+    let render = Engine::holding(Held::Nothing);
+    let mut bench = window_of(&render);
+    let one = hand(&mut bench, Origin::Module, "one");
+    points(&mut bench);
+    let (first, second) = (bench.window, bench.session.open_window());
+    bench.session.set_area(second, 400.0, 300.0, 1.0);
+    let of_file = printed_pdf(Some(own));
+    let file = folder.file("file.pdf", &of_file);
+    let plain = folder.file("plain.pdf", &printed_pdf(None));
+    let under = output(&press);
+    let asked = || std::mem::take(&mut *render.asked.lock().unwrap());
+    let opens = |bench: &mut Bench, path: &Path| {
+        bench.run_in(
+            second,
+            "file.open",
+            json!({ "path": path.to_str().unwrap() }),
+        );
+        bench.session.settle(&bench.jobs);
+    };
+    let both = |bench: &Bench| [first, second].map(|window| in_force_in(bench, window).0);
+
+    bench.open(&file);
+    bench.session.settle(&bench.jobs);
+    asked();
+    gives_on_open(&mut bench, "one", &one, Some(("", &press)), every);
+    assert_eq!(in_force(&bench), ("File".to_string(), None), "set");
+    assert_eq!(asked(), [], "set");
+    one.lock().unwrap().opened.clear();
+
+    opens(&mut bench, &file);
+    assert_eq!(both(&bench), ["File", "Press"], "opened");
+    let of_press = asked();
+    assert!(!of_press.is_empty() && of_press.iter().all(|output| *output == under));
+    assert_eq!(one.lock().unwrap().opened, [Some(wire::Giver::Asking)]);
+
+    one.lock().unwrap().gives = None;
+    bench.run_in(second, "one.give", json!({}));
+    bench.session.settle(&bench.jobs);
+    assert_eq!(both(&bench), ["File", "File"], "none for the window");
+    std::fs::write(&file, [&of_file[..], b"\n"].concat()).expect("the file is written");
+    let before = bench.session.view(second).and_then(View::document);
+    bench.run_in(second, "file.reload", json!({}));
+    bench.session.settle(&bench.jobs);
+    assert_ne!(bench.session.view(second).and_then(View::document), before);
+    assert_eq!(both(&bench), ["File", "File"], "read again");
+    opens(&mut bench, &file);
+    assert_eq!(both(&bench), ["File", "Press"], "opened again");
+
+    gives_on_open(&mut bench, "one", &one, Some(("", &press)), without);
+    asked();
+    opens(&mut bench, &file);
+    assert_eq!(both(&bench), ["File", "File"], "it has its own");
+    assert!(
+        asked().iter().all(|output| *output != under),
+        "it has its own"
+    );
+    for again in [false, true] {
+        opens(&mut bench, &plain);
+        assert_eq!(both(&bench), ["File", "Press"], "without its own, {again}");
+        let asked = asked();
+        assert!(again || !asked.is_empty());
+        assert!(asked.iter().all(|output| *output == under), "{again}");
+    }
+
+    gives_on_open(&mut bench, "one", &one, None, every);
+    assert_eq!(both(&bench), ["File", "Press"], "taken back");
+    assert_eq!(asked(), [], "taken back");
+    opens(&mut bench, &plain);
+    assert_eq!(both(&bench), ["File", "built-in"], "opened after that");
+}
+
+/// Opens the file at `path` and waits until its document is sent, no poll having taken it.
+fn opens_unpolled(bench: &mut Bench, path: &Path) {
+    bench.open(path);
+    let start = crate::hang_tests::start();
+    while (bench.woken.load(Ordering::SeqCst) as u64) < bench.jobs.given() {
+        start.check("every job given tells");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Whether the session asks for a poll at once.
+fn wakes_now(bench: &Bench) -> bool {
+    let at = bench.session.wake_at();
+    at.is_some_and(|at| at <= Instant::now())
+}
+
+
+
+#[test]
+fn a_file_opened_waits_for_the_profile_that_comes() {
+    let folder = Folder::new("simulation-door");
+    let [press, own, _] = profiles();
+    let (every, without) = (wire::OpenedFiles::Every, wire::OpenedFiles::WithoutOwn);
+    let plain = folder.file("plain.pdf", &printed_pdf(None));
+    let after = folder.file("after.pdf", &printed_pdf(None));
+    let of_own = folder.file("own.pdf", &printed_pdf(Some(own)));
+    let under = output(&press);
+    let ends_by_press_alone = |bench: &Bench, render: &Engine| {
+        // Its opening is over: nothing of it is kept.
+        let opens = bench.session.opening_path(bench.window);
+        assert!(!bench.view().being_opened() && opens.is_none(), "{opens:?}");
+        let asked = render.asked.lock().unwrap();
+        assert!(!asked.is_empty() && asked.iter().all(|output| *output == under));
+    };
+    // The file at `path` is read, then the profile given, then comes the first poll.
+    let due = |path: &Path| {
+        let render = Engine::holding(Held::Nothing);
+        let mut bench = window_of(&render);
+        let one = attended(&mut bench, "one", None);
+        bench.session.settle(&bench.jobs);
+        opens_unpolled(&mut bench, path);
+        asks_on_open(&mut bench, "one", &one, Some(("", &press)), without);
+        bench.session.poll(&bench.jobs);
+        (render, bench, one)
+    };
+
+    // The profile is read: the loop sleeps, and another file opened takes the place of the first.
+    let (render, mut bench, one) = due(&plain);
+    assert!(bench.view().being_opened() && bench.view().document().is_none());
+    assert!(!wakes_now(&bench), "a poll without a pause");
+    bench.open(&after);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(bench.view().document_name(), Some("after.pdf"));
+    assert_eq!(one.lock().unwrap().opened, [Some(wire::Giver::Asking)]);
+    ends_by_press_alone(&bench, &render);
+
+    // An extension gives it as it hears that it is on.
+    let render = Engine::holding(Held::Nothing);
+    let mut bench = window_of(&render);
+    bench.session.set_reading(Duration::ZERO);
+    let one = attended(&mut bench, "one", Some("one.give"));
+    one.lock().unwrap().on_open = Some(on_open(Some(("", &press)), every));
+    opens_unpolled(&mut bench, &plain);
+    bench.session.poll(&bench.jobs);
+    let view = bench.view();
+    assert!(view.being_opened() && !view.stands_still(), "it waits");
+    let mut cx = RunContext::new(&mut bench.session, None, &bench.jobs);
+    assert!(bench.registrar.registry().run_asked(&mut cx));
+    bench.session.settle(&bench.jobs);
+    assert_eq!(one.lock().unwrap().opened, [Some(wire::Giver::Asking)]);
+    ends_by_press_alone(&bench, &render);
+
+    // It is not for a file with a profile of its own.
+    let (render, mut bench, _) = due(&of_own);
+    assert!(bench.view().document().is_some(), "nothing to wait for");
+    bench.session.settle(&bench.jobs);
+    assert_eq!(in_force(&bench), ("File".to_string(), None));
+    let asked = render.asked.lock().unwrap();
+    assert!(asked.iter().all(|output| *output != under));
+
+    // One stands while the next is read, and either alone is for this file.
+    for (stands, comes, by) in [(every, without, "File"), (without, every, "Press")] {
+        let mut bench = window_of(&Engine::holding(Held::Nothing));
+        let one = attended(&mut bench, "one", None);
+        gives_on_open(&mut bench, "one", &one, Some(("", &press)), stands);
+        opens_unpolled(&mut bench, &of_own);
+        asks_on_open(&mut bench, "one", &one, Some(("", &press)), comes);
+        bench.session.poll(&bench.jobs);
+        assert!(bench.view().being_opened(), "{by}: it waits");
+        bench.session.settle(&bench.jobs);
+        assert_eq!(in_force(&bench).0, by);
+    }
+}
+
+
+
+#[test]
+fn a_file_that_waited_for_nothing_wakes_the_loop() {
+    let folder = Folder::new("simulation-door-wakes");
+    let mut bench = window_of(&Engine::holding(Held::Nothing));
+    attended(&mut bench, "one", None);
+    opens_unpolled(&mut bench, &folder.file("plain.pdf", &printed_pdf(None)));
+    bench.session.poll(&bench.jobs);
+    assert!(bench.view().document().is_none(), "it waits");
+    assert!(bench.session.busy() && wakes_now(&bench));
+    bench.session.poll(&bench.jobs);
+    assert!(bench.view().document().is_some());
 }

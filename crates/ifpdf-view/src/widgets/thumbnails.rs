@@ -316,6 +316,12 @@ impl Grid {
         }
     }
 
+    /// It is about to move as the pointer leaves the drawer, whose blanks close: no change over it, which
+    /// the frame would make up for.
+    pub(crate) fn settle(this: &mut WidgetMut<'_, Self>) {
+        (this.widget.stood, this.widget.before) = (None, None);
+    }
+
     /// The cell of a page, where there is one.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) fn cell(&self, page: usize) -> Option<WidgetId> {
@@ -337,9 +343,15 @@ impl Grid {
     /// How far the drawer is to be scrolled so that one page keeps its height in the view, asked
     /// once after the grid's geometry or the rows above it changed: the page shown if it was in
     /// view, else the first page in view.
-    pub(crate) fn kept(&mut self) -> Option<f64> {
+    ///
+    /// `held`: with the pointer over the drawer what is above the grid is made up for already,
+    /// and only a change of the grid's own is left.
+    pub(crate) fn kept(&mut self, held: bool) -> Option<f64> {
         let before = self.before.take()?;
         let now = self.stood.as_ref()?;
+        if held && Rc::ptr_eq(&before.geometry, &now.geometry) {
+            return None;
+        }
         let top = |stood: &Stood, page| stood.top + stood.geometry.place(page).y0;
         let rows = (before.geometry).rows_in(-before.top, -before.top + before.view);
         let pages = before.geometry.pages(rows);
@@ -1002,7 +1014,7 @@ mod tests {
                     ..start.clone()
                 };
                 harness.edit_widget(GRID, |mut grid| Grid::set(&mut grid, next, None));
-                let by = harness.edit_widget(GRID, |grid| grid.widget.kept());
+                let by = harness.edit_widget(GRID, |grid| grid.widget.kept(false));
                 harness.edit_widget(BOX, |mut scroll| {
                     Scroll::by(&mut scroll, by.unwrap_or_default());
                 });

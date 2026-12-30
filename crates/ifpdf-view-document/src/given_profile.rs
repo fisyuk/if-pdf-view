@@ -30,7 +30,8 @@ pub enum ProfileRefused {
     TooLarge,
     /// No ICC profile.
     NotIcc,
-    /// Not whole, or the engine cannot read it.
+    /// Not whole: the size field is not its length, or its table of tags or the data of a tag is not
+    /// in it. Also one the engine cannot read.
     Damaged,
     /// Of five inks to fifteen: how many.
     TooManyInks(u8),
@@ -59,6 +60,9 @@ impl GivenProfile {
         // (`intent_profile.rs`).
         let size = (bytes.first_chunk::<4>()).map(|size| u32::from_be_bytes(*size));
         if size.map(u64::from) != u64::try_from(bytes.len()).ok() {
+            return Err(ProfileRefused::Damaged);
+        }
+        if !tags_whole(&bytes) {
             return Err(ProfileRefused::Damaged);
         }
         // 7.2.6: the data space; `5CLR` to `FCLR` are of five components to fifteen.
@@ -94,6 +98,30 @@ impl GivenProfile {
             }),
         })
     }
+}
+
+/// Whether the table of tags and the data it names are in the profile (ICC.1:2022, 7.3). A file
+/// broken off in its copying may keep its length, with zeros for the rest: a tag there begins with
+/// no type (clause 10).
+fn tags_whole(bytes: &[u8]) -> bool {
+    let number = |four: &[u8; 4]| usize::try_from(u32::from_be_bytes(*four)).ok();
+    let Some((head, rest)) = bytes.split_first_chunk::<LEAST>() else {
+        return false;
+    };
+    // The count comes from the file: the table it asks for is in the file, or is not taken.
+    let table = (head.last_chunk().and_then(number))
+        .and_then(|tags| tags.checked_mul(12))
+        .and_then(|length| rest.get(..length));
+    table.is_some_and(|table| {
+        let entries = table.as_chunks::<4>().0.as_chunks::<3>().0;
+        entries.iter().all(|[_, offset, size]| {
+            let kind = (number(offset).zip(number(size))).and_then(|(offset, size)| {
+                bytes.get(offset..offset.checked_add(size)?)?;
+                bytes.get(offset..)?.first_chunk::<4>()
+            });
+            kind.is_some_and(|kind| kind != &[0; 4])
+        })
+    })
 }
 
 fn signature(four: &[u8]) -> String {
@@ -195,6 +223,36 @@ mod tests {
         for (what, bytes, reason) in cases {
             let read = GivenProfile::read("Name", Arc::from(bytes));
             assert_eq!(read.err(), Some(reason), "{what}");
+        }
+    }
+
+    /// A file broken off in its copying is called damaged, whatever its header says it is. Defect:
+    /// its links are taken for missing, or give wrong colors without a word.
+    #[test]
+    fn a_profile_without_the_data_of_its_tags_is_damaged() {
+        let whole = cmyk_profile("Press");
+        // Zeros from the middle of the data on, the size kept.
+        let mut zeroed = whole.clone();
+        zeroed[whole.len() / 2..].fill(0);
+        let mut six = zeroed.clone();
+        six[16..20].copy_from_slice(b"6CLR");
+        let with = |at: usize, number: u32| {
+            let mut bytes = whole.clone();
+            bytes[at..at + 4].copy_from_slice(&number.to_be_bytes());
+            bytes
+        };
+        let length = u32::try_from(whole.len()).expect("a small profile");
+        let cases = [
+            ("zeros", zeroed),
+            ("zeros, six inks", six),
+            // The first entry of the table: its signature at 132, offset at 136, size at 140.
+            ("a tag past the end", with(140, length)),
+            ("a tag's size over all numbers", with(140, u32::MAX)),
+            ("more tags than the file holds", with(128, u32::MAX)),
+        ];
+        for (what, bytes) in cases {
+            let read = GivenProfile::read("Name", Arc::from(bytes));
+            assert_eq!(read.err(), Some(ProfileRefused::Damaged), "{what}");
         }
     }
 

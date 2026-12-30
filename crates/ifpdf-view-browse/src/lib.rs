@@ -17,9 +17,10 @@ mod navigator;
 use ifpdf_view_extension::{About, Answer, Failure, Query, Reach, Shows};
 
 pub use ask::{
-    Beyond, CommentsAsk, CommentsRefused, CommentsRefusedAsk, CommentsTold, Date, FileComment,
-    FileComments, FileReply, FileStatus, GapsAsk, NotRead, ObjectProfile, ObjectProfiles,
-    PageIntents, ProfileUnread, ProfilesAsk,
+    Beyond, CommentsAsk, CommentsRefused, CommentsRefusedAsk, CommentsTold, Date, FileBeside,
+    FileComment, FileComments, FileRefused, FileReply, FileStatus, FileVersion, GapsAsk,
+    GivenStatus, NotRead, ObjectProfile, ObjectProfiles, PageIntents, ProfileUnread, ProfilesAsk,
+    Written,
 };
 pub use comments::{COMMENTS, CommentsDrawer, comments_on_page};
 pub use document::{DOCUMENT, Document, FONTS, TREE_CAP};

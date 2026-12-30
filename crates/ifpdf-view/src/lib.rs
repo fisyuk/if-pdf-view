@@ -48,6 +48,7 @@
 //!
 //!
 //!
+//!
 
 #![deny(unsafe_code)]
 #![cfg_attr(
@@ -68,7 +69,7 @@ use std::sync::Arc;
 
 use ifpdf_view_commands::updates::UpdateCommands;
 use ifpdf_view_commands::{ENGLISH_TEXTS, RUSSIAN_TEXTS, TextKey, Texts};
-use ifpdf_view_commands::{Error, Extension, Language, Registrar, ViewWithout};
+use ifpdf_view_commands::{Error, Extension, Language, Registrar, Values, ViewWithout};
 use ifpdf_view_help::{Added, Help};
 use ifpdf_view_updates::{Source, System, replace};
 
@@ -82,9 +83,9 @@ mod app;
 mod callout;
 mod clipboard;
 mod content;
-#[cfg(any(target_os = "windows", target_os = "linux", test))]
 mod copies;
 mod dialog;
+mod ending;
 mod export;
 mod file_question;
 mod frame;
@@ -93,7 +94,9 @@ mod hang_tests;
 mod help_pictures;
 mod help_select;
 mod help_window;
+mod hold;
 mod keys;
+mod licenses;
 mod log_window;
 mod logo;
 mod menu;
@@ -107,6 +110,7 @@ mod pointer;
 mod program_log;
 mod question;
 mod renderer;
+mod report_shot;
 mod report_window;
 mod reticle;
 mod scene;
@@ -152,8 +156,14 @@ pub struct Identity {
     /// The application ID the system knows it by (reverse DNS, as [`APP_ID`]): on Linux, each
     /// window's Wayland app ID, which matches the window to its desktop entry; `None`: no such ID.
     pub app_id: Option<&'static str>,
-    /// The name a person sees.
+    /// The name a person sees: in the menus, the messages, the help, the About window and what
+    /// `--version` writes.
     pub name: String,
+    /// The picture of its About window; `None`: the window shows none. The icons of its windows, of
+    /// the taskbar and of the Dock come from the program's own package instead: resource 1 of its
+    /// `.exe` on Windows, the desktop entry [`Identity::app_id`] names on Linux, its bundle on
+    /// macOS.
+    pub icon: Option<Icon>,
     pub version: String,
     /// The release build it is of; `None`: a development build.
     pub build: Option<Build>,
@@ -196,6 +206,7 @@ impl Identity {
             id: id.into(),
             app_id: None,
             name: name.into(),
+            icon: None,
             version: version.into(),
             build: None,
             source: None,
@@ -222,6 +233,7 @@ impl Identity {
             }),
             site: Some("https://ifpdf.app"),
             app_id: Some(APP_ID),
+            icon: Some(Icon::view()),
             reports: Reports {
                 page: Some("https://report.ifpdf.app/"),
                 service: Some(ifpdf_view_commands::problem::send::Service {
@@ -231,6 +243,32 @@ impl Identity {
                 listener: None,
             },
             ..Identity::new("ifpdf-view", "ifPDF View", env!("CARGO_PKG_VERSION"))
+        }
+    }
+}
+
+/// The picture of a program's About window ([`Identity::icon`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Icon(pub(crate) logo::Kind);
+
+impl Icon {
+    /// The program's own: a square PNG of 176 to 1024 pixels a side, shown 88 points wide. Another
+    /// file refuses the start.
+    pub const fn png(file: &'static [u8]) -> Icon {
+        Icon(logo::Kind::Png(file))
+    }
+
+    /// ifPDF View's own, which may stand for ifPDF View alone (`logo.rs`).
+    const fn view() -> Icon {
+        Icon(logo::Kind::View)
+    }
+}
+
+impl fmt::Debug for Icon {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            logo::Kind::View => write!(f, "Icon(View)"),
+            logo::Kind::Png(file) => write!(f, "Icon(PNG of {} bytes)", file.len()),
         }
     }
 }
@@ -280,7 +318,7 @@ impl Build {
     }
 }
 
-/// Why the application did not run.
+/// Why the application did not run, or not on.
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum RunError {
@@ -295,6 +333,11 @@ pub enum RunError {
         /// What was refused, in the words of the graphics library.
         detail: String,
     },
+    /// The graphics device of a program that ran was lost, and there was no other.
+    GraphicsLost {
+        /// Whether the next start opens the files where they were.
+        kept: bool,
+    },
     /// `--draw-scene` stopped, with its line.
     Scene(String),
     /// The first argument is an option the program does not have.
@@ -304,17 +347,28 @@ pub enum RunError {
         /// The options it has, as `--help` writes them.
         options: String,
     },
+    /// A parameter of the program ([`App::parameter`]) is given wrong. The value is in none of
+    /// this: it may be somebody's data, and the words go to a log.
+    Parameter {
+        /// Without the hyphens.
+        name: &'static str,
+        /// What is wrong with it, in English.
+        fault: &'static str,
+        /// The options the program has, as `--help` writes them.
+        options: String,
+    },
 }
 
 impl RunError {
     /// The exit code `main` ends the program with: 2 for a wrong command line, 1 for a start that
-    /// failed.
+    /// failed or graphics lost for good.
     pub fn exit_code(&self) -> u8 {
         match self {
-            RunError::Option { .. } => 2,
+            RunError::Option { .. } | RunError::Parameter { .. } => 2,
             RunError::Start(_)
             | RunError::Windowing(_)
             | RunError::Graphics { .. }
+            | RunError::GraphicsLost { .. }
             | RunError::Scene(_) => 1,
         }
     }
@@ -327,10 +381,18 @@ impl fmt::Display for RunError {
             RunError::Windowing(why) => write!(f, "the windowing system refused: {why}"),
             RunError::Graphics { driver: false, .. } => write!(f, "no graphics driver was found"),
             RunError::Graphics { detail, .. } => write!(f, "the graphics did not start: {detail}"),
+            RunError::GraphicsLost { .. } => {
+                write!(f, "the graphics device was lost, and there is no other")
+            }
             RunError::Scene(line) => write!(f, "{line}"),
             RunError::Option { given, options } => {
                 write!(f, "unknown option {given}\n\n{options}")
             }
+            RunError::Parameter {
+                name,
+                fault,
+                options,
+            } => write!(f, "option --{name}: {fault}\n\n{options}"),
         }
     }
 }
@@ -382,9 +444,39 @@ impl Updates {
     }
 }
 
+/// A parameter of a program built on View: `--<name> <value>` before the files
+/// ([`App::parameter`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parameter {
+    /// Without the hyphens: `[a-z][a-z0-9-]*`, at most 64 bytes.
+    pub name: &'static str,
+    /// What stands for the value in `--help`: `<number>`.
+    pub value: &'static str,
+    /// What it is for, a line of `--help`, in English as the rest of it.
+    pub about: &'static str,
+}
+
+/// The most bytes of a parameter's name.
+pub(crate) const NAME: usize = 64;
+/// The most parameters of one program.
+pub(crate) const PARAMETERS: usize = 16;
+/// The most bytes of one value.
+pub(crate) const VALUE: usize = 4096;
+/// The options every program has, without the hyphens: no parameter may be named so.
+const OWN_OPTIONS: [&str; 4] = ["help", "version", "draw-scene", "finish-update"];
+
+/// Whether `name` has the form of a parameter's name.
+pub(crate) fn names_a_parameter(name: &str) -> bool {
+    let rest = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-';
+    name.len() <= NAME
+        && name.starts_with(|first: char| first.is_ascii_lowercase())
+        && name.bytes().all(rest)
+}
+
 /// The application: its identity and the registrar of its extensions, View's own first.
 pub struct App {
     identity: Identity,
+    parameters: Vec<Parameter>,
     registrar: Registrar,
     /// A refusal of View's own extension, reported by `extension` and `run`.
     refused: Option<Error>,
@@ -408,9 +500,11 @@ impl App {
     /// start.
     pub fn without(identity: Identity, ids: &'static [&'static str]) -> App {
         let mut registrar = Registrar::new();
+        registrar.program(&identity.id, &identity.name);
         let refused = registrar.add(&ViewWithout(ids)).err();
         App {
             identity,
+            parameters: Vec::new(),
             registrar,
             refused,
             reclaim: None,
@@ -481,6 +575,51 @@ impl App {
         self
     }
 
+    /// Gives the program a parameter of its own, called once for each: `--<name> <value>`, any of
+    /// them in any order before the files, `acme-proof --job 17 a.pdf`. What a start gave is told
+    /// to every attendant by [`Attendant::started`](ifpdf_view_commands::Attendant::started), with
+    /// the files and the window of that start, also where a running copy of the program took it.
+    ///
+    /// On macOS a running copy takes a start from a new process of the program alone: `open -n -a
+    /// <program> <file> --args --job 17`, the same by `NSWorkspace` with a new instance, or the
+    /// file in the bundle. Without `-n` beside a running copy the file comes and the value does
+    /// not, and nobody can tell that there was one; with none running both come. A caller in a
+    /// sandbox can give no arguments
+    /// (<https://developer.apple.com/documentation/appkit/nsworkspace/openconfiguration/arguments>),
+    /// and a double click and Open With carry files alone.
+    ///
+    /// The argument after the name is the value whatever it looks like, an empty one too; there is
+    /// no form `--<name>=<value>`. A start without a value, with one given twice, over 4096 bytes
+    /// or not Unicode ends with an error that does not hold the value.
+    ///
+    /// Refused, and the start stops: a name of another form than [`Parameter::name`] says, one
+    /// named before, `help`, `version`, `draw-scene`, `finish-update`, a 17th parameter.
+    ///
+    /// A value is foreign text and no secret. On Linux every user of the machine can read a command
+    /// line by default (<https://man7.org/linux/man-pages/man5/proc.5.html>, `hidepid=0`). View
+    /// neither runs a value nor keeps it nor writes it into a log; what the program does with one,
+    /// it checks itself.
+    pub fn parameter(mut self, parameter: Parameter) -> Result<App, Error> {
+        if let Some(error) = self.refused.take() {
+            return Err(error);
+        }
+        let name = parameter.name;
+        let reason = if !names_a_parameter(name) {
+            "is not of the form [a-z][a-z0-9-]*, at most 64 bytes"
+        } else if OWN_OPTIONS.contains(&name) {
+            "is an option of every program"
+        } else if self.parameters.iter().any(|named| named.name == name) {
+            "is named twice"
+        } else if self.parameters.len() == PARAMETERS {
+            "is over the 16 a program may have"
+        } else {
+            self.parameters.push(parameter);
+            return Ok(self);
+        };
+        let reason = format!("the parameter {name:?} {reason}");
+        Err(program_failed(&self.identity, reason))
+    }
+
     pub fn identity(&self) -> &Identity {
         &self.identity
     }
@@ -519,8 +658,10 @@ impl App {
     /// for updates, if it does) and returns; with `--help` or `-h` first, its options;
     /// with `--draw-scene` first it draws the help's scenes named after it (`scene.rs`) and
     /// returns. Another option first is an error ([`RunError::exit_code`]); a first `--` ends the
-    /// options. Of outside extensions it loads those [`App::with_loader`] brings, else none. A start
-    /// that failed is told on the screen too, where nobody reads the standard error (`start_error`).
+    /// options. The program's own parameters ([`App::parameter`]) may stand before `--version`,
+    /// `--help`, `-h`, `--` and the files, but not before `--draw-scene`. Of outside extensions it
+    /// loads those [`App::with_loader`] brings, else none. A start that failed, or graphics lost for
+    /// good, is told on the screen too, where nobody reads the standard error (`start_error`).
     pub fn run(self) -> Result<(), RunError> {
         let identity = self.identity.clone();
         // The lock of the output ends with this statement: the window runs without it.
@@ -529,7 +670,11 @@ impl App {
         ran.inspect_err(|error| {
             let log = program_log::current();
             if let Some(log) = log {
-                log.tell(tracing::Level::ERROR, &format!("no start: {error}"));
+                let what = match error {
+                    RunError::GraphicsLost { .. } => "the program ends",
+                    _ => "no start",
+                };
+                log.tell(tracing::Level::ERROR, &format!("{what}: {error}"));
             }
             start_error::show(&identity, error, log.map(|log| log.path()));
         })
@@ -589,15 +734,28 @@ impl App {
         );
     }
 
-    /// Answers `--version`, `--help` and `--draw-scene` to `out`: `None`; else what the window
-    /// starts from.
+    /// [`App::launch_on`] this system.
     fn launch(
         self,
         arguments: impl Iterator<Item = OsString>,
         out: &mut dyn Write,
     ) -> Result<Option<Launch>, RunError> {
+        self.launch_on(cfg!(target_os = "macos"), arguments, out)
+    }
+
+    /// Answers `--version`, `--help` and `--draw-scene` to `out`: `None`; else what the window
+    /// starts from, the files and the values of the command line with it.
+    fn launch_on(
+        self,
+        macos: bool,
+        arguments: impl Iterator<Item = OsString>,
+        out: &mut dyn Write,
+    ) -> Result<Option<Launch>, RunError> {
         if let Some(error) = self.refused {
             return Err(RunError::Start(error));
+        }
+        if let Some(reason) = self.identity.icon.and_then(|icon| logo::refused(icon.0)) {
+            return Err(RunError::Start(program_failed(&self.identity, reason)));
         }
         let mut arguments = arguments.peekable();
         // Before everything else: the helper of an update draws nothing and loads nothing.
@@ -612,8 +770,23 @@ impl App {
             let drawn = scene::command_line(arguments, out).map_err(RunError::Scene);
             return drawn.map(|()| None);
         }
-        let first = arguments.next().unwrap_or_default();
-        let asked = asked(&first, cfg!(target_os = "macos"));
+        let help_text = || {
+            let text = options(program().as_deref(), &self.identity.id);
+            with_parameters(text, &self.parameters)
+        };
+        let mut line: Vec<OsString> = arguments.collect();
+        let values = match values(&self.parameters, &mut line, macos) {
+            Ok(values) => values,
+            Err((name, fault)) => {
+                return Err(RunError::Parameter {
+                    name,
+                    fault,
+                    options: help_text(),
+                });
+            }
+        };
+        let first = line.first().cloned().unwrap_or_default();
+        let asked = asked(&first, macos);
         if asked == Asked::Version {
             let text = about_window::of_the_file(&self.identity, self.registrar.text_tables());
             // A closed pipe is no fault of the program's.
@@ -624,14 +797,18 @@ impl App {
             return Ok(None);
         }
         if asked == Asked::Options {
-            let _ = writeln!(out, "{}", options(program().as_deref(), &self.identity.id))
-                .and_then(|()| out.flush());
+            let _ = writeln!(out, "{}", help_text()).and_then(|()| out.flush());
             return Ok(None);
         }
         if asked == Asked::Unknown {
+            let mut given = first.to_string_lossy().into_owned();
+            // Meant as a parameter, perhaps: then a value stands after it.
+            if !self.parameters.is_empty() {
+                given.truncate(given.find('=').unwrap_or(given.len()));
+            }
             return Err(RunError::Option {
-                given: first.to_string_lossy().into_owned(),
-                options: options(program().as_deref(), &self.identity.id),
+                given,
+                options: help_text(),
             });
         }
         // The Help window and its pictures' thread have it as long as the process lives.
@@ -644,8 +821,18 @@ impl App {
         let (identity, reclaim) = (self.identity, self.reclaim);
         let mut launch = Launch::new(identity, help, reclaim, registrar, self.load);
         launch.updates = updates;
+        launch.files = files(line.into_iter(), macos);
+        launch.values = values;
+        launch.named = self.parameters.iter().map(|own| own.name).collect();
         Ok(Some(launch))
     }
+}
+
+/// The refusal of what the program itself is given wrong, in words for its author.
+fn program_failed(identity: &Identity, reason: impl fmt::Display) -> Error {
+    Error::new("extension.failed")
+        .arg("id", &identity.id)
+        .arg("reason", reason)
 }
 
 /// The registrar with the commands of the updates, only for a program that looks for some: where the
@@ -671,7 +858,7 @@ pub(crate) use launch::Launch;
 
 /// In a module of its own, so that nothing else of the crate reaches the registrar.
 mod launch {
-    use super::{Arc, Help, Identity, Load, Path, Registrar};
+    use super::{Arc, Help, Identity, Load, Path, PathBuf, Registrar, Values};
 
     /// What the window starts from. Its registrar leaves it by [`Launch::into_registrar`] alone, so
     /// the program's loader runs before the points are given.
@@ -681,6 +868,12 @@ mod launch {
         pub(crate) reclaim: Option<Arc<dyn Fn() + Send + Sync>>,
         /// Where its updates come from, with a key.
         pub(crate) updates: Option<super::Updates>,
+        /// The files of the command line, as they stand there.
+        pub(crate) files: Vec<PathBuf>,
+        /// What it gives for the program's own parameters.
+        pub(crate) values: Values,
+        /// The names of the parameters it has.
+        pub(crate) named: Vec<&'static str>,
         registrar: Registrar,
         load: Option<Load>,
     }
@@ -698,6 +891,9 @@ mod launch {
                 help,
                 reclaim,
                 updates: None,
+                files: Vec::new(),
+                values: Values::default(),
+                named: Vec::new(),
                 registrar,
                 load,
             }
@@ -767,6 +963,40 @@ fn asked(first: &OsStr, macos: bool) -> Asked {
     }
 }
 
+/// Takes the `named` parameters that stand first in the `line`, each with the argument after it; or
+/// the parameter given wrong and its fault, never the value. The look passes over what macOS adds at
+/// a first start ([`asked`]), and only where a parameter follows is that taken too.
+fn values(
+    named: &[Parameter],
+    line: &mut Vec<OsString>,
+    macos: bool,
+) -> Result<Values, (&'static str, &'static str)> {
+    let before = |first: &OsString| macos && first.as_encoded_bytes().starts_with(b"-psn_");
+    let begins = usize::from(line.first().is_some_and(before));
+    let mut at = begins;
+    let mut values: Vec<(String, String)> = Vec::new();
+    while let Some(argument) = line.get(at) {
+        let name = argument.to_str().and_then(|text| text.strip_prefix("--"));
+        let Some(name) = (named.iter().map(|own| own.name)).find(|own| Some(*own) == name) else {
+            break;
+        };
+        if values.iter().any(|(given, _)| given == name) {
+            return Err((name, "is given twice"));
+        }
+        let value = line.get(at + 1).ok_or((name, "needs a value"))?;
+        let value = value.to_str().ok_or((name, "its value is not Unicode"))?;
+        if value.len() > VALUE {
+            return Err((name, "its value is over 4096 bytes"));
+        }
+        values.push((name.to_string(), value.to_string()));
+        at += 2;
+    }
+    if at > begins {
+        line.drain(..at);
+    }
+    Ok(Values::new(values))
+}
+
 /// The files of a command line that asks for the window: without what macOS adds at a first start
 /// ([`asked`]) and without the `--` that ends the options (Guideline 10).
 pub(crate) fn files(arguments: impl Iterator<Item = OsString>, macos: bool) -> Vec<PathBuf> {
@@ -779,6 +1009,18 @@ pub(crate) fn files(arguments: impl Iterator<Item = OsString>, macos: bool) -> V
 /// The program's own path.
 fn program() -> Option<PathBuf> {
     std::env::current_exe().ok()
+}
+
+/// The text of [`options`] with those of the program's own.
+fn with_parameters(text: String, parameters: &[Parameter]) -> String {
+    let Some((above, last)) = text.rsplit_once('\n').filter(|_| !parameters.is_empty()) else {
+        return text;
+    };
+    let mut text = above.replacen("[<option>]", "[<option>...]", 1);
+    for Parameter { name, value, about } in parameters {
+        text += &format!("\n  --{name} {value}\n{:15}{about}", "");
+    }
+    text + "\n" + last
 }
 
 /// What `--help` writes of the program `id`, by the name of its file `program`: a person copies the
@@ -806,15 +1048,20 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
 
-    use ifpdf_view_commands::{Error, Extension, GuestMaker, Registrar, Session};
+    use ifpdf_view_commands::{
+        Error, Extension, GuestMaker, Invocation, Language, Platform, Registrar, Session, TextKey,
+        WindowRequest,
+    };
     use ifpdf_view_extension as wire;
 
     use ifpdf_view_updates::{Https, Source};
 
     use super::{
-        APP_ID, App, Asked, Build, Identity, Launch, RunError, about_window, asked, files, options,
-        program, update_sends,
+        APP_ID, App, Asked, Build, Identity, Launch, Parameter, RunError, VALUE, about_window,
+        asked, files, options, program, update_sends,
     };
+    use crate::menu::{Item, System, model};
+    use crate::shell::Shell;
 
     /// A guest that holds nothing but its name.
     struct Named(&'static str);
@@ -941,6 +1188,114 @@ mod tests {
         (registrar.give_points(&mut session)).expect("the session takes the points");
     }
 
+    /// a small program built on View. Its command line, menus, About window, suggested
+    /// files and the messages asked of its registrar name it, and none of them View.
+    #[test]
+    fn a_program_has_its_own_name() {
+        let app = || {
+            let identity = Identity::new("acme-proof", "Acme Proof", "1.2.3");
+            App::new(identity).parameter(JOB).expect("a parameter")
+        };
+        let written = |option: &str| {
+            let mut out = Vec::new();
+            let launch = app().launch([OsString::from(option)].into_iter(), &mut out);
+            assert!(matches!(launch, Ok(None)), "{option}");
+            String::from_utf8(out).expect("text")
+        };
+        let mut named = vec![written("--version")];
+        let mut all = vec![written("--help")];
+
+        for (language, messages) in [
+            (
+                Language::ENGLISH,
+                [
+                    "command-help-show",
+                    "error-keys-form",
+                    "error-keys-newer",
+                    "error-save-open",
+                ],
+            ),
+            (
+                Language::RUSSIAN,
+                [
+                    "command-help-show",
+                    "error-keys-form",
+                    "error-keys-newer",
+                    "error-save-open",
+                ],
+            ),
+        ] {
+            for message in messages {
+                let app = app();
+                let texts = app.registrar().text_tables();
+                named.extend(texts.get(&language, &TextKey::message(message), &[]));
+            }
+        }
+        assert_eq!(named.len(), 9, "a message is away");
+
+        let line = ["--job", "17", "a.pdf"].map(OsString::from);
+        let launch = app().launch(line.into_iter(), &mut Vec::new());
+        let launch = launch.ok().flatten().expect("a window");
+        let identity = launch.identity.clone();
+        let registrar = launch.into_registrar(None);
+        let about = about_window::About::of_the_run(&identity, None);
+        named.push(about_window::plain(&about, registrar.text_tables()));
+        let render = Arc::new(ifpdf_view_drawing::EngineRender);
+        let mut shell = Shell::new(&identity.name, registrar, render, None, None).expect("starts");
+        let window = shell.open_window();
+        for platform in [Platform::MacOs, Platform::Windows, Platform::Linux] {
+            let mut items = Vec::new();
+            for menu in model(&shell, window, platform) {
+                all.push(menu.title);
+                items.extend(menu.items);
+            }
+            let mut own = 0;
+            while let Some(item) = items.pop() {
+                let title = match item {
+                    Item::Run { title, .. } | Item::System(System { title, .. }) => title,
+                    Item::Submenu { title, items: more } => {
+                        items.extend(more);
+                        title
+                    }
+                    Item::Separator => continue,
+                };
+                own += usize::from(title.contains("Acme Proof"));
+                all.push(title);
+            }
+            assert!(own >= 2, "the help and About: {own} on {platform:?}");
+        }
+        for id in [
+            "app.keys.duplicate",
+            "app.keys.export",
+            "report.save",
+            "log.save",
+        ] {
+            shell.run(window, Invocation::bare(id));
+            shell.settle();
+        }
+        let files = (shell.take_requests().into_iter()).filter_map(|request| match request {
+            WindowRequest::SaveFile { name, .. } => Some(name),
+            _ => None,
+        });
+        let files: Vec<String> = files.collect();
+        let kinds = ["keys", "report", "timing"].map(|of| format!("acme-proof-{of}-"));
+        assert_eq!(files.len(), 3, "{files:?}");
+        for (file, kind) in files.iter().zip(&kinds) {
+            assert!(file.starts_with(kind), "{file}");
+        }
+
+        for text in &named {
+            assert!(text.contains("Acme Proof"), "{text}");
+        }
+        for text in named.iter().chain(&all).chain(&files) {
+            let bare = text.to_lowercase();
+            assert!(
+                !bare.contains("ifpdf view") && !bare.contains("ifpdf-view-"),
+                "{text}"
+            );
+        }
+    }
+
     /// three values that read well make a build; any one that does not, none.
     #[test]
     fn a_build_is_read_whole_or_not_at_all() {
@@ -1008,6 +1363,209 @@ mod tests {
                 }
             }
         }
+    }
+
+    const JOB: Parameter = Parameter {
+        name: "job",
+        value: "<number>",
+        about: "Check the files for this job.",
+    };
+    const STATION: Parameter = Parameter {
+        name: "station",
+        value: "<name>",
+        about: "The station that asks.",
+    };
+
+    /// what a program with parameters takes from its command line: each parameter
+    /// with the argument after it, then the line as [`the_first_argument_decides`] has it. A fault
+    /// is told without the value.
+    #[test]
+    fn a_programs_parameters_stand_before_the_files() {
+        enum Then<'a> {
+            /// The values, the files the window opens.
+            Window(&'a [(&'a str, &'a str)], &'a [&'a str]),
+            /// Answered without a window.
+            Version,
+            /// Refused, with these words before the options.
+            Refused(&'a str),
+        }
+        use Then::{Refused, Version, Window};
+        let program = || {
+            let app = App::new(Identity::new("acme-proof", "Acme Proof", "1.2.3"));
+            let app = app.parameter(JOB).and_then(|app| app.parameter(STATION));
+            app.expect("the parameters")
+        };
+        let [most, over] = [VALUE, VALUE + 1].map(|bytes| "7".repeat(bytes));
+        let (mac, other) = (&[true][..], &[false][..]);
+        let every = &[true, false][..];
+        type Row<'a> = (&'a [&'a str], &'a [bool], Then<'a>);
+        let table: [Row; 17] = [
+            (
+                &["--job", "17", "a.pdf"],
+                every,
+                Window(&[("job", "17")], &["a.pdf"]),
+            ),
+            (
+                &["--station", "press 4", "--job", "17", "--", "-x.pdf"],
+                every,
+                Window(&[("station", "press 4"), ("job", "17")], &["-x.pdf"]),
+            ),
+            (
+                &["--job", "--version"],
+                every,
+                Window(&[("job", "--version")], &[]),
+            ),
+            (
+                &["--job", "--", "a.pdf"],
+                every,
+                Window(&[("job", "--")], &["a.pdf"]),
+            ),
+            (
+                &["--job", "", "a.pdf"],
+                every,
+                Window(&[("job", "")], &["a.pdf"]),
+            ),
+            (
+                &["a.pdf", "--job", "17"],
+                every,
+                Window(&[], &["a.pdf", "--job", "17"]),
+            ),
+            (&["--job", &most], every, Window(&[("job", &most)], &[])),
+            (&["--job", "17", "--version"], every, Version),
+            (&["--job"], every, Refused("option --job: needs a value")),
+            (
+                &["--job", "17", "--job", "18"],
+                every,
+                Refused("option --job: is given twice"),
+            ),
+            (
+                &["--job", &over],
+                every,
+                Refused("option --job: its value is over 4096 bytes"),
+            ),
+            (
+                &["--job=17", "a.pdf"],
+                every,
+                Refused("unknown option --job"),
+            ),
+            (
+                &["--job", "18", "--draw-scene=17", "start"],
+                every,
+                Refused("unknown option --draw-scene"),
+            ),
+            (
+                &["--job", "17", "--draw-scene", "start"],
+                every,
+                Refused("unknown option --draw-scene"),
+            ),
+            (
+                &["-psn_0_1", "--job", "17", "a.pdf"],
+                mac,
+                Window(&[("job", "17")], &["a.pdf"]),
+            ),
+            (&["-psn_0_1", "--foo"], mac, Window(&[], &["--foo"])),
+            (
+                &["-psn_0_1", "--job", "17"],
+                other,
+                Refused("unknown option -psn_0_1"),
+            ),
+        ];
+        let refused = |launch: Result<Option<Launch>, RunError>| {
+            let Err(error) = launch else {
+                panic!("not refused");
+            };
+            assert_eq!(error.exit_code(), 2);
+            let words = error.to_string();
+            let (first, options) = words.split_once("\n\n").expect("the options after it");
+            assert!(options.contains("--station <name>"), "{options}");
+            let told = first.contains("17") || words.contains("777");
+            assert!(!told, "a value told");
+            first.to_string()
+        };
+        for (line, systems, then) in table {
+            for &macos in systems {
+                let mut out = Vec::new();
+                let given = line.iter().map(OsString::from);
+                let launch = program().launch_on(macos, given, &mut out);
+                match then {
+                    Window(values, files) => {
+                        let launch = launch.ok().flatten().expect("a window");
+                        assert!(launch.values.iter().eq(values.iter().copied()));
+                        let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+                        assert_eq!(launch.files, files, "macOS {macos}");
+                    }
+                    Version => {
+                        assert!(matches!(launch, Ok(None)));
+                        let text = String::from_utf8(out).expect("text");
+                        assert!(text.starts_with("Acme Proof"), "{text}");
+                    }
+                    Refused(words) => assert_eq!(refused(launch), words, "macOS {macos}"),
+                }
+            }
+        }
+
+        #[cfg(unix)]
+        let broken: OsString = std::os::unix::ffi::OsStringExt::from_vec(b"17\xff".to_vec());
+        #[cfg(windows)]
+        let broken: OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x31, 0x37, 0xd800]);
+        let line = [OsString::from("--job"), broken];
+        let launch = program().launch(line.into_iter(), &mut Vec::new());
+        assert_eq!(refused(launch), "option --job: its value is not Unicode");
+    }
+
+    /// the names a program may give its parameters, and what `--help` writes of them.
+    #[test]
+    fn a_program_names_its_parameters() {
+        let new = || App::new(Identity::new("acme-proof", "Acme Proof", "1.2.3"));
+        let named = |name| Parameter { name, ..JOB };
+        const LONG: &str = "a2345678901234567890123456789012345678901234567890123456789012345";
+        for name in [
+            "",
+            "Job",
+            "4job",
+            "-job",
+            "--job",
+            "job number",
+            "job=",
+            "\u{444}",
+            LONG,
+            "help",
+            "version",
+            "draw-scene",
+            "finish-update",
+        ] {
+            let error = new().parameter(named(name)).err().expect("refused");
+            assert_eq!(error.code, "extension.failed", "{name}");
+            assert_eq!(error.get("id"), Some("acme-proof"));
+            let reason = error.get("reason").expect("a reason");
+            assert!(reason.contains(&format!("{name:?}")), "{reason}");
+        }
+        let app = new().parameter(JOB).expect("one");
+        assert!(app.parameter(JOB).is_err(), "named twice");
+        const MANY: [&str; 17] = [
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q-2",
+        ];
+        let mut app = new().parameter(named(&LONG[..64])).expect("64 bytes");
+        for name in &MANY[..15] {
+            app = app.parameter(named(name)).expect("up to 16");
+        }
+        assert!(app.parameter(named(MANY[16])).is_err(), "a 17th");
+
+        let app = new().parameter(JOB).and_then(|app| app.parameter(STATION));
+        let mut out = Vec::new();
+        let help = [OsString::from("--help")].into_iter();
+        let launch = app.expect("two").launch(help, &mut out);
+        assert!(matches!(launch, Ok(None)));
+        let text = String::from_utf8(out).expect("text");
+        let own = "
+  --job <number>
+               Check the files for this job.
+  --station <name>
+               The station that asks.
+  --           Files follow, also those whose names begin with \"-\".
+";
+        assert!(text.ends_with(own), "{text}");
+        assert!(text.contains(" [<option>...] [--] [<file>...]\n"), "{text}");
     }
 
     /// the version in the bundle's `Info.plist`, kept by hand, is the program's.

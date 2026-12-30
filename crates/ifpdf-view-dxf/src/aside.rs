@@ -3,16 +3,26 @@
 //! [`crate::read_dxf`] gets none of it, and none of it refuses a drawing: what cannot be shown is left
 //! out and counted.
 
+#[cfg(feature = "guest")]
 use std::collections::BTreeSet;
 
-use ifpdf_view_extension::Stopped;
+#[cfg(feature = "guest")]
 use ifpdf_view_shapes::flatten::Budget;
-use ifpdf_view_shapes::model::{POINTS_PER_MM, Path, Point, Segment, ShapeError, coordinate_ok};
+use ifpdf_view_shapes::model::Point;
+#[cfg(feature = "guest")]
+use ifpdf_view_shapes::model::{POINTS_PER_MM, Path, Segment, ShapeError, coordinate_ok};
 
-use crate::hatches::{Definition, Hatch, Hatched, MOST, Most};
+use crate::hatches::{Definition, Hatch};
+#[cfg(feature = "guest")]
+use crate::hatches::{Hatched, MOST, Most};
+#[cfg(feature = "guest")]
 use crate::read::Map;
-use crate::texts::{Letters, Words};
-use crate::{Dashed, DxfDrawing, DxfNote, DxfPath, DxfUnit, Passes, Shown};
+#[cfg(feature = "guest")]
+use crate::texts::Letters;
+use crate::texts::Words;
+#[cfg(feature = "guest")]
+use crate::{Dashed, DxfDrawing, DxfUnit, Passes, Stopped};
+use crate::{DxfNote, DxfPath, Shown};
 
 /// How much of it a reading takes at the most, for the whole drawing. The first bound reached ends it.
 #[derive(Debug, Clone, Copy)]
@@ -85,6 +95,7 @@ impl Thing {
 }
 
 /// A thing on the page, points.
+#[cfg(feature = "guest")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Item<'a> {
     /// The number of its dimension, solid or text.
@@ -93,6 +104,7 @@ pub(crate) struct Item<'a> {
     pub(crate) drawn: Drawn<'a>,
 }
 
+#[cfg(feature = "guest")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Drawn<'a> {
     Line(Dashed, Path),
@@ -101,6 +113,7 @@ pub(crate) enum Drawn<'a> {
     Words(&'a Words, Map, Path),
 }
 
+#[cfg(feature = "guest")]
 impl Drawn<'_> {
     /// How it is dashed; none: it is filled.
     pub(crate) fn dashed(&self) -> Option<Dashed> {
@@ -119,6 +132,7 @@ impl Drawn<'_> {
 }
 
 /// The outline over these corners.
+#[cfg(feature = "guest")]
 fn round([a, b, c, d]: [Point; 4]) -> Path {
     let line = Segment::LineTo;
     Path(vec![
@@ -131,6 +145,7 @@ fn round([a, b, c, d]: [Point; 4]) -> Path {
 }
 
 /// What stands beside the lines of the page.
+#[cfg(feature = "guest")]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Beside<'a> {
     pub(crate) items: Vec<Item<'a>>,
@@ -141,6 +156,7 @@ pub(crate) struct Beside<'a> {
     pub(crate) hatches_left_out: usize,
 }
 
+#[cfg(feature = "guest")]
 impl DxfDrawing {
     /// What stands beside the lines, in points as [`DxfDrawing::paths`] has them, `steps` the bound of
     /// all but the hatches; none where `stopped` ended it.

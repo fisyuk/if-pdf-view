@@ -300,6 +300,17 @@ impl Inks {
         self.hidden.contains(ink) && self.holds(ink)
     }
 
+    /// Whether the person has chosen nothing for any ink, listed or not.
+    pub(crate) fn untouched(&self) -> bool {
+        self.hidden.is_empty()
+            && self.alone.is_none()
+            && !self.black
+            && self.colors.is_empty()
+            && self.kinds.is_empty()
+            && self.moves.is_empty()
+            && self.chosen.is_empty()
+    }
+
     /// How many listed inks are in the hidden set.
     pub(crate) fn hidden_count(&self) -> usize {
         let hidden = self.list.iter().filter(|ink| self.hidden(&ink.name));
@@ -348,6 +359,26 @@ impl Inks {
     pub(crate) fn show_all(&mut self) {
         self.alone = None;
         self.hidden.clear();
+    }
+
+    /// Whether these show the inks that `other` shows, by what the person chose: the hidden ones,
+    /// the one alone and its black.
+    fn shows_as(&self, other: &Inks) -> bool {
+        (&self.hidden, &self.alone, self.black) == (&other.hidden, &other.alone, other.black)
+    }
+
+    /// Shows the inks as `led` does, by name: the one alone, listed here or not, its black, and of
+    /// the hidden ones each that `led` lists. An ink `led` does not list stays as it is.
+    pub(crate) fn show_as(&mut self, led: &Inks) {
+        self.alone.clone_from(&led.alone);
+        self.black = led.black;
+        for ink in &led.list {
+            if led.hidden.contains(&ink.name) {
+                self.hidden.insert(ink.name.clone());
+            } else {
+                self.hidden.remove(&ink.name);
+            }
+        }
     }
 
     /// The ink shown alone.
@@ -1353,6 +1384,9 @@ struct OnInks<S> {
     act: Act<S>,
     /// Composes again only where the inks shown differ, not on any change of the inks.
     by_shown: bool,
+    /// For a command that changes which inks show: what the inks of a window linked with this one
+    /// do before they show as this one's ([`Session::lead_inks`]).
+    linked: Option<fn(&mut Inks)>,
 }
 
 impl<S> Command for OnInks<S>
@@ -1377,7 +1411,11 @@ where
         let before = inks.clone();
         let done = (self.act)(cx, window, &mut inks, settings);
         let changed = shown.is_none() && inks != before;
+        let led = self.linked.filter(|_| !inks.shows_as(&before));
         cx.session().put_inks(window, inks, changed);
+        if let Some(first) = led {
+            cx.session().lead_inks(window, first);
+        }
         if let Some(shown) = shown {
             cx.session().compose_if_shown_differs(window, &shown);
         }
@@ -1389,6 +1427,7 @@ where
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     let bare = |key| Chord::new(Mods::NONE, key);
     r.command(OnInks::<VisibleSettings> {
+        linked: Some(Inks::settle),
         spec: Spec::new(INK_VISIBLE),
         by_shown: false,
         act: |_, _, inks, s| {
@@ -1409,6 +1448,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         alone = alone.also(bare(key), json!({ "place": place }));
     }
     r.command(OnInks::<AloneSettings> {
+        linked: Some(|_| {}),
         spec: alone,
         by_shown: false,
         act: |_, _, inks, s| {
@@ -1433,17 +1473,18 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         },
     })?;
     r.command(OnInks::<NoInkSettings> {
+        linked: Some(Inks::show_all),
         spec: Spec::new(INK_ALL)
             .menu(MenuPlace::new(MenuId::View, 5, 0))
             .chord(bare(Key::Digit0)),
         act: |_, _, inks, _| {
-            inks.alone = None;
-            inks.hidden.clear();
+            inks.show_all();
             Ok(())
         },
         by_shown: false,
     })?;
     r.command(OnInks::<NoInkSettings> {
+        linked: Some(|_| {}),
         spec: Spec::new(INK_ALONE_NEXT)
             .repeats()
             .menu(MenuPlace::new(MenuId::View, 5, 0))
@@ -1455,6 +1496,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         by_shown: false,
     })?;
     r.command(OnInks::<NoInkSettings> {
+        linked: Some(|_| {}),
         spec: Spec::new(INK_ALONE_PREVIOUS)
             .repeats()
             .menu(MenuPlace::new(MenuId::View, 5, 0))
@@ -1466,6 +1508,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         by_shown: false,
     })?;
     r.command(OnInks::<BlackSettings> {
+        linked: Some(|_| {}),
         spec: Spec::new(INK_BLACK),
         by_shown: false,
         act: |_, _, inks, s| {
@@ -1474,6 +1517,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         },
     })?;
     r.command(OnInks::<RgbSettings> {
+        linked: None,
         spec: Spec::new(INK_COLOR_RGB),
         by_shown: false,
         act: |_, _, inks, s| {
@@ -1483,6 +1527,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         },
     })?;
     r.command(OnInks::<LabSettings> {
+        linked: None,
         spec: Spec::new(INK_COLOR_LAB),
         by_shown: false,
         act: |cx, window, inks, s| {
@@ -1506,6 +1551,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         },
     })?;
     r.command(OnInks::<InkSettings> {
+        linked: None,
         spec: Spec::new(INK_COLOR_RESET),
         by_shown: false,
         act: |_, _, inks, s| {
@@ -1515,6 +1561,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         },
     })?;
     r.command(OnInks::<KindSettings> {
+        linked: None,
         spec: Spec::new(INK_KIND),
         act: |_, _, inks, s| {
             inks.known(&s.ink)?;
@@ -1538,6 +1585,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         by_shown: false,
     })?;
     r.command(OnInks::<MethodSettings> {
+        linked: None,
         spec: Spec::new(INK_METHOD),
         act: |cx, _, inks, s| {
             inks.known(&s.ink)?;
@@ -1562,6 +1610,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         by_shown: true,
     })?;
     r.command(OnInks::<MoveSettings> {
+        linked: None,
         spec: Spec::new(INK_ORDER_MOVE),
         by_shown: false,
         act: |_, _, inks, s| {
@@ -1591,6 +1640,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         },
     })?;
     r.command(OnInks::<NoInkSettings> {
+        linked: None,
         spec: Spec::new(INK_ORDER_RESET),
         by_shown: false,
         act: |_, _, inks, _| {

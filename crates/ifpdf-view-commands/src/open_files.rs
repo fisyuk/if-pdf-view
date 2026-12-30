@@ -2,7 +2,7 @@
 //! compared before its first write.
 
 use std::fs::File;
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,6 +10,7 @@ use same_file::Handle;
 
 use super::{Session, Source};
 use crate::Error;
+use crate::jobs::JobStop;
 use crate::view::DocumentId;
 
 /// The files open in View when a command was given, for every writer to a path of its caller's,
@@ -43,14 +44,59 @@ impl OpenFiles {
 /// How many names a save tries for its temporary file.
 const NAMES: usize = 16;
 
+/// The most a save writes at once, bytes: its stop is looked at before each piece.
+const PIECE: usize = 1024 * 1024;
+
+/// A save's new file, written by pieces of [`PIECE`] at most; a stopped one takes no more.
+pub(crate) struct Pieces<'a> {
+    file: File,
+    stop: &'a JobStop,
+}
+
+impl Write for Pieces<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.stop.is_stopped() {
+            // Not `Interrupted`, after which `write_all` tries again.
+            return Err(ErrorKind::Other.into());
+        }
+        let piece = bytes.get(..PIECE).unwrap_or(bytes);
+        self.file.write(piece)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for Pieces<'_> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(to)
+    }
+}
+
+/// The steps of a save that a network folder may refuse, taken from the system; a test gives its
+/// own.
+pub(crate) struct Disk {
+    /// Whether the bytes are known to be on the disk, which no save asks: a file system that knows no
+    /// sync answers so on every file.
+    pub(crate) sync: fn(&File) -> std::io::Result<bool>,
+    pub(crate) rename: fn(&Path, &Path) -> std::io::Result<()>,
+}
+
+const SYSTEM: Disk = Disk {
+    sync: ifpdf_view_host::disk::sync,
+    rename: |from, to| std::fs::rename(from, to),
+};
+
 /// Writes `bytes` whole to `target`, as [`write_streamed`] does.
 pub(crate) fn write_whole(
     open: &OpenFiles,
     target: &Path,
     bytes: &[u8],
     code: &'static str,
+    stop: &JobStop,
 ) -> Result<(), Error> {
-    write_streamed(open, target, code, |file| {
+    write_streamed(open, target, code, stop, |file| {
         file.write_all(bytes)
             .map_err(|error| failed(code, error.kind()))
     })
@@ -59,24 +105,78 @@ pub(crate) fn write_whole(
 /// Writes to `target` what `write` puts into the empty file it is given, by a new file beside it
 /// renamed over it once `write` is done: a file of `open` is refused before anything is written,
 /// an error of `write` is given as it is, another failure is `code`. Of the files that are there
-/// it touches `target` alone.
+/// it touches `target` alone. The job's `stop` is looked at before each piece, before the sync and
+/// before the rename: a stopped save removes its new file, leaves `target` as it was and gives
+/// `job.stopped`.
+///
+/// The new file is synced before the rename: a full or lost network folder may tell only then that
+/// the bytes did not arrive. Where the rename fails and `target` is not seen to be there, the new
+/// file stays, for it may be the only copy, and the error names it ([`not_renamed`]).
 pub(crate) fn write_streamed(
     open: &OpenFiles,
     target: &Path,
     code: &'static str,
-    write: impl FnOnce(&mut File) -> Result<(), Error>,
+    stop: &JobStop,
+    write: impl FnOnce(&mut Pieces<'_>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    write_on(&SYSTEM, open, target, code, stop, write)
+}
+
+/// [`write_streamed`] on `disk`.
+pub(crate) fn write_on(
+    disk: &Disk,
+    open: &OpenFiles,
+    target: &Path,
+    code: &'static str,
+    stop: &JobStop,
+    write: impl FnOnce(&mut Pieces<'_>) -> Result<(), Error>,
 ) -> Result<(), Error> {
     open.refuse(target)?;
     let told = |error: std::io::Error| failed(code, error.kind());
-    let (mut file, temporary) = new_beside(target).map_err(told)?;
-    let written = write(&mut file);
+    let (file, temporary) = new_beside(target).map_err(told)?;
+    let mut pieces = Pieces { file, stop };
+    let written = write(&mut pieces).and_then(|()| match stop.is_stopped() {
+        true => Ok(()),
+        false => (disk.sync)(&pieces.file).map(drop).map_err(told),
+    });
     // Closed before it is renamed or removed: Windows does neither to an open file.
-    drop(file);
-    let written = written.and_then(|()| std::fs::rename(&temporary, target).map_err(told));
-    if written.is_err() {
+    drop(pieces);
+    let written = match stop.is_stopped() {
+        true => Err(Error::new("job.stopped")),
+        false => written,
+    };
+    if let Err(error) = written {
         let _ = std::fs::remove_file(&temporary);
+        return Err(error);
     }
-    written
+    (disk.rename)(&temporary, target)
+        .map_err(|error| not_renamed(code, error.kind(), &temporary, target))
+}
+
+/// The error of a rename that failed for `kind`. The new file `temporary` is removed only where
+/// something is seen at `target`: a rename over a file can be a removal and then a rename on a
+/// network folder, and what fails between them leaves the new file alone. It then stays, and the
+/// error's reason is `Kept`, with the name of each and the system's reason; no folder is told.
+fn not_renamed(code: &'static str, kind: ErrorKind, temporary: &Path, target: &Path) -> Error {
+    // The entry itself, not what a link at it leads to: a rename replaces the link.
+    if std::fs::symlink_metadata(target).is_ok() {
+        let _ = std::fs::remove_file(temporary);
+        return failed(code, kind);
+    }
+    let gone = std::fs::symlink_metadata(temporary)
+        .is_err_and(|error| error.kind() == ErrorKind::NotFound);
+    if gone {
+        return failed(code, kind);
+    }
+    let name = |path: &Path| {
+        let name = path.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    };
+    Error::new(code)
+        .arg("reason", "Kept")
+        .arg("name", name(target))
+        .arg("file", name(temporary))
+        .arg("kind", format!("{kind:?}"))
 }
 
 /// A failed write as `code`, its reason by its kind alone: the system's text may name the path.
@@ -137,6 +237,7 @@ impl Session {
                 });
             }
         }
+        files.extend(self.files_over().cloned());
         files.extend(self.given.iter().map(|file| file.path()));
         files.extend(self.curve_files());
         files.extend(self.report.files());

@@ -5,6 +5,8 @@
 //! by the same gain. It is taken from the elements whose width is known, before a character is
 //! read.
 
+use std::ops::Range;
+
 use crate::tables::{
     ADD_ON_FIVE, CODE_128, DIGITS, FIRST_DIGIT, STOP_BAR, TWO_OF_FIVE, UPC_E_CHECK, code_39,
 };
@@ -14,8 +16,16 @@ use crate::{Type, Verdict};
 const LEAST: f64 = 1.2;
 /// How far an element may stand from its width, in modules.
 const BOUND: f64 = 0.46;
+/// How far the farthest element of a sound code may stand from its width, in modules, and over the
+/// rest of the code: the rounding of pixels is all over a code, damage in one place.
+///
+const STRAY: f64 = 0.15;
+const STRAY_REST: f64 = 2.0;
 /// The light margin asked of the types whose stretches pass for other codes, in modules.
-const MARGIN: f64 = 5.0;
+pub(crate) const MARGIN: f64 = 5.0;
+/// Light under this may be a space inside a longer code, whose elements are all narrower, in
+/// modules.
+pub(crate) const INSIDE: f64 = 4.0;
 /// From this width on an element of ITF is a wide one, in modules.
 const WIDE: f64 = 1.65;
 
@@ -37,10 +47,17 @@ pub struct Reading {
     /// From the first bar to the end of the last, without the add-on, as the edges count.
     pub from: i32,
     pub to: i32,
+    /// The end of the last bar of its add-on, `to` where it has none.
+    pub end: i32,
     pub module: f64,
     pub gain: f64,
     /// A light margin beside it is under [`MARGIN`].
     pub tight: bool,
+    /// Its check is wrong, and it looks damaged in one place ([`stray`]).
+    pub stray: bool,
+    /// Before and after it, where the stretch ends right there: the modules of light seen, none
+    /// where its own bar ends the stretch.
+    pub at_end: [Option<f64>; 2],
     /// The run after its last bar.
     next: usize,
 }
@@ -138,7 +155,7 @@ impl Runs<'_> {
 
     /// What stands beside a code: the light run there, the dark one beyond it and the light one
     /// beyond that; `cut`: whether the edge of what is read cuts the stretch on this side. `None`:
-    /// it may be more of a longer code, whose elements are all under 4 modules wide.
+    /// it may be more of a longer code, whose elements are all under [`INSIDE`].
     fn beside(
         &self,
         cut: bool,
@@ -153,9 +170,9 @@ impl Runs<'_> {
         let wide = |at: Option<usize>, least: f64| match at {
             Some(at) if at > 0 && at + 2 < self.edges.len() => self.run(at) >= least * module,
             _ if !cut => true,
-            at => at.is_some_and(|at| self.run(at) >= 4.0 * module),
+            at => at.is_some_and(|at| self.run(at) >= INSIDE * module),
         };
-        let rule = wide(beyond, 4.0) || wide(dark, 10.0);
+        let rule = wide(beyond, INSIDE) || wide(dark, 10.0);
         rule.then_some(Beside::Rule)
     }
 
@@ -175,14 +192,31 @@ impl Runs<'_> {
         kind: Type,
         text: String,
         verdict: Verdict,
+        offs: &[f64],
     ) -> Option<Reading> {
+        let light = |run: usize| self.run(run) / scale.module;
+        let at_end = [
+            match at {
+                0 => Some(0.0),
+                1 => Some(light(0)),
+                _ => None,
+            },
+            match self.edges.len().checked_sub(next + 1)? {
+                0 => Some(0.0),
+                1 => Some(light(next)),
+                _ => None,
+            },
+        ];
         Some(Reading {
+            at_end,
+            stray: matches!(verdict, Verdict::Wrong { .. }) && stray(offs),
             kind,
             text,
             add_on: None,
             verdict,
             from: *self.edges.get(at)?,
             to: *self.edges.get(next)?,
+            end: *self.edges.get(next)?,
             module: scale.module,
             gain: scale.gain,
             tight: false,
@@ -192,9 +226,15 @@ impl Runs<'_> {
 
     // EAN and UPC.
 
-    /// The scale of a code of `runs` runs and `modules` modules from its guard bars, whose places
-    /// are given: every one is a module wide.
-    fn guards(&self, at: usize, runs: usize, modules: f64, guards: &[usize]) -> Option<Scale> {
+    /// The scale of a code of `runs` runs and `modules` modules from its guard bars, the groups of
+    /// them given by their places from its first bar: every one is a module wide.
+    fn guards(
+        &self,
+        at: usize,
+        runs: usize,
+        modules: f64,
+        groups: &[Range<usize>],
+    ) -> Option<Scale> {
         let whole = self.span(at, at + runs);
         let rough = whole / modules;
         // The first two like edges stand two modules apart, whatever the gain.
@@ -202,35 +242,36 @@ impl Runs<'_> {
         if !(rough >= LEAST && near(at) && near(at + 1) && near(at + runs - 3)) {
             return None;
         }
-        let bars = || {
-            guards
-                .iter()
-                .filter(|place| (*place - at).is_multiple_of(2))
-        };
-        let mean = bars().map(|place| self.run(*place)).sum::<f64>() / bars().count() as f64;
+        let bars = || (groups.iter().cloned().flatten()).filter(|place| place.is_multiple_of(2));
+        let mean = bars().map(|place| self.run(at + place)).sum::<f64>() / bars().count() as f64;
         let mut scale = Scale {
             module: rough,
             gain: mean - rough,
         };
         scale.module = (whole - scale.gain) / modules;
         scale.gain = mean - scale.module;
-        guards
-            .iter()
-            .all(|place| {
-                let pixels = self.run(*place);
-                let width = if (place - at).is_multiple_of(2) {
-                    scale.bar(pixels)
-                } else {
-                    scale.space(pixels)
-                };
-                (width - 1.0).abs() < BOUND
-            })
+        (groups.iter())
+            .all(|group| self.guard_off(at, group, scale) < BOUND)
             .then_some(scale)
     }
 
-    /// The digit of the four runs from `at`, and whether it is of set B. `bar`: the first run is
-    /// a bar, set C.
-    fn digit(&self, at: usize, scale: Scale, bar: bool) -> Option<(u8, bool)> {
+    /// How far the farthest of a group of guards stands from its module.
+    fn guard_off(&self, at: usize, group: &Range<usize>, scale: Scale) -> f64 {
+        let off = |place: usize| {
+            let pixels = self.run(at + place);
+            let width = if place.is_multiple_of(2) {
+                scale.bar(pixels)
+            } else {
+                scale.space(pixels)
+            };
+            (width - 1.0).abs()
+        };
+        group.clone().map(off).fold(0.0, f64::max)
+    }
+
+    /// The digit of the four runs from `at`, whether it is of set B, and how far its farthest
+    /// element stands from its width. `bar`: the first run is a bar, set C.
+    fn digit(&self, at: usize, scale: Scale, bar: bool) -> Option<(u8, bool, f64)> {
         let mut widths = [0.0; 4];
         for (index, width) in widths.iter_mut().enumerate() {
             let pixels = self.run(at + index);
@@ -240,7 +281,7 @@ impl Runs<'_> {
                 scale.space(pixels)
             };
         }
-        let mut best: Option<(f64, u8, bool)> = None;
+        let mut best: Option<(f64, u8, bool, f64)> = None;
         for (digit, row) in (0u8..).zip(DIGITS) {
             for b in [false, true] {
                 // Set C has one row a digit.
@@ -254,25 +295,27 @@ impl Runs<'_> {
                 if let Some(error) = error(&widths, &row)
                     && best.is_none_or(|(least, ..)| error < least)
                 {
-                    best = Some((error, digit, b));
+                    best = Some((error, digit, b, farthest(&widths, &row)));
                 }
             }
         }
-        best.map(|(_, digit, b)| (digit, b))
+        best.map(|(_, digit, b, off)| (digit, b, off))
     }
 
-    /// `count` digits from `at`, `step` runs apart, and their sets as bits, B as a one.
+    /// `count` digits from `at`, `step` runs apart, and their sets as bits, B as a one. `offs`: how
+    /// far each stands off, put after those before it.
     fn digits(
         &self,
         at: usize,
         (count, step): (usize, usize),
         scale: Scale,
         bar: bool,
-        text: &mut String,
+        (text, offs): (&mut String, &mut Vec<f64>),
     ) -> Option<u8> {
         let mut sets = 0;
         for index in 0..count {
-            let (digit, b) = self.digit(at + index * step, scale, bar)?;
+            let (digit, b, off) = self.digit(at + index * step, scale, bar)?;
+            offs.push(off);
             text.push(char::from(b'0' + digit));
             sets = sets << 1 | u8::from(b);
         }
@@ -280,12 +323,15 @@ impl Runs<'_> {
     }
 
     fn ean_13(&self, at: usize) -> Option<Reading> {
-        let guards = [0, 1, 2, 27, 28, 29, 30, 31, 56, 57, 58].map(|place| at + place);
+        let guards = [0..3, 27..32, 56..59];
         let scale = self.guards(at, 59, 95.0, &guards)?;
-        let mut text = String::from("0");
-        let sets = self.digits(at + 3, (6, 4), scale, false, &mut text)?;
+        let [left, middle, right] = guards.map(|group| self.guard_off(at, &group, scale));
+        let (mut text, mut offs) = (String::from("0"), vec![left]);
+        let sets = self.digits(at + 3, (6, 4), scale, false, (&mut text, &mut offs))?;
         let first = FIRST_DIGIT.iter().position(|order| *order == sets)?;
-        self.digits(at + 32, (6, 4), scale, true, &mut text)?;
+        offs.push(middle);
+        self.digits(at + 32, (6, 4), scale, true, (&mut text, &mut offs))?;
+        offs.push(right);
         text.replace_range(..1, &first.to_string());
         let verdict = check_digit(&text);
         let kind = if first == 0 {
@@ -294,25 +340,27 @@ impl Runs<'_> {
         } else {
             Type::Ean13
         };
-        let mut reading = self.reading((at, at + 59), scale, kind, text, verdict)?;
-        reading.add_on = self.add_on(at + 59, scale);
-        Some(reading)
+        let reading = self.reading((at, at + 59), scale, kind, text, verdict, &offs)?;
+        Some(self.with_add_on(reading, self.add_on(at + 59, scale)))
     }
 
     fn ean_8(&self, at: usize) -> Option<Reading> {
-        let guards = [0, 1, 2, 19, 20, 21, 22, 23, 40, 41, 42].map(|place| at + place);
+        let guards = [0..3, 19..24, 40..43];
         let scale = self.guards(at, 43, 67.0, &guards)?;
-        let mut text = String::new();
-        if self.digits(at + 3, (4, 4), scale, false, &mut text)? != 0 {
+        let [left, middle, right] = guards.map(|group| self.guard_off(at, &group, scale));
+        let (mut text, mut offs) = (String::new(), vec![left]);
+        if self.digits(at + 3, (4, 4), scale, false, (&mut text, &mut offs))? != 0 {
             return None;
         }
-        self.digits(at + 24, (4, 4), scale, true, &mut text)?;
+        offs.push(middle);
+        self.digits(at + 24, (4, 4), scale, true, (&mut text, &mut offs))?;
+        offs.push(right);
         let verdict = check_digit(&text);
-        self.reading((at, at + 43), scale, Type::Ean8, text, verdict)
+        self.reading((at, at + 43), scale, Type::Ean8, text, verdict, &offs)
     }
 
     fn upc_e(&self, at: usize) -> Option<Reading> {
-        let guards = [0, 1, 2, 27, 28, 29, 30, 31, 32].map(|place| at + place);
+        let guards = [0..3, 27..33];
         let scale = self.guards(at, 33, 51.0, &guards)?;
         let add_on = self.add_on(at + 33, scale);
         let before = [1, 2, 3].map(|back| at.checked_sub(back));
@@ -323,8 +371,10 @@ impl Runs<'_> {
             None => self.beside(self.cut[1], after, scale.module)?,
         };
         let tight = [left, right].contains(&Beside::Rule);
-        let mut text = String::from("0");
-        let sets = self.digits(at + 3, (6, 4), scale, false, &mut text)?;
+        let [start, end] = guards.map(|group| self.guard_off(at, &group, scale));
+        let (mut text, mut offs) = (String::from("0"), vec![start]);
+        let sets = self.digits(at + 3, (6, 4), scale, false, (&mut text, &mut offs))?;
+        offs.push(end);
         let found = UPC_E_CHECK.iter().position(|order| *order == sets)?;
         // The twelve digits it stands for give the check digit.
         let [_, a, b, c, d, e, last] = *text.as_bytes() else {
@@ -342,10 +392,18 @@ impl Runs<'_> {
         if tight && verdict != Verdict::Right {
             return None;
         }
-        let mut reading = self.reading((at, at + 33), scale, Type::UpcE, text, verdict)?;
-        reading.add_on = add_on;
+        let mut reading = self.reading((at, at + 33), scale, Type::UpcE, text, verdict, &offs)?;
         reading.tight = tight;
-        Some(reading)
+        Some(self.with_add_on(reading, add_on))
+    }
+
+    /// A code with its add-on, whose first bar stands after the space at the code's own end: three
+    /// runs, then four a digit and two between.
+    fn with_add_on(&self, mut reading: Reading, add_on: Option<String>) -> Reading {
+        let runs = add_on.as_ref().map_or(0, |digits| 2 + 6 * digits.len());
+        reading.end = (self.edges.get(reading.next + runs).copied()).unwrap_or(reading.to);
+        reading.add_on = add_on;
+        reading
     }
 
     /// The two or five digits beside a code that ends at the space `at`, at most 12 modules away.
@@ -370,7 +428,8 @@ impl Runs<'_> {
         };
         let read = |count: usize| {
             let mut text = String::new();
-            let sets = self.digits(at + 4, (count, 6), scale, false, &mut text)?;
+            let into = (&mut text, &mut Vec::new());
+            let sets = self.digits(at + 4, (count, 6), scale, false, into)?;
             between(count).then_some((text, sets))
         };
         if let Some((text, sets)) = read(5) {
@@ -413,6 +472,11 @@ impl Runs<'_> {
 
         let mut gain = Mean::default();
         gain.add(self.gain(at, &row, rough));
+        let first = Scale {
+            module: rough,
+            gain: gain.value(),
+        };
+        let mut offs = vec![farthest(&self.widths(at, first), &row)];
         let mut values = vec![start];
         let mut here = at + 6;
         loop {
@@ -424,15 +488,7 @@ impl Runs<'_> {
             if !steady {
                 return None;
             }
-            let mut widths = [0.0; 6];
-            for (index, width) in widths.iter_mut().enumerate() {
-                let pixels = self.run(here + index);
-                *width = if index % 2 == 0 {
-                    scale.bar(pixels)
-                } else {
-                    scale.space(pixels)
-                };
-            }
+            let widths = self.widths(here, scale);
             let (_, value, row) = CODE_128
                 .iter()
                 .enumerate()
@@ -441,6 +497,7 @@ impl Runs<'_> {
                     Some((error(&widths, &row)?, value, row))
                 })
                 .min_by(|one, other| one.0.total_cmp(&other.0))?;
+            offs.push(farthest(&widths, &row));
             here += 6;
             match value {
                 0..=102 => {
@@ -471,7 +528,19 @@ impl Runs<'_> {
         };
         let kind = if gs1 { Type::Gs1_128 } else { Type::Code128 };
         let verdict = verdict(found as u32, (sum % 103) as u32);
-        self.reading((at, here), scale, kind, text, verdict)
+        self.reading((at, here), scale, kind, text, verdict, &offs)
+    }
+
+    /// The widths of the six runs from the bar `at`, in modules.
+    fn widths(&self, at: usize, scale: Scale) -> [f64; 6] {
+        std::array::from_fn(|index| {
+            let pixels = self.run(at + index);
+            if index.is_multiple_of(2) {
+                scale.bar(pixels)
+            } else {
+                scale.space(pixels)
+            }
+        })
     }
 
     /// The gain of the three bars of a character whose row is known.
@@ -546,7 +615,7 @@ impl Runs<'_> {
         if tight && !(kind == Type::Itf14 && verdict == Verdict::Right) {
             return None;
         }
-        let mut reading = self.reading((at, here), scale, kind, text, verdict)?;
+        let mut reading = self.reading((at, here), scale, kind, text, verdict, &[])?;
         reading.tight = tight;
         Some(reading)
     }
@@ -588,6 +657,7 @@ impl Runs<'_> {
             Type::Code39,
             text,
             Verdict::None,
+            &[],
         )
     }
 
@@ -648,6 +718,34 @@ impl Mean {
     fn value(&self) -> f64 {
         self.sum / self.count
     }
+}
+
+/// How far the farthest of the widths is from its own of a row, in modules.
+fn farthest<const N: usize>(widths: &[f64; N], row: &[f64; N]) -> f64 {
+    let offs = widths
+        .iter()
+        .zip(row)
+        .map(|(width, row)| (width - row).abs());
+    offs.fold(0.0, f64::max)
+}
+
+/// Whether a code looks damaged in one place, by how far the farthest element of each of its
+/// characters and groups of guards, in their order, stands from the width it was read as: one over
+/// [`STRAY`] and over [`STRAY_REST`] times all but its own and the two beside it. With none left
+/// there is nothing to measure it by.
+fn stray(offs: &[f64]) -> bool {
+    let most = offs
+        .iter()
+        .enumerate()
+        .max_by(|one, other| one.1.total_cmp(other.1));
+    let Some((at, most)) = most else {
+        return false;
+    };
+    let rest = (offs.iter().enumerate())
+        .filter(|(place, _)| place.abs_diff(at) > 1)
+        .map(|(_, off)| *off)
+        .reduce(f64::max);
+    *most > STRAY && rest.is_some_and(|rest| *most > STRAY_REST * rest)
 }
 
 /// How far the widths are from a row of a table, in modules, by the elements and by the distances

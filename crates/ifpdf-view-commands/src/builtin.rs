@@ -24,6 +24,21 @@ pub const QUIT: CommandId = CommandId::new("app.quit");
 pub const NEW_WINDOW: CommandId = CommandId::new("window.new");
 pub const MINIMIZE: CommandId = CommandId::new("window.minimize");
 pub const CLOSE_WINDOW: CommandId = CommandId::new("window.close");
+/// The window of the system with every document in it; [`CLOSE_WINDOW`] closes the one document.
+///
+pub const CLOSE_ALL_TABS: CommandId = CommandId::new("window.close.all");
+/// The document after this one in its window and the one before it.
+pub const TAB_NEXT: CommandId = CommandId::new("window.tab.next");
+pub const TAB_PREVIOUS: CommandId = CommandId::new("window.tab.previous");
+/// The other of two documents of the window at the same place.
+pub const TAB_SWAP: CommandId = CommandId::new("window.tab.swap");
+pub const TAB_BLINK: CommandId = CommandId::new("window.tab.blink");
+/// A document to a window of its own, to another window, to another place in its row.
+pub const TAB_MOVE: CommandId = CommandId::new("window.tab.move");
+/// Every document of the window but the one it runs in closes.
+pub const TAB_CLOSE_OTHERS: CommandId = CommandId::new("window.tab.close.others");
+/// The documents of all windows in one.
+pub const MERGE_WINDOWS: CommandId = CommandId::new("window.merge");
 /// A document window brought to the front: the rows of the Window menu's open windows.
 pub const WINDOW_FRONT: CommandId = CommandId::new("window.front");
 /// The document windows side by side, or one above the other: Window › Arrange. In no list
@@ -40,6 +55,9 @@ pub const HELP_SHORTCUTS: CommandId = CommandId::new("help.shortcuts");
 /// The help on the site, at a page or at its start; not offered by a program without a
 /// site ([`crate::Session::set_site`]).
 pub const HELP_SITE: CommandId = CommandId::new("help.site");
+/// The list of the libraries, fonts and data the program is built with, and their licenses; not
+/// offered by a program without it ([`crate::Session::set_licenses`]).
+pub const HELP_LICENSES: CommandId = CommandId::new("help.licenses");
 
 /// View's own extension; the application registers it first.
 pub struct ViewExtension;
@@ -112,6 +130,28 @@ impl Extension for ViewWithout {
                     .ok_or_else(|| Error::new("command.window").arg("id", CLOSE_WINDOW.as_str()))
             },
         })?;
+        r.command(Request {
+            spec: Spec::new(CLOSE_ALL_TABS)
+                .menu(MenuPlace::new(MenuId::File, 9, 1))
+                .chord(Chord::new(PRIMARY_SHIFT, Key::W)),
+            request: |window| match window {
+                Some(window) => Ok(WindowRequest::CloseAll(window)),
+                None => Err(no_window(CLOSE_ALL_TABS)),
+            },
+        })?;
+        // No MCP tool among them: a window means nothing to an MCP client.
+        r.command(StepTab { back: false })?;
+        r.command(StepTab { back: true })?;
+        crate::session::swap::register(r)?;
+        r.command(MoveTab)?;
+        r.command(MergeWindows)?;
+        r.command(Request {
+            spec: Spec::new(TAB_CLOSE_OTHERS),
+            request: |window| match window {
+                Some(window) => Ok(WindowRequest::CloseOthers(window)),
+                None => Err(no_window(TAB_CLOSE_OTHERS)),
+            },
+        })?;
         r.command(BringToFront)?;
         r.command(Request {
             spec: Spec::new(ABOUT).menu(MenuPlace::new(MenuId::Application, 0, 1)),
@@ -137,6 +177,11 @@ impl Extension for ViewWithout {
             },
         })?;
         r.command(ShowSite)?;
+        // Not offered to MCP, since it opens a program.
+        r.command(Request {
+            spec: Spec::new(HELP_LICENSES).menu(MenuPlace::new(MenuId::Help, 3, 0)),
+            request: |window| Ok(WindowRequest::Licenses { window }),
+        })?;
         crate::viewing::register(r)?;
         crate::session::smoothing::register(r)?;
         crate::session::modes::register(r)?;
@@ -229,9 +274,9 @@ pub(crate) const TOOLS: [&str; 6] = [
 /// The built-in extensions, registered right after the core of View: the tools in the
 /// toolbar's order, then the quality control tools in the palette's (the Barcode tool's place on
 /// the toolbar is its own, so the pair stands at its check's), then Simulate Seamless Print, the
-/// modes, the Magnifier, the Navigator, the Document and Fonts sections, then the Comments
-/// and the DXF drawings.
-pub const BUILT_IN: [BuiltIn; 16] = [
+/// modes, the Magnifier, the Navigator, the Document and Fonts sections, then the Comments,
+/// the DXF drawings and Custom Ink Opacity.
+pub const BUILT_IN: [BuiltIn; 17] = [
     BuiltIn {
         id: "view.meter",
         title: "tool-view-meter",
@@ -362,6 +407,12 @@ pub const BUILT_IN: [BuiltIn; 16] = [
         about: "extension-view-dxf-about",
         register: Registers::Guest(ifpdf_view_dxf::guest, None),
     },
+    BuiltIn {
+        id: "view.opacity",
+        title: "extension-view-opacity",
+        about: "extension-view-opacity-about",
+        register: Registers::Guest(ifpdf_view_opacity::guest, None),
+    },
 ];
 
 /// A built-in command: one request to the Window, made from the window it runs in.
@@ -429,7 +480,8 @@ pub struct FrontSettings {
     pub window: u64,
 }
 
-/// `window.front`: a document window comes to the front, out of the minimized state too. In no menu
+/// `window.front`: a document window comes to the front, out of the minimized state too, and a
+/// document behind another one of its window is shown there. In no menu
 /// by itself: the Window menu makes a row for each open window.
 struct BringToFront;
 
@@ -443,10 +495,114 @@ impl Command for BringToFront {
 
     fn run(&self, cx: &mut RunContext<'_>, settings: FrontSettings) -> Result<NoOutput, Error> {
         let window = WindowId(settings.window);
-        if !cx.session().windows().contains(&window) {
-            return Err(Error::new("command.window").arg("id", WINDOW_FRONT.as_str()));
-        }
+        open(cx, window, WINDOW_FRONT)?;
+        cx.session().turn(window);
         cx.request(WindowRequest::Front(window));
+        Ok(NoOutput {})
+    }
+}
+
+const PRIMARY_SHIFT: Mods = Mods::PRIMARY.with(Mods::SHIFT);
+
+fn no_window(id: CommandId) -> Error {
+    Error::new("command.window").arg("id", id.as_str())
+}
+
+/// Refuses for `id` a document that is not open.
+fn open(cx: &mut RunContext<'_>, window: WindowId, id: CommandId) -> Result<(), Error> {
+    let open = cx.session().windows().contains(&window);
+    open.then_some(()).ok_or_else(|| no_window(id))
+}
+
+/// `window.tab.next` and `window.tab.previous`: a turn to the neighbor, from the last to the first.
+struct StepTab {
+    back: bool,
+}
+
+impl Command for StepTab {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        let (id, order, key, shift) = match self.back {
+            false => (TAB_NEXT, 0, Key::BracketRight, Mods::NONE),
+            true => (TAB_PREVIOUS, 1, Key::BracketLeft, Mods::SHIFT),
+        };
+        // One key of the keyboard: Ctrl is Control on macOS and Primary elsewhere, and the rows of
+        // the shortcuts leave out the one that never arrives.
+        let tab = |mods: Mods| Chord::new(mods.with(shift), Key::Tab);
+        Spec::new(id)
+            .menu(MenuPlace::new(MenuId::Window, 1, order))
+            .chord(Chord::new(PRIMARY_SHIFT, key))
+            .also(tab(Mods::CONTROL), serde_json::json!({}))
+            .also(tab(Mods::PRIMARY), serde_json::json!({}))
+            .repeats()
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
+        let id = self.spec().id;
+        let window = cx.window().ok_or_else(|| no_window(id))?;
+        if let Some(next) = cx.session().next_tab(window, self.back) {
+            cx.session().turn(next);
+        }
+        Ok(NoOutput {})
+    }
+}
+
+/// The settings of `window.tab.move`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MoveTabSettings {
+    /// The document that moves; left out: the one the command runs in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab: Option<u64>,
+    /// A document of the window it goes to; left out: a new window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<u64>,
+    /// The place among the tabs there, from 0; left out: right of the one shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<usize>,
+}
+
+/// `window.tab.move`. In no menu by itself: the Window makes its rows, one for each other window.
+struct MoveTab;
+
+impl Command for MoveTab {
+    type Settings = MoveTabSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(TAB_MOVE)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: MoveTabSettings) -> Result<NoOutput, Error> {
+        let tab = settings.tab.map(WindowId).or(cx.window());
+        let tab = tab.ok_or_else(|| no_window(TAB_MOVE))?;
+        let to = settings.to.map(WindowId);
+        for window in [Some(tab), to].into_iter().flatten() {
+            open(cx, window, TAB_MOVE)?;
+        }
+        if cx.session().move_tab(tab, to, settings.at) {
+            cx.request(WindowRequest::Front(tab));
+        }
+        Ok(NoOutput {})
+    }
+}
+
+/// `window.merge`: the documents of all windows, each a tab of this one.
+struct MergeWindows;
+
+impl Command for MergeWindows {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(MERGE_WINDOWS).menu(MenuPlace::new(MenuId::Window, 1, 7))
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
+        let window = cx.window().ok_or_else(|| no_window(MERGE_WINDOWS))?;
+        cx.session().merge_windows(window);
         Ok(NoOutput {})
     }
 }

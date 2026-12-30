@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ifpdf_view_document::testing::{boxed_pages_pdf, wire_pdf};
-use ifpdf_view_drawing::{Composite, EngineRender, Region};
+use ifpdf_view_drawing::{Composite, DrawError, EngineRender, Region};
 use ifpdf_view_extension as wire;
 use serde_json::json;
 
@@ -18,6 +18,8 @@ use crate::arrangement::Arrangement;
 use crate::extension::{Content, Text};
 use crate::jobs::JobError;
 use crate::keys::{Chord, Key, Mods};
+use crate::session::draw_error;
+use crate::session::geometry::{no_crosses, no_outlines};
 use crate::texts::TextKey;
 use crate::{BREAK, CommandId, FLEXO, Mode};
 
@@ -366,16 +368,68 @@ fn composites_wait_for_the_walk() {
         .expect("the window");
     view.message = None;
     let generation = view.geometry.generation;
-    let refused = Err(JobError::Failed(crate::Error::new("draw.page")));
-    (bench.session).apply_geometry(bench.window, generation, refused);
+    let refused = crate::Error::new("draw.page")
+        .arg("code", "pdf.unsupported")
+        .arg("message", "a thing of tomorrow")
+        .arg("why", "feature");
+    let answer = Err(JobError::Failed(refused.clone()));
+    (bench.session).apply_geometry(bench.window, generation, answer);
     assert_eq!(bench.message(), None, "no word in Preview");
     bench.run("view.wireframe", json!({}));
     bench.drain(&stub);
-    assert_eq!(
-        bench.message(),
-        Some("draw.page"),
-        "told on the mode's return"
-    );
+    let told = bench.view().message.clone();
+    let told = told.expect("told on the mode's return");
+    says_the_outlines_are_missing(&told, &refused);
+}
+
+/// `told` is `refused` said of the outlines, not of the page, which is drawn: in both languages
+/// another sentence than the page's, with the same reason in it.
+fn says_the_outlines_are_missing(told: &crate::Error, refused: &crate::Error) {
+    assert_eq!(told.code, refused.code);
+    let message = refused.get("message").expect("the engine's words");
+    for (language, table) in [
+        (crate::Language::ENGLISH, crate::ENGLISH_TEXTS),
+        (crate::Language::RUSSIAN, crate::RUSSIAN_TEXTS),
+    ] {
+        let mut texts = crate::Texts::new();
+        texts.add("view", &language, table).expect("View's texts");
+        let [said, page] = [told, refused].map(|error| texts.error(&language, error));
+        assert_ne!(said, page);
+        assert_eq!(said.contains(message), page.contains(message), "{said}");
+        assert!(!said.contains("{$"), "unfilled: {said}");
+    }
+}
+
+/// A page too heavy for the outlines or for the crosses alone: in both languages the sentence of a
+/// page too complex, as for the renderer's own limit, and never the engine's code or words.
+#[test]
+fn a_page_too_heavy_for_the_outlines_says_so() {
+    let outlines = |code: &'static str| {
+        no_outlines(draw_error(&DrawError::Refused {
+            code,
+            message: format!("{code}: objects of the page: 5 needed, the limit is 4"),
+        }))
+    };
+    for (language, table) in [
+        (crate::Language::ENGLISH, crate::ENGLISH_TEXTS),
+        (crate::Language::RUSSIAN, crate::RUSSIAN_TEXTS),
+    ] {
+        let mut texts = crate::Texts::new();
+        texts.add("view", &language, table).expect("View's texts");
+        let said = |error: crate::Error| texts.error(&language, &error);
+        let [walk, crosses] = [outlines("geometry.limit"), no_crosses("geometry.limit")].map(said);
+        assert_eq!(walk, said(outlines("render.limit")));
+        assert_eq!(crosses, said(no_crosses("render.limit")));
+        assert!(!walk.contains("needed"), "the engine's words: {walk}");
+        let other = said(no_crosses("geometry.options"));
+        assert_ne!(other, crosses);
+        for text in [walk, crosses, other] {
+            assert!(
+                !text.contains("geometry.") && !text.contains("{$"),
+                "{text}"
+            );
+        }
+    }
 }
 
 /// A page drawn whose boxes are refused, its MediaBox past what a number holds: a mode keeps its
@@ -405,7 +459,8 @@ fn a_page_without_boxes_keeps_the_fading() {
     bench.run("view.wireframe", json!({}));
     assert!(every(&composed(&mut bench), |v| v == 255), "faded to white");
     let refused = bench.view().boxes.clone().expect("a page").unwrap_err();
-    assert_eq!(bench.view().message, Some(refused));
+    let told = bench.view().message.clone().expect("a message");
+    says_the_outlines_are_missing(&told, &refused);
 }
 
 /// the window's composites at the shown inks by cell, once its jobs end.

@@ -3,6 +3,7 @@
 
 use super::{Session, WindowId, WindowRequest};
 use crate::guest::{Browses, browsable};
+use crate::tabs::RowId;
 use crate::{Content, PanelPicture, Text};
 
 /// What a panel's own window shows; a part left out leaves its place to the others.
@@ -31,13 +32,15 @@ impl Default for WindowContent {
     }
 }
 
-/// The own windows that are open, in the order they opened.
-pub(super) type Open = Vec<(WindowId, &'static str)>;
+/// The own windows that are open, in the order they opened, each of a window of the system: it shows
+/// the panel of the tab shown there.
+pub(super) type Open = Vec<(RowId, &'static str)>;
 
 impl Session {
     /// Whether `panel` shows in its own window, not in the document window's side panel or drawer.
     pub fn panel_window(&self, window: WindowId, panel: &str) -> bool {
-        (self.panel_windows.iter()).any(|(of, open)| *of == window && *open == panel)
+        let row = self.row(window);
+        (self.panel_windows.iter()).any(|(of, open)| Some(*of) == row && *open == panel)
     }
 
     /// What the own window of `panel` shows now, its guest asked; nothing where that is stopped or
@@ -90,8 +93,9 @@ impl Session {
     /// Closes the own windows of the panels of the extension `id`, which ends in `window`: what the
     /// Window is asked.
     pub(super) fn end_panel_windows(&mut self, window: WindowId, id: &str) -> Vec<WindowRequest> {
-        let ends = |(of, panel): &(WindowId, &'static str)| {
-            (*of == window && self.panel_source(panel) == Some(id)).then_some(*panel)
+        let row = self.row(window);
+        let ends = |(of, panel): &(RowId, &'static str)| {
+            (Some(*of) == row && self.panel_source(panel) == Some(id)).then_some(*panel)
         };
         let panels: Vec<_> = self.panel_windows.iter().filter_map(ends).collect();
         let close = |panel| {
@@ -103,13 +107,16 @@ impl Session {
     }
 
     fn set_panel_window(&mut self, window: WindowId, panel: &'static str, on: bool) {
-        if on == self.panel_window(window, panel) {
+        let Some(row) = self
+            .row(window)
+            .filter(|_| on != self.panel_window(window, panel))
+        else {
             return;
-        }
+        };
         if on {
-            self.panel_windows.push((window, panel));
+            self.panel_windows.push((row, panel));
         } else {
-            (self.panel_windows).retain(|open| *open != (window, panel));
+            (self.panel_windows).retain(|open| *open != (row, panel));
         }
         // Another own window gives its sizes anew.
         self.own_sizes_gone(window, panel);

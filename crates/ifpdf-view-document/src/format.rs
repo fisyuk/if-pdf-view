@@ -219,6 +219,7 @@ impl Document {
             layers: Ok(Layers::default()),
             configurations: Vec::new(),
             configurations_left: 0,
+            memberships: Vec::new(),
             values: FileValues::default(),
             screens: Screens::default(),
             document_inks,

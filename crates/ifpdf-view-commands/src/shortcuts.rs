@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::arrangement::{TOOL_PICK, WINDOW_SIDE, WINDOW_TOOLBAR};
+use crate::arrangement::{TOOL_PICK, WINDOW_COMPARISON_BAR, WINDOW_SIDE, WINDOW_TOOLBAR};
 use crate::builtin::{ARRANGE_SIDE, ARRANGE_STACKED, NEW_WINDOW};
 use crate::extension::{Invocation, Registrar};
 use crate::keys::{Chord, Key, Mods, Platform, chord_text};
@@ -52,7 +52,7 @@ pub fn menu_place(
             (MenuId::Edit, 0, 0)
         });
     }
-    if mac && (spec.id == WINDOW_TOOLBAR || spec.id == WINDOW_SIDE) {
+    if mac && [WINDOW_TOOLBAR, WINDOW_COMPARISON_BAR, WINDOW_SIDE].contains(&spec.id) {
         return Some((MenuId::View, u16::MAX, at.order));
     }
     if !mac && at.menu == MenuId::Application {
@@ -299,7 +299,7 @@ pub enum Refusal {
     Minimize,
     /// The windows are worked by it.
     Windows,
-    /// Alt holds the magnifier, opens the menus and types characters.
+    /// Alt shows the Deeper Zoom, opens the menus and types characters.
     Alt,
     /// It edits text in fields.
     Editing,
@@ -557,6 +557,12 @@ fn command_rows(
     }
     let mut more: Vec<(&Value, u32)> = Vec::new();
     for (chord, with) in &spec.also {
+        // Ctrl+Tab is declared as each system tells it: the switcher of macOS takes the
+        // other one, and elsewhere that is the system key.
+        let turns = chord.key == Key::Tab;
+        if turns && chord.mods.control != mac {
+            continue;
+        }
         let settings = with.as_object().cloned().unwrap_or_default();
         let slot = match more.iter_mut().find(|(before, _)| *before == with) {
             Some((_, slot)) => {
@@ -581,7 +587,7 @@ fn command_rows(
             },
             group,
             standard: Some(*chord),
-            fixed: None,
+            fixed: turns.then_some(Refusal::Windows),
             further: false,
         });
     }

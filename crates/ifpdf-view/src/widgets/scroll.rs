@@ -20,13 +20,16 @@ use masonry::core::{
 use masonry::dpi::{LogicalPosition, PhysicalPosition};
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Rect, Size, Vec2};
-use masonry::layout::{AsUnit, LenDef, LenReq, Length};
+use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
 use masonry::peniko::Color;
+use masonry::widgets::SizedBox;
 use tracing::{Span, trace_span};
 
 use crate::frame::HAIRLINE;
+use crate::widgets::listing::Listing;
 use crate::widgets::ring;
 use crate::widgets::text_edit::Caret;
+use crate::widgets::thumbnails::Grid;
 
 /// The strip the bar takes at the box's right edge, and the gap between it and the content.
 pub(crate) const BAR: f64 = 8.0;
@@ -65,8 +68,20 @@ pub(crate) struct Scroll<W: Widget + ?Sized> {
     /// The box's size and the content's height at the last layout.
     view: Size,
     content: f64,
+    /// The content's own height, without the room past its end.
+    own: f64,
     /// Whether the bar is shown, as of the last layout.
     shown: bool,
+    /// The window's root has told that the pointer is over the box: content that gets shorter
+    /// then leaves the offset as it is, and `content` has room past the end for it. Not the toolkit's
+    /// hover: over a button that its own press has disabled nothing is hovered.
+    pointed: bool,
+    /// How much of the offset is what kept the control under the pointer in its place, and no scroll of
+    /// the person's or to something shown.
+    scrolled: f64,
+    /// What is blank inside for the same, until the pointer leaves: whose, and where, each by its top in
+    /// the content and its height.
+    blanks: (Vec<Blank>, Vec<[f64; 2]>),
     /// The line of the caret in a text of many lines, in the content's coordinates, until the scroll
     /// has gone to it (`Scroll::on_action`).
     line: Option<(f64, f64)>,
@@ -76,6 +91,35 @@ pub(crate) struct Scroll<W: Widget + ?Sized> {
     tell: Option<(WidgetId, Told)>,
     /// The list inside whose row is dragged, told beside it.
     dragged: Option<(WidgetId, Told)>,
+    /// A field's text is what it scrolls ([`Scroll::of_field`]).
+    field: bool,
+}
+
+/// A widget inside a scroll with something blank in it, which closes as the pointer leaves.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Blank {
+    /// A list whose items have least tops.
+    List(WidgetId),
+    /// A box kept higher than its content.
+    Box(WidgetId),
+    /// The grid of the pages, which moves with the blanks over it: no change that it is to make up for.
+    Pages(WidgetId),
+}
+
+impl Blank {
+    fn id(self) -> WidgetId {
+        match self {
+            Blank::List(id) | Blank::Box(id) | Blank::Pages(id) => id,
+        }
+    }
+
+    fn close(self, mut widget: WidgetMut<'_, dyn Widget>) {
+        match self {
+            Blank::List(_) => Listing::hold(&mut widget.downcast(), Vec::new()),
+            Blank::Box(_) => SizedBox::unset_height(&mut widget.downcast()),
+            Blank::Pages(_) => Grid::settle(&mut widget.downcast()),
+        }
+    }
 }
 
 /// What a scroll tells the widget inside: its own box in the window and its offset.
@@ -91,12 +135,24 @@ impl<W: Widget + ?Sized> Scroll<W> {
             offset: 0.0,
             view: Size::ZERO,
             content: 0.0,
+            own: 0.0,
             shown: false,
+            pointed: false,
+            scrolled: 0.0,
+            blanks: Default::default(),
             line: None,
             grab: None,
             tell: None,
             dragged: None,
+            field: false,
         }
+    }
+
+    /// The scroll of a field's text: the text alone is a stop of Tab, so that the focus leaving
+    /// it leaves the field, and the scroll's own height is its text's.
+    pub(crate) fn of_field(mut self) -> Self {
+        self.field = true;
+        self
     }
 
     /// The content no wider than `width`, at the box's left edge.
@@ -108,6 +164,11 @@ impl<W: Widget + ?Sized> Scroll<W> {
     /// How far the content's top is above the box's top.
     pub(crate) fn offset(&self) -> f64 {
         self.offset
+    }
+
+    /// How much of the offset the rule of what stays under the pointer has scrolled.
+    pub(crate) fn scrolled(&self) -> f64 {
+        self.scrolled
     }
 
     /// Whether the pointer is in an overlaid bar's strip.
@@ -127,6 +188,26 @@ impl<W: Widget + ?Sized> Scroll<W> {
         let moved = (offset - self.offset).abs() > 1e-9;
         self.offset = offset;
         moved
+    }
+
+    /// Scrolls to `offset` as the person asks, or to something to be shown; whether it moved. Up from
+    /// the room past the content's end the room goes first.
+    fn go(&mut self, offset: f64) -> bool {
+        let moved = self.set(offset);
+        if moved {
+            self.scrolled = 0.0;
+            self.trim();
+        }
+        moved
+    }
+
+    /// Leaves of the room past the content's end what the offset needs. While the thumb is dragged all
+    /// of it stays, or the range would change under the pointer.
+    fn trim(&mut self) {
+        if self.grab.is_none() {
+            let needs = (self.offset + self.view.height).max(self.own);
+            self.content = self.content.min(needs);
+        }
     }
 
     /// The thumb's strip in the box's coordinates; none while the bar is not shown.
@@ -164,12 +245,12 @@ impl<W: Widget + ?Sized> Scroll<W> {
             return false;
         }
         let progress = ((y - grab - INSET) / free).clamp(0.0, 1.0);
-        self.set(progress * self.range())
+        self.go(progress * self.range())
     }
 
     /// Moves by `delta` and tells the toolkit; whether it moved.
     fn pan(&mut self, ctx: &mut EventCtx<'_>, delta: f64) -> bool {
-        let moved = self.set(self.offset + delta);
+        let moved = self.go(self.offset + delta);
         if moved {
             ctx.request_compose();
             ctx.request_render();
@@ -188,9 +269,22 @@ impl<W: Widget + FromDynWidget + ?Sized> Scroll<W> {
         }
     }
 
-    /// Scrolls to the top.
+    /// Scrolls to the top, of another content: what was blank in the former went with it.
     pub(crate) fn to_top(this: &mut WidgetMut<'_, Self>) {
+        this.widget.blanks = Default::default();
+        this.widget.scrolled = 0.0;
         Scroll::to(this, 0.0);
+    }
+
+    /// Back from the room past the content's end, if it stands there.
+    pub(crate) fn to_end(this: &mut WidgetMut<'_, Self>) {
+        let w = &mut *this.widget;
+        let end = (w.own - w.view.height).max(0.0);
+        if w.offset > end {
+            w.offset = end;
+            w.scrolled = 0.0;
+            this.ctx.request_layout();
+        }
     }
 
     /// Has `tell` told, now and after every scroll and layout: the toolkit composes no widget again
@@ -220,7 +314,51 @@ impl<W: Widget + FromDynWidget + ?Sized> Scroll<W> {
 
     /// Scrolls so that the content's `y` stands at the top, or as near as the content's end lets.
     pub(crate) fn to(this: &mut WidgetMut<'_, Self>, y: f64) {
-        if this.widget.set(y) {
+        if this.widget.go(y) {
+            this.ctx.request_compose();
+            this.ctx.request_render();
+        }
+    }
+
+    /// The window's root tells whether the pointer is over the box. As it leaves, what kept the control
+    /// under it in its place ends: the blanks close, the room past the content's end goes, and the
+    /// scroll goes back, or stays with what is at the top of the view where the blanks are over it.
+    pub(crate) fn pointed(this: &mut WidgetMut<'_, Self>, over: bool) {
+        if std::mem::replace(&mut this.widget.pointed, over) == over || over {
+            return;
+        }
+        let w = &mut *this.widget;
+        let (blanks, places) = std::mem::take(&mut w.blanks);
+        for blank in blanks {
+            this.ctx.mutate_later(blank.id(), move |it| blank.close(it));
+        }
+        let over = |[top, high]: &[f64; 2]| (w.offset - top).clamp(0.0, *high);
+        let over: f64 = places.iter().map(over).sum();
+        // The one counts for the other: a line that came and went has left the view as it was.
+        w.offset = (w.offset - over.max(w.scrolled)).max(0.0);
+        w.scrolled = 0.0;
+        // After the blanks: a layout before them would tell the grid of its old place once more, and
+        // their closing would be a change over it that the frame makes up for.
+        let own = this.ctx.widget_id();
+        this.ctx
+            .mutate_later(own, |mut own| own.ctx.request_layout());
+    }
+
+    /// Scrolls by `by`, past the content's end too, so that the control under the pointer stands where
+    /// it stood, and closes `blanks` as the pointer leaves.
+    pub(crate) fn hold(
+        this: &mut WidgetMut<'_, Self>,
+        by: f64,
+        blanks: (Vec<Blank>, Vec<[f64; 2]>),
+    ) {
+        let w = &mut *this.widget;
+        w.blanks = blanks;
+        let offset = (w.offset + by).max(0.0);
+        let by = offset - w.offset;
+        if by.abs() > 1e-9 {
+            w.offset = offset;
+            w.scrolled = (w.scrolled + by).max(0.0);
+            w.content = w.content.max(offset + w.view.height);
             this.ctx.request_compose();
             this.ctx.request_render();
         }
@@ -298,6 +436,7 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
                 ctx.set_handled();
             }
             PointerEvent::Up(_) | PointerEvent::Cancel(_) if self.grab.take().is_some() => {
+                self.trim();
                 ctx.request_render();
             }
             _ => {}
@@ -398,7 +537,7 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
                     } else {
                         top + length - view
                     };
-                    if self.set(to) {
+                    if self.go(to) {
                         ctx.request_compose();
                         ctx.request_render();
                     }
@@ -414,14 +553,18 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
 
     fn measure(
         &mut self,
-        _ctx: &mut MeasureCtx<'_>,
+        ctx: &mut MeasureCtx<'_>,
         _props: &PropertiesRef<'_>,
-        _axis: Axis,
+        axis: Axis,
         len_req: LenReq,
-        _cross_length: Option<Length>,
+        cross_length: Option<Length>,
     ) -> Length {
         match len_req {
             LenReq::FitContent(space) => space,
+            _ if self.field && axis == Axis::Vertical => {
+                let around = LayoutSize::maybe(axis.cross(), cross_length);
+                ctx.compute_length(&mut self.child, len_req.into(), around, axis, cross_length)
+            }
             _ => 0.0.px(),
         }
     }
@@ -436,8 +579,15 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
         };
         let wide = size.width.min(self.most);
         let full = height(ctx, wide);
-        let shown = full > size.height;
-        let (width, content) = if shown && !self.over {
+        // What the offset needs while the pointer is over the box: the content's end does not pull the
+        // rows down under it. A box that got higher does.
+        let needs = match self.pointed && self.offset > 0.0 {
+            true => self.offset + self.view.height.min(size.height),
+            false => 0.0,
+        };
+        // The bar stays with that room: without it the rows would be wrapped anew.
+        let shown = full > size.height || self.shown && needs > full.max(size.height);
+        let (width, own) = if shown && !self.over {
             let width = (size.width - ROOM).max(0.0).min(self.most);
             // Narrower, a row may wrap and the content come out higher, or come out a little
             // lower (a picture keeps its proportions). `shown` was decided by `full`; the
@@ -446,11 +596,11 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
         } else {
             (wide, full.max(size.height))
         };
-        ctx.run_layout(&mut self.child, Size::new(width, content));
+        ctx.run_layout(&mut self.child, Size::new(width, own));
         ctx.place_child(&mut self.child, Point::ZERO);
         ctx.set_clip_path(size.to_rect());
         self.view = size;
-        self.content = content;
+        (self.own, self.content) = (own, own.max(needs));
         self.shown = shown;
         self.set(self.offset);
     }
@@ -524,7 +674,7 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
     }
 
     fn accepts_focus(&self) -> bool {
-        true
+        !self.field
     }
 
     fn make_trace_span(&self, id: WidgetId) -> Span {
@@ -686,5 +836,62 @@ mod tests {
             (Size::new(200.0, 150.0), false),
             "room to spare"
         );
+    }
+
+    /// while the pointer is over the box, content that gets shorter at its end leaves the
+    /// rows and their width where they were; the person's scroll up uses up the room left there, and
+    /// with the pointer gone there is none.
+    #[test]
+    fn the_end_stays_under_the_pointer() {
+        let shorter = |pointed: bool| {
+            let row = Row {
+                wide: 200.0,
+                tall: 300.0,
+                taller: 360.0,
+                layouts: Rc::default(),
+            };
+            let mut params = TestHarnessParams::default();
+            params.window_size = (200, 100).into();
+            let scroll = NewWidget::new(Scroll::new(NewWidget::new(row).with_tag(ROW)));
+            let root = scroll.with_tag(BOX);
+            let mut harness = TestHarness::create_with(default_property_set(), root, params);
+            harness.edit_widget(BOX, |mut scroll| {
+                Scroll::pointed(&mut scroll, pointed);
+                Scroll::to(&mut scroll, 1e9);
+            });
+            harness.edit_widget(ROW, |mut row| {
+                (row.widget.tall, row.widget.taller) = (90.0, 95.0);
+                row.ctx.request_layout();
+            });
+            harness
+        };
+        let stands = |harness: &TestHarness<Scroll<Row>>| {
+            let (scroll, row) = (harness.get_widget(BOX), harness.get_widget(ROW));
+            let width = row.ctx().border_box().width();
+            (scroll.inner().offset(), width)
+        };
+        let by = |harness: &mut TestHarness<Scroll<Row>>, by: f64| {
+            harness.edit_widget(BOX, |mut scroll| Scroll::by(&mut scroll, by));
+        };
+        let leave = |harness: &mut TestHarness<Scroll<Row>>| {
+            harness.edit_widget(BOX, |mut scroll| Scroll::pointed(&mut scroll, false));
+        };
+        assert_eq!(stands(&shorter(false)), (0.0, 200.0), "nobody tells it");
+
+        let mut harness = shorter(true);
+        assert_eq!(stands(&harness), (260.0, 200.0 - ROOM));
+        leave(&mut harness);
+        assert_eq!(stands(&harness), (0.0, 200.0));
+
+        let mut harness = shorter(true);
+        by(&mut harness, -100.0);
+        by(&mut harness, 50.0);
+        assert_eq!(
+            stands(&harness),
+            (160.0, 200.0 - ROOM),
+            "the room is used up"
+        );
+        leave(&mut harness);
+        assert_eq!(stands(&harness), (0.0, 200.0));
     }
 }

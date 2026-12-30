@@ -220,6 +220,7 @@ impl Guest for Magnifier {
             // It finds nothing and keeps no box over the document.
             Request::Tags { .. } => Response::Tags(Vec::new()),
             Request::Popup { .. } => Response::Popup(None),
+            Request::Menu { .. } => Response::Menu(None),
             Request::Closed { window } => {
                 self.windows.remove(&window);
                 Response::Done

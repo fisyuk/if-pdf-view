@@ -8,8 +8,8 @@
 use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::{
-    AppWindow, CLOSE_WINDOW, Chord, Hands, HelpTextStep, Key, MINIMIZE, SettingsTab,
-    WindowId as SessionId,
+    AppWindow, CLOSE_ALL_TABS, CLOSE_WINDOW, Chord, Hands, HelpTextStep, Key, MINIMIZE,
+    SettingsTab, WindowId as SessionId,
 };
 
 use crate::app::Signal;
@@ -35,7 +35,7 @@ pub(crate) enum Kind {
 pub(crate) enum Route<W> {
     /// Runs in this session window.
     Run(SessionId),
-    /// `window.close` from an application window: it closes.
+    /// `window.close` or `window.close.all` from an application window: it closes.
     Close(W),
     /// `window.minimize` from an application window: it is minimized.
     Minimize(W),
@@ -121,6 +121,12 @@ pub(crate) fn settled(
     let same = waits.filter(|(of, _)| Some(*of) == could);
     *waits = could.map(|of| same.unwrap_or((of, now + SETTLED)));
     waits.take_if(|(_, at)| *at <= now).map(|(of, _)| of)
+}
+
+/// What the window that showed `window` shows, by the pairs of [`Windows::turned`].
+pub(crate) fn now_of(turned: &[(SessionId, SessionId)], window: SessionId) -> SessionId {
+    let found = turned.iter().find(|(was, _)| *was == window);
+    found.map_or(window, |(_, now)| *now)
 }
 
 impl<W: Copy + Eq> Windows<W> {
@@ -239,6 +245,17 @@ impl<W: Copy + Eq> Windows<W> {
         }
     }
 
+    /// Windows show another document of their rows each, of `turned` the one until now and the one now:
+    /// all at once, for two may exchange theirs. So do the panels' own windows; a question about a file
+    /// stays with its document.
+    pub(crate) fn turned(&mut self, turned: &[(SessionId, SessionId)]) {
+        for (_, kind) in &mut self.kinds {
+            if let Kind::Document(session) | Kind::Panel(session, _) = kind {
+                *session = now_of(turned, *session);
+            }
+        }
+    }
+
     /// The window with the focus.
     pub(crate) fn focused(&self) -> Option<W> {
         self.focused
@@ -255,8 +272,9 @@ impl<W: Copy + Eq> Windows<W> {
     pub(crate) fn given(&self, id: W, from: OpenFrom) -> Option<(W, OpenFrom)> {
         match self.kind(id)? {
             Kind::Document(_) => Some((id, from)),
+            // The document of a question may stand behind another one of its window.
             Kind::Panel(session, _) | Kind::FileQuestion(session) => {
-                Some((self.document(session)?, from))
+                Some((self.document(session).or_else(|| self.front())?, from))
             }
             Kind::App(_) => {
                 let from = match from {
@@ -307,9 +325,12 @@ impl<W: Copy + Eq> Windows<W> {
     pub(crate) fn live(&self, id: W, signal: &Signal) -> Option<W> {
         match signal {
             Signal::Paths(came) if came.from == OpenFrom::OpenUrls => self.front(),
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
             Signal::Given(..) => self.front(),
-            Signal::Wake | Signal::Pressure(_) if self.kind(id).is_none() => self.front(),
+            Signal::Wake | Signal::Pressure(_) | Signal::Shot(..) if self.kind(id).is_none() => {
+                self.front()
+            }
+            #[cfg(target_os = "macos")]
+            Signal::Terminate if self.kind(id).is_none() => self.front(),
             Signal::Run { .. } if self.kind(id).is_none() => self.front(),
             Signal::Paths(came) if came.from == OpenFrom::Dialog && self.kind(id).is_none() => {
                 self.front()
@@ -319,13 +340,16 @@ impl<W: Copy + Eq> Windows<W> {
     }
 
     /// The session window a command from `from` runs in: a document window's own; from an
-    /// application window the front one's, but `window.close` and `window.minimize`, which act
+    /// application window the front one's, but `window.close`, `window.close.all` and
+    /// `window.minimize`, which act
     /// on the application window itself.
     pub(crate) fn command(&self, from: W, command: &str) -> Route<W> {
         match self.kind(from) {
             Some(Kind::Document(session)) => Route::Run(session),
             Some(Kind::App(_) | Kind::Panel(..) | Kind::FileQuestion(_))
-                if command == CLOSE_WINDOW.as_str() =>
+                if [CLOSE_WINDOW, CLOSE_ALL_TABS]
+                    .iter()
+                    .any(|id| id.as_str() == command) =>
             {
                 Route::Close(from)
             }
@@ -486,6 +510,8 @@ mod tests {
         assert_eq!(windows.front(), Some(d2), "T's focus moves no front");
 
         assert_eq!(windows.command(t, "window.close"), Route::Close(t));
+        assert_eq!(windows.command(t, "window.close.all"), Route::Close(t));
+        assert_eq!(windows.command(d1, "window.close.all"), Route::Run(s1));
         assert_eq!(windows.command(t, "window.minimize"), Route::Minimize(t));
         assert_eq!(windows.command(t, "log.save"), Route::Run(s2));
         assert_eq!(windows.command(t, "view.zoom.in"), Route::Run(s2));
@@ -627,6 +653,35 @@ mod tests {
         assert_eq!(module.as_deref(), Some("tab:acme.numbers"));
     }
 
+    /// two windows exchange the documents they show, and a panel's
+    /// own window goes with its window; a question stays with its document, shown or not, and
+    /// what it is given goes to a window that is there.
+    #[test]
+    fn a_turn_takes_the_panels_along() {
+        let (one, two, hidden) = (
+            super::SessionId(1),
+            super::SessionId(2),
+            super::SessionId(3),
+        );
+        let mut windows = Windows::new();
+        windows.add(1_u32, Kind::Document(one));
+        windows.add(2, Kind::Document(two));
+        windows.add(3, Kind::Panel(one, "acme.board"));
+        windows.add(4, Kind::FileQuestion(one));
+        windows.turned(&[(one, two), (two, one)]);
+        assert_eq!(windows.command(3, "view.page.next"), Route::Run(two));
+        assert!(windows.panels(one).is_empty());
+        windows.focus(3);
+        assert_eq!(windows.front(), Some(1));
+        windows.focus(4);
+        assert_eq!(windows.front(), Some(2), "where its document is");
+        windows.turned(&[(one, hidden)]);
+        assert_eq!(windows.command(4, "file.reload"), Route::Run(one));
+        assert_eq!(windows.command(2, "file.reload"), Route::Run(hidden));
+        let given = windows.given(4, OpenFrom::Drop);
+        assert_eq!(given.map(|(id, _)| id), Some(2));
+    }
+
 
 
 
@@ -646,13 +701,13 @@ mod tests {
             Signal::Run {
                 invocation: Invocation::bare("log.save"),
                 key: "path",
-                asked: masonry_winit::app::WindowId::next(),
+                asked: ifpdf_view_commands::WindowId(1),
                 document: None,
             },
         ];
         let own = [
             Signal::Paths(Came::new(Vec::new(), OpenFrom::Drop)),
-            Signal::NotRevealed(String::new()),
+            Signal::NotRevealed(None, String::new()),
         ];
         let live = |windows: &Windows<u32>, signals: &[Signal]| -> Vec<Option<u32>> {
             signals.iter().map(|s| windows.live(d1, s)).collect()

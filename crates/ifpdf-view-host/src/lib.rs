@@ -3,10 +3,10 @@
 //! "in memory" that ships with the contract, and the suite of the contract's rules that every
 //! host runs in its own tests.
 //!
-//! It never depends on the engine or on another crate of View, only on `std` and `sha2` (G2):
-//! cargo allows one package per `links` value in a build, and native crates of the engine
-//! declare `links`, so a host that linked an engine-backed crate would take the engine at View's
-//! `rev`. It never names a particular host: a host's own needs come as extension interfaces.
+//! It never depends on the engine or on another crate of View (G2): cargo allows one package per
+//! `links` value in a build, and native crates of the engine declare `links`, so a host that linked
+//! an engine-backed crate would take the engine at View's `rev`. It never names a particular host: a
+//! host's own needs come as extension interfaces.
 //!
 //!
 //!
@@ -50,7 +50,10 @@
 //!   version descends from the one it built on through `base` links, and otherwise gives up: a
 //!   remark made on one document never lands on a replaced one. [`append_rebuilt`] is that loop;
 //!   what the addition holds is the remark crate's, over the engine's object-level incremental
-//!   save.
+//!   save. The call hears its [`Stop`] until the first byte is written, [`HostError::Stopped`] with
+//!   nothing written, and from there runs to its end; [`Appended::synced`] says whether the bytes are
+//!   known to outlast a loss of power. A write that fails leaves the base as it was, or is
+//!   [`HostError::Torn`].
 //! - C3, blocking, on View's threads: every method may block. View calls a host only from
 //!   threads of its own (its jobs), never from a thread the host gave it (a callback, the host's
 //!   runtime); several jobs may call at once (`Send + Sync`). The contract has no call into View.
@@ -90,8 +93,11 @@ pub mod watch;
 pub use resources::{InkClass, InkDefinition, Resources, Tint};
 
 /// The version of this contract (C5): 0.2 asks an implementer of 0.1 for
-/// [`Documents::describe_at`].
-pub const CONTRACT: Version = Version { major: 0, minor: 2 };
+/// [`Documents::describe_at`]. 0.3 asks one of 0.2 for three things of [`Documents::append`]: to hear
+/// its [`Stop`] while it waits and up to its first byte, never after it; to answer [`Appended`], with
+/// `synced` only where the host knows it; and to tell a failed write that could not be taken back as
+/// [`HostError::Torn`], not as [`HostError::Io`], after which the base must be as it was.
+pub const CONTRACT: Version = Version { major: 0, minor: 3 };
 
 /// A version of the contract (C5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -167,6 +173,15 @@ pub struct DocumentInfo {
     pub base: Option<VersionTag>,
 }
 
+/// What an append made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Appended {
+    pub info: DocumentInfo,
+    /// The host knows that the bytes outlast a loss of power. `false`: they are written, and no more
+    /// is known.
+    pub synced: bool,
+}
+
 /// The documents of a host: bytes of a version read by ranges, a new version only by an
 /// addition (C1, C2). Every method may block (C3).
 pub trait Documents: Send + Sync {
@@ -193,12 +208,16 @@ pub trait Documents: Send + Sync {
     /// A new version of `doc`: the bytes of `base` followed by `addition` (C2); `base` not
     /// current is [`HostError::Changed`], and nothing is written. Never of a document whose PDF an
     /// extension made of `doc`: the offsets of the addition would be of another file.
+    ///
+    /// `stop` is heard up to the first byte: [`HostError::Stopped`], nothing written. After it the
+    /// append runs to its end.
     fn append(
         &self,
         doc: &Handle,
         base: &VersionTag,
         addition: &[u8],
-    ) -> Result<DocumentInfo, HostError>;
+        stop: &Stop,
+    ) -> Result<Appended, HostError>;
 }
 
 /// The most `base` links [`append_rebuilt`] follows from the current version back to the one
@@ -222,7 +241,7 @@ pub fn append_rebuilt<E: From<HostError>>(
     attempts: u32,
     stop: &Stop,
     build: &mut dyn FnMut(&DocumentInfo) -> Result<Vec<u8>, E>,
-) -> Result<DocumentInfo, E> {
+) -> Result<Appended, E> {
     for _ in 0..attempts {
         if stop.is_stopped() {
             return Err(HostError::Stopped.into());
@@ -232,10 +251,7 @@ pub fn append_rebuilt<E: From<HostError>>(
             return Err(HostError::Changed.into());
         }
         let addition = build(&current)?;
-        if stop.is_stopped() {
-            return Err(HostError::Stopped.into());
-        }
-        match docs.append(doc, &current.version, &addition) {
+        match docs.append(doc, &current.version, &addition, stop) {
             Err(HostError::Changed) => {}
             result => return result.map_err(E::from),
         }
@@ -290,6 +306,9 @@ pub enum HostError {
     /// The right to the document expired or was withdrawn: the person reopens it from the host
     /// (C1).
     Expired,
+    /// A write failed and could not be taken back, with the system's message: the document keeps a
+    /// part of the addition after the base's bytes (C2).
+    Torn(String),
 }
 
 impl fmt::Display for HostError {
@@ -306,6 +325,12 @@ impl fmt::Display for HostError {
                 f,
                 "host.expired: the right to the document ended; reopen it from the host"
             ),
+            HostError::Torn(why) => {
+                write!(
+                    f,
+                    "host.torn: a part of the addition is left in the document: {why}"
+                )
+            }
         }
     }
 }

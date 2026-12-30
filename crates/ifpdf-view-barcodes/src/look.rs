@@ -31,6 +31,16 @@ const EVEN: f64 = 0.85;
 const NARROW: std::ops::RangeInclusive<f64> = 0.7..=1.3;
 const WIDE: std::ops::RangeInclusive<f64> = 1.7..=4.3;
 
+/// The least part of the distances between like edges, from each to the next, that are one in a
+/// screen, each within [`ONE`] of their median: a dot begins at every period, however its dots grow.
+/// Of a sound code four in five are at most, in an ITF of the pairs `30`.
+///
+const PITCH: f64 = 0.85;
+const ONE: f64 = 0.15;
+/// The least median, in pixels, at which that is asked: [`ONE`] of it is a pixel, and below that
+/// three and four modules of a thin code are one distance.
+const COARSE: f64 = 6.8;
+
 /// How far apart the same edge may stand on two neighboring lines, in millimeters: a pixel of 300
 /// ppi. The same length at every ppi, so that a second look at 1200 finds a code a few degrees
 /// aslant as well as the first.
@@ -112,7 +122,7 @@ enum Alike {
     TooWide,
 }
 
-/// The four rules on the narrow and the wide runs of both colors.
+/// The four rules on the narrow and the wide runs of both colors, and the one on their pitch.
 fn alike(edges: &[i32], mm: f64) -> Alike {
     let runs = runs(edges);
     let [(narrow, wide), (other, broad)] = runs;
@@ -124,7 +134,8 @@ fn alike(edges: &[i32], mm: f64) -> Alike {
         && other <= 3.0 * narrow + 1.0
         && uneven(runs)
         // Below that a pixel makes a run wide or narrow.
-        && (mean < 2.0 * SURE || both(edges, [narrow, other]));
+        && (mean < 2.0 * SURE || both(edges, [narrow, other]))
+        && !one_pitch(edges);
     match code {
         false => Alike::No,
         true if (wide + broad) / 2.0 > 4.5 * mean + 1.0 => Alike::TooWide,
@@ -184,10 +195,25 @@ fn uneven([(narrow, wide), (other, broad)]: [(f64, f64); 2]) -> bool {
     wide + broad >= 3.0 * ((narrow + other) / 2.0)
 }
 
-/// Whether the edges of a line are those of a comb of equal lines, which rule 3 refuses: so is a
-/// zone across which such a line runs (`zones.rs`). At least three edges.
+/// Whether the edges of a line stand at one pitch, as a screen's do ([`PITCH`]).
+fn one_pitch(edges: &[i32]) -> bool {
+    let like = |two: (&i32, &i32)| f64::from(two.1 - two.0);
+    let mut apart: Vec<f64> = edges.iter().zip(edges.iter().skip(2)).map(like).collect();
+    if apart.is_empty() {
+        return false;
+    }
+    let middle = apart.len() / 2;
+    let (_, median, _) = apart.select_nth_unstable_by(middle, f64::total_cmp);
+    let median = *median;
+    let one = |apart: &&f64| (**apart - median).abs() <= ONE * median;
+    median >= COARSE && apart.iter().filter(one).count() as f64 > PITCH * apart.len() as f64
+}
+
+/// Whether the edges of a line are those of a comb of equal lines, which rule 3 refuses, or stand
+/// at one pitch, as a screen's or equal strokes in a row: so is a zone across which such a line runs
+/// (`zones.rs`). At least three edges.
 pub(crate) fn comb(edges: &[i32]) -> bool {
-    !uneven(runs(edges))
+    !uneven(runs(edges)) || one_pitch(edges)
 }
 
 /// Neighboring lines of one place.

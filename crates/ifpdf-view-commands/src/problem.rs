@@ -20,7 +20,7 @@ use crate::jobs::{Job, JobError, JobHandle, Jobs, Wake};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
 use crate::session::open_files::write_whole;
 use crate::session::{AppWindow, RunContext, Session, WindowId, WindowRequest};
-use crate::timing::{Event, Timing, Value, stamp};
+use crate::timing::{Event, Timing, Value};
 use crate::view::DocumentId;
 use listener::{Lines, Listener, Shown, Taken};
 use zip::{Method, Zip, ZipError};
@@ -55,6 +55,10 @@ pub const PRODUCT: &str = "view";
 pub const HELP_REPORT: CommandId = CommandId::new("help.report");
 /// `report.edit`: sets the draft's fields.
 pub const REPORT_EDIT: CommandId = CommandId::new("report.edit");
+
+/// The refusal of a snapshot that was not taken.
+const NOT_TAKEN: &str = "report.snapshot";
+
 /// `report.retake`: a new snapshot of the reported window.
 pub const REPORT_RETAKE: CommandId = CommandId::new("report.retake");
 /// `report.picture`: one of the person's pictures joins the draft.
@@ -353,6 +357,11 @@ impl Draft {
         matches!(self.saved, Some(Ok(_))) && self.saved_at == self.changes
     }
 
+    /// How many times the draft has changed: the same number is the same draft.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes
+    }
+
     /// A picture asked of the clipboard at the sending `sends`, now come.
     fn take_pasted(&mut self, sends: u64, came: Result<Vec<u8>, NoPicture>) -> Result<(), Error> {
         if sends != self.sends {
@@ -605,9 +614,9 @@ struct Sending {
     pdf: Option<(PathBuf, u64)>,
 }
 
-/// The report in the session: its draft and the jobs of its saved zips, held as the log's
-/// saves are, so a quit waits for them; where a report goes, its sending and the PDF's upload,
-/// which a quit waits for not.
+/// The report in the session: its draft and the jobs of its saved zips; where a report goes, its
+/// sending and the PDF's upload, which the program's end asks about and does not wait for.
+///
 #[derive(Default)]
 pub(crate) struct Report {
     pub(crate) draft: Draft,
@@ -619,8 +628,13 @@ pub(crate) struct Report {
     name: String,
     /// The files of the program's own log, the older first.
     logs: Vec<PathBuf>,
-    /// Each saved zip's job with its file's name and the draft's changes at the command.
+    /// Each saved zip's job with its file's name and the draft's changes at the command. Held as
+    /// the timing log's saves are: the program's end waits for them
+    /// ([`Session::finish_saves`]), bounded, then tells them to stop, and a stopped one removes its
+    /// temporary file. On a disk that hangs past the bound that file stays.
     saves: Vec<(String, u64, JobHandle)>,
+    /// A saved zip failed, and the program's end has not asked yet ([`Session::take_failed_save`]).
+    failed: bool,
     /// The report's sending. A Stop that wins drops it: a result that comes later has no one to
     /// take it.
     sending: Option<Sending>,
@@ -647,6 +661,24 @@ impl Report {
     /// Whether a saved zip is being written.
     pub(crate) fn saving(&self) -> bool {
         !self.saves.is_empty()
+    }
+
+    /// Whether a zip of the draft as it stands is being written.
+    pub(crate) fn saves_it(&self) -> bool {
+        self.saves
+            .iter()
+            .any(|(_, at, _)| *at == self.draft.changes)
+    }
+
+    /// The saved zips being written.
+    pub(crate) fn saves(&self) -> impl Iterator<Item = &JobHandle> {
+        self.saves.iter().map(|(_, _, handle)| handle)
+    }
+
+    /// The saved zips being written, taken out: the program ends.
+    pub(crate) fn take_saves(&mut self) -> impl Iterator<Item = JobHandle> {
+        let saves = std::mem::take(&mut self.saves);
+        saves.into_iter().map(|(_, _, handle)| handle)
     }
 
     /// The PDF being sent or uploaded: read again at each part.
@@ -705,6 +737,7 @@ impl Report {
                 self.saves.push((name, at, handle));
                 continue;
             };
+            self.failed |= result.is_err();
             self.draft.saved = Some(result.map(|_| name).map_err(|error| error.to_error()));
             self.draft.saved_at = at;
             changed = true;
@@ -1169,17 +1202,22 @@ impl Session {
         let at = SystemTime::now();
         let changes = self.draft().changes;
         let open = self.open_files();
-        let handle = jobs.spawn(Job::new(move |_| {
+        let handle = jobs.spawn(Job::new(move |stop| {
             let zip = job
                 .entries()
                 .and_then(|entries| saved.zip(entries, at))
                 .map_err(JobError::Failed)?;
             // The save dialog has asked about replacing.
-            write_whole(&open, &path, &zip, "report.write").map_err(JobError::Failed)?;
+            write_whole(&open, &path, &zip, "report.write", stop).map_err(JobError::Failed)?;
             Ok(Box::new(()))
         }));
         self.report_mut().saves.push((name, changes, handle));
         Ok(())
+    }
+
+    /// Whether a saved zip failed since the last call.
+    pub(crate) fn take_failed_zip(&mut self) -> bool {
+        std::mem::take(&mut self.report_mut().failed)
     }
 
     /// `report.send`: nothing while the report or the PDF is sending, nor for a draft the
@@ -1314,14 +1352,26 @@ impl Session {
     }
 
     /// A snapshot of `window` drawn for the report: kept when `window` is still the
-    /// reported one, else dropped.
-    pub fn set_report_snapshot(&mut self, window: WindowId, png: Vec<u8>) {
+    /// reported one, else dropped. Whether it was kept.
+    pub fn set_report_snapshot(&mut self, window: WindowId, png: Vec<u8>) -> bool {
         let shot_of = self.shown_document(window);
         let draft = self.draft_mut();
-        if draft.reported == Some(window) && !draft.busy() {
+        let kept = draft.reported == Some(window) && !draft.busy();
+        if kept {
             draft.shot = Some(Arc::new(png));
             draft.shot_of = shot_of;
+            // The picture that was asked for has come after all.
+            draft.refusal.take_if(|error| error.code == NOT_TAKEN);
             draft.changed();
+        }
+        kept
+    }
+
+    /// The snapshot asked for was not taken: the old picture stays, and the Report window says so.
+    pub fn refuse_report_snapshot(&mut self) {
+        let draft = self.draft_mut();
+        if !draft.busy() {
+            draft.refusal = Some(Error::new(NOT_TAKEN));
         }
     }
 
@@ -1594,6 +1644,7 @@ impl Command for AddPicture {
                 invocation: Invocation::bare(REPORT_PICTURE.as_str()),
                 key: "path",
                 extensions: &["png", "jpg", "jpeg"],
+                several: false,
             });
             return Ok(NoOutput {});
         };
@@ -1668,11 +1719,12 @@ impl Command for SaveReport {
             }
             None => {
                 let window = dialog_window(cx, REPORT_SAVE)?;
+                let name = cx.session().file_name("report", "zip");
                 cx.request(WindowRequest::SaveFile {
                     window,
                     invocation: Invocation::bare(REPORT_SAVE.as_str()),
                     key: "path",
-                    name: format!("ifpdf-view-report-{}.zip", stamp(SystemTime::now())),
+                    name,
                 });
             }
         }

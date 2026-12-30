@@ -13,6 +13,7 @@ testing = []
 [dependencies]
 ifpdf-conform = { workspace = true }
 ifpdf-content = { workspace = true }
+ifpdf-cos = { workspace = true }
 ifpdf-host = { workspace = true }
 ifpdf-image = { workspace = true }
 ifpdf-info = { workspace = true }
@@ -20,6 +21,7 @@ ifpdf-inks = { workspace = true }
 ifpdf-model = { workspace = true }
 ifpdf-pdfx = { workspace = true }
 ifpdf-xmp = { workspace = true }
+quick-xml = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]

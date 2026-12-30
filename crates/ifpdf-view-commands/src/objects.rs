@@ -2,12 +2,14 @@
 //! drawer: read in a job of its own while Objects is open, for the page
 //! shown, once the file information is ready; stopped by `view.draw.stop` and by a page change;
 //! its answer kept per document and page. Selection and folds are per window, dropped at a page
-//! or document change.
+//! or document change. Beside it, in the same way, what the engine shows of the forms under a
+//! membership dictionary with layers switched ([`Memberships`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use ifpdf_host::Cancel;
+use ifpdf_view_drawing::LayerChoice;
 use ifpdf_view_qc::layout::{self, Layout, LayoutError, Node, read_layout};
 use ifpdf_view_shapes::Point;
 use schemars::JsonSchema;
@@ -86,6 +88,34 @@ pub(crate) struct Objects {
     /// page while the drawer stays open on it.
     stopped: HashMap<WindowId, (DocumentId, usize)>,
     state: HashMap<WindowId, TreeState>,
+    memberships: Memberships,
+}
+
+/// Whether content under each membership dictionary is shown, by the dictionary's object.
+pub(crate) type MembersShown = BTreeMap<[u32; 2], bool>;
+
+/// The windows' readings of what the engine shows of a file's membership dictionaries
+/// ([`ifpdf_view_document::FileInfo::memberships`]) with layers switched: the picture is drawn by
+/// the same answer, and View reads no rule of a dictionary itself.
+/// An answer is for one document and one choice.
+#[derive(Default)]
+struct Memberships {
+    generation: u64,
+    /// Each window's reading in flight, with its generation.
+    reading: HashMap<WindowId, (MembersKey, u64)>,
+    /// A window's reading stopped by `view.draw.stop` ([`Session::hold_memberships`]): not started
+    /// again until the window's key is another.
+    stopped: HashMap<WindowId, MembersKey>,
+    /// Each window's last answer.
+    answers: HashMap<WindowId, (MembersKey, MembersShown)>,
+}
+
+/// What a window's membership dictionaries are read for: its document and its layers.
+type MembersKey = (DocumentId, LayerChoice);
+
+/// Whether `kept` is the key `now`.
+fn same_members(kept: &MembersKey, now: Option<(DocumentId, &LayerChoice)>) -> bool {
+    now == Some((kept.0, &kept.1))
 }
 
 /// What Objects shows for a PDF window's page.
@@ -114,14 +144,14 @@ fn ready(info: &InfoState) -> Option<Result<Arc<ifpdf_view_document::FileInfo>, 
 
 impl Session {
     /// The document and page a PDF window shows with Objects open; none for an empty window, one
-    /// where another file is being read, or another drawer.
+    /// whose document stands still ([`crate::View::stands_still`]), or another drawer.
     fn objects_key(&self, window: WindowId) -> Option<(DocumentId, usize)> {
         let drawer = self.arrangement(window)?.drawer.as_deref();
         if drawer != Some(crate::panels::OBJECTS) {
             return None;
         }
         let view = self.views.get(&window)?;
-        if view.stands_still() {
+        if view.asks_nothing() {
             return None;
         }
         Some((view.document?, view.page))
@@ -140,6 +170,9 @@ impl Session {
             {
                 objects.reading.remove(&window);
                 self.stop_jobs(window, Some(Kind::Objects));
+            }
+            if self.hidden(window) {
+                continue;
             }
             let objects = &mut self.objects;
             if objects
@@ -238,6 +271,135 @@ impl Session {
             open.layouts.insert(page, Arc::new(kept));
         }
         true
+    }
+
+    /// The document and the layers whose membership dictionaries a window asks for: while Objects or
+    /// Messages, which name the forms hidden, is open on a document whose information has any and
+    /// whose layers are switched; as the file prints, the information has the answer.
+    fn memberships_key(&self, window: WindowId) -> Option<(DocumentId, &LayerChoice)> {
+        let drawer = self.arrangement(window)?.drawer.as_deref()?;
+        if ![crate::panels::OBJECTS, crate::panels::MESSAGES].contains(&drawer) {
+            return None;
+        }
+        let view = self.views.get(&window)?;
+        let (document, choice) = (view.document?, view.layers().choice());
+        if view.asks_nothing() || !matches!(choice, LayerChoice::States(_)) {
+            return None;
+        }
+        let info = self.info.get(&document).and_then(ready)?.ok()?;
+        (!info.memberships.is_empty()).then_some((document, choice))
+    }
+
+    /// At each poll: a reading for another document or other layers is stopped, a stop of the
+    /// person's for them forgotten; a window whose key has no answer, no reading in flight and no
+    /// stop starts one.
+    pub(crate) fn schedule_memberships(&mut self, jobs: &Jobs) {
+        for window in self.windows.clone() {
+            let key = self.memberships_key(window);
+            let held = &self.objects.memberships;
+            let reads = (held.reading.get(&window)).map(|(kept, _)| same_members(kept, key));
+            let stopped = (held.stopped.get(&window)).map(|kept| same_members(kept, key));
+            let answers = held.answers.get(&window);
+            let answered = answers.is_some_and(|(kept, _)| same_members(kept, key));
+            let due = !answered && reads != Some(true) && stopped != Some(true);
+            let due = key.filter(|_| due).map(|(id, choice)| (id, choice.clone()));
+            if reads == Some(false) {
+                self.objects.memberships.reading.remove(&window);
+                self.stop_jobs(window, Some(Kind::Memberships));
+            }
+            if stopped == Some(false) && !self.hidden(window) {
+                self.objects.memberships.stopped.remove(&window);
+            }
+            let Some(key) = due else {
+                continue;
+            };
+            let engine = (self.documents.get(&key.0)).and_then(|open| open.document.engine());
+            let (Some(engine), Some(Ok(info))) =
+                (engine.cloned(), self.info.get(&key.0).and_then(ready))
+            else {
+                continue;
+            };
+            let choice = key.1.clone();
+            let handle = jobs.spawn(Job::new(move |stop| {
+                let cancel = Cancel::new();
+                let flag = cancel.clone();
+                stop.on_stop(move || flag.cancel());
+                let shown = choice.shows(&engine, &info.memberships, &cancel);
+                if ifpdf_view_drawing::canceled(&cancel) {
+                    return Err(JobError::Stopped);
+                }
+                Ok(Box::new(shown))
+            }));
+            let log = self.job_spawned(Some(window), "memberships", Vec::new());
+            let held = &mut self.objects.memberships;
+            held.generation += 1;
+            let generation = held.generation;
+            held.reading.insert(window, (key, generation));
+            self.running.push(Running {
+                window,
+                kind: Kind::Memberships,
+                generation,
+                trial: 0,
+                handle,
+                log,
+            });
+        }
+    }
+
+    /// The end of a reading of membership dictionaries: its answer is kept, one with nothing in it
+    /// for a failure, which would only fail again. A stop leaves the key unread: the person's is
+    /// noted where it is made ([`Session::hold_memberships`]), and after any other a poll reads
+    /// again. The end of a reading no longer in flight is dropped.
+    pub(crate) fn apply_memberships(
+        &mut self,
+        window: WindowId,
+        generation: u64,
+        result: crate::jobs::JobResult,
+    ) -> bool {
+        let held = &mut self.objects.memberships;
+        let current = held.reading.get(&window).map(|(_, current)| *current);
+        if current != Some(generation) {
+            return false;
+        }
+        let Some((key, _)) = held.reading.remove(&window) else {
+            return false;
+        };
+        let shown = match result.map(|value| value.downcast::<MembersShown>()) {
+            Err(JobError::Stopped) => return false,
+            Ok(Ok(shown)) => *shown,
+            Ok(Err(_)) | Err(_) => MembersShown::new(),
+        };
+        held.answers.insert(window, (key, shown));
+        true
+    }
+
+    /// The tab of `window` is hidden: its readings stop, to be asked again when it is shown.
+    pub(super) fn leave_objects(&mut self, window: WindowId) {
+        self.objects.reading.remove(&window);
+        self.objects.memberships.reading.remove(&window);
+        self.stop_jobs(window, Some(Kind::Objects));
+        self.stop_jobs(window, Some(Kind::Memberships));
+    }
+
+    /// `view.draw.stop` ends a window's reading of membership dictionaries until its document or
+    /// its layers are others.
+    pub(super) fn hold_memberships(&mut self, window: WindowId) {
+        let held = &mut self.objects.memberships;
+        if let Some((key, _)) = held.reading.get(&window) {
+            held.stopped.insert(window, key.clone());
+        }
+    }
+
+    /// What the engine shows of the membership dictionaries of `document` with the layers `choice`,
+    /// where a window has the answer.
+    pub(crate) fn members_shown(
+        &self,
+        window: WindowId,
+        document: DocumentId,
+        choice: &LayerChoice,
+    ) -> Option<&MembersShown> {
+        let (key, shown) = self.objects.memberships.answers.get(&window)?;
+        same_members(key, Some((document, choice))).then_some(shown)
     }
 
     /// What Objects shows for a PDF window; none for an empty one.
@@ -408,12 +570,21 @@ impl Session {
         objects.reading.remove(&window);
         objects.stopped.remove(&window);
         objects.state.remove(&window);
+        objects.memberships.reading.remove(&window);
+        objects.memberships.stopped.remove(&window);
+        objects.memberships.answers.remove(&window);
     }
 
     /// The Objects readings started so far, for the tests.
     #[cfg(test)]
     pub(crate) fn objects_generation(&self) -> u64 {
         self.objects.generation
+    }
+
+    /// The readings of membership dictionaries started so far, for the tests.
+    #[cfg(test)]
+    pub(crate) fn memberships_generation(&self) -> u64 {
+        self.objects.memberships.generation
     }
 }
 

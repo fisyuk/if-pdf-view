@@ -57,6 +57,17 @@ impl Invocation {
         }
     }
 
+    /// `file.open` of `source`, asked for again.
+    pub(crate) fn open_source(source: &crate::Source) -> Invocation {
+        match source {
+            crate::Source::Path(path) => Invocation::open_path(&path.to_string_lossy()),
+            crate::Source::Handle(handle) => Invocation {
+                id: crate::OPEN.as_str().to_string(),
+                settings: serde_json::json!({ "handle": handle.as_str() }),
+            },
+        }
+    }
+
     /// [`Invocation::open_path`] of a file brought to the window's document: the Window gives it for
     /// one that both a command takes and a format opens.
     pub fn open_onto_document(path: &str) -> Invocation {
@@ -365,6 +376,21 @@ pub trait Tool: Send {
     fn popup(&self, _cx: &ToolView<'_>) -> Option<Popup> {
         None
     }
+    /// The menu of the thing the tool holds on the page, asked by a key: the entries a right
+    /// click on that thing opens. None by default: the tool holds nothing, or the thing has no menu.
+    /// Pure, as [`Tool::aim`].
+    fn menu(&self, _cx: &ToolView<'_>) -> Option<ThingMenu> {
+        None
+    }
+}
+
+/// The menu of a thing on the page ([`Tool::menu`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThingMenu {
+    pub entries: Vec<MenuEntry>,
+    /// The thing's box on the document's surface, left, top, right, bottom, in logical pixels, as
+    /// [`Popup::target`]. It may lie outside the surface in part or whole.
+    pub of: [f64; 4],
 }
 
 /// A box a tool keeps over the document: its rows, back to back, its outer width, the
@@ -401,10 +427,14 @@ pub struct Tag {
 }
 
 /// Where a mark is drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Space {
     /// A page's default user space, in points; the page from 1.
     Page(usize),
+    /// The same in the page's copy that stands `by` from it, in shown points, while the window
+    /// repeats the page: a copy of a mark is the same shape in another space. Not of
+    /// the interface.
+    Copy { page: usize, by: [f64; 2] },
     /// The document surface, in logical pixels.
     Surface,
 }
@@ -621,6 +651,18 @@ pub enum Content {
     Field {
         label: Text,
         value: Value,
+        run: Invocation,
+        key: String,
+    },
+    /// A field of a text of several lines bound to the setting `key` of `run`, under its
+    /// label and as wide as its place, three lines high to eight by its text, then scrolled. Enter
+    /// makes a new line; the focus leaving with a changed text, or Enter with Command, on Windows and
+    /// Linux with Ctrl, runs `run` with the text as typed; Escape shows `value` again. Another `value`
+    /// alone, in `run` too, is set in place: a text being typed stays, and the new value shows when its
+    /// edit ends.
+    Lines {
+        label: Text,
+        value: String,
         run: Invocation,
         key: String,
     },
@@ -1823,6 +1865,8 @@ pub struct Registrar {
     extensions: Vec<&'static str>,
     registry: Registry,
     texts: Texts,
+    /// The program's id, with which the names of the files it suggests begin; `None`: View's own.
+    program: Option<String>,
     tools: Vec<ToolEntry>,
     panels: Vec<PanelEntry>,
     checks: Vec<CheckEntry>,
@@ -1869,6 +1913,7 @@ impl Default for Registrar {
             extensions: Vec::new(),
             registry: Registry::new(),
             texts: Texts::new(),
+            program: None,
             tools: Vec::new(),
             panels: Vec::new(),
             checks: Vec::new(),
@@ -1899,6 +1944,14 @@ impl Default for Registrar {
 impl Registrar {
     pub fn new() -> Registrar {
         Registrar::default()
+    }
+
+    /// Whose registrar it is: the program's stable id, with which the names of the files it suggests
+    /// begin, and its name, `app` in every message asked for without that argument. Without a call
+    /// both are View's own.
+    pub fn program(&mut self, id: &str, name: &str) {
+        self.program = Some(id.to_string());
+        self.texts.name_program(name);
     }
 
     /// Registers an extension; refuses a name already registered and whatever its `register`
@@ -2602,6 +2655,9 @@ impl Registrar {
             .iter()
             .map(|p| (p.source, p.spec.clone()))
             .collect();
+        if let Some(id) = &self.program {
+            session.set_program(id);
+        }
         session.set_checks(self.checks.iter().map(|c| Arc::clone(&c.check)).collect());
         session.set_fields(self.fields.clone());
         session.set_modes(self.modes.clone());

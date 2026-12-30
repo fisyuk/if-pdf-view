@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use ifpdf_view_commands::jobs::{Job, JobError, Jobs};
 use ifpdf_view_commands::{
-    Chord, Command, CommandId, Content, ERROR_CODES, Error, Extension, GuestMaker, HAND, Icon, Key,
-    Language, MINIMIZE, MIRROR, Mods, NoOutput, NoSettings, Offer, Panel, PanelContext, PanelSpec,
-    PanelView, Platform, PointerEvent, PointerShape, Registrar, Registry, Reply, RunContext,
-    Session, Shortcuts, Spec, TextKey, Tool, ToolContext, ToolSpec, ViewExtension,
+    Chord, Command, CommandId, Content, ENGLISH_TEXTS, ERROR_CODES, Error, Extension, GuestMaker,
+    HAND, Icon, Key, Language, MINIMIZE, MIRROR, Mods, NoOutput, NoSettings, Offer, Panel,
+    PanelContext, PanelSpec, PanelView, Platform, PointerEvent, PointerShape, RUSSIAN_TEXTS,
+    Registrar, Registry, Reply, RunContext, Session, Shortcuts, Spec, TextKey, Tool, ToolContext,
+    ToolSpec, ViewExtension,
 };
 use ifpdf_view_extension as wire;
 use schemars::JsonSchema;
@@ -574,6 +575,28 @@ fn every_russian_number_has_the_comma() {
     assert!(wrong.is_empty(), "not in NUMBER(): {wrong:#?}");
 }
 
+/// a program built on View is told by its own name. No message writes View's; one
+/// asked for without `app` tells the program's, and one given `app` keeps the one given.
+#[test]
+fn no_message_names_the_program_itself() {
+    for table in [ENGLISH_TEXTS, RUSSIAN_TEXTS] {
+        let messages = table.lines().filter(|line| !line.starts_with('#'));
+        let named: Vec<&str> = messages
+            .filter(|line| line.contains("ifPDF View"))
+            .collect();
+        assert_eq!(named, [""; 0]);
+    }
+    let mut r = Registrar::new();
+    r.program("acme-proof", "Acme Proof");
+    r.add(&ViewExtension).expect("View's extension registers");
+    let help = TextKey::message("command-help-show");
+    for (app, told) in [(None, "Acme Proof Help"), (Some("Another"), "Another Help")] {
+        let args: Vec<_> = app.iter().map(|app| ("app", app.to_string())).collect();
+        let text = r.text_tables().get(&Language::ENGLISH, &help, &args);
+        assert_eq!(text.as_deref(), Some(told));
+    }
+}
+
 /// every built-in command, tool, panel and error code of the crate and every message of
 /// the frame has its texts in English and Russian.
 #[test]
@@ -588,15 +611,16 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        452,
-        "twelve built-in commands, among them four of the help, twenty-five of viewing, three of the linked windows, three of edge smoothing, twenty-six of \
-         the application's settings, six of the debug panel, twelve of the \
+        476,
+        "fifteen built-in commands, among them five of the help, the swap and the blinking of two files, twenty-five of viewing, three of the linked windows, three of edge smoothing, twenty-six of \
+         the application's settings, six of the debug panel, nineteen of the \
          frame, three of the information, thirteen of the inks, six of the layers, one of the embedded profiles, four of the \
          substrate, seven of the meter and twenty-two of quality control, eight of the barcodes, thirteen of the repeat, \
          four of the tape, twelve of the gauge, three of the deeper zoom, the size of the help's text and four of \
          the timing log, eight of \
          the report of a problem and ten of what the engine left out and repaired, of its notes, of the remarks and their places, and of the copy of a row of them, three of the modes, \
-         four of the Objects tree, four of the comments, the background and the unit of DXF drawings, each a title and a description"
+         four of the Objects tree, four of the comments, the background and the unit of DXF drawings, the opacity of an ink and of a \
+         printing method, each a title and a description"
     );
     for (_, spec) in r.tools() {
         keys.push(TextKey::tool_title(spec.id));
@@ -607,7 +631,7 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        452 + 12 + 13,
+        476 + 12 + 13,
         "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
          description, and thirteen panels, the navigator one, Ink Details, Fonts and Comments"
     );
@@ -637,6 +661,7 @@ fn every_text_is_in_english_and_russian() {
         "status-color-own",
         "status-display-unknown",
         "status-changed",
+        "status-gone",
         "status-reloading",
         "status-waiting-file",
         "changed-on-disk",
@@ -914,6 +939,8 @@ fn every_text_is_in_english_and_russian() {
         "menu-bring-all-to-front",
         "menu-hide-toolbar",
         "menu-show-toolbar",
+        "menu-hide-comparison-bar",
+        "menu-show-comparison-bar",
         "menu-hide-side-panel",
         "menu-show-side-panel",
         "frame-tooltip",
@@ -1100,6 +1127,9 @@ fn every_text_is_in_english_and_russian() {
         "status-profiles-ignored",
         // The linked windows: their menu, their sign, the status line.
         "menu-link-with",
+        "menu-blink-speed",
+        "menu-blink-every",
+        "title-blink",
         "menu-unlink",
         "sign-link",
         "sign-link-tip",
@@ -1136,10 +1166,12 @@ fn every_text_is_in_english_and_russian() {
         "settings-wheel-off",
         "settings-note-wheel",
         "settings-files",
+        "settings-files-new-tab",
         "settings-files-new-window",
         "settings-files-front-window",
         "settings-note-files",
         "settings-files-inside",
+        "settings-files-inside-new-tab",
         "settings-files-inside-this-window",
         "settings-files-inside-new-window",
         "settings-note-files-inside",
@@ -1201,6 +1233,7 @@ fn every_text_is_in_english_and_russian() {
         // Told by View of an extension's address, and of a file chosen for a document gone.
         "error-browser-site",
         "error-window-another",
+        "error-window-another-several",
         // Told by View when it opens none for a report's link.
         "error-browser-report",
         // Told by View on Linux when a copy or a paste fails.
@@ -1223,12 +1256,37 @@ fn every_text_is_in_english_and_russian() {
         "pdf-why-unsupported",
         "pdf-why-bomb",
         "read-why",
+        // Of a save's error, where its new file is kept.
+        "save-kept",
         "pdf-why-bomb-advice",
         "pdf-why-large",
         "open-many-title",
         "open-many-text",
+        "open-many-text-tabs",
+        "menu-close-tab",
+        "menu-close-window",
+        "menu-tab-new-window",
+        "menu-tab-to-window",
+        "tabs-name",
+        "tabs-close",
+        "tabs-all",
+        "compare-every",
+        "compare-seconds",
         "open-many-cancel",
         "open-many-open",
+        "quit-title",
+        "quit-yes",
+        "exit-title",
+        "exit-yes",
+        "quit-report",
+        "quit-sending",
+        "quit-pdf",
+        "quit-file",
+        // The settings file the start does not take.
+        "settings-unread",
+        "settings-newer",
+        "settings-aside",
+        "settings-stuck",
         "report-terms-rights",
         "report-terms-data",
         // What the engine left out.
@@ -1306,6 +1364,10 @@ fn every_text_is_in_english_and_russian() {
         "intents-built-in",
         "intents-given",
         "profiles-same-name-given",
+        // Custom Ink Opacity, whose tables are View's.
+        "extension-view-opacity",
+        "extension-view-opacity-about",
+        "ink-opacity-range",
     ] {
         keys.push(TextKey::message(message));
     }
@@ -1521,5 +1583,21 @@ fn every_error_literal_is_listed() {
         }
     }
     assert!(found > 0, "the search finds the literals");
+    assert!(unlisted.is_empty(), "not in ERROR_CODES: {unlisted:#?}");
+}
+
+/// Every code `ifpdf_view_updates::Error::code` gives is in `ERROR_CODES` too: the crate passes
+/// it on by no literal of its own. `update.busy` is a state of the window, never told as an error.
+#[test]
+fn every_code_of_the_updates_is_listed() {
+    let source = include_str!("../../ifpdf-view-updates/src/lib.rs");
+    let codes: Vec<&str> = (source.split("Some(\"").skip(1))
+        .filter_map(|rest| rest.split('"').next())
+        .filter(|code| code.starts_with("update."))
+        .collect();
+    assert!(codes.contains(&"update.busy"), "the search finds the codes");
+    let unlisted: Vec<_> = (codes.into_iter())
+        .filter(|code| *code != "update.busy" && !ERROR_CODES.contains(code))
+        .collect();
     assert!(unlisted.is_empty(), "not in ERROR_CODES: {unlisted:#?}");
 }

@@ -16,6 +16,7 @@
 //! page's map, as the paper. Not clipped to the page. While the pointer is at one of their lines,
 //! their names and sizes stand inside them ([`crate::sizes`]).
 
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -52,15 +53,18 @@ use masonry::widgets::{Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
 use crate::content::Bound;
+use crate::hold::Pointer;
 use crate::pointer::Look;
 use crate::reticle::{Laid, Marks, Sight, draw, marks};
 use crate::shell::{Input, Shown};
 use crate::sizes::{self, SizeLabel};
-use crate::tags::{MOST, Stands, Wanted, places, places_kept, rank};
+use crate::tags::{
+    MOST, Pointed, Stands, Wanted, covers, places, places_kept, places_pointed, rank,
+};
 use crate::widgets::chain::{self, Chain, Linked};
 use crate::widgets::elided::lay_text;
 use crate::widgets::icon::path_of;
-use crate::widgets::ink_row::ROW;
+use crate::widgets::ink_row::{ROW, SecondPress, Title};
 use crate::widgets::page_sign::{PageSign, Says};
 use crate::widgets::popup_box::PopupBox;
 
@@ -161,8 +165,9 @@ struct Painted {
     /// The view's ppi, and the page's sheet at it.
     ppi: u32,
     sheet: Option<PageSheet>,
-    /// The page is of lines alone.
+    /// The page is of lines alone, and the view's picture of it is finer than the window's pixels.
     lines: bool,
+    finer: bool,
     scale: f64,
     origin: [f64; 2],
     orientation: Orientation,
@@ -273,6 +278,17 @@ pub(crate) struct Surface {
     tag_bound: Vec<Vec<(WidgetId, Bound)>>,
     /// The places are those of the boxes before, carried over to a series' new ones.
     tag_carried: bool,
+    /// The pointer was over one of those boxes as they were made anew: they keep their places as a
+    /// series' do.
+    tag_over: bool,
+    /// Of which tag that box is; the tag whose box lies over its own thing, which it may while the
+    /// pointer is on it; and that tag once the pointer has left it, for the next layout to place it
+    /// anew.
+    tag_on: Option<usize>,
+    tag_covers: Option<usize>,
+    tag_left: Option<usize>,
+    /// Shared with the window's root: the second press of a double click, and where the pointer is.
+    shared: Option<(Rc<SecondPress>, Rc<Pointer>)>,
     tag_places: Option<(TagsLaid, Vec<Option<Placed>>)>,
     /// The dense sheet: the marks of the things with no box beside them, as
     /// last laid; a short pop-up of each thing, stashed but the one whose mark is under the
@@ -342,6 +358,11 @@ impl Default for Surface {
             tag_boxes: Vec::new(),
             tag_bound: Vec::new(),
             tag_carried: false,
+            tag_over: false,
+            tag_on: None,
+            tag_covers: None,
+            tag_left: None,
+            shared: None,
             tag_places: None,
             tag_marks: Vec::new(),
             tag_hovers: Vec::new(),
@@ -513,6 +534,21 @@ impl Surface {
         let before = was.as_deref().unwrap_or_default();
         let all = tags.as_deref().unwrap_or_default();
         let olds = carried(before, all);
+        // Asked of the boxes while they are there: a layout comes before the hover is looked for
+        // again. One that no layout has seen yet has none, and the answer is the one before.
+        if !this.widget.tag_carried {
+            let over = |(index, pod): &mut (usize, WidgetPod<TagBox>)| {
+                let over = this.ctx.get_mut(pod).ctx.has_hovered();
+                over.then_some(*index)
+            };
+            this.widget.tag_on = this.widget.tag_boxes.iter_mut().find_map(over);
+            this.widget.tag_over = this.widget.tag_on.is_some();
+        }
+        let over = this.widget.tag_over && same_words;
+        let on = this.widget.tag_on.filter(|_| same_words);
+        let on = on.and_then(|on| before.get(on)).map(thing);
+        this.widget.tag_on = on.and_then(|on| all.iter().position(|tag| thing(tag) == on));
+        let surface = this.ctx.widget_id();
         let mut boxes: Vec<_> = std::mem::take(&mut this.widget.tag_boxes)
             .into_iter()
             .zip(std::mem::take(&mut this.widget.tag_bound))
@@ -523,8 +559,17 @@ impl Surface {
             this.ctx.remove_child(pod);
         }
         // Where the things of the boxes before stood, while the same one is opened by hand.
-        let stood =
-            (this.widget.tag_places.take()).filter(|_| same_words && opened(before) == opened(all));
+        let stood = (this.widget.tag_places.take())
+            .filter(|_| over || same_words && opened(before) == opened(all));
+        let mut stays = vec![None; all.len()];
+        if over {
+            let place = |(at, of, _): &(usize, usize, _)| Some((before.get(*of).map(thing)?, *at));
+            let mut held: Vec<_> = boxes.iter().filter_map(place).collect();
+            for (tag, stays) in all.iter().zip(&mut stays) {
+                let of = held.iter().position(|(of, _)| *of == thing(tag));
+                *stays = of.map(|of| held.swap_remove(of).1);
+            }
+        }
         let mut places = Vec::new();
         let mut sizes = Vec::new();
         let mut order: Vec<usize> = (0..all.len()).collect();
@@ -553,10 +598,12 @@ impl Surface {
                 None => {
                     let mut bound = Vec::new();
                     let (column, press) = tag_column(texts, tag, &mut bound);
-                    let pod = NewWidget::new(TagBox::new(column, press)).to_pod();
+                    let own = TagBox::new(column, press).of(surface);
+                    let pod = NewWidget::new(own).to_pod();
                     (pod, bound, None)
                 }
             };
+            let at = at.or(stays.get(index).copied().flatten());
             let stood = stood.as_ref().zip(at);
             places.push(stood.and_then(|((_, places), at)| places.get(at).copied().flatten()));
             let size = stood.and_then(|(((.., sizes), _), at)| sizes.get(at).copied());
@@ -591,6 +638,51 @@ impl Surface {
         this.widget.tags = tags;
         this.widget.tag_marks.clear();
         this.ctx.request_layout();
+    }
+
+    /// The pointer has left the box `own`: one over its own thing goes off it.
+    fn box_left(this: &mut WidgetMut<'_, Self>, own: WidgetId) {
+        let w = &mut *this.widget;
+        let mut boxes = w.tag_boxes.iter();
+        let of = boxes.find_map(|(index, pod)| (pod.id() == own).then_some(*index));
+        if of.is_some() && w.tag_covers == of {
+            w.tag_left = w.tag_covers.take();
+            this.ctx.request_layout();
+        }
+    }
+
+    /// Shares with the window's root what a press on a box's title is told by.
+    pub(crate) fn share(
+        this: &mut WidgetMut<'_, Self>,
+        second: Rc<SecondPress>,
+        pointer: Rc<Pointer>,
+    ) {
+        this.widget.shared = Some((second, pointer));
+    }
+
+    /// The boxes are laid out anew after a press on a title: whether that of the box at the same thing
+    /// is under the pointer.
+    fn judge(this: &mut WidgetMut<'_, Self>) {
+        let w = &mut *this.widget;
+        let Some((second, pointer)) = &w.shared else {
+            return;
+        };
+        let (Some(title), at) = (second.title(), pointer.at()) else {
+            return;
+        };
+        let tags = w.tags.as_deref().unwrap_or_default();
+        let own = |(index, _): &&mut (usize, WidgetPod<TagBox>)| {
+            tags.get(*index).is_some_and(|tag| thing(tag) == title)
+        };
+        let own = w.tag_boxes.iter_mut().find(own);
+        let stands = own.zip(at).is_some_and(|((_, pod), at)| {
+            let own = this.ctx.get_mut(pod);
+            let at = own.ctx.window_transform().inverse() * at;
+            own.widget.runs_at(at, own.ctx.border_box().size())
+        });
+        if !stands {
+            second.untitled();
+        }
     }
 
     /// The signs at the page, `shown`: made, moved and removed as their boxes change, what they say
@@ -865,6 +957,7 @@ impl Surface {
             ppi: shown.ppi,
             sheet: shown.sheet,
             lines: shown.lines,
+            finer: shown.finer,
             scale: shown.scale,
             origin: shown.origin,
             orientation: shown.orientation,
@@ -1144,10 +1237,14 @@ fn carried(before: &[Tag], now: &[Tag]) -> Vec<Option<usize>> {
     now.iter().map(of).collect()
 }
 
+/// The thing a tag is of: its page and its corners.
+fn thing(tag: &Tag) -> Title {
+    (tag.page, tag.corners)
+}
+
 /// The things whose box was opened by hand.
-fn opened(tags: &[Tag]) -> Vec<(usize, [[f64; 2]; 4])> {
-    let first = tags.iter().filter(|tag| tag.first);
-    first.map(|tag| (tag.page, tag.corners)).collect()
+fn opened(tags: &[Tag]) -> Vec<Title> {
+    tags.iter().filter(|tag| tag.first).map(thing).collect()
 }
 
 /// The size of a box beside a found thing: as wide as its text and at most [`TAG_WIDTH`].
@@ -1338,8 +1435,9 @@ pub(crate) fn box_strokes(
     strokes
 }
 
-/// The map of a mark's space to the surface: the page shown's by its `device` then `map`, the
-/// surface's as it is; `None` for another page or while either map is missing.
+/// The map of a mark's space to the surface: the page shown's by its `device` then `map`, a copy's
+/// moved between the two, the surface's as it is; `None` for another page or while either map is
+/// missing.
 fn mark_map(
     mark: &Mark,
     page: usize,
@@ -1348,7 +1446,10 @@ fn mark_map(
 ) -> Option<Affine> {
     match mark.space {
         Space::Page(n) if n == page => Some(map? * Affine::new(device?)),
-        Space::Page(_) => None,
+        Space::Copy { page: n, by } if n == page => {
+            Some(map? * Affine::translate((by[0], by[1])) * Affine::new(device?))
+        }
+        Space::Page(_) | Space::Copy { .. } => None,
         Space::Surface => Some(Affine::IDENTITY),
     }
 }
@@ -2607,6 +2708,8 @@ struct Stack<'a> {
     /// another ppi lies by.
     ppi: u32,
     sheet: Option<PageSheet>,
+    /// A picture of that ppi is shown pixel for pixel.
+    exact: bool,
     /// What it is clipped to, and where a piece has to meet it to be drawn.
     area: Rect,
     shows: Rect,
@@ -2693,10 +2796,11 @@ impl Stack<'_> {
             let above: Vec<Rect> = covers.iter().skip(index + 1).flatten().copied().collect();
             // The brush of a piece goes by the map of its rectangle, from the piece's corner.
             let from = |x: u32, y: u32| map * Affine::translate((f64::from(x), f64::from(y)));
-            // A picture of lines at the stack's own ppi is never over the window's pixels
-            // (`View::ppi`): each shows the nearest of it, where a mix would leave a line between two
-            // at half its strength. One of another ppi is stretched far and stays smooth.
-            let nearest = self.painted.lines && picture.ppi == self.ppi;
+            // A picture of lines at the stack's own ppi is not over the window's pixels but where the
+            // view says so (`View::finer`): each shows the nearest of it, where a mix would leave a
+            // line between two at half its strength. A finer one is shrunk smoothly, its lines being
+            // thicker by as much; one of another ppi is stretched far and stays smooth.
+            let nearest = self.exact && picture.ppi == self.ppi;
             painter.push_fill_clip(clip);
             #[cfg(test)]
             if self.whole {
@@ -2864,6 +2968,11 @@ fn button(button: Option<PointerButton>) -> Option<Button> {
 }
 
 impl Surface {
+    /// The area it told last: its width, its height and the scale of the display.
+    pub(crate) fn measured(&self) -> Option<(f64, f64, f64)> {
+        self.measured
+    }
+
     /// Takes how far down the frame lays a tool's bar and the strip on the file over the surface.
     ///
     pub(crate) fn set_free_top(this: &mut WidgetMut<'_, Self>, top: f64) {
@@ -2981,11 +3090,20 @@ impl Surface {
             sizes.clone(),
         );
         let carried = std::mem::take(&mut self.tag_carried);
-        if carried || self.tag_places.as_ref().is_none_or(|(was, _)| *was != laid) {
+        let left = std::mem::take(&mut self.tag_left).filter(|_| !carried);
+        let anew = carried
+            || left.is_some()
+            || self.tag_places.as_ref().is_none_or(|(was, _)| *was != laid);
+        if anew {
             // The places of a series' boxes as they stood, while the zoom, the turn and the
-            // area do: none where they are all placed anew.
-            let series = (self.tag_boxes.iter())
-                .all(|(index, _)| all.get(*index).is_some_and(|tag| tag.series));
+            // area do, and any boxes' with the pointer over one: none where they are all
+            // placed anew.
+            let over = carried && self.tag_over;
+            let on = self.tag_on.take().filter(|_| over);
+            let series = over
+                || left.is_some()
+                || (self.tag_boxes.iter())
+                    .all(|(index, _)| all.get(*index).is_some_and(|tag| tag.series));
             let stood = (self.tag_places.take())
                 .filter(|(was, _)| series && (was.0, was.1, was.2) == (laid.0, laid.1, laid.2));
             let built: Vec<usize> = self.tag_boxes.iter().map(|(index, _)| *index).collect();
@@ -3007,6 +3125,11 @@ impl Surface {
                     first: tag.first,
                 });
                 of.push(at);
+                // Its place goes.
+                if left == Some(*index) {
+                    before.push(None);
+                    continue;
+                }
                 before.push(stood.as_ref().and_then(|((.., sizes), places)| {
                     let placed = places.get(at).copied().flatten()?;
                     let size = sizes.get(at).copied()?;
@@ -3015,10 +3138,23 @@ impl Surface {
                 }));
             }
             let area = Rect::from_origin_size(Point::ZERO, size);
-            let stands = match before.iter().any(Option::is_some) {
-                true => places_kept(&wanted, &before, &others, area),
-                false => places(&wanted, &others, area),
+            let box_of = |tag: usize| of.iter().position(|at| built.get(*at) == Some(&tag));
+            let pointed =
+                (on.and_then(box_of).map(Pointed::On)).or(left.and_then(box_of).map(Pointed::Left));
+            let stands = match pointed {
+                Some(pointed) => places_pointed(&wanted, &before, &others, area, pointed),
+                None if before.iter().any(Option::is_some) => {
+                    places_kept(&wanted, &before, &others, area)
+                }
+                None => places(&wanted, &others, area),
             };
+            self.tag_covers = on.filter(|on| {
+                let own = box_of(*on).and_then(|at| wanted.get(at).zip(stands.get(at)));
+                own.is_some_and(|(wanted, stands)| match stands {
+                    Stands::Beside(place) | Stands::Joined(place) => covers(*place, wanted.around),
+                    Stands::Mark => false,
+                })
+            });
             let mut kept = vec![None; self.tag_boxes.len()];
             for (at, stands) in of.into_iter().zip(stands) {
                 let (place, joined) = match stands {
@@ -3089,6 +3225,12 @@ impl Surface {
             ctx.place_child(pod, at);
         }
         self.tag_marks = marks;
+        if anew
+            && let Some((second, _)) = &self.shared
+            && second.title().is_some()
+        {
+            ctx.mutate_self_later(|mut this| Surface::judge(&mut this.downcast::<Surface>()));
+        }
     }
 
     /// Lays the label's box out at its max-content width beside the first label `mark_labels`
@@ -3186,6 +3328,7 @@ impl Surface {
             },
             ppi: deeper.ppi,
             sheet: deeper.sheet,
+            exact: self.painted.lines,
             area: bounds,
             shows: bounds,
             place,
@@ -3250,7 +3393,14 @@ impl Widget for Surface {
             Some((_, Bound::Run(run))) => Some(run.clone()),
             Some(_) => None,
             None => match action.downcast_ref::<TagPress>() {
-                Some(TagPress(run)) => Some(run.clone()),
+                Some(TagPress(run)) => {
+                    let own = self.tag_boxes.iter().find(|(_, pod)| pod.id() == source);
+                    let tag = own.and_then(|(index, _)| self.tags.as_deref()?.get(*index));
+                    if let (Some((second, _)), Some(tag)) = (&self.shared, tag) {
+                        second.titled(thing(tag));
+                    }
+                    Some(run.clone())
+                }
                 None => return,
             },
         };
@@ -3528,6 +3678,7 @@ impl Widget for Surface {
             placement,
             ppi: self.painted.ppi,
             sheet: self.painted.sheet,
+            exact: self.painted.lines && !self.painted.finer,
             area,
             shows: area.inflate(MARGIN, MARGIN),
             place,
@@ -3628,9 +3779,10 @@ impl Widget for Surface {
         if let (Some([left, top, right, bottom]), Some([r, g, b]), Some(map)) =
             (stage, seams, overlay)
         {
-            // The page stands on the bottom row of the sheet its picture is of, whose height is
-            // rounded: the lines stand where the picture's rows do.
-            let by = match (self.painted.sheet.and(sides), self.painted.page) {
+            // The engine's page stands on the bottom row of the sheet its picture is of, whose height
+            // is rounded, a format's on the top one: the lines stand where the picture's rows do.
+            let on_bottom = self.painted.sheet.filter(|sheet| sheet.bottom);
+            let by = match (on_bottom.and(sides), self.painted.page) {
                 (Some([_, sheet]), Some([_, page])) => sheet - page,
                 _ => 0.0,
             };
@@ -3958,6 +4110,9 @@ pub(crate) struct TagBox {
     pressed: bool,
     /// Rows that came while a widget in the box held the pointer: put in at its release.
     later: Option<Column>,
+    /// The surface it is on, told as the pointer leaves it; none of a short pop-up of a
+    /// mark.
+    surface: Option<WidgetId>,
 }
 
 /// A box's rows and the command its press runs.
@@ -3973,7 +4128,13 @@ impl TagBox {
             press,
             pressed: false,
             later: None,
+            surface: None,
         }
+    }
+
+    fn of(mut self, surface: WidgetId) -> Self {
+        self.surface = Some(surface);
+        self
     }
 
     /// Other rows in the same box: a press begun on the box goes on. One begun on a
@@ -4048,6 +4209,14 @@ impl Widget for TagBox {
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _: &mut PropertiesMut<'_>, event: &Update) {
+        if matches!(event, Update::ChildHoveredChanged(false))
+            && let Some(surface) = self.surface
+        {
+            let own = ctx.widget_id();
+            ctx.mutate_later(surface, move |mut surface| {
+                Surface::box_left(&mut surface.downcast(), own);
+            });
+        }
         if matches!(event, Update::ChildActiveChanged(false)) && self.later.is_some() {
             ctx.mutate_self_later(|mut this| {
                 let mut this = this.downcast::<Self>();
@@ -4756,6 +4925,37 @@ mod tests {
         }
         let format = edge(halves(72, old, 100), false, 0);
         assert!((format - 400.0).abs() < 0.1, "a format's page: {format}");
+    }
+
+    /// the seam lines stand where the picture's rows do: on the same page a level seam
+    /// 50 pt from its top is 198.4 below the top of the sheet of 150 rows at a scale of 4 where the
+    /// engine drew the page, whose top is 0.4 pt over it, and 200 where a format's file did, each on
+    /// a whole device pixel.
+    #[test]
+    fn a_seam_line_stands_by_the_pages_own_row() {
+        const LINE: [u8; 3] = [255, 0, 255];
+        let line = |bottom: bool| {
+            let shown = Shown {
+                document: true,
+                ppi: 72,
+                sheet: sheet((100, 150), bottom),
+                scale: 4.0,
+                origin: [20.0; 2],
+                page: Some([100.0, 150.4]),
+                paper: [255; 3],
+                stage: Some([0.0, 0.0, 100.0, 150.4]),
+                seams: Some(LINE),
+                seam_places: [Vec::new(), vec![50.0]],
+                page_number: 1,
+                ..Shown::default()
+            };
+            let frame = surface_of(&shown, (700, 700)).render();
+            (0..700)
+                .filter(|y| frame.get_pixel(220, *y).0[..3] == LINE)
+                .collect::<Vec<u32>>()
+        };
+        assert_eq!(line(true), [20 + 198]);
+        assert_eq!(line(false), [20 + 200]);
     }
 
     /// the same page in the Deeper Zoom, from 72 to 576 ppi: the edge of the view's own
@@ -5949,6 +6149,35 @@ mod tests {
             let apart = a.p0.distance(b.p0).max(a.p1.distance(b.p1));
             assert!(apart < 1e-6, "{a:?} and {b:?}");
         }
+    }
+
+    /// a copy's offset is in shown points. On a page turned by `/Rotate 90`, whose shown
+    /// x is the user space's y, a frame in the space of a copy 30 across and 7 down is drawn as the
+    /// frame of the page whose corners go by that, 7 along the user space's x and 30 along its y.
+    #[test]
+    fn a_copy_of_a_frame_stands_by_its_offset() {
+        use super::mark_frames;
+        use masonry::kurbo::Affine;
+        let area = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let map = Affine::translate((40.0, 20.0)) * Affine::scale(2.0);
+        let device = Some([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+        let frames = |space: Space, [x, y]: [f64; 2]| {
+            let (left, bottom, right, top) = (10.0 + x, 20.0 + y, 50.0 + x, 30.0 + y);
+            let mark = Mark {
+                space,
+                shape: Shape::Frame {
+                    corners: [[left, bottom], [right, bottom], [right, top], [left, top]],
+                    strong: false,
+                },
+                style: Style::Color([204, 0, 0]),
+            };
+            let frames = mark_frames(&[mark], 1, device, Some(map), (area, 1.0));
+            assert_eq!(frames.len(), 1, "in the area");
+            format!("{frames:?}")
+        };
+        let by = [30.0, 7.0];
+        let copy = frames(Space::Copy { page: 1, by }, [0.0; 2]);
+        assert_eq!(copy, frames(Space::Page(1), [7.0, 30.0]));
     }
 
     /// the bold frame of an object as large as the area is wholly in it, its

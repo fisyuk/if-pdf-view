@@ -8,3 +8,11 @@ license.workspace = true
 
 [dependencies]
 sha2 = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The plain sync of a write on a network folder (`disk::sync`).
+rustix = { workspace = true, features = ["fs"] }
+
+[features]
+# For the tests of the crates above: an append that stands at its sync (`DiskHost::sync_by`).
+testing = []

@@ -10,6 +10,9 @@
 ;
 ;
 ;
+;
+;
+;
 
 !ifndef VERSION
   !error "VERSION must be defined (/DVERSION=...)"
@@ -22,6 +25,12 @@
 !endif
 !ifndef NOTICE
   !error "NOTICE must be defined (/DNOTICE=...)"
+!endif
+!ifndef THIRDPARTY
+  !error "THIRDPARTY must be defined (/DTHIRDPARTY=...)"
+!endif
+!ifndef RUSTSTD
+  !error "RUSTSTD must be defined (/DRUSTSTD=...)"
 !endif
 !ifndef OUTFILE
   !error "OUTFILE must be defined (/DOUTFILE=...)"
@@ -148,6 +157,8 @@ wait:
 placed:
   File "/oname=LICENSE.txt" "${LICENSE}"
   File "/oname=NOTICE.txt" "${NOTICE}"
+  File "/oname=THIRD-PARTY-LICENSES.txt" "${THIRDPARTY}"
+  File "/oname=RUST-STD-COPYRIGHT.html" "${RUSTSTD}"
   WriteUninstaller "$INSTDIR\${UNINSTALLER}"
   CreateShortcut "$SMPROGRAMS\${NAME}.lnk" "$INSTDIR\ifpdf-view.exe"
 
@@ -181,13 +192,32 @@ SectionEnd
 ; and of the extensions' keys only what is its own.
 Section "Uninstall"
   SetShellVarContext current
+  ; The program first, and nothing else before it has gone: while it runs its file stays, and the copy
+  ; with it, its row in the list of programs too. No file is no error
+  ; (https://nsis.sourceforge.io/Docs/Chapter4.html, Delete).
+remove:
+  ; 5 s at the least, as in the setup.
+  StrCpy $3 0
+delete:
+  ClearErrors
   Delete "$INSTDIR\ifpdf-view.exe"
+  IfErrors 0 removed
+  IntOp $3 $3 + 1
+  Sleep 100
+  IntCmp $3 50 0 delete
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION \
+    "$(TextOpen)" /SD IDCANCEL IDRETRY remove
+  SetErrorLevel 2
+  Quit
+removed:
   ; What a setup or an update cut short left.
   Delete "$INSTDIR\ifpdf-view.exe.new"
   Delete "$INSTDIR\ifpdf-view.exe.update"
   Delete "$INSTDIR\ifpdf-view.exe.old"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\NOTICE.txt"
+  Delete "$INSTDIR\THIRD-PARTY-LICENSES.txt"
+  Delete "$INSTDIR\RUST-STD-COPYRIGHT.html"
   Delete "$INSTDIR\${UNINSTALLER}"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${NAME}.lnk"

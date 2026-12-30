@@ -18,7 +18,9 @@ use crate::tiles::{LineWeight, Tile};
 use crate::wire::{segment, segments};
 use crate::{DrawError, Region};
 
-/// The power the share is raised to on a dark ground, where a line's thin parts look paler.
+/// The power the share is raised to on a dark ground, where a line's thin parts look paler. Not in a
+/// picture finer than the window's pixels ([`LineWeight::scaled`]): there the window's filter makes the
+/// thin parts, and a power would make a line thicker by the zoom.
 pub const DARK_CURVE: f64 = 0.5;
 
 /// A ground whose red, green and blue sum to less is dark.
@@ -169,12 +171,13 @@ impl Raster<'_> {
 }
 
 /// a level or an upright segment between the middles of the pixels its ends lie in, or at
-/// an even weight between the nearest borders of pixels, so that it has no gray edges; any other as it
-/// is.
+/// an even weight between the nearest borders of pixels, so that it has no gray edges; at a scaled one,
+/// whatever its number, between borders too, where the window's filter leaves it the most even;
+/// any other as it is.
 fn stood([p, q]: [[f64; 2]; 2], weight: LineWeight) -> [[f64; 2]; 2] {
     let (dx, dy) = ((p[0] - q[0]).abs(), (p[1] - q[1]).abs());
     if dy <= dx * LEVEL || dx <= dy * LEVEL {
-        let half = if weight.pixels().is_multiple_of(2) {
+        let half = if weight.scaled() || weight.pixels().is_multiple_of(2) {
             0.5
         } else {
             0.0
@@ -333,7 +336,7 @@ pub(crate) fn smooth_tiles(
             ],
             |[x0, y0, x1, y1], [x, y]| [x0.min(*x), y0.min(*y), x1.max(*x), y1.max(*y)],
         );
-        let lines = match painted.middles(area, near, cancel) {
+        let lines = match painted.middles_finer(area, near, weight.ratio(), cancel) {
             Ok(lines) => lines,
             Err(DrawError::Canceled) => return Err(DrawError::Canceled),
             Err(_) => return Ok(()),
@@ -413,8 +416,8 @@ impl Tile {
 
 /// Mixes the color of each pixel of `region` that a line covers in part with the ground's by its
 /// `share`, in `rgba`, rows of an image `width` pixels wide whose top left is `origin`,
-/// clipped to it: `grounds` the colors of [`Tile::grounds`], in their order. A pixel no line covers
-/// keeps its color.
+/// clipped to it: `grounds` the colors of [`Tile::grounds`], in their order, `weight` that the tile was
+/// asked with. A pixel no line covers keeps its color.
 pub fn lines_over(
     region: Region,
     share: &[u8],
@@ -422,6 +425,7 @@ pub fn lines_over(
     rgba: &mut [u8],
     origin: (u32, u32),
     width: u32,
+    weight: LineWeight,
 ) {
     let (Some(light), Some(dark)) = (grounds.first(), grounds.last()) else {
         return;
@@ -432,7 +436,11 @@ pub fn lines_over(
     };
     let parts = |ground: &[u8; 3]| -> [f32; 256] {
         let dark = ground.iter().map(|c| u32::from(*c)).sum::<u32>() < DARK;
-        let power = if dark { DARK_CURVE } else { 1.0 };
+        let power = if dark && !weight.scaled() {
+            DARK_CURVE
+        } else {
+            1.0
+        };
         std::array::from_fn(|share| (share as f64 / 255.0).powf(power) as f32)
     };
     let (on_light, on_dark) = (parts(light), parts(dark));
@@ -648,6 +656,22 @@ mod tests {
                 let gray = across.iter().any(|share| !matches!(share, 0 | 255));
                 assert!(!gray, "{what} at {pixels}: {across:?}");
             }
+            // in a finer picture an odd weight too, the same on both sides of a border.
+            for pixels in [1, 3] {
+                if place.is_none() || line.len() < 2 {
+                    continue;
+                }
+                let weight = LineWeight::new(pixels).finer(24.0 / 16.0);
+                let (_, shares) = smooth((std::slice::from_ref(&line), weight), SAME, CELL, raster);
+                let across = (0..48).map(|v| if level { v * 48 + 20 } else { 17 * 48 + v });
+                let across: Vec<u8> = across.map(|at| shares[at]).filter(|at| *at > 0).collect();
+                let back: Vec<u8> = across.iter().rev().copied().collect();
+                let even = !across.is_empty() && across.len().is_multiple_of(2);
+                assert!(
+                    even && across == back,
+                    "{what} at {pixels}, finer: {across:?}"
+                );
+            }
         }
     }
 
@@ -733,6 +757,7 @@ mod tests {
             repeats: [true; 2],
             cut,
             faults: None,
+            bottom: true,
         };
         let page = [64.0, 48.0];
         let inks = shown(&[("Magenta", Normal), ("Black", Normal)]);

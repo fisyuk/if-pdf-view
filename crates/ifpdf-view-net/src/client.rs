@@ -87,6 +87,8 @@ impl Failure {
         let blocked = match error {
             ureq::Error::ConnectProxyFailed(text) => match status(text) {
                 Some(407) => Some(Blocked::ProxyPassword),
+                // "Not now", which may pass (RFC 9110, 15.5.9; RFC 6585, 4).
+                Some(408 | 429) => None,
                 Some(400..=499) => Some(Blocked::Proxy),
                 _ => None,
             },

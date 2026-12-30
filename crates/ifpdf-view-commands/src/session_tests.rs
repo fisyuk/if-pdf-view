@@ -16,6 +16,7 @@ use ifpdf_view_drawing::{
     TILE_SIDE, Tile, TileKey, ViewImage, WideColor, center_out, overview, testing, tile_cells,
     tile_region,
 };
+use ifpdf_view_extension as wire;
 use ifpdf_view_host::HostError;
 use serde_json::{Value, json};
 
@@ -27,7 +28,7 @@ use crate::info::InfoState;
 use crate::jobs::{JobError, JobStop, Jobs};
 use crate::navigator::NAVIGATOR;
 use crate::view::{Coming, DrawState, MAX_LEVEL, MIN_LEVEL, Orientation, View, Zoom};
-use crate::{Registrar, RunContext, SettingNote, ViewExtension};
+use crate::{Registrar, RunContext, SettingNote, ViewWithout};
 
 /// A PDF of pages with the media boxes `pages`: header, body, cross-reference table and trailer
 /// (ISO 32000-1, 7.5); the offsets of the table are counted from the bytes written.
@@ -507,6 +508,8 @@ struct Bench {
     sent: Arc<Mutex<std::collections::HashMap<std::thread::ThreadId, usize>>>,
     /// Results sent by the pool's workers.
     woken: Arc<AtomicUsize>,
+    /// The wakes of the files' threads, which tell of no job.
+    told: Arc<AtomicUsize>,
     /// The folder of a bench's disk store, last: removed after the session and its store's
     /// writer.
     folder: Option<Folder>,
@@ -530,13 +533,20 @@ impl Drop for Bench {
 
 impl Bench {
     fn new(render: Arc<dyn Render>, workers: usize) -> Bench {
+        Bench::without(&[], render, workers)
+    }
+
+    /// [`Bench::new`] with the built-in extensions `left` out.
+    fn without(left: &'static [&'static str], render: Arc<dyn Render>, workers: usize) -> Bench {
         let mut registrar = Registrar::new();
         registrar
-            .add(&ViewExtension)
+            .add(&ViewWithout(left))
             .expect("View's extension registers");
         let mut session = Session::new(render);
 
         session.set_call_rule(crate::CallRule::Whole);
+        // On a slow machine no document of a test comes alive under a reading.
+        session.set_reading(Duration::from_secs(3600));
         let window = session.open_window();
         let mut bench = Bench {
             session,
@@ -545,6 +555,7 @@ impl Bench {
             window,
             sent: Arc::default(),
             woken: Arc::default(),
+            told: Arc::default(),
             folder: None,
         };
         bench.pool_of(workers);
@@ -568,9 +579,14 @@ impl Bench {
     /// [`Bench::release`] reads them.
     fn pool_of(&mut self, workers: usize) {
         let (by, wake) = (Arc::clone(&self.sent), Arc::clone(&self.woken));
+        let told = Arc::clone(&self.told);
         self.jobs = Jobs::new(
             workers,
             Some(Arc::new(move || {
+                if std::thread::current().name() == Some("file") {
+                    told.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
                 let mut sent = by.lock().unwrap_or_else(|e| e.into_inner());
                 *sent.entry(std::thread::current().id()).or_insert(0) += 1;
                 drop(sent);
@@ -630,8 +646,39 @@ impl Bench {
     /// Puts a job of `kind` and `generation` among the running of the bench's window: its stop,
     /// and what holds it until dropped.
     fn hold(&mut self, kind: Kind, generation: u64) -> (JobStop, std::sync::mpsc::Sender<()>) {
+        let (stop, hold, _) = self.hold_told(kind, generation);
+        (stop, hold)
+    }
+
+    /// [`Bench::hold`] of each of the pool's `workers`, none at work, and returns once every one is
+    /// held: a job no worker has begun never runs once it is stopped, as an opening stops the
+    /// window's, and its worker goes on to the next.
+    fn hold_workers(&mut self, workers: usize) -> Vec<std::sync::mpsc::Sender<()>> {
+        let held: Vec<_> = (0..workers)
+            .map(|_| self.hold_told(Kind::Search, u64::MAX))
+            .collect();
+        (held.into_iter())
+            .map(|(_, hold, began)| {
+                crate::hang_tests::recv(&began, "a worker takes the job that holds it");
+                hold
+            })
+            .collect()
+    }
+
+    /// [`Bench::hold`], and what tells that a worker has begun the job.
+    fn hold_told(
+        &mut self,
+        kind: Kind,
+        generation: u64,
+    ) -> (
+        JobStop,
+        std::sync::mpsc::Sender<()>,
+        std::sync::mpsc::Receiver<()>,
+    ) {
         let (hold, held) = std::sync::mpsc::channel::<()>();
+        let (begin, began) = std::sync::mpsc::channel::<()>();
         let handle = self.jobs.spawn(crate::jobs::Job::new(move |_| {
+            let _ = begin.send(());
             let _ = held.recv();
             Ok(Box::new(()))
         }));
@@ -645,7 +692,21 @@ impl Bench {
             handle,
             log,
         });
-        (stop, hold)
+        (stop, hold, began)
+    }
+
+    /// Takes every place of the lane of the readings: the next file given waits until what is
+    /// returned is dropped.
+    fn hold_readings(&self) -> Vec<std::sync::mpsc::Sender<()>> {
+        let hold = |_| {
+            let (hold, held) = std::sync::mpsc::channel::<()>();
+            self.jobs.spawn_reading(crate::jobs::Job::new(move |_| {
+                let _ = held.recv();
+                Ok(Box::new(()))
+            }));
+            hold
+        };
+        (0..self.jobs.workers()).map(hold).collect()
     }
 
     fn view(&self) -> &crate::View {
@@ -1657,8 +1718,8 @@ fn openings_are_scheduled() {
     assert_eq!(shown_call(&bench), Some(2), "B's picture is shown");
     bench.drain(&stub);
 
-    // A's picture in flight, `file.open` of B: nothing is asked until B's opening applies. One
-    // worker, held by A's gated picture, keeps B's opening queued.
+    // A's picture in flight, `file.open` of B: nothing is asked until B's opening applies. The held
+    // lane of the readings keeps B's opening queued.
     let stub = Stub::new(A4, true);
     let mut bench = Bench::new(stub.clone(), 1);
     bench.session.set_rough(false);
@@ -1666,6 +1727,7 @@ fn openings_are_scheduled() {
     bench.session.set_area(w, 800.0, 600.0, 1.0);
     bench.open(&a);
     bench.poll_until(|_| stub.calls() == 1);
+    let readings = bench.hold_readings();
     bench.open(&b);
     bench.session.poll(&bench.jobs);
     assert!(
@@ -1678,9 +1740,168 @@ fn openings_are_scheduled() {
         "nothing draws while B opens"
     );
     stub.open(0);
+    drop(readings);
     bench.poll_until(|_| stub.calls() == 2);
     assert_eq!(bench.view().document_name(), Some("b.pdf"));
     bench.drain(&stub);
+}
+
+/// once a file has been read for its first 100 ms the document shown lives again, though
+/// nobody touches the window: it is drawn and searched until the other one comes, or stays where the
+/// person ends the opening. A reading ended within that time holds back no work past it either.
+#[test]
+fn a_long_reading_leaves_the_document_shown_alive() {
+    let folder = Folder::new("long-reading");
+    let a = folder.file("a.pdf", &pdf(&[[595, 842]]));
+    let b = folder.file("b.pdf", &pdf(&[[595, 842]]));
+    let hour = Duration::from_secs(3600);
+    // B's reading held, under A, which is at rest.
+    let begun = || {
+        let stub = Stub::new(A4, false);
+        let mut bench = Bench::new(stub.clone(), 2);
+        bench.session.set_rest(Duration::ZERO);
+        bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+        bench.open(&a);
+        bench.drain(&stub);
+        let readings = bench.hold_readings();
+        bench.open(&b);
+        (bench, stub, readings)
+    };
+    for ended in [true, false] {
+        let (mut bench, stub, readings) = begun();
+        let w = bench.window;
+        bench.session.poll(&bench.jobs);
+        let spawned = bench.session.running.last().expect("B's").log.spawned;
+        assert_eq!(bench.session.wake_at(), Some(spawned + hour));
+        let calls = stub.calls();
+        bench.run("view.zoom.set", json!({ "scale": 3 }));
+        polls(&mut bench);
+        assert!(bench.view().stands_still());
+        assert_eq!(
+            stub.calls(),
+            calls,
+            "a picture asked beside a short reading"
+        );
+
+        bench.session.set_reading(Duration::ZERO);
+        let wake = bench.session.wake_at().expect("the end of the time");
+        assert!(wake <= Instant::now(), "an end already past");
+        bench.session.poll(&bench.jobs);
+        assert!(!bench.view().stands_still() && bench.view().being_opened());
+        let ppi = bench.view().ppi();
+        bench.poll_until(|s| {
+            let shown = s.view(w).and_then(|view| view.shown());
+            shown.is_some_and(|image| image.ppi == ppi)
+        });
+        bench.poll_until(Session::search_ready);
+        assert!(bench.view().being_opened(), "B is still read");
+
+        if ended {
+            bench.run("view.draw.stop", json!({}));
+        }
+        drop(readings);
+        bench.drain(&stub);
+        let name = if ended { "a.pdf" } else { "b.pdf" };
+        assert_eq!(bench.view().document_name(), Some(name));
+    }
+
+    let (mut bench, _, _readings) = begun();
+    bench.run("view.draw.stop", json!({}));
+    polls(&mut bench);
+    assert!(!bench.session.search_ready(), "within the time");
+    bench.session.set_reading(Duration::ZERO);
+    bench.session.poll(&bench.jobs);
+    assert!(bench.session.search_ready(), "the reading runs on, ended");
+}
+
+/// Some more polls: what is not to come would.
+fn polls(bench: &mut Bench) {
+    for _ in 0..30 {
+        bench.session.poll(&bench.jobs);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Tells the thread it is dropped on.
+struct Tells(std::sync::mpsc::Sender<std::thread::ThreadId>);
+
+impl Drop for Tells {
+    fn drop(&mut self) {
+        let _ = self.0.send(std::thread::current().id());
+    }
+}
+
+/// a result nobody takes any more, the last holder of a document of gigabytes perhaps, is
+/// not freed on the interface's thread.
+#[test]
+fn a_result_out_of_date_is_freed_off_the_thread() {
+    let folder = Folder::new("out-of-date");
+    let a = folder.file("a.pdf", &pdf(&[[595, 842]]));
+    let bench_of = |open: bool| {
+        let stub = Stub::new(A4, false);
+        let mut bench = Bench::new(stub.clone(), 2);
+        if open {
+            bench.open(&a);
+            bench.drain(&stub);
+        }
+        (bench, stub)
+    };
+    // A job of the bench whose result has been sent, and where that tells.
+    let sent = |bench: &mut Bench, stub: &Stub| {
+        let (tells, told) = std::sync::mpsc::channel();
+        let job = crate::jobs::Job::new(move |_| Ok(Box::new(Tells(tells))));
+        let handle = bench.jobs.spawn(job);
+        let log = (bench.session).job_spawned(Some(bench.window), "sent", Vec::new());
+        bench.all_sent(stub);
+        (handle, log, told)
+    };
+    let off = |told: std::sync::mpsc::Receiver<_>, what: &str| {
+        let thread = told.recv_timeout(Duration::from_secs(60)).expect("freed");
+        assert_ne!(thread, std::thread::current().id(), "{what}");
+    };
+    let opening = |bench: &mut Bench, stub: &Stub, generation| {
+        let (handle, log, told) = sent(bench, stub);
+        bench.session.running.push(super::Running {
+            window: bench.window,
+            kind: Kind::Opening,
+            generation,
+            trial: 0,
+            handle,
+            log,
+        });
+        told
+    };
+
+    let (mut bench, stub) = bench_of(true);
+    let old = bench.view().opening_generation - 1;
+    let told = opening(&mut bench, &stub, old);
+    bench.session.poll(&bench.jobs);
+    off(told, "an opening replaced");
+
+    let (tells, told) = std::sync::mpsc::channel();
+    let window = bench.window;
+    (bench.session).apply_reload(window, u64::MAX, Ok(Box::new(Tells(tells))));
+    off(told, "a reload replaced");
+
+    let shown = bench.view().document().expect("a document");
+    let gone = crate::DocumentId(u64::MAX);
+    for (document, what) in [(gone, "a document gone"), (shown, "another profile")] {
+        let (handle, log, told) = sent(&mut bench, &stub);
+        bench.session.info_job = Some(super::InfoJob {
+            document,
+            output: Some([7; 32]),
+            handle,
+            log,
+        });
+        bench.session.poll(&bench.jobs);
+        off(told, what);
+    }
+
+    let (mut bench, stub) = bench_of(false);
+    let present = bench.view().opening_generation;
+    let told = opening(&mut bench, &stub, present);
+    bench.session.close_window(bench.window);
+    off(told, "a window closed over its first opening");
 }
 
 /// a document installed over one at work stops its jobs, and no answer of theirs
@@ -3571,6 +3792,8 @@ fn a_list_of_remarks_says_whether_the_file_was_read() {
 
 #[path = "ink_tests.rs"]
 mod inks;
+#[path = "linked_ink_tests.rs"]
+mod linked_inks;
 #[path = "profiles_tests.rs"]
 mod profiles;
 #[path = "simulation_tests.rs"]
@@ -6660,6 +6883,34 @@ fn a_window_with_no_open_action_is_not_evaluated() {
     );
 }
 
+/// A reload goes beside the document shown: a zoom of that document settles and ends in the
+/// meantime.
+#[test]
+fn a_reload_holds_no_action_open() {
+    let (mut bench, stub, _folder) = tiles_bench("reload-action", &[[595, 842]]);
+    let held = bench.hold(Kind::Reload, 1);
+    bench.run("view.zoom.set", json!({ "scale": 2.0 }));
+    let a = action_a(&bench, "view.zoom.set");
+    let start = crate::hang_tests::start();
+    let mut alone = 0;
+    while ended(&bench, a).is_none() {
+        start.check("the zoom ends beside the reload");
+        stub.open_all();
+        bench.session.poll(&bench.jobs);
+        // As `Wait::polled`, for which the held reload is work: two polls with nothing beside it.
+        let session = &bench.session;
+        let others = session.running.iter().any(|job| job.kind != Kind::Reload);
+        let work = others || session.info_job.is_some() || session.wake_at().is_some();
+        alone = if work { 0 } else { alone + 1 };
+        assert!(alone < 2, "the reload alone runs, and the zoom is open");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let running = |job: &super::Running| job.kind == Kind::Reload;
+    assert!(bench.session.running.iter().any(running), "still reloading");
+    assert_eq!(ended(&bench, a), Some(("done".to_string(), None)));
+    drop(held);
+}
+
 /// frames and the `shown-*` milestones. A frame begun before the poll that met
 /// `screen` shows nothing of it; the next one, begun after, gives `shown-screen` at its end.
 /// Frames carry the window's open action; in a window that reports frames the action ends
@@ -7542,6 +7793,181 @@ fn the_line_weight_is_of_drawings_alone() {
     let setting = bench.session.meter_ppi(w);
     let drawn = run(&mut bench, "meter.area", area);
     assert_eq!(drawn, BTreeSet::from([(setting, 1)]), "an area");
+}
+
+/// under 24 ppi a drawing is asked up to twice finer than the
+/// window's pixels, its lines as much thicker, as many pieces of it as the renderer holds; the ground
+/// by its own ppi; the lens, a level ahead and a guest go by the window's pixels. Defects: an ordinary
+/// page, a whole ppi or one from 24 up drawn by the new way; a page with holes on a large display; the
+/// old thickness told as the finished picture; a weight for each event of a pinch; the page's notes
+/// gone at each zoom.
+#[test]
+fn a_far_drawing_is_drawn_finer() {
+    let folder = Folder::new("far-drawing");
+    let drawing = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n\
+                   0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n270\n21\n160\n\
+                   0\nENDSEC\n0\nEOF\n";
+    let drawing = folder.file("a.dxf", drawing.as_bytes());
+    let ordinary = folder.file("a.pdf", &pdf(&[[20_000, 12_000]]));
+    let stub = Stub::new([20_000.0, 12_000.0], false);
+    let mut bench = Bench::new(stub.clone(), 1);
+    (bench.registrar.give_points(&mut bench.session)).expect("View's points hold");
+    let empty = |name: &str| {
+        let store = ifpdf_view_drawing::TileStore::open(&folder.0.join(name), 1 << 30).unwrap();
+        ifpdf_view_drawing::TileCache::new(1 << 30, Some(store))
+    };
+    bench.session.set_tile_cache(empty("tiles"));
+    bench.session.set_prepare(crate::Prepare::Off);
+    let w = bench.window;
+    open_in(&mut bench, &stub, w, &drawing);
+    let (other, page) = (bench.session.open_window(), stub.calls());
+    open_in(&mut bench, &stub, other, &ordinary);
+    assert!(bench.view().lines() && !bench.session.views[&other].lines());
+
+    // The ppi, the setting's pixels and the 16ths of the ratio of each call from the one numbered so.
+    type Asked = BTreeSet<(u32, u32, u32)>;
+    let asked = |from: usize| -> Asked {
+        let calls = stub.calls.lock().unwrap();
+        let of = |call: &Call| {
+            let sixteenths = (call.lines.ratio() * 16.0) as u32;
+            (call.ppi, call.lines.pixels(), sixteenths)
+        };
+        calls[from..].iter().map(of).collect()
+    };
+    let to = |bench: &mut Bench, window: WindowId, ppi: f64| {
+        bench.run_in(window, "view.zoom.set", json!({ "scale": ppi / 72.0 }));
+    };
+    let zoom = |bench: &mut Bench, window: WindowId, ppi: f64| {
+        let from = stub.calls();
+        to(bench, window, ppi);
+        bench.drain(&stub);
+        asked(from)
+    };
+    // Those of the view's own picture alone, not of its ground.
+    let own = |calls: Asked, ppi: u32| -> Vec<(u32, u32, u32)> {
+        calls.into_iter().filter(|call| call.0 == ppi).collect()
+    };
+
+    // Fit and 2.6 are of one ppi there.
+    zoom(&mut bench, other, 2.6);
+    let ordinary = (asked(page), bench.session.views[&other].ppi());
+    assert_eq!(
+        ordinary,
+        (BTreeSet::from([(3, 1, 16)]), 3),
+        "an ordinary page"
+    );
+    for (ppi, finer, sixteenths) in [
+        (2.6, 5, 31),
+        (10.0, 10, 16),
+        (23.04, 46, 32),
+        (24.0, 24, 16),
+        (30.5, 30, 16),
+    ] {
+        let calls = zoom(&mut bench, w, ppi);
+        assert_eq!(bench.view().ppi(), finer, "at {ppi}");
+        assert_eq!(own(calls, finer), [(finer, 2, sixteenths)], "at {ppi}");
+    }
+
+    // A large display: as many pieces as the renderer holds, at any place of the page.
+    let sized = |bench: &mut Bench, [width, height]: [f64; 2], ppi: f64| {
+        to(bench, w, ppi);
+        bench.session.set_area(w, width, height, 1.0);
+        let from = stub.calls();
+        bench.session.pan(w, -700.0, -500.0);
+        bench.drain(&stub);
+        (bench.view().ppi(), asked(from))
+    };
+    let (ppi, calls) = sized(&mut bench, [3456.0, 2160.0], 23.04);
+    assert_eq!((ppi, own(calls, ppi)), (29, vec![(29, 2, 20)]));
+    let from = stub.calls();
+    bench.session.pan(w, -1500.0, -700.0);
+    bench.drain(&stub);
+    assert_eq!(own(asked(from), 29), [(29, 2, 20)], "after a pan");
+    let (ppi, calls) = sized(&mut bench, [6016.0, 3384.0], 10.4);
+    assert_eq!((ppi, own(calls, ppi)), (19, vec![(19, 2, 29)]));
+    let (ppi, calls) = sized(&mut bench, [6016.0, 3384.0], 23.04);
+    assert_eq!((ppi, own(calls, ppi)), (23, vec![(23, 2, 16)]));
+    bench.session.set_area(w, 800.0, 600.0, 1.0);
+
+    // Two zooms of one ppi of the picture.
+    zoom(&mut bench, w, 2.6);
+    assert!(bench.session.on_screen(w));
+    let from = stub.calls();
+    to(&mut bench, w, 2.7);
+    assert_eq!(bench.view().ppi(), 5);
+    assert!(!bench.session.on_screen(w), "the old thickness");
+    bench.poll_until(|session| session.on_screen(w));
+    assert_eq!(asked(from), BTreeSet::from([(5, 2, 30)]));
+    let weight = bench.view().shown_key.as_ref().map(|key| key.weight);
+    let expected = bench.view().picture_drawn().lines;
+    assert_eq!(weight, Some(expected), "of the picture shown");
+    bench.drain(&stub);
+
+    // A step there and back has the same tiles.
+    zoom(&mut bench, w, 2.6);
+    zoom(&mut bench, w, 5.2);
+    assert_eq!(zoom(&mut bench, w, 2.6), BTreeSet::new(), "from the cache");
+
+    // A pinch: few weights, each of which stops the call before it.
+    let from = stub.calls();
+    let mut ppi = 2.5;
+    while ppi < 3.0 {
+        zoom(&mut bench, w, ppi);
+        ppi *= 1.005;
+    }
+    // The ground, of 4 ppi, apart.
+    let pinched: Asked = asked(from).into_iter().filter(|c| c.0 != 4).collect();
+    assert!((2..=7).contains(&pinched.len()), "{pinched:?}");
+
+    // Beside the picture: the ground by its own ppi, a guest and the lens by the window's pixels.
+    bench.session.set_area(w, 300.0, 200.0, 1.0);
+    // Not by the calls: a ground may come from the cache.
+    for (ppi, sixteenths, what) in [(2.6, 25, "shrunk"), (5.2, 16, "stretched")] {
+        zoom(&mut bench, w, ppi);
+        // A picture all from memory starts no job: its ground is asked at the next poll.
+        bench.session.poll(&bench.jobs);
+        bench.drain(&stub);
+        let ground = bench.view().ground.held.as_ref().expect("a ground");
+        let lines = ground.drawn.lines;
+        assert_eq!(
+            (ground.ppi, lines.ratio() * 16.0),
+            (4, sixteenths.into()),
+            "{what}"
+        );
+        assert_eq!(lines.pixels(), 2, "{what}");
+    }
+    // The notes of the page, of a picture and a ground both scaled, at once at the next zoom.
+    bench.session.set_tile_cache(empty("other"));
+    assert!(bench.session.page_notes(w, 1).is_none());
+    let calls = zoom(&mut bench, w, 2.6);
+    assert_eq!(calls, BTreeSet::from([(4, 2, 25), (5, 2, 31)]));
+    to(&mut bench, w, 2.7);
+    assert!(bench.session.page_notes(w, 1).is_some(), "the notes stay");
+    bench.drain(&stub);
+    zoom(&mut bench, w, 2.6);
+    let shows = bench
+        .session
+        .answer_for_test(wire::Query::Shows { window: w.0 });
+    let wire::Answer::Shows(Some(shows)) = shows else {
+        panic!("nothing shown");
+    };
+    assert_eq!(shows.ppi, 2, "the window's pixels");
+    let from = stub.calls();
+    let at = bench
+        .view()
+        .user_point([150.0, 100.0])
+        .expect("on the page");
+    bench.session.set_deeper(w, Some((at, None, 3)));
+    bench.drain(&stub);
+    assert_eq!(asked(from), BTreeSet::from([(7, 2, 16)]), "the lens");
+    bench.session.set_deeper(w, None);
+    let (low, _) = level_ppis(&bench);
+    let from = stub.calls();
+    bench.session.set_prepare(crate::Prepare::Rest);
+    bench.poll_until(|_| stub.calls() > from);
+    bench.session.set_prepare(crate::Prepare::Off);
+    bench.drain(&stub);
+    assert_eq!(asked(from), BTreeSet::from([(low, 2, 16)]), "a level ahead");
 }
 
 /// a Piece Size choice redraws the window from scratch, serving no tile it did
@@ -11134,8 +11560,12 @@ fn a_file_too_long_is_refused_unread() {
     assert_eq!(error.code, "open.pdf");
 }
 
+#[path = "swap_tests.rs"]
+mod swap;
 #[path = "thumbnails_tests.rs"]
 mod thumbnails;
+#[path = "turn_tests.rs"]
+mod turn;
 
 
 mod walks {

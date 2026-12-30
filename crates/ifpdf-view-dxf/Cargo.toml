@@ -6,15 +6,28 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = ["guest"]
+# The extension itself and the page it makes.
+#
+#
+guest = [
+    "dep:ifpdf-view-extension",
+    "dep:ifpdf-view-guests",
+    "dep:schemars",
+    "dep:serde",
+    "dep:serde_json",
+]
+
 # DXF Drawings (`view.dxf`), a built-in extension on View's interface:
 # the interface and the plain types of lines alone, no
 # crate of View with a session, no engine crate. Its reader of
 # drawings is public for other extensions.
 [dependencies]
 encoding_rs = { workspace = true }
-ifpdf-view-extension = { path = "../ifpdf-view-extension" }
-ifpdf-view-guests = { path = "../ifpdf-view-guests" }
+ifpdf-view-extension = { path = "../ifpdf-view-extension", optional = true }
+ifpdf-view-guests = { path = "../ifpdf-view-guests", optional = true }
 ifpdf-view-shapes = { path = "../ifpdf-view-shapes" }
-schemars = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
+schemars = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }

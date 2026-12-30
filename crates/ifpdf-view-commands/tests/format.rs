@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
-use ifpdf_view_commands::jobs::Jobs;
+use ifpdf_view_commands::jobs::{Job, Jobs};
 use ifpdf_view_commands::timing::{Atlas, Event, Parts};
 use ifpdf_view_commands::{
     Around, Attendant, Attending, Content, DrawState, Error, FrameState, GuestMaker, Language,
@@ -1116,6 +1116,75 @@ fn what_a_reader_does_not_give_is_gray() {
     );
 }
 
+/// a page of a format's file stands on the top row of its raster, in its copies too. Of
+/// the 150 rows of a page of 150.4 pt with a trim box from 10.7 to 110.7 pt from the top, row 11 is
+/// the first wholly in the box, all Magenta, and row 109 the last, all Varnish. The middle of row 10
+/// is over the box: the picture has the end of the copy above there. The Ink Meter reads row 11 at
+/// 11.2 pt.
+#[test]
+fn a_formats_page_repeats_by_its_own_rows() {
+    let size = [100u32, 150];
+    let sheets = wire::Sheets {
+        pages: vec![wire::Sheet {
+            name: None,
+            size: [100.0, 150.4],
+            bleed: None,
+            trim: Some([0.0, 10.7, 100.0, 110.7]),
+            inks: vec![0, 1],
+        }],
+        inks: vec![
+            wire::SheetInk {
+                name: "Magenta".to_string(),
+                cmyk: None,
+            },
+            wire::SheetInk {
+                name: "Varnish".to_string(),
+                cmyk: Some([0, 500, 1000, 0]),
+            },
+        ],
+    };
+    let plates = [11, 109].map(|row| {
+        let mut plate = vec![0u8; (size[0] * size[1]) as usize];
+        plate[row * size[0] as usize..][..size[0] as usize].fill(255);
+        plate
+    });
+    let make = counted(&Arc::default(), &Arc::default());
+    let mut bench = Bench::new("own-rows", make);
+    let w = bench.window;
+    bench.open(w, "rows.sheet", &sheet::write(&sheets, &[size], &plates));
+    bench.settle();
+    bench.run(w, "repeat.on", json!({}));
+    (bench.session).set_zoom(w, Zoom::Pixels(72.0), None);
+    bench.settle();
+    let sheet = bench.session.sheet(w).expect("the page's sheet");
+    assert_eq!((sheet.sides, sheet.bottom), ((100, 150), false));
+
+    let view = bench.session.view(w).expect("the window");
+    let image = view.shown().expect("a picture");
+    assert_eq!(image.ppi, 72);
+    let color = |row: i64| {
+        let [left, top] = image.corner;
+        let x = (50 - left - i64::from(image.region.x)) as usize;
+        let y = (row - top - i64::from(image.region.y)) as usize;
+        let at = (y * image.region.width as usize + x) * 4;
+        <[u8; 3]>::try_from(&image.rgba[at..at + 3]).expect("a pixel")
+    };
+    let (magenta, varnish, paper) = (color(11), color(109), color(60));
+    assert!(magenta != varnish && ![magenta, varnish].contains(&paper));
+    assert_eq!(color(10), varnish, "the end of the copy above");
+
+    let at = PagePoint {
+        page: 1,
+        x: 50.0,
+        y: 150.4 - 11.2,
+    };
+    let Live::Ready(reading) = bench.session.meter_at(w, at) else {
+        panic!("the tiles are held");
+    };
+    let of = |ink: &str| reading.sums.get(ink).copied().unwrap_or_default();
+    assert_eq!([of("Magenta"), of("Varnish")], [255, 0]);
+}
+
 /// a spot ink to which the file gives no color is not in the picture, and Messages
 /// names it under "Not Drawn", in both languages; with a color chosen for it, or shown alone in
 /// black, the picture has it and nothing is said.
@@ -1919,6 +1988,37 @@ fn the_document_shown_lives_while_a_pdf_is_made() {
     let made = bench.shown(w).and_then(|document| document.made());
     assert!(made.is_some(), "the new document");
     bench.tiles(w);
+}
+
+/// a file read for long under the document shown is made into a PDF all the same.
+#[test]
+fn a_long_reading_ends_in_a_making() {
+    let switches: Arc<wrapped::Switches> = Arc::default();
+    let pdf = pdf_file();
+    let mut bench = Bench::wrapped("long", &switches);
+    bench.session.set_reading(Duration::ZERO);
+    let w = bench.window;
+    bench.open(w, "plain.pdf", &pdf);
+    bench.settle();
+    let holds: Vec<_> = (0..bench.jobs.workers())
+        .map(|_| {
+            let (hold, held) = std::sync::mpsc::channel::<()>();
+            let job = move |_: &_| {
+                let _ = held.recv();
+                Ok(Box::new(()) as _)
+            };
+            bench.jobs.spawn_reading(Job::new(job));
+            hold
+        })
+        .collect();
+    bench.open(w, "b.wrapped", &wrapped::wrap(&pdf));
+    bench.session.poll(&bench.jobs);
+    let view = bench.session.view(w).expect("the window");
+    assert!(view.being_opened() && !view.stands_still());
+    drop(holds);
+    bench.settle();
+    let made = bench.shown(w).and_then(|document| document.made());
+    assert!(made.is_some(), "{:?}", bench.message());
 }
 
 /// no save replaces the file a PDF is made of, neither while it is made nor after.

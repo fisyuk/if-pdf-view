@@ -331,27 +331,28 @@ impl Session {
             return Err(self.off_error(self.owner(id).unwrap_or(id)));
         }
         let before = self.view(window).and_then(|view| view.check);
-        self.with_view(window, |view| {
-            let was = view.check == Some(id);
-            if on.unwrap_or(!was) {
-                view.check = Some(id);
-            } else if was {
-                view.check = None;
-            }
-        });
+        let was = before == Some(id);
+        if on.unwrap_or(!was) {
+            self.set_check(window, Some(id));
+        } else if was {
+            self.set_check(window, None);
+        }
         let after = self.view(window).and_then(|view| view.check);
         if after == Some(id) {
             self.check_on(window, id);
         }
         self.sync_over(window);
-        self.check_hand(window, before, after, hand);
+        // The hand is the row's: what an extension puts on in a tab not shown leaves it.
+        if self.is_shown(window) {
+            self.check_hand(window, before, after, hand);
+        }
         Ok(())
     }
 
     /// A section's check put on in place of another by `tool.pick` of its tool, the hand moved
     /// by the pick.
     pub(super) fn put_check(&mut self, window: WindowId, id: &'static str) {
-        self.with_view(window, |view| view.check = Some(id));
+        self.set_check(window, Some(id));
         self.check_on(window, id);
         self.sync_over(window);
     }

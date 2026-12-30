@@ -1,6 +1,6 @@
 ---
 covers: panel:view.inks, cmd:ink.alone, cmd:ink.kind, cmd:ink.method, cmd:app.overlay, cmd:app.process
-related: substrate, ink-details, layers, settings
+related: ink-opacity, substrate, ink-details, layers, settings
 words: process inks, CMYK, not on page, missing ink, separations, plates, spot color, show ink, hide ink, single plate, ink order, print order, ink sequence, printing sequence, opaque ink, ink opacity, semi-opaque ink, translucent ink, spot ink overprint, solidity, simulation, white, varnish, technical ink, printing method, offset, gravure, flexo, screen printing, inkjet, toner, tint, swatch
 ---
 # Inks
@@ -53,11 +53,11 @@ Some inks cover only in part: a white of low opacity lets what is under it show 
 - **Simulation**, the choice at first: an ink covers by its opacity, and the inks mix as light. An ink is **Semi-opaque** from 1 % to 99 %, **Opaque** at 100 % and **Normal** under 1 %.
 - **Simple**: an ink covers fully or not at all. It is **Opaque** from 50 % up and **Normal** below; no ink is **Semi-opaque**.
 
-In **Simulation** the picker of an ink has the row **Opacity**. For a **Semi-opaque** ink it shows the percent and where it comes from; for any other kind it shows a dash.
+In **Simulation** the picker of an ink has the row **Opacity**. For a **Semi-opaque** ink it shows the percent, in a field where you can type your own while {page:ink-opacity} is on, and where it comes from; for any other kind it shows a dash.
 
-- A spot ink takes its opacity from the solidity the file gives (the PDF's number for an ink's opacity), from the program that opened the document in View, or from its printing method (see below).
+- A spot ink takes its opacity from the solidity the file gives (the PDF's number for an ink's opacity), from the program that opened the document in View, or from its printing method (see below). Any ink may also have a percent of your own, set with {page:ink-opacity}.
 - Where the file also calls such an ink opaque or normal, the solidity counts: an ink of 70 % called opaque is **Semi-opaque** at 70 % in **Simulation**. A technical ink or a varnish named so by the file keeps that kind. Where the word and the number disagree, as opaque at 30 % or varnish at 70 %, neither is applied.
-- The **Kind** list has **Semi-opaque** only for an ink that the file or that program gives 1 to 99 %, or when an extension lets you set the percentage.
+- In **Simulation** the **Kind** list has **Semi-opaque** for every ink while {page:ink-opacity} is on, as it is at first; switched off, only for an ink that the file or that program gives 1 to 99 %.
 - **Opaque** picked for an ink that the file or that program gives 1 to 99 % covers fully, at 100 %. **Semi-opaque** picked again, or **Reset**, brings back the percent of the file or that program.
 - A **Semi-opaque** ink has a mark of its own in the list; point at the mark to read the percent.
 - In **Simulation** the tints and edges of an **Opaque** or **Semi-opaque** ink are mixed as light too, at 100 % as well, so a tint of white over a dark color looks lighter than in **Simple**.
@@ -73,7 +73,7 @@ A method that is **Normal**, **Opaque** or **Semi-opaque** gives that kind to it
 - A method you choose in the picker goes over the kind the file or that program gives. It shows its kind at once, also over a kind you set before, and a **Semi-opaque** method's percentage goes over a percentage of your own.
 - The method the file names counts only where neither the file nor that program says the ink's kind.
 - A kind or a percentage you set yourself after that goes over the method.
-- A method's **Semi-opaque** counts only while an extension lets you set the percentage, and is **Not Set** otherwise. With **Ink Opacity** at **Simple** it shows as **Opaque** from 50 % up and **Normal** below.
+- A method's **Semi-opaque** counts only while {page:ink-opacity} is on, and is **Not Set** otherwise. With **Ink Opacity** at **Simple** it shows as **Opaque** from 50 % up and **Normal** below.
 - A process ink keeps its kind, and so does an ink that is **Technical** or **Varnish**, whether the file, that program or you made it so.
 
 ## Good to know
@@ -89,4 +89,7 @@ A method that is **Normal**, **Opaque** or **Semi-opaque** gives that kind to it
 - A method you choose for an ink lasts while the document is open; the list of methods is kept for the next launch.
 - Point at a long ink name to read it whole.
 - {cmd:ink.all} shows every ink again.
-- The list also works from the keyboard: see {page:the-window}.
+- Windows linked with each other show the same inks: see {page:the-window}.
+- With the keys on an ink's row, {key:Up} and {key:Down} move the ink up or down the print order while you hold Control and Cmd on macOS, Alt and Shift on Windows, Alt on Linux. A screen reader says the ink's new place.
+- The menu key opens the row's menu: {cmd:ink.alone}, **Move Up** and **Move Down**; the top ink has no **Move Up**, the bottom one no **Move Down**.
+- The list also works from the keyboard, and so does the picker: see {page:the-window}.

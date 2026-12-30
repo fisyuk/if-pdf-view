@@ -43,18 +43,16 @@ use ifpdf_view_extension::Level;
 use masonry::TextAlign;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
-    AccessCtx, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx,
+    AccessCtx, ArcStr, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NewWidget, NoAction, PaintCtx,
     PointerButton, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, Update, UpdateCtx,
-    Widget, WidgetId, WidgetPod,
+    Widget, WidgetId, WidgetPod, WidgetRef,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Rect, Size};
-use masonry::layout::{AsUnit, Dim, LayoutSize, LenDef, LenReq, Length};
+use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
 use masonry::parley::{OverflowWrap, StyleProperty};
 use masonry::properties::types::{CrossAxisAlignment, MainAxisAlignment};
-use masonry::properties::{
-    Background, BorderColor, ContentColor, Dimensions, Gap, LineBreaking, Padding,
-};
+use masonry::properties::{Background, BorderColor, ContentColor, Gap, LineBreaking, Padding};
 use masonry::theme::{DEFAULT_GAP, DISABLED_TEXT_COLOR, ZYNC_500, ZYNC_700, ZYNC_800};
 use masonry::widgets::{
     Align, Button, ButtonPress, Checkbox, CheckboxToggled, Flex, Label, SizedBox,
@@ -65,13 +63,14 @@ use crate::shell::Input;
 use crate::widgets::amount::{Amount, Typed, number, shown, signed};
 use crate::widgets::choice::{Choice, Fill};
 use crate::widgets::detail::{Detail, Lines};
-use crate::widgets::elided::Elided;
+use crate::widgets::elided::{Elided, Hint};
 use crate::widgets::explain::{Explain, Explained};
 use crate::widgets::graph::GraphView;
 use crate::widgets::icon::{INK, IconButton, Keys};
 use crate::widgets::ink_row::{
     Cells, FactRow, Facts, InkRow, Meter, RowClick, Rule, Step, UnderRow,
 };
+use crate::widgets::line::Line;
 use crate::widgets::link::Link;
 use crate::widgets::listing::{Item, Kind, Lay, Listing};
 use crate::widgets::mark::KindMark;
@@ -115,8 +114,13 @@ pub(crate) enum Bound {
     CloseNotice,
     /// A button of the toolbar: run `run`, at the second click of a double one `twice`.
     Twice { run: Invocation, twice: Invocation },
-    /// Run this invocation with the field's text at `key`.
-    Field { run: Invocation, key: String },
+    /// Run this invocation with the field's text at `key`; one of several lines, `many`, has its value
+    /// set in place.
+    Field {
+        run: Invocation,
+        key: String,
+        many: bool,
+    },
     /// Keep the width of the drawer (`"drawer"`) or the side panel (`"side"`) shown at the end of a
     /// drag; until then the frame alone has it.
     Width(&'static str),
@@ -133,6 +137,8 @@ pub(crate) enum Bound {
         tree: Option<Branch>,
         /// Of a flat row, its eye where that is on.
         eye: Option<Invocation>,
+        /// Of a flat row that runs nothing itself, what its triangle runs.
+        fold: Option<Invocation>,
         /// The text under a row: a press on it is one on that row, which has the keys.
         under: bool,
     },
@@ -239,15 +245,11 @@ impl Branch {
 
     /// Of the row of `items` that is `tree`.
     fn of(tree: TreeItem, items: &[Content]) -> Branch {
-        let fold = |item: &Content| match item {
-            Content::Fold { run, .. } => run.clone(),
-            _ => None,
-        };
         Branch {
             level: tree.level,
             open: tree.expanded,
             parent: tree.parent,
-            fold: items.iter().find_map(fold),
+            fold: fold_of(items),
             eye: eye_of(items),
         }
     }
@@ -256,6 +258,14 @@ impl Branch {
 /// What the eye of a row of `items` runs, where it is on.
 fn eye_of(items: &[Content]) -> Option<Invocation> {
     items.iter().find_map(Content::eye).cloned()
+}
+
+/// What the triangle of a row of `items` runs.
+fn fold_of(items: &[Content]) -> Option<Invocation> {
+    items.iter().find_map(|item| match item {
+        Content::Fold { run, .. } => run.clone(),
+        _ => None,
+    })
 }
 
 /// What stands at an index of a list.
@@ -375,22 +385,32 @@ pub(crate) fn step_among(
 
 /// What a left click on a row, or Enter or Space there, asks. A key
 /// on a row with no command presses the first of its own controls that is on, a flat row's `eye`, and a
-/// double click opens or closes a tree's row with a triangle.
+/// double click opens or closes a tree's row with a triangle. In a row with no command a click on its
+/// title opens or closes it, a flat one by `fold`, and the second press of a double click nothing more; a
+/// click on a control in it is the control's alone.
 pub(crate) fn clicked(
     click: RowClick,
     run: Option<Invocation>,
     tree: Option<Branch>,
-    eye: Option<Invocation>,
+    (eye, fold): (Option<Invocation>, Option<Invocation>),
 ) -> Option<Input> {
-    let (eye, fold) = tree.map_or((eye, None), |tree| (tree.eye, tree.fold));
+    let (eye, fold) = tree.map_or((eye, fold), |tree| (tree.eye, tree.fold));
     if click.key {
         return run.or(eye).or(fold).map(Input::Run);
     }
-    if !click.again {
-        return run.map(Input::Run);
-    }
-    let even = click.even;
-    (run.is_some() || fold.is_some()).then_some(Input::Again { run, fold, even })
+    let Some(run) = run else {
+        let second = click.again && click.even;
+        let folds = click.title && !second && !click.secondary;
+        return fold.filter(|_| folds).map(Input::Run);
+    };
+    Some(match click.again {
+        false => Input::Run(run),
+        true => Input::Again {
+            run,
+            fold,
+            even: click.even,
+        },
+    })
 }
 
 /// What a row that takes the keys is known by as its list is made anew: its command,
@@ -432,6 +452,71 @@ impl RowKey {
     pub(crate) fn bare(&self) -> bool {
         self.run.is_none() && self.context.is_none()
     }
+}
+
+/// The rows of `content`, those at hand of a long list among them, each told to `f`; a sortable list
+/// tells itself first.
+fn each_row<'a>(content: &'a Content, f: &mut impl FnMut(&'a Content)) {
+    match content {
+        Content::List(items) => items.iter().for_each(|item| each_row(item, f)),
+        Content::Group { content, .. } => each_row(content, f),
+        Content::Sortable { rows, .. } => {
+            f(content);
+            rows.iter().for_each(|row| each_row(row, f));
+        }
+        Content::Rows(rows) => {
+            let at_hand = rows.rows.iter().filter_map(|(_, row)| row.as_ref());
+            at_hand.for_each(|row| each_row(row, f));
+        }
+        Content::Row { .. } => f(content),
+        _ => {}
+    }
+}
+
+/// Whether `row` is a row whose right click runs `context`.
+fn answers(row: &Content, context: &Invocation) -> bool {
+    matches!(row, Content::Row { context: Some(own), .. } if own == context)
+}
+
+/// Whether a row of `content` has the right click `context`.
+pub(crate) fn holds_row(content: &Content, context: &Invocation) -> bool {
+    let mut found = false;
+    each_row(content, &mut |row| found |= answers(row, context));
+    found
+}
+
+/// What moves the row with the right click `context` a place up and down in its list; none at the
+/// list's end, and where the rows of the list have no order of the person's.
+pub(crate) fn moves_of(content: &Content, context: &Invocation) -> [Option<Invocation>; 2] {
+    let mut found = [None, None];
+    each_row(content, &mut |list| {
+        if let Content::Sortable { rows, keys, run } = list
+            && let Some(at) = rows.iter().position(|row| answers(row, context))
+            && let Some(key) = keys.get(at)
+        {
+            // The places are counted from 1.
+            found = [
+                (at > 0).then(|| run(key, at)),
+                (at + 1 < rows.len()).then(|| run(key, at + 2)),
+            ];
+        }
+    });
+    found
+}
+
+/// The row that the move `run` has brought to its place in a sortable list of `content`: its key, that
+/// place and how many rows there are; none while the list shows it elsewhere.
+pub(crate) fn moved_by(content: &Content, run: &Invocation) -> Option<(String, usize, usize)> {
+    let mut found = None;
+    each_row(content, &mut |list| {
+        if let Content::Sortable { keys, run: to, .. } = list {
+            let at = (1..).zip(keys).find(|(at, key)| to(key, *at) == *run);
+            found = found
+                .take()
+                .or(at.map(|(at, key)| (key.clone(), at, keys.len())));
+        }
+    });
+    found
 }
 
 /// The place of a control among the controls of its part, by which it is found again as they are made
@@ -542,8 +627,13 @@ impl Bound {
             | Bound::Twice { run, .. }
             | Bound::Swatch(run)
             | Bound::Split(run)
-            | Bound::Row { run: Some(run), .. } => vec![(run, None)],
-            Bound::Field { run, key }
+            | Bound::Row { run: Some(run), .. }
+            | Bound::Row {
+                run: None,
+                fold: Some(run),
+                ..
+            } => vec![(run, None)],
+            Bound::Field { run, key, .. }
             | Bound::Amount { run, key, .. }
             | Bound::Count { run, key, .. }
             | Bound::Entry { run, key, .. }
@@ -577,7 +667,8 @@ impl Bound {
     pub(crate) fn in_place(&self) -> bool {
         matches!(
             self,
-            Bound::Meter
+            Bound::Field { many: true, .. }
+                | Bound::Meter
                 | Bound::Cells
                 | Bound::Note
                 | Bound::Tip
@@ -625,8 +716,11 @@ impl Bound {
             | Bound::Entry { run, .. }
             | Bound::Split(run) => vec![id(run)],
             Bound::Twice { run, twice } => vec![id(run), id(twice)],
-            Bound::Row { run, context, .. } => {
-                vec![run.as_ref().and_then(id), context.as_ref().and_then(id)]
+            Bound::Row {
+                run, context, fold, ..
+            } => {
+                let own = run.as_ref().or(fold.as_ref());
+                vec![own.and_then(id), context.as_ref().and_then(id)]
             }
             Bound::Graph(runs) => runs.iter().map(|(run, _)| id(run)).collect(),
             Bound::ToolMenu(_)
@@ -949,6 +1043,8 @@ pub(crate) fn short(
         let bare = Bare {
             inner: check.erased().to_pod(),
             says: name,
+            cut: None,
+            own: true,
             side: Side::Under,
             on: *on,
             click: |on| CheckboxToggled(!on),
@@ -1123,6 +1219,9 @@ pub(crate) const ROW_GAP: f64 = 14.0;
 const SETTING_COLUMN: f64 = 190.0;
 /// Between a setting's label column and its values, beside the toolkit's gap on each side.
 const SETTING_APART: f64 = 12.0;
+/// The least of a name's column and of its control side by side, in a drawer narrower than both; with
+/// no room for that the control goes under the name.
+const SETTING_LEAST: f64 = 64.0;
 /// Where the column of the values starts.
 const SETTING_VALUES: f64 =
     SETTING_COLUMN + SETTING_APART + 2.0 * masonry::theme::DEFAULT_GAP.get();
@@ -1359,6 +1458,7 @@ pub(crate) fn long_row(
                 hover: None,
                 tree: None,
                 eye: None,
+                fold: None,
                 under: false,
             };
             bound.push((row.id(), nothing));
@@ -1408,12 +1508,7 @@ pub(crate) fn build(
         } => {
             let side = if row { Side::Under } else { Side::Above };
             let press = Press::new(texts, label, run, *enabled, tip.as_ref());
-            button(
-                press,
-                (TextAlign::Start, LineBreaking::Overflow),
-                side,
-                bound,
-            )
+            cut_button(press, side, bound)
         }
         Content::Toggle {
             label,
@@ -1425,7 +1520,12 @@ pub(crate) fn build(
             let label = text(texts, label);
             let state = (*on, *enabled);
             let Some(hint) = hint else {
-                return toggle(&label, state, run, LineBreaking::Overflow, bound);
+                // On a bar's one line it stays whole: there it has a short form of its own.
+                let breaking = match row {
+                    true => LineBreaking::Overflow,
+                    false => LineBreaking::WordWrap,
+                };
+                return toggle(&label, state, run, breaking, bound);
             };
             let name = text(texts, &Text::Key(TextKey::message("check-note")));
             let mark = NewWidget::new(Tip::new(name, text(texts, hint)));
@@ -1449,8 +1549,7 @@ pub(crate) fn build(
             note,
         } => setting_row(texts, label, control, note.as_ref(), None, bound),
         Content::Explained { text: line, about } => {
-            let line = NewWidget::new(Label::new(text(texts, line)))
-                .with_props((LineBreaking::WordWrap, ContentColor::new(SECONDARY)));
+            let line = wrapped(texts, line, SECONDARY);
             bound.push((line.id(), Bound::Note));
             let icon = explain(texts, about);
             bound.push((icon.id(), Bound::Explain));
@@ -1469,21 +1568,44 @@ pub(crate) fn build(
             // The text area under a parent that keeps its edit and the value in effect.
             let label = text(texts, label);
             let field = NewWidget::new(Typed::new(&label, shown));
-            let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+            let mut line = Line::new();
             // Named by what stands before it, as a setting is, it begins where that one's control does.
             if !label.is_empty() {
                 line = line
-                    .with_fixed(NewWidget::new(Label::new(label)))
-                    .with_fixed_spacer(8.0.px());
+                    .own(NewWidget::new(Elided::told(label).open()))
+                    .space(8.0);
             }
             bound.push((
                 field.id(),
                 Bound::Field {
                     run: run.clone(),
                     key: key.clone(),
+                    many: false,
                 },
             ));
-            NewWidget::new(line.with(field, 1.0)).erased()
+            NewWidget::new(line.rest(field)).erased()
+        }
+        // Under its label: beside it a narrow drawer would leave it no width.
+        Content::Lines {
+            label,
+            value,
+            run,
+            key,
+        } => {
+            let label = text(texts, label);
+            let field = NewWidget::new(Typed::lines(&label, value.clone()));
+            let (run, key) = (run.clone(), key.clone());
+            let many = true;
+            bound.push((field.id(), Bound::Field { run, key, many }));
+            let mut column = Flex::column().cross_axis_alignment(CrossAxisAlignment::Stretch);
+            if !label.is_empty() {
+                let label = NewWidget::new(wrapping(label));
+                column = column.with_fixed(label.with_props(LineBreaking::WordWrap));
+            }
+            let gap = Gap::new(4.0.px());
+            NewWidget::new(column.with_fixed(field))
+                .with_props(gap)
+                .erased()
         }
         Content::Palette(groups) => {
             let tools: Vec<_> = groups.iter().flat_map(|group| &group.items).collect();
@@ -1545,17 +1667,10 @@ pub(crate) fn build(
             let slider = ZoomSlider::new(*at, name.clone(), percent.clone());
             let slider = NewWidget::new(slider);
             bound.push((slider.id(), Bound::Navigate));
-            let label = Label::new(percent).with_text_alignment(TextAlign::End);
-            let label = NewWidget::new(label);
+            let label = NewWidget::new(Elided::told(percent).open().ended());
             bound.push((label.id(), Bound::Note));
-            let label = SizedBox::new(label).width(PERCENT.px());
-            let row = Flex::row()
-                .cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_fixed(minus)
-                .with(slider, 1.0)
-                .with_fixed(plus)
-                .with_fixed(NewWidget::new(label));
-            let row = NewWidget::new(row).with_props(Gap::new(4.0.px()));
+            let row = Line::new().gap(4.0).rigid(minus).rest(slider).rigid(plus);
+            let row = NewWidget::new(row.column(label, PERCENT));
             let row = NewWidget::new(Strip::new(row, Axis::Horizontal, stops, name));
             NewWidget::new(SizedBox::new(row).height(24.0.px())).erased()
         }
@@ -1585,26 +1700,21 @@ pub(crate) fn build(
             // Compact, 24 high as the zoom row's icon buttons, so the knob keeps its rail at the
             // section's narrowest in either language.
             let [first, last] = ends.each_ref().map(|(name, run)| {
-                let button = NewWidget::new(Button::with_text(text(texts, name)))
-                    .with_props(Padding::from_vh(0.0.px(), 5.0.px()));
-                bound.push((button.id(), Bound::Run(run.clone())));
-                NewWidget::new(SizedBox::new(button).height(24.0.px()))
+                low_padded(
+                    (text(texts, name), run),
+                    5.0,
+                    |hint| Elided::says(hint).open(),
+                    bound,
+                )
             });
             let percent = text(texts, shown);
             let slider = ZoomSlider::new(*at, text(texts, label), percent.clone());
             let slider = NewWidget::new(slider.with_keys());
             bound.push((slider.id(), Bound::Slide(run.clone(), key.clone(), *max)));
-            let label = Label::new(percent).with_text_alignment(TextAlign::End);
-            let label = NewWidget::new(label);
+            let label = NewWidget::new(Elided::told(percent).open().ended());
             bound.push((label.id(), Bound::Note));
-            let label = SizedBox::new(label).width(PERCENT.px());
-            let row = Flex::row()
-                .cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_fixed(first)
-                .with(slider, 1.0)
-                .with_fixed(last)
-                .with_fixed(NewWidget::new(label));
-            NewWidget::new(row).with_props(Gap::new(4.0.px())).erased()
+            let row = Line::new().gap(4.0).own(first).rest(slider).own(last);
+            NewWidget::new(row.column(label, PERCENT)).erased()
         }
         Content::Rail {
             label,
@@ -1646,15 +1756,9 @@ pub(crate) fn build(
             let button = IconButton::new(*icon, &text(texts, tip), *on, 32.0, 20.0);
             let button = NewWidget::new(button.tip(Side::Under).keys(Keys::Stop));
             bound.push((button.id(), Bound::Run(run.clone())));
-            NewWidget::new(
-                Flex::row()
-                    .cross_axis_alignment(CrossAxisAlignment::Center)
-                    .with_fixed(button.erased())
-                    .with_fixed_spacer(4.0.px())
-                    .with_fixed(NewWidget::new(Label::new(text(texts, label)))),
-            )
-            .with_props(Gap::ZERO)
-            .erased()
+            let label = NewWidget::new(Elided::told(text(texts, label)).open());
+            let line = Line::new().close().rigid(button).space(4.0).own(label);
+            NewWidget::new(line).erased()
         }
         Content::Line(first, second) => {
             let button = matches!(**first, Content::Button { .. });
@@ -1736,7 +1840,7 @@ pub(crate) fn build(
         } => {
             let name = text(texts, label);
             let field = pick_field(&name, picked(texts, options, *chosen), bound);
-            let label = NewWidget::new(Label::new(name)).erased();
+            let label = NewWidget::new(Elided::told(name).open()).erased();
             NewWidget::new(Pair::new(label, field)).erased()
         }
         Content::Colors {
@@ -1788,19 +1892,18 @@ pub(crate) fn build(
             NewWidget::new(Listing::new(title(), Lay { stretch, gap }, items)).erased()
         }
         Content::List(items) => {
-            let mut list = if row {
-                Flex::row().cross_axis_alignment(CrossAxisAlignment::Center)
-            } else {
-                Flex::column().cross_axis_alignment(CrossAxisAlignment::Start)
-            };
+            if row {
+                let line = items.iter().fold(Line::new(), |line, item| {
+                    // Of an item a button asks where it stands, for the side of its tooltip, and a
+                    // value, for a bar has no second line for it.
+                    let bar = matches!(item, Content::Button { .. } | Content::Value { .. });
+                    line.own(build(texts, item, bar, bound)).space(12.0)
+                });
+                return NewWidget::new(line).erased();
+            }
+            let mut list = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
             for item in items {
-                // Of an item a button asks where it stands, for the side of its tooltip, and a value,
-                // for a bar has no second line for it.
-                let bar = row && matches!(item, Content::Button { .. } | Content::Value { .. });
-                list = list.with_fixed(build(texts, item, bar, bound));
-                if row {
-                    list = list.with_fixed_spacer(12.0.px());
-                }
+                list = list.with_fixed(build(texts, item, false, bound));
             }
             NewWidget::new(list).erased()
         }
@@ -1886,8 +1989,11 @@ pub(crate) fn build(
             room,
             caption,
         } => {
-            let caption = NewWidget::new(Label::new(text(texts, caption)))
-                .with_props(ContentColor::new(SETTING_NOTE));
+            let caption = NewWidget::new(
+                Elided::told(text(texts, caption))
+                    .open()
+                    .color(SETTING_NOTE),
+            );
             let ruler = Ruler::new(*length, SETTING_VALUES, *room, caption);
             NewWidget::new(ruler).erased()
         }
@@ -1915,16 +2021,11 @@ pub(crate) fn build(
             NewWidget::new(line).erased()
         }
         Content::Part { text: name, mark } => {
-            let label = NewWidget::new(Label::new(text(texts, name)))
-                .with_props(ContentColor::new(SECONDARY));
-            let mut line = Flex::row()
-                .cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_fixed(label)
-                .with_fixed_spacer(8.0.px())
-                .with(NewWidget::new(Rule), 1.0);
+            let label = NewWidget::new(Elided::told(text(texts, name)).open().color(SECONDARY));
+            let mut line = Line::new().own(label).space(8.0).rest(NewWidget::new(Rule));
             if let Some((icon, tip)) = mark {
                 let mark = NewWidget::new(IconMark::new(*icon, text(texts, tip), INK));
-                line = line.with_fixed_spacer(4.0.px()).with_fixed(mark);
+                line = line.space(4.0).rigid(mark);
             }
             NewWidget::new(line).erased()
         }
@@ -1934,35 +2035,30 @@ pub(crate) fn build(
             right,
             button,
         } => {
-            let mut line = Flex::row()
-                .cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_fixed(NewWidget::new(Label::new(text(texts, name))));
+            let name = NewWidget::new(Elided::told(text(texts, name)).open());
+            let mut line = Line::new().close().own(name);
             if let Some(tip) = tip {
                 let name = text(texts, &Text::Key(TextKey::message("check-note")));
                 let tip = NewWidget::new(Tip::new(name, text(texts, tip)));
                 bound.push((tip.id(), Bound::Tip));
-                line = line.with_fixed_spacer(4.0.px()).with_fixed(tip);
+                line = line.space(4.0).rigid(tip);
             }
-            let mut side = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+            let mut side = Line::new().close();
             if let Some(right) = right {
-                let right = NewWidget::new(Label::new(text(texts, right)))
-                    .with_props(ContentColor::new(SECONDARY));
+                let right =
+                    NewWidget::new(Elided::told(text(texts, right)).open().color(SECONDARY));
                 bound.push((right.id(), Bound::Note));
-                side = side.with_fixed(right);
+                side = side.own(right);
             }
             if let Some(button) = button {
                 let button = low(texts, button, bound);
-                side = side.with_fixed_spacer(8.0.px()).with_fixed(button);
+                side = side.space(8.0).own(button);
             }
-            let line = NewWidget::new(line).with_props(Gap::ZERO).erased();
-            let side = NewWidget::new(side).with_props(Gap::ZERO).erased();
+            let [line, side] = [line, side].map(|line| NewWidget::new(line).erased());
             NewWidget::new(Pair::new(line, side)).erased()
         }
         Content::Middle(label) => NewWidget::new(Elided::middle(text(texts, label))).erased(),
-        Content::Name(name) => {
-            let name = wrapped(texts, name, SECONDARY);
-            NewWidget::new(SizedBox::new(name).width(NAME.px())).erased()
-        }
+        Content::Name(name) => name_column(texts, name).0,
         // Out of a list of rows and of a hint: in the column of 86, which every such line has.
         Content::Detail { .. } => build_listed(texts, content, &details(texts, &[]), bound),
         Content::Buttons {
@@ -2013,12 +2109,7 @@ pub(crate) fn build(
             NewWidget::new(Places::new(indent, turn, zoom, right, copy)).erased()
         }
         Content::Note(note) | Content::Warning(note) => {
-            let color = match content {
-                Content::Warning(_) => WARNING,
-                _ => SECONDARY,
-            };
-            let label = NewWidget::new(Label::new(text(texts, note)))
-                .with_props((LineBreaking::WordWrap, ContentColor::new(color)));
+            let label = wrapped(texts, note, note_color(content));
             bound.push((label.id(), Bound::Note));
             label.erased()
         }
@@ -2033,6 +2124,7 @@ pub(crate) fn build(
                     hover: None,
                     tree: None,
                     eye: None,
+                    fold: None,
                     under: true,
                 },
             ));
@@ -2068,24 +2160,18 @@ pub(crate) fn build(
             let title = Elided::new(shown.clone()).tip(Some(shown));
             let title = if *warn { title.color(WARNING) } else { title };
             let title = NewWidget::new(title).erased();
-            let mut head = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
-            head = match lead {
-                Lead::Swatch(color) => {
-                    let lead = Flex::row()
-                        .cross_axis_alignment(CrossAxisAlignment::Center)
-                        .with_fixed(square(texts, (color, ""), &None, Keys::None, bound))
-                        .with_fixed_spacer(8.0.px())
-                        .with(title, 1.0);
-                    head.with(NewWidget::new(lead).with_props(Gap::ZERO).erased(), 1.0)
-                }
-                Lead::Bare => head.with(title, 1.0),
-            };
-            if let Some(right) = right {
-                let right = NewWidget::new(Label::new(text(texts, right)))
-                    .with_props(ContentColor::new(SECONDARY));
-                head = head.with_fixed_spacer(8.0.px()).with_fixed(right);
+            let mut head = Line::new().close();
+            if let Lead::Swatch(color) = lead {
+                let square = square(texts, (color, ""), &None, Keys::None, bound);
+                head = head.rigid(square).space(8.0);
             }
-            let head = NewWidget::new(head).with_props(Gap::ZERO).erased();
+            head = head.rest(title);
+            if let Some(right) = right {
+                let right =
+                    NewWidget::new(Elided::told(text(texts, right)).open().color(SECONDARY));
+                head = head.space(8.0).own(right);
+            }
+            let head = NewWidget::new(head).erased();
             let value = masonry::theme::TEXT_COLOR;
             let lines = lines
                 .iter()
@@ -2156,6 +2242,7 @@ pub(crate) fn build(
                     hover: None,
                     tree: None,
                     eye: None,
+                    fold: None,
                     under: false,
                 },
             ));
@@ -2178,7 +2265,15 @@ pub(crate) fn build(
                 .map(|(id, _)| *id)
                 .collect();
             bound.extend(inner);
-            let list = NewWidget::new(Sortable::new(rows, keys.clone(), capturing, title()));
+            let platform = ifpdf_view_commands::Platform::current();
+            let [up, down, menu] = crate::keys::item_keys(platform);
+            let about = Text::Message {
+                key: TextKey::message("inks-keys"),
+                args: vec![("up", up), ("down", down), ("menu", menu)],
+            };
+            let said = [title(), text(texts, &about)];
+            let list = Sortable::new(rows, keys.clone(), capturing, platform, said);
+            let list = NewWidget::new(list);
             bound.push((list.id(), Bound::Sortable(*run)));
             list.erased()
         }
@@ -2233,7 +2328,7 @@ pub(crate) fn build(
                 .and_then(|at| items.get(at + 1..))
                 .filter(|words| !words.is_empty())
                 .filter(|words| words.iter().all(|item| matches!(item, Content::Note(_))));
-            let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+            let mut line = Line::new().close();
             // Of such a row the switch and, beside it or under it, its buttons.
             let mut pages = None;
             let row_keys = content.takes_keys();
@@ -2250,10 +2345,12 @@ pub(crate) fn build(
             // its value, or with none its switch's or its field's; the first is its own name.
             let (mut named, mut held) = (Vec::new(), None);
             let mut own_name = None;
+            // What else a press on is one on the row: what holds its words, and words that do not name it.
+            let mut title = Vec::new();
             let apart = items.len() - usize::from(second.is_some()) - words.map_or(0, <[_]>::len);
             for (index, item) in items.iter().take(apart).enumerate() {
                 if index > 0 && pages.is_none() {
-                    line = line.with_fixed_spacer(4.0.px());
+                    line = line.space(4.0);
                 }
                 line = match item {
                     // The switch, a name longer than the line wrapped, and the buttons at the row's
@@ -2281,9 +2378,9 @@ pub(crate) fn build(
                     } => {
                         let (label, state) = (text(texts, label), (*on, *enabled));
                         let (switch, words) =
-                            switch(&label, state, run, LineBreaking::Overflow, bound);
+                            switch(&label, state, run, LineBreaking::WordWrap, bound);
                         held = Some(words);
-                        line.with_fixed(switch)
+                        line.own(switch)
                     }
                     Content::Button {
                         label,
@@ -2294,8 +2391,9 @@ pub(crate) fn build(
                         let press = Press::new(texts, label, run, *enabled, tip.as_ref());
                         // Whose settings it opens, for a screen reader: many rows have one alike.
                         let said = press.said(Some(owner));
-                        let button = low_face(press.shown.clone(), said, *enabled);
-                        let button = tipped(button, press, Side::Above, bound);
+                        let hint = Hint::new(press.shown.clone());
+                        let button = low_face(&hint, said, *enabled);
+                        let button = tipped(button, press, Some(hint), Side::Above, bound);
                         let button = SizedBox::new(button).height(24.0.px());
                         let button = NewWidget::new(Held {
                             inner: NewWidget::new(button).erased().to_pod(),
@@ -2315,7 +2413,7 @@ pub(crate) fn build(
                         if let Some(button) = icon_press(texts, item, keys, bound) =>
                     {
                         inner.extend(enabled.then(|| button.id()));
-                        line.with_fixed(button)
+                        line.rigid(button)
                     }
                     Content::Eye {
                         label,
@@ -2325,13 +2423,13 @@ pub(crate) fn build(
                     } => {
                         let eye = eye(&text(texts, label), (*on, *enabled), run, keys, bound);
                         inner.extend(enabled.then(|| eye.id()));
-                        line.with_fixed(eye)
+                        line.rigid(eye)
                     }
                     // A first empty mark stands for a missing eye, before a switch for a
                     // missing icon, so that the switches of a list stand in one column.
                     Content::Mark { icon, .. } if index == 0 && *icon == Icon::NONE => {
                         let switch = matches!(items.get(1), Some(Content::Toggle { .. }));
-                        line.with_fixed_spacer(if switch { 16.0 } else { 24.0 }.px())
+                        line.space(if switch { 16.0 } else { 24.0 })
                     }
 
                     Content::Swatch { color, label, run } => {
@@ -2342,7 +2440,8 @@ pub(crate) fn build(
                         // The row's tooltip is its name's: the toolkit never asks the row.
                         let (named_square, name) = swatch(square, label, 8.0, tooltip.clone());
                         named.push(name);
-                        line.with(named_square, 1.0)
+                        title.push(named_square.id());
+                        line.rest(named_square)
                     }
                     Content::Swatches { colors, label } => {
                         let square = NewWidget::new(Swatch::of(colors, false));
@@ -2350,16 +2449,17 @@ pub(crate) fn build(
                         own_name.get_or_insert_with(|| label.clone());
                         let (named_square, name) = swatch(square, label, 8.0, tooltip.clone());
                         named.push(name);
-                        line.with(named_square, 1.0)
+                        title.push(named_square.id());
+                        line.rest(named_square)
                     }
                     Content::Button { .. } if let Some(second) = second => {
                         let first = at_own_width(build(texts, item, false, bound));
                         let second = at_own_width(build(texts, second, false, bound));
-                        line.with(NewWidget::new(Pair::new(first, second).beside()), 1.0)
+                        line.rest(NewWidget::new(Pair::new(first, second).beside()))
                     }
                     Content::Label(_) if says.is_some() => {
-                        let says = Label::new(says.as_deref().unwrap_or_default());
-                        line.with(NewWidget::new(says).with_props(LineBreaking::WordWrap), 1.0)
+                        let says = Text::Plain(says.clone().unwrap_or_default());
+                        line.rest(wrapped(texts, &says, masonry::theme::TEXT_COLOR))
                     }
                     // The row's tooltip is its label's too, as with a swatch; where the label
                     // ends with it, it only repeats the label and shows while that is cut,
@@ -2373,29 +2473,33 @@ pub(crate) fn build(
                         let label = match words {
                             Some(words) => {
                                 let words = notes_line(texts, words, &mut named);
+                                title.push(words.id());
                                 let pair = Pair::new(label, words).least(NAME_LEAST);
-                                NewWidget::new(pair).erased()
+                                let pair = NewWidget::new(pair);
+                                title.push(pair.id());
+                                pair.erased()
                             }
                             None => label,
                         };
-                        line.with(label, 1.0)
+                        line.rest(label)
                     }
                     Content::Middle(name) => {
                         own_name.get_or_insert_with(|| text(texts, name));
                         let name = build(texts, item, false, bound);
                         named.push(name.id());
-                        line.with(name, 1.0)
+                        line.rest(name)
                     }
                     Content::Count { .. }
                         if let Some((field, words)) = count_field(texts, item, bound) =>
                     {
                         held = Some(words);
-                        line.with(field, 1.0)
+                        line.rest(field)
                     }
                     Content::Value { label, value } => {
                         let (value, words) = value_line(texts, label, value, true);
                         named.extend(words);
-                        line.with_fixed(value)
+                        title.push(value.id());
+                        line.own(value)
                     }
                     // After a word of the same line, what says more of it takes the rest and is cut
                     // at the row's end.
@@ -2403,30 +2507,73 @@ pub(crate) fn build(
                         let more = Elided::told(text(texts, note)).color(SECONDARY);
                         let more = NewWidget::new(more);
                         named.push(more.id());
-                        line.with(more, 1.0)
+                        line.rest(more)
                     }
-                    Content::Note(_)
-                    | Content::Warning(_)
-                    | Content::Meter { .. }
-                    | Content::Cells { .. } => {
+                    // A row is one line high.
+                    Content::Note(note) | Content::Warning(note) => {
+                        let words = Elided::told(text(texts, note))
+                            .open()
+                            .color(note_color(item));
+                        let words = NewWidget::new(words);
+                        bound.push((words.id(), Bound::Note));
+                        named.push(words.id());
+                        line.own(words)
+                    }
+                    Content::Meter { .. } | Content::Cells { .. } => {
                         let words = build(texts, item, false, bound);
                         named.push(words.id());
-                        line.with_fixed(words)
+                        line.own(words)
                     }
-                    _ => line.with_fixed(build(texts, item, false, bound)),
+                    Content::Name(name) => {
+                        let (name, words) = name_column(texts, name);
+                        title.extend([name.id(), words]);
+                        line.own(name)
+                    }
+                    Content::Whole(_) => {
+                        let words = build(texts, item, false, bound);
+                        title.push(words.id());
+                        line.own(words)
+                    }
+                    _ => line.own(build(texts, item, false, bound)),
                 };
             }
             let paged = pages.is_some();
             if let Some((switch, Some(buttons))) = pages {
-                line = line.with(NewWidget::new(Pair::new(switch, buttons)), 1.0);
+                line = line.rest(NewWidget::new(Pair::new(switch, buttons)));
             }
             // A last mark keeps 8 to the row's right edge.
             if matches!(items.last(), Some(Content::Mark { .. })) {
-                line = line.with_fixed_spacer(8.0.px());
+                line = line.space(8.0);
             }
             let summary = items
                 .iter()
                 .any(|item| matches!(item, Content::Swatches { .. }));
+            // What of its own goes on in a second line where the row is narrow.
+            let folds = |item: &Content| {
+                matches!(
+                    item,
+                    Content::Toggle { .. }
+                        | Content::Pick { .. }
+                        | Content::Colors { .. }
+                        | Content::Heading { .. }
+                        | Content::Setting { .. }
+                        | Content::Amount { check: Some(_), .. }
+                        | Content::Tree(_)
+                        | Content::Tipped { .. }
+                        | Content::Name(_)
+                        | Content::Graph(_)
+                        | Content::Detail { .. }
+                        | Content::Buttons { .. }
+                        | Content::Ruler { .. }
+                        | Content::Braille { .. }
+                        | Content::Whole(_)
+                        | Content::Under { .. }
+                        | Content::Explained { .. }
+                        | Content::Group { .. }
+                        | Content::Palette(_)
+                        | Content::Line(..)
+                )
+            };
             // With the 3 a row that grows keeps above and under what it holds: 4.
             let air = if button { 1.0 } else { 0.0 };
             let own = Bound::Row {
@@ -2435,8 +2582,11 @@ pub(crate) fn build(
                 hover: hover.clone(),
                 tree: tree.map(|tree| Branch::of(tree, items)),
                 eye: eye_of(items).filter(|_| tree.is_none()),
+                fold: fold_of(items).filter(|_| tree.is_none() && run.is_none()),
                 under: false,
             };
+            title.extend(&named);
+            // A switch's or a field's words are a control's: they name the row, and are not its title.
             if named.is_empty() && !of_above(content) {
                 named.extend(held);
             }
@@ -2448,7 +2598,7 @@ pub(crate) fn build(
             let said = Vec::from_iter([hidden, said].into_iter().flatten());
             let mut row = InkRow::new(
                 NewWidget::new(line)
-                    .with_props((Gap::ZERO, Padding::from_vh(air.px(), Length::ZERO)))
+                    .with_props(Padding::from_vh(air.px(), Length::ZERO))
                     .erased(),
                 *selected,
                 *dimmed,
@@ -2456,9 +2606,10 @@ pub(crate) fn build(
                 (!said.is_empty()).then(|| said.join("\n")),
             )
             .named(named)
+            .title(title)
             .tree(tree.map(|tree| (tree.level, tree.expanded)))
             .hover(hover.is_some())
-            .grows(says.is_some() || button || paged || words.is_some())
+            .grows(says.is_some() || button || paged || words.is_some() || items.iter().any(folds))
             .keys(row_keys)
             .stop(stop.unwrap_or(tree.is_none()));
             if list {
@@ -2646,20 +2797,15 @@ fn value_line(
         let pair = Pair::new(label.erased(), value.erased()).close();
         return (NewWidget::new(pair).erased(), ids);
     }
-    let label = NewWidget::new(Label::new(label));
+    let label = NewWidget::new(Elided::told(label));
     let ids = [label.id(), value.id()];
-    let line = Flex::row()
-        .with_fixed(label)
-        .with_fixed_spacer(12.0.px())
-        .with(value, 1.0);
-    let line = NewWidget::new(line).with_props(Gap::ZERO).erased();
-    (line, ids)
+    let line = Line::new().close().own(label).space(12.0).rest(value);
+    (NewWidget::new(line).erased(), ids)
 }
 
 /// `widget` at its own width where its line is wider.
 fn at_own_width(widget: NewWidget<dyn Widget>) -> NewWidget<dyn Widget> {
-    let line = Flex::row().with_fixed(widget);
-    NewWidget::new(line).with_props(Gap::ZERO).erased()
+    NewWidget::new(Line::new().close().own(widget)).erased()
 }
 
 /// A text button as wide as its text and as high as a line of 24, so that nothing moves when it
@@ -2669,12 +2815,27 @@ fn low(
     (label, run): &(Text, Invocation),
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
-    let label = NewWidget::new(Elided::new(text(texts, label)));
-    let button =
-        NewWidget::new(Button::new(label)).with_props(Padding::from_vh(0.0.px(), 8.0.px()));
-    bound.push((button.id(), Bound::Run(run.clone())));
-    let button = NewWidget::new(SizedBox::new(button).height(24.0.px()));
-    at_own_width(button.erased())
+    at_own_width(low_padded((text(texts, label), run), 8.0, Elided::says, bound).erased())
+}
+
+/// The same button itself, `beside` at each side of its text.
+fn low_padded(
+    (shown, run): (String, &Invocation),
+    beside: f64,
+    words: fn(&Hint) -> Elided,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<SizedBox> {
+    let press = Press {
+        shown,
+        run,
+        enabled: true,
+        tip: None,
+    };
+    let hint = Hint::new(press.shown.clone());
+    let button = NewWidget::new(Button::new(NewWidget::new(words(&hint))));
+    let button = button.with_props(Padding::from_vh(0.0.px(), beside.px()));
+    let button = tipped(button, press, Some(hint), Side::Above, bound);
+    NewWidget::new(SizedBox::new(button).height(24.0.px()))
 }
 
 /// A text button as high as a line of 24, as [`low`]'s, `said` its name for a screen reader; its
@@ -2684,16 +2845,18 @@ pub(crate) fn low_button(
     said: String,
     enabled: bool,
 ) -> (NewWidget<SizedBox>, WidgetId) {
-    let button = low_face(shown, said, enabled);
+    let button = low_face(&Hint::new(shown), said, enabled);
     let id = button.id();
     let button = NewWidget::new(SizedBox::new(button).height(24.0.px()));
     (button, id)
 }
 
 /// The button of [`low_button`] itself.
-fn low_face(shown: String, said: String, enabled: bool) -> NewWidget<Button> {
-    let label = said_as(Label::new(shown), LineBreaking::Clip, said, enabled);
-    let button = NewWidget::new(Button::new(label));
+fn low_face(shown: &Hint, said: String, enabled: bool) -> NewWidget<Button> {
+    let button = NewWidget::new(Button::new(said_as(
+        cut_words(Elided::says(shown), enabled, false),
+        said,
+    )));
     off(
         button.with_props(Padding::from_vh(0.0.px(), 8.0.px())),
         enabled,
@@ -2711,21 +2874,25 @@ fn off(button: NewWidget<Button>, enabled: bool) -> NewWidget<Button> {
     }
 }
 
-/// The `label` of a button which a screen reader hears as `said`; dimmed here where the button is
-/// not `enabled`.
-fn said_as(label: Label, breaking: LineBreaking, said: String, enabled: bool) -> NewWidget<Said> {
-    let label = NewWidget::new(label.accessibility_hidden(true)).with_props(breaking);
-    let label = match enabled {
-        true => label,
-        false => label.with_props(ContentColor::new(DISABLED_TEXT_COLOR)),
-    };
-    let label = label.to_pod();
+/// The `label` of a button which a screen reader hears as `said`.
+fn said_as(label: NewWidget<impl Widget + ?Sized>, said: String) -> NewWidget<Said> {
+    let label = label.erased().to_pod();
     NewWidget::new(Said { label, said })
+}
+
+/// The words of a button of one line, `hint` told whether they are cut; dimmed where it is not
+/// `enabled`, and for the eye alone where they are not `heard`.
+fn cut_words(words: Elided, enabled: bool, heard: bool) -> NewWidget<Elided> {
+    let words = words.heard(heard);
+    NewWidget::new(match enabled {
+        true => words,
+        false => words.color(DISABLED_TEXT_COLOR),
+    })
 }
 
 /// A text a screen reader hears as `said`: a button is named by what it holds.
 struct Said {
-    label: WidgetPod<Label>,
+    label: WidgetPod<dyn Widget>,
     said: String,
 }
 
@@ -2760,6 +2927,7 @@ impl Widget for Said {
         Role::Label
     }
 
+    /// The words themselves are not heard: a leaf.
     fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
         node.set_value(self.said.clone());
     }
@@ -2805,39 +2973,49 @@ impl<'a> Press<'a> {
     }
 }
 
-/// A text button, its words laid as asked, its tooltip on its `side`.
-fn button(
+/// A text button of one line, its words cut where the place is narrower: a resting pointer shows them
+/// whole then, and its tooltip, on its `side`.
+fn cut_button(
     press: Press<'_>,
-    (align, breaking): (TextAlign, LineBreaking),
     side: Side,
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
-    let label = Label::new(press.shown.clone()).with_text_alignment(align);
+    let hint = Hint::new(press.shown.clone());
+    let words = cut_words(
+        Elided::says(&hint).open(),
+        press.enabled,
+        press.tip.is_none(),
+    );
     let button = match press.tip {
-        None => Button::new(NewWidget::new(label).with_props(breaking)),
-        Some(_) => Button::new(said_as(label, breaking, press.said(None), press.enabled)),
+        None => Button::new(words),
+        Some(_) => Button::new(said_as(words, press.said(None))),
     };
     let button = off(NewWidget::new(button), press.enabled);
-    tipped(button, press, side, bound)
+    tipped(button, press, Some(hint), side, bound)
 }
 
 /// The `button` of `press`, bound to what it runs; one with a tooltip in a [`Bare`], for the toolkit
-/// gives a tooltip only to the widget under the pointer, and none to a disabled one.
-/// Both are bound then, the button first: a click comes from the `Bare`, the keys and a screen
-/// reader's press from the button, and a focus found again goes to it.
+/// gives a tooltip only to the widget under the pointer, and none to a disabled one;
+/// so one whose words may be `cut`, told while they are. With a tooltip both are bound, the button
+/// first: a click comes from the `Bare`, the keys and a screen reader's press from the button, and a
+/// focus found again goes to it. Without one a click is the button's too.
 fn tipped(
     button: NewWidget<Button>,
     press: Press<'_>,
+    cut: Option<Hint>,
     side: Side,
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
     bound.push((button.id(), Bound::Run(press.run.clone())));
-    let Some(tip) = press.tip else {
+    if press.tip.is_none() && cut.is_none() {
         return button.erased();
-    };
+    }
+    let own = press.tip.is_some();
     let bare = Bare {
         inner: button.erased().to_pod(),
-        says: tip,
+        says: press.tip.unwrap_or_default(),
+        cut,
+        own,
         side,
         on: false,
         click: |_| ButtonPress {
@@ -2849,14 +3027,28 @@ fn tipped(
         drawn: (false, false),
     };
     let bare = NewWidget::new(bare);
-    bound.push((bare.id(), Bound::Run(press.run.clone())));
+    if own {
+        bound.push((bare.id(), Bound::Run(press.run.clone())));
+    }
     bare.erased()
 }
 
 /// A button on a line of its own, its text on more lines where the place is narrower.
 fn wrapped_button(press: Press<'_>, bound: &mut Vec<(WidgetId, Bound)>) -> NewWidget<dyn Widget> {
-    let words = (TextAlign::Center, LineBreaking::WordWrap);
-    let button = button(press, words, Side::Above, bound).to_pod();
+    let label = wrapping(press.shown.clone())
+        .with_text_alignment(TextAlign::Center)
+        .accessibility_hidden(press.tip.is_some());
+    let label = NewWidget::new(label).with_props(LineBreaking::WordWrap);
+    let label = match press.enabled {
+        true => label,
+        false => label.with_props(ContentColor::new(DISABLED_TEXT_COLOR)),
+    };
+    let button = match press.tip {
+        None => Button::new(label),
+        Some(_) => Button::new(said_as(label, press.said(None))),
+    };
+    let button = off(NewWidget::new(button), press.enabled);
+    let button = tipped(button, press, None, Side::Above, bound).to_pod();
     NewWidget::new(Filling { button }).erased()
 }
 
@@ -2981,7 +3173,7 @@ fn switch(
     breaking: LineBreaking,
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> (NewWidget<dyn Widget>, WidgetId) {
-    let label = NewWidget::new(Label::new(text)).with_props(breaking);
+    let label = NewWidget::new(wrapping(text)).with_props(breaking);
     let words = label.id();
     let toggle = checkbox(on, label, enabled);
     bound.push((toggle.id(), Bound::Run(run.clone())));
@@ -3012,6 +3204,14 @@ fn eye(
     let eye = NewWidget::new(if enabled { button } else { button.disabled() });
     bound.push((eye.id(), Bound::Run(run.clone())));
     eye
+}
+
+/// A [`Content::Name`] in its column, and its words.
+fn name_column(texts: &Texts, name: &Text) -> (NewWidget<dyn Widget>, WidgetId) {
+    let name = wrapped(texts, name, SECONDARY);
+    let words = name.id();
+    let column = NewWidget::new(SizedBox::new(name).width(NAME.px()));
+    (column.erased(), words)
 }
 
 /// What a screen reader is told of a color whose press `run` is: that it opens the color picker, where it
@@ -3045,9 +3245,21 @@ fn square(
 /// too, for a content may be one word of hundreds of characters and a word wider than the
 /// column goes on in the next line, not over its neighbor.
 fn wrapped(texts: &Texts, shown: &Text, color: masonry::peniko::Color) -> NewWidget<Label> {
-    let anywhere = StyleProperty::OverflowWrap(OverflowWrap::Anywhere);
-    NewWidget::new(Label::new(text(texts, shown)).with_style(anywhere))
+    NewWidget::new(wrapping(text(texts, shown)))
         .with_props((LineBreaking::WordWrap, ContentColor::new(color)))
+}
+
+/// A text that, where it wraps, breaks inside a word wider than its place too.
+pub(crate) fn wrapping(text: impl Into<ArcStr>) -> Label {
+    Label::new(text).with_style(StyleProperty::OverflowWrap(OverflowWrap::Anywhere))
+}
+
+/// The color of a note or a warning.
+fn note_color(note: &Content) -> masonry::peniko::Color {
+    match note {
+        Content::Warning(_) => WARNING,
+        _ => SECONDARY,
+    }
 }
 
 /// The least of a row's name the words after it leave it on its line, or its
@@ -3061,10 +3273,10 @@ fn notes_line(
     words: &[Content],
     named: &mut Vec<WidgetId>,
 ) -> NewWidget<dyn Widget> {
-    let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+    let mut line = Line::new().close();
     for (index, item) in words.iter().enumerate() {
         if index > 0 {
-            line = line.with_fixed_spacer(4.0.px());
+            line = line.space(4.0);
         }
         let Content::Note(note) = item else {
             continue;
@@ -3072,12 +3284,12 @@ fn notes_line(
         let word = NewWidget::new(Elided::told(text(texts, note)).color(SECONDARY));
         named.push(word.id());
         line = if index + 1 == words.len() {
-            line.with(word, 1.0)
+            line.rest(word)
         } else {
-            line.with_fixed(word)
+            line.own(word)
         };
     }
-    NewWidget::new(line).with_props(Gap::ZERO).erased()
+    NewWidget::new(line).erased()
 }
 
 /// A text of one line, cut with "…": under a resting pointer it shows `tip`, or with none its own
@@ -3127,7 +3339,7 @@ fn setting_text(
     items: &[Content],
     bound: &mut Vec<(WidgetId, Bound)>,
 ) -> NewWidget<dyn Widget> {
-    let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Start);
+    let mut line = Line::new().close().top();
     for (at, item) in items.iter().enumerate() {
         let built = build(texts, item, false, bound);
         // The first line of a text at the middle of a button's 32, as the setting's label.
@@ -3139,14 +3351,14 @@ fn setting_text(
         let built = NewWidget::new(SizedBox::new(built)).with_props(Padding::top(top.px()));
         if at > 0 {
             let marked = matches!(items.get(at - 1), Some(Content::Mark { .. }));
-            line = line.with_fixed_spacer(if marked { 6.0 } else { SETTING_APART }.px());
+            line = line.space(if marked { 6.0 } else { SETTING_APART });
         }
         line = match item {
-            Content::Whole(_) => line.with(built, 1.0),
-            _ => line.with_fixed(built),
+            Content::Whole(_) => line.rest(built),
+            _ => line.own(built),
         };
     }
-    NewWidget::new(line).with_props(Gap::ZERO).erased()
+    NewWidget::new(line).erased()
 }
 
 /// The same in the look of a setting's, which the label column names.
@@ -3266,23 +3478,16 @@ pub(crate) fn build_in_settings(
     }
 }
 
-/// A setting's name, right-aligned in its column of `width`, `top` under the row's top.
-fn setting_label(texts: &Texts, label: &Text, top: f64, width: f64) -> NewWidget<SizedBox> {
+/// A setting's name, right-aligned in its column, `top` under the row's top.
+fn setting_label(texts: &Texts, label: &Text, top: f64) -> NewWidget<Line> {
     let shown = text(texts, label);
-    let style = (ContentColor::new(SETTING_LABEL), Padding::top(top.px()));
-    let line = Flex::row()
-        .main_axis_alignment(MainAxisAlignment::End)
-        .cross_axis_alignment(CrossAxisAlignment::Start);
     // A name longer than the column wraps in it, inside a word too.
-    let anywhere = StyleProperty::OverflowWrap(OverflowWrap::Anywhere);
-    let name = Label::new(shown)
-        .with_style(anywhere)
-        .with_text_alignment(TextAlign::End);
+    let name = wrapping(shown).with_text_alignment(TextAlign::End);
+    let color = ContentColor::new(SETTING_LABEL);
+    let props = (LineBreaking::WordWrap, color, Padding::top(top.px()));
+    let name = NewWidget::new(name).with_props(props);
     // As wide as the name itself where it fits, else as the column.
-    let fit = Dimensions::width(Dim::FitContent);
-    let props = (LineBreaking::WordWrap, fit, style.0, style.1);
-    let line = line.with_fixed(NewWidget::new(name).with_props(props));
-    NewWidget::new(SizedBox::new(NewWidget::new(line)).width(width.px()))
+    NewWidget::new(Line::new().top().end().own(name))
 }
 
 /// The name's column and the icon's of a row of the wheel.
@@ -3327,12 +3532,12 @@ pub(crate) fn build_wheel_row(
         }
         _ => SizedBox::empty(),
     };
-    let line = Flex::row()
-        .cross_axis_alignment(CrossAxisAlignment::Center)
-        .with_fixed(setting_label(texts, label, 4.0, WHEEL_LABEL))
-        .with_fixed(NewWidget::new(icon.width(WHEEL_ICON.px())))
-        .with(segments, 1.0);
-    NewWidget::new(line).with_props(Gap::ZERO).erased()
+    let line = Line::new()
+        .close()
+        .column(setting_label(texts, label, 4.0), WHEEL_LABEL)
+        .rigid(NewWidget::new(icon.width(WHEEL_ICON.px())))
+        .rest(segments);
+    NewWidget::new(line).erased()
 }
 
 /// the label right-aligned in its column, the control beside it, the note under the
@@ -3355,7 +3560,7 @@ fn setting_row(
         Content::List(items) if items.iter().any(button) => 7.0,
         _ => 4.0,
     };
-    let column = setting_label(texts, label, top, SETTING_COLUMN);
+    let column = setting_label(texts, label, top);
     let row = matches!(control, Content::List(_));
     let in_settings = described.is_some();
     let said = described.flatten();
@@ -3372,9 +3577,7 @@ fn setting_row(
     let control = match control {
         // A text wraps in the column as the note does, never cut.
         //
-        Content::Label(said) => NewWidget::new(Label::new(text(texts, said)))
-            .with_props(LineBreaking::WordWrap)
-            .erased(),
+        Content::Label(said) => wrapped(texts, said, masonry::theme::TEXT_COLOR).erased(),
         // A line led by an amount or a choice of the setting's own name says the name once,
         // in the label column;
         // one led by a text says it whole.
@@ -3386,7 +3589,8 @@ fn setting_row(
             // choice says what the number is.
             let picks = matches!(items.first(), Some(Content::Pick { .. }));
             let apart = if picks { 4.0 } else { 12.0 };
-            let mut line = Flex::row().cross_axis_alignment(CrossAxisAlignment::Center);
+            // One under another where they do not fit side by side.
+            let mut line = Line::new().folding(f64::INFINITY);
             for (at, item) in items.iter().enumerate() {
                 let built = match item {
                     Content::Amount { .. } if at == 0 => amount_line(texts, item, true, bound),
@@ -3405,12 +3609,12 @@ fn setting_row(
                         Some(stepped_line(texts, amount, *step, picks, bound))
                     }
                     Content::Label(said) => {
-                        Some(NewWidget::new(Label::new(text(texts, said))).erased())
+                        Some(NewWidget::new(Elided::told(text(texts, said)).open()).erased())
                     }
                     _ => None,
                 };
                 let built = built.unwrap_or_else(|| build(texts, item, false, bound));
-                line = line.with_fixed(built).with_fixed_spacer(apart.px());
+                line = line.own(built).space(apart);
             }
             NewWidget::new(line).erased()
         }
@@ -3447,8 +3651,7 @@ fn setting_row(
         SettingNote::Shared(_) => false,
     });
     if let Some(note) = under {
-        let note = NewWidget::new(Label::new(text(texts, note.text())))
-            .with_props((LineBreaking::WordWrap, ContentColor::new(SETTING_NOTE)));
+        let note = wrapped(texts, note.text(), SETTING_NOTE);
         bound.push((note.id(), Bound::Note));
         right = right.with_fixed_spacer(4.0.px()).with_fixed(note);
     }
@@ -3457,14 +3660,10 @@ fn setting_row(
         // A line under its control stands nearer to it than to the next row.
         right = right.with_props(Gap::ZERO);
     }
-    NewWidget::new(
-        Flex::row()
-            .cross_axis_alignment(CrossAxisAlignment::Start)
-            .with_fixed(column)
-            .with_fixed_spacer(SETTING_APART.px())
-            .with(right, 1.0),
-    )
-    .erased()
+    let line = Line::new().top().folding(SETTING_LEAST);
+    let line = line.column(column, SETTING_COLUMN);
+    let line = line.space(SETTING_APART).rest_from(right, SETTING_LEAST);
+    NewWidget::new(line).erased()
 }
 
 /// The nodes of a tree, each indented by its level.
@@ -3502,6 +3701,10 @@ fn wrap(widget: NewWidget<dyn Widget>) -> Flex {
 pub(crate) struct Bare<A> {
     inner: WidgetPod<dyn Widget>,
     says: String,
+    /// The control's own words, told before the rest while they are cut.
+    cut: Option<Hint>,
+    /// A click is this widget's action, bound to it; else the control's own, bound to that alone.
+    own: bool,
     side: Side,
     on: bool,
     click: fn(bool) -> A,
@@ -3519,6 +3722,12 @@ struct Look {
     hovered: bool,
     pressed: bool,
     focused: bool,
+}
+
+/// The button in `widget`, a [`Bare`] that takes the pointer for it and is itself bound to nothing.
+pub(crate) fn button_of_bare(widget: WidgetRef<'_, dyn Widget>) -> Option<WidgetId> {
+    let bare = widget.downcast::<Bare<ButtonPress>>()?;
+    (!bare.inner().own).then(|| bare.inner().inner.id())
 }
 
 impl<A> Bare<A> {
@@ -3572,13 +3781,27 @@ impl<A: Send + std::fmt::Debug + 'static> Widget for Bare<A> {
         match event {
             PointerEvent::Down(e) if e.button == Some(PointerButton::Primary) => {
                 ctx.capture_pointer();
-                ctx.set_handled();
+                if self.own {
+                    ctx.set_handled();
+                } else if self.enabled {
+                    // As the toolkit's button, whose press goes on to its parents.
+                    ctx.set_focus(self.inner.id());
+                }
             }
             PointerEvent::Up(e) if e.button == Some(PointerButton::Primary) => {
                 if self.enabled && ctx.is_active() && ctx.is_hovered() {
-                    ctx.submit_action::<A>((self.click)(self.on));
+                    let action = (self.click)(self.on);
+                    if self.own {
+                        ctx.submit_action::<A>(action);
+                    } else {
+                        ctx.mutate_child_later(&mut self.inner, |mut inner| {
+                            inner.ctx.submit_action::<A>(action);
+                        });
+                    }
                 }
-                ctx.set_handled();
+                if self.own {
+                    ctx.set_handled();
+                }
             }
             _ => {}
         }
@@ -3587,7 +3810,14 @@ impl<A: Send + std::fmt::Debug + 'static> Widget for Bare<A> {
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
         match event {
             Update::TooltipRequested(_) => {
-                return tip::show_beside(ctx, &self.says, self.side, ctx.content_box());
+                let cut = self.cut.as_ref().and_then(Hint::told);
+                let own = Some(self.says.as_str()).filter(|says| !says.is_empty());
+                let says: Vec<&str> = cut.into_iter().chain(own).collect();
+                if !says.is_empty() {
+                    let says = says.join("\n");
+                    tip::show_beside(ctx, &says, self.side, ctx.content_box());
+                }
+                return;
             }
             Update::HoveredChanged(on) => self.look.hovered = *on,
             Update::ActiveChanged(on) => self.look.pressed = *on,
@@ -3707,6 +3937,7 @@ mod tests {
             hover: None,
             tree: None,
             eye: None,
+            fold: None,
             under,
         };
         let old = list(0, vec![row(1, false), row(2, false), row(2, true)]);

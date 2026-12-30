@@ -425,12 +425,39 @@ impl Painted {
     /// whole over the gaps the file's own dashes leave. On a page that tells its lines the dashes of
     /// a dashed one that meet the area stand in its place, by the length `pixel` of a device pixel and
     /// drawn in by `into` for the line's weight ([`dashes::lay`]), and each line has its color. Of a
-    /// hatch the lines too dense for this weight are left out, and its dashes are drawn in as well. No
-    /// work bound; a stop by `cancel` is [`DrawError::Canceled`].
+    /// hatch the lines too dense for this weight are left out, and its dashes are drawn in as well. In a
+    /// picture `ratio` times finer than the window's pixels the least gap of the dashes is of the
+    /// window's. No work bound; a stop by `cancel` is [`DrawError::Canceled`].
+    pub(crate) fn middles_finer(
+        &self,
+        area: [f64; 4],
+        near: [f64; 3],
+        ratio: f64,
+        cancel: &Cancel,
+    ) -> Result<Middles, DrawError> {
+        let mut query = Query::default();
+        query.parts.fill = false;
+        query.parts.bounds = false;
+        self.middles_by(query, area, (near, ratio), cancel)
+    }
+
+    /// [`Painted::middles_finer`] in a picture of the window's own pixels.
+    #[cfg(test)]
     pub(crate) fn middles(
         &self,
         area: [f64; 4],
-        [tolerance, pixel, into]: [f64; 3],
+        near: [f64; 3],
+        cancel: &Cancel,
+    ) -> Result<Middles, DrawError> {
+        self.middles_finer(area, near, 1.0, cancel)
+    }
+
+    /// [`Painted::middles_finer`] by `query`, whose parts alone are the caller's.
+    fn middles_by(
+        &self,
+        mut query: Query,
+        area: [f64; 4],
+        ([tolerance, pixel, into], ratio): ([f64; 3], f64),
         cancel: &Cancel,
     ) -> Result<Middles, DrawError> {
         // A dash of a hatch cut by the query is drawn in from the cut: no farther than `into` from it, so
@@ -441,7 +468,6 @@ impl Painted {
         };
         let [x0, y0, x1, y1] = area;
         let width = 2.0 * into + LineWeight::default().width() * pixel;
-        let mut query = Query::default();
         query.region = Region::Rect([x0 - cut, y0 - cut, x1 + cut, y1 + cut]);
         query.tolerance = tolerance;
         query.strokes = StrokeAs::Path;
@@ -459,7 +485,7 @@ impl Painted {
                     }
                     if let Some((pattern, parts)) = told.and_then(|t| t.dashed.get(object)) {
                         for part in parts {
-                            let near = [tolerance, pixel, into];
+                            let near = [tolerance, pixel * ratio, into];
                             dashes::lay(part, pattern, near, area, &mut found.lines);
                         }
                     } else {
@@ -664,10 +690,21 @@ fn counted(object: &Object, part: Part, shown: &[&str]) -> Vec<usize> {
 }
 
 /// the crosses of the frames of the page's visible images and image masks, by
-/// one query of their frames' whole rings over the box of their bounds grown by a point, the
-/// strokes as paths, at the engine's default tolerance, unbounded, stopped by `cancel`. None on a
-/// page without an image.
+/// one query of their frames' whole rings over the box of their bounds grown by a point, at the
+/// engine's default tolerance, unbounded, stopped by `cancel`. None on a page without an image.
 fn frames(geometry: &PageGeometry, cancel: &Cancel) -> Result<Vec<(u32, Cross)>, DrawError> {
+    let mut query = Query::default();
+    query.parts.fill = false;
+    query.parts.stroke = false;
+    frames_by(geometry, query, cancel)
+}
+
+/// [`frames`] by `query`, whose parts alone are the caller's.
+fn frames_by(
+    geometry: &PageGeometry,
+    mut query: Query,
+    cancel: &Cancel,
+) -> Result<Vec<(u32, Cross)>, DrawError> {
     let image = |object: &&Object| {
         object.visible
             && matches!(object.kind, Kind::Image | Kind::ImageMask)
@@ -690,9 +727,7 @@ fn frames(geometry: &PageGeometry, cancel: &Cancel) -> Result<Vec<(u32, Cross)>,
             [x0.min(a), y0.min(b), x1.max(c), y1.max(d)]
         },
     );
-    let mut query = Query::default();
     query.region = Region::Rect([x0 - 1.0, y0 - 1.0, x1 + 1.0, y1 + 1.0]);
-    query.strokes = StrokeAs::Path;
     query.budget = None;
     query.cancel = cancel.clone();
     let mut rings: Vec<(u32, Vec<Vec<[f64; 2]>>)> = Vec::new();
@@ -1263,6 +1298,43 @@ mod tests {
                     .all(|(a, b)| (a - b).abs() < 1e-6);
             assert!(near, "{found:?} for {expected:?}");
         }
+    }
+
+    /// a query of the strokes alone, or of the frames alone, answers as one of all the parts
+    /// does: on a page of fills, strokes, shadings and images, and on one that tells its lines.
+    #[test]
+    fn the_parts_left_out_change_no_answer() {
+        let cancel = Cancel::new();
+        let layers = LayerChoice::Document;
+        let list = "/Properties << /D0 << /Color [0] /Dash [10 10] >> /H0 << /Dashes true >> >>";
+        let content = "0 0 0 0.5 k 5 5 90 60 re f 0 w 0 G \
+                       /IFPDFLine /D0 BDC 10 50 m 90 50 l S EMC \
+                       /IFPDFHatch /H0 BDC 10 30 m 18 30 l 22 30 m 30 30 l S EMC \
+                       1 0 0 0 k 20 70 30 20 re B";
+        let lines = crate::dashes::pdf([100, 100], list, content);
+        let mut crosses = 0;
+        for pdf in [edges_pdf(), lines] {
+            let document = Document::open(pdf).expect("the file opens");
+            for page in 1..=document.page_count() {
+                let painted =
+                    Painted::of_lines(&document, page, &layers, &cancel).expect("the walk");
+                let area = [0.0, 0.0, 1000.0, 1000.0];
+                let near = [0.1, 1.0, 1.0];
+                let told = |found: Result<Middles, DrawError>| {
+                    let found = found.expect("the paths");
+                    (found.lines, found.colors, found.objects)
+                };
+                let alone = told(painted.middles(area, near, &cancel));
+                let all = told(painted.middles_by(Query::default(), area, (near, 1.0), &cancel));
+                assert_eq!(alone, all, "page {page}");
+                assert!(!alone.0.is_empty(), "page {page}: no path");
+                let alone = frames(&painted.geometry, &cancel).expect("the frames");
+                let all = frames_by(&painted.geometry, Query::default(), &cancel);
+                assert_eq!(alone, all.expect("the frames"), "page {page}");
+                crosses += alone.len();
+            }
+        }
+        assert!(crosses > 0, "no image");
     }
 
     /// Whether the ground is one rectangle is asked in the walk, where a stop ends it, and never by the

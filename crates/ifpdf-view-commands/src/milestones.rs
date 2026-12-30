@@ -3,7 +3,8 @@
 //! (`examples/speed.rs`) so that the driver and the session's timing log compute them by one
 //! code. A tracker is made at a command and updated after it; its inputs are explicit: the
 //! raster of the view's page at its ppi, the visible region of that raster, and the ppi's full
-//! k. The driver passes its own records, the session its own.
+//! k. The driver passes its own records, the session its own. A page's thumbnail under its first
+//! pictures is not drawn for the view and is counted by none (`Session::own_pictures`).
 
 use std::collections::HashSet;
 use std::sync::{Arc, Weak};
@@ -100,7 +101,7 @@ impl Tracker {
     /// the held ones, their cells computed once.
     pub fn new(session: &Session, window: WindowId, rule: Rule) -> Tracker {
         let held = session
-            .pictures(window)
+            .own_pictures(window)
             .iter()
             .filter(|picture| own(picture))
             .map(|picture| Held {
@@ -256,7 +257,7 @@ impl Tracker {
             .filter(|cell| !held_cells.contains(cell))
             .collect();
         let pictures: Vec<Arc<ViewImage>> = session
-            .pictures(window)
+            .own_pictures(window)
             .into_iter()
             .filter(|picture| at(picture) && (count_held || !was_held(picture)))
             .collect();

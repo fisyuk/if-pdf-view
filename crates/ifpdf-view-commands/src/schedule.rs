@@ -20,10 +20,10 @@ use std::time::{Duration, Instant};
 use ifpdf_host::Cancel;
 use ifpdf_view_document::{Document, InkKind, PROCESS};
 use ifpdf_view_drawing::{
-    AreaCell, AreaPlanes, Beneath, Composite, Covered, Cut, DrawError, Field, Finer, GAP, Look,
-    OVERLAP, Offsets, OwnColor, Part, Plate, PlatesRequest, ROUGH_K, Region, Render, ShownInks,
-    Substrate, TILE_SIDE, Tile, TileCache, TileKey, TrialLevels, ViewImage, WideColor,
-    apply_levels, apply_trial, area_layer, area_planes, cells_area, center_out, cover,
+    AreaCell, AreaPlanes, Beneath, Composite, Covered, Cut, DrawError, Field, Finer, GAP,
+    LineWeight, Look, OVERLAP, Offsets, OwnColor, Part, Plate, PlatesRequest, ROUGH_K, Region,
+    Render, ShownInks, Substrate, TILE_SIDE, Tile, TileCache, TileKey, TrialLevels, ViewImage,
+    WideColor, apply_levels, apply_trial, area_layer, area_planes, cells_area, center_out, cover,
     even_covered, fade_over, faults, fetch, finer, ground_ppi, in_memory, lines_over, lookup,
     mark_over, most_spots, moved, next_window, on_substrate, outline_over, part, picked_tints,
     print, printed, printed_cells, quick_first, render_around, render_level, render_map,
@@ -49,8 +49,8 @@ use crate::prepare::{Ended, PREPARE_DISK_SHARE, PREPARE_KEPT_BYTES, Prepare};
 use crate::split::{CallMark, MarkBy, Pass};
 use crate::substrate::ViewSubstrate;
 use crate::view::{
-    COMPOSITES_KEPT_BYTES, DrawState, GroundTiles, Held, Need, Partial, Printed, Standing, Swatch,
-    Treatment, View, contains, ppi_of,
+    COMPOSITES_KEPT_BYTES, DrawState, GroundTiles, Held, Need, Partial, PictureOf, Printed,
+    Standing, Swatch, Treatment, View, contains, ppi_of,
 };
 
 /// The most tiles a composite job takes while the view has a partial: the
@@ -112,6 +112,8 @@ pub(crate) struct Tried {
 pub(crate) struct ShownKey {
     pub page: usize,
     pub ppi: u32,
+    /// The weight of the lines in it.
+    pub weight: LineWeight,
     /// What the image stands on.
     pub field: Field,
     pub region: ifpdf_view_drawing::Region,
@@ -119,6 +121,13 @@ pub(crate) struct ShownKey {
     pub what: What,
     /// The inks it is in: [`View::ink_generation`].
     pub inks: u64,
+}
+
+impl ShownKey {
+    /// Whether the image is of that page, ppi and weight of lines.
+    pub(crate) fn is_of(&self, of: PictureOf) -> bool {
+        (self.page, self.ppi, self.weight) == of
+    }
 }
 
 /// What a plates job gives: one engine call's tiles, and for a need's first job the tiles
@@ -294,6 +303,7 @@ pub(crate) fn raise_composite(view: &mut View) {
 /// dropped; a job in flight is dropped when it returns. No picture on the screen goes here, for
 /// the inks may be the same: what new inks take away, [`raise_composite`] does.
 fn raise_generation(view: &mut View) {
+    view.stands = false;
     view.composite_generation += 1;
     view.composites.clear();
     view.ground.composites.clear();
@@ -929,21 +939,19 @@ impl Session {
     }
 
     /// Whether a window's ring may start its next call now but for the session's rest:
-    /// the setting not Off, a disk store, memory pressure `Normal`, no Piece Size redraw's
-    /// filter, the document's ring budget and disk cap not spent; no call of the window in
-    /// flight; the held need's pass complete with its image shown; the ring not done for the
-    /// view's rest.
+    /// the setting not Off, a disk store that takes the document's tiles, memory pressure `Normal`,
+    /// no Piece Size redraw's filter, the document's ring budget and disk cap not spent; no call of
+    /// the window in flight; the held need's pass complete with its image shown; the ring not done
+    /// for the view's rest.
     pub(super) fn around_ready(&self, window: WindowId) -> bool {
-        if self.around == Around::Off
-            || self.cache.store().is_none()
-            || self.pressure != super::Pressure::Normal
-        {
+        if self.around == Around::Off || self.pressure != super::Pressure::Normal {
             return false;
         }
         let Some(view) = self.views.get(&window) else {
             return false;
         };
         if view.fresh.is_some()
+            || view.hidden
             || view.comes()
             || view.in_flight.is_some()
             || view.ground.in_flight.is_some()
@@ -965,7 +973,7 @@ impl Session {
         let Some(open) = view.document.and_then(|id| self.documents.get(&id)) else {
             return false;
         };
-        if open.around_grown >= AROUND_KEPT_BYTES || open.around_capped {
+        if open.around_grown >= AROUND_KEPT_BYTES || open.around_capped || !self.takes(open) {
             return false;
         }
         if !Self::whole_held(view) {
@@ -984,10 +992,8 @@ impl Session {
     /// rest waits for.
     pub(super) fn whole_held(view: &View) -> bool {
         Self::held_now(view).is_some_and(|held| {
-            let shown = view.shown_key.as_ref().is_some_and(|key| {
-                (key.page, key.ppi) == (held.need.page, held.need.ppi)
-                    && key.region == view.imaged(held)
-            });
+            let shown = (view.shown_key.as_ref())
+                .is_some_and(|key| key.is_of(held.need.of()) && key.region == view.imaged(held));
             held.remaining.is_empty() && held.complete() && shown
         })
     }
@@ -1249,15 +1255,18 @@ impl Session {
         false
     }
 
-    /// Whether a window's level may run but for the order and the room: not `Off`, a
-    /// disk store, memory pressure `Normal`, a page shown and not stopped nor refused, no Piece
-    /// Size redraw's filter, the document's disk share not reached, at rest its budget not
-    /// spent.
+    /// Whether the disk takes the tiles of the document `open` now: there is a store, and another copy
+    /// of the program does not have the folder they go to.
+    pub(super) fn takes(&self, open: &super::Open) -> bool {
+        self.cache.taking(&open.document.hash()).is_some()
+    }
+
+    /// Whether a window's level may run but for the order and the room: not `Off`, a disk
+    /// store that takes the document's tiles, memory pressure `Normal`, a page shown and not
+    /// stopped nor refused, no Piece Size redraw's filter, the document's disk share not reached,
+    /// at rest its budget not spent.
     pub(super) fn prepare_may(&self, window: WindowId) -> bool {
-        if self.prepare == Prepare::Off
-            || self.cache.store().is_none()
-            || self.pressure != super::Pressure::Normal
-        {
+        if self.prepare == Prepare::Off || self.pressure != super::Pressure::Normal {
             return false;
         }
         let Some(view) = self.views.get(&window) else {
@@ -1274,6 +1283,7 @@ impl Session {
             return false;
         };
         !open.prepare_capped
+            && self.takes(open)
             && (view.prepare.waits.is_some() || open.prepare_grown < PREPARE_KEPT_BYTES)
     }
 
@@ -1334,7 +1344,7 @@ impl Session {
         else {
             return false;
         };
-        next == (view.page, low) && view.ppi() < low
+        next == (view.page, low) && view.window_ppi() < low
     }
 
     /// The level calls in flight not stopped, of `window` or of the session.
@@ -1370,6 +1380,9 @@ impl Session {
     /// the views' own passes fewer than the pool less one worker and the level's memory hold.
     ///
     pub(super) fn prepare_ready(&self, window: WindowId) -> bool {
+        if self.hidden(window) {
+            return false;
+        }
         if !self.prepare_may(window) || self.check_flying() {
             return false;
         }
@@ -1389,7 +1402,8 @@ impl Session {
         }
         if view.prepare.waits.is_none() {
             let waiting = |other: &WindowId| {
-                (self.views.get(other)).is_some_and(|view| view.prepare.waits.is_some())
+                (self.views.get(other))
+                    .is_some_and(|view| view.prepare.waits.is_some() && !view.hidden)
                     && self.prepare_may(*other)
             };
             if self.windows.iter().any(waiting)
@@ -1420,6 +1434,10 @@ impl Session {
     /// as a picture of its page is shown, whatever holds its calls back (a rest, another window's
     /// calls): from then on its mark says why the page ignores the hand. `false` when none starts.
     pub(super) fn start_prepare(&mut self, window: WindowId, jobs: &Jobs) -> bool {
+        // Here and not in `prepare_may`, by which the wait would end as done.
+        if self.hidden(window) {
+            return false;
+        }
         let waits = (self.views.get(&window)).is_some_and(|view| view.prepare.waits.is_some());
         if waits && !self.prepare_may(window) {
             let capped = (self.views.get(&window))
@@ -1783,6 +1801,7 @@ impl Session {
             return false;
         };
         if view.fresh.is_some()
+            || view.hidden
             || view.comes()
             || view.in_flight.is_some()
             || (composites && view.composing.is_some())
@@ -1807,11 +1826,12 @@ impl Session {
         if open.map_grown.saturating_add(open.map_grown_most) > MAP_KEPT_BYTES {
             return false;
         }
-        let planned = self.move_key(window).map(|key| (key, ppi));
+        let takes = self.takes(open);
+        let planned = self.move_key(window).map(|key| (key, ppi, takes));
         if view.map.key.is_some() && view.map.key == planned && view.map.pieces.is_empty() {
             return false;
         }
-        let disk = self.cache.store().is_some() && !open.map_capped;
+        let disk = takes && !open.map_capped;
         disk || self.pin_room() >= u64::from(TILE_SIDE * TILE_SIDE)
     }
 
@@ -1911,7 +1931,8 @@ impl Session {
         request.spots = census_spots(census, page);
         let hash = open.document.hash();
         let options = request.drawn.options();
-        let planned = Some((key, ppi));
+        let takes = self.cache.taking(&hash).is_some();
+        let planned = Some((key, ppi, takes));
         let mut released = 0;
         if view.map.key != planned {
             let parts = field.parts(visible, view.past(&field, ppi));
@@ -2027,7 +2048,8 @@ impl Session {
 
     /// Applies a map job: its disk bytes and kept growth on its document whatever
     /// its generation; a finished job of the window's current map generation, its tiles pinned,
-    /// and a call that fit neither the pins nor the disk ends the plan and the disk share. A
+    /// and a call that fit neither the pins nor the disk ends the plan and the disk share, the plan
+    /// alone where no store took its tiles: one may later, and the plan is made anew. A
     /// failed call ends the plan. Nothing shown changes.
     pub(super) fn apply_map(
         &mut self,
@@ -2072,7 +2094,9 @@ impl Session {
             .saturating_sub(dropped);
         if done.call.capped {
             view.map.pieces.clear();
-            if let Some(open) = self.documents.get_mut(&done.document) {
+            if !done.call.nowhere
+                && let Some(open) = self.documents.get_mut(&done.document)
+            {
                 open.map_capped = true;
             }
         }
@@ -2113,9 +2137,9 @@ impl Session {
             .filter(|of| (of.0, &of.1) == (page, &frame))?
             .2?;
         let ppi = cap.min(view.ppi());
-        let wanted = (page, ppi, view.drawn(), frame.clone());
+        let wanted = (page, ppi, view.drawn_at(ppi), frame.clone());
         let held = view.ground.held.as_ref().is_some_and(|held| {
-            (held.page, held.ppi, &held.drawn) == (page, ppi, &view.drawn())
+            (held.page, held.ppi, &held.drawn) == (page, ppi, &wanted.2)
                 && held.field.repeats() == frame.is_some()
         });
         let asked = view.ground.in_flight.as_ref() == Some(&wanted);
@@ -2132,7 +2156,8 @@ impl Session {
             return;
         };
         let page = view.page;
-        let of = (page, ppi, view.drawn(), view.repetition());
+        let drawn = view.drawn_at(ppi);
+        let of = (page, ppi, drawn.clone(), view.repetition());
         let Ok(raster) = guarded(|| self.render.raster(&open.document, page, ppi)) else {
             view.ground.refused = Some(of);
             return;
@@ -2140,15 +2165,8 @@ impl Session {
         // The cells the frame touches: one part of the sheet.
         let field = view.field(raster, ppi);
         let whole = field.shown();
-        let mut request = plates_request(
-            page,
-            ppi,
-            whole,
-            (1, 4),
-            &open.kept,
-            view.drawn(),
-            Cancel::new(),
-        );
+        let mut request =
+            plates_request(page, ppi, whole, (1, 4), &open.kept, drawn, Cancel::new());
         let census = view.document.and_then(|id| self.info.get(&id));
         request.spots = census_spots(census, page);
         let document = open.document.clone();
@@ -2220,7 +2238,7 @@ impl Session {
                 return false;
             }
         };
-        if page != view.page || drawn != view.drawn() || frame != view.repetition() {
+        if page != view.page || drawn != view.drawn_at(ppi) || frame != view.repetition() {
             return false;
         }
         view.ground.composites.clear();
@@ -2242,7 +2260,7 @@ impl Session {
             let need = &held.need;
             need.page == view.page
                 && need.ppi == view.ppi()
-                && need.drawn == view.drawn()
+                && need.drawn == view.picture_drawn()
                 && need.field == view.field(need.field.sheet, need.ppi)
         })
     }
@@ -2270,14 +2288,14 @@ impl Session {
         };
         let need = &partial.need;
         let shift = (view.treatment.as_deref()).and_then(|treatment| treatment.shift.as_ref());
-        if (need.page, need.ppi, &need.drawn) != (view.page, view.ppi(), &view.drawn())
+        if (need.page, need.ppi, &need.drawn) != (view.page, view.ppi(), &view.picture_drawn())
             || !matches!(Self::want(view), What::Shown(_))
             || view.inks.every().is_empty()
             || view.fresh.is_some()
             || view.samples()
             || need.field.repeats()
             || shift.is_some_and(|shift| shift.offsets(need.ppi).is_some())
-            || self.cache.finest(document, need.page, &need.drawn) <= Some(need.ppi)
+            || self.cache.finest(document, need.page, &view.drawn()) <= Some(need.ppi)
         {
             return none;
         }
@@ -2305,7 +2323,7 @@ impl Session {
             return false;
         };
         if view.composing.is_some()
-            || view.stands_still()
+            || view.asks_nothing()
             || matches!(view.state, DrawState::Stopped | DrawState::Refused(_))
         {
             return false;
@@ -2436,6 +2454,13 @@ impl Session {
         let Some((purpose, covering, inks, asked, fold)) = wanted else {
             return false;
         };
+        if self.waits_for_inks(window) {
+            if let Some(view) = self.views.get_mut(&window) {
+                view.held_back = true;
+                view.state = DrawState::Drawing;
+            }
+            return false;
+        }
         let (count, cells, moves, standing) = match asked {
             Asked::Held(tiles) => {
                 let parts = match (&view.ground.held, purpose) {
@@ -2466,6 +2491,13 @@ impl Session {
             (Purpose::Stand, _) => None,
             (_, held) => held.map(|held| held.need.ppi),
         };
+        // Of the ground by its own tiles, of a stand-in by the finer ones it is made of.
+        let weight = match (purpose, held) {
+            (Purpose::Ground, _) => view.ground.held.as_ref().map(|ground| &ground.drawn),
+            (Purpose::Stand, _) => None,
+            (_, held) => held.map(|held| &held.need.drawn),
+        };
+        let weight = weight.map_or_else(|| view.drawn().lines, |drawn| drawn.lines);
         let comments = Self::comments_over(view, ppi.unwrap_or_else(|| view.ppi()), false);
         let generation = view.composite_generation;
         let trial = if matches!(purpose, Purpose::Shown | Purpose::Ground | Purpose::Stand) {
@@ -2491,6 +2523,7 @@ impl Session {
                 areas: AreaWork::of(view),
                 wire,
                 comments,
+                weight,
             },
             purpose,
             self.timing.on(),
@@ -2700,6 +2733,7 @@ impl Session {
         let key = ShownKey {
             page: held.need.page,
             ppi: held.need.ppi,
+            weight: held.need.drawn.lines,
             field: held.need.field,
             region: view.imaged(held),
             k: held.k(),
@@ -2719,7 +2753,7 @@ impl Session {
     /// job in flight: a zoomed view's picture takes several.
     pub(super) fn picture_comes(&self, window: WindowId) -> bool {
         self.views.get(&window).is_some_and(|view| {
-            !view.stands_still()
+            !view.asks_nothing()
                 && !matches!(view.state, DrawState::Stopped | DrawState::Refused(_))
                 && Self::image_due(view).is_some()
         })
@@ -2846,8 +2880,17 @@ impl Session {
     /// ground ([`View::shown_gives_way`]), the partial's tile pictures and over them its stand-ins. A quick pass's partial kept for its full
     /// pass is drawn too, so its pictures stay the window's through the ground's call and
     /// are never cut again; so is a completed need's smaller than its raster, over its image.
-    ///
+    /// Where the page has no ground yet, its thumbnail lies at the bottom ([`Session::bridge`]).
     pub fn pictures(&self, window: WindowId) -> Vec<Arc<ViewImage>> {
+        self.stack(window, true)
+    }
+
+    /// [`Session::pictures`] but for the thumbnail: those drawn for the view, which the log counts.
+    pub(crate) fn own_pictures(&self, window: WindowId) -> Vec<Arc<ViewImage>> {
+        self.stack(window, false)
+    }
+
+    fn stack(&self, window: WindowId, bridged: bool) -> Vec<Arc<ViewImage>> {
         let Some(view) = self.views.get(&window) else {
             return Vec::new();
         };
@@ -2858,9 +2901,9 @@ impl Session {
             return shown;
         }
         let mut stack = Vec::new();
-        if let Some(ground) = view.ground.image.as_ref().filter(|i| i.page == view.page) {
-            stack.push(Arc::clone(ground));
-        }
+        let ground = view.ground.image.as_ref().filter(|i| i.page == view.page);
+        let bridge = || self.bridge(view).filter(|_| bridged);
+        stack.extend(ground.or_else(bridge).cloned());
         let partial = view
             .partial
             .as_ref()
@@ -3190,11 +3233,15 @@ impl Session {
                 on_page,
             });
         }
+        // An ink alone that the document does not have would leave its page empty, with no row to
+        // undo it: once the information comes, or when the ink goes from the list. One that a linked
+        // window gave since stays: it is alone there.
+        let unlisted =
+            |inks: &crate::inks::Inks| (inks.alone()).is_some_and(|ink| inks.known(ink).is_err());
+        let given = view.inks.file.is_some() && unlisted(&view.inks);
         view.inks.file = file;
         view.inks.relist(list);
-        // An ink alone that the document does not have would leave its page empty, with no row to
-        // undo it.
-        if told && (view.inks.alone()).is_some_and(|ink| view.inks.known(ink).is_err()) {
+        if told && !given && unlisted(&view.inks) {
             view.inks.alone = None;
         }
     }
@@ -3232,15 +3279,15 @@ impl Session {
         self.shows_visible(view).then_some(printed)
     }
 
-    /// Whether a view's image is of its page and ppi and holds its whole visible region.
+    /// Whether a view's image is of its page, ppi and weight of lines and holds its whole visible region.
     pub(super) fn shows_visible(&self, view: &View) -> bool {
         let (Some(key), Some(_)) = (&view.shown_key, &view.shown) else {
             return false;
         };
-        let ppi = view.ppi();
-        if key.page != view.page || key.ppi != ppi {
+        if !key.is_of(view.picture_of()) {
             return false;
         }
+        let ppi = view.ppi();
         let Some(open) = view.document.and_then(|id| self.documents.get(&id)) else {
             return false;
         };
@@ -3370,7 +3417,7 @@ impl View {
         let other = key.inks != self.ink_generation || matches!(key.what, What::Trial(..));
         let ground = self.ground.image.as_ref();
         other
-            && key.ppi != self.ppi()
+            && !key.is_of(self.picture_of())
             && self.ground.inks == self.ink_generation
             && ground.is_some_and(|image| image.page == self.page)
     }
@@ -3426,7 +3473,7 @@ impl View {
 
     /// Whether every visible cell is drawn as the full pass draws it, in the present inks: by the
     /// shown image, or by the tile pictures of the newest need.
-    fn finished(&self) -> bool {
+    pub(super) fn finished(&self) -> bool {
         let Some(held) = Session::held_now(self) else {
             return false;
         };
@@ -3443,7 +3490,8 @@ impl View {
             && self.shown_k == held.k()
             && self.shown_key.as_ref().is_some_and(|key| {
                 key.what == want
-                    && (key.page, key.ppi, key.field) == (need.page, need.ppi, need.field)
+                    && key.is_of(need.of())
+                    && key.field == need.field
                     && contains(key.region, visible)
             });
         if image {
@@ -3498,6 +3546,7 @@ fn show(view: &mut View, image: ViewImage, key: ShownKey, quick: bool) -> Option
         view.ground.inks = old_key.inks;
     }
     view.shown_quick = quick;
+    view.stands = false;
     view.shown_k = key.k;
     view.shown_key = Some(key);
     view.shown_treatment = view.treatment.clone();
@@ -3727,11 +3776,13 @@ fn place_pictures(view: &mut View) -> (usize, u64, u8) {
     (made, bytes, most)
 }
 
-/// The window's partial, if it is still of the page, ppi, layers and ceiling of a stand-in job.
+/// The window's partial, if it is still of the page, ppi, look and ceiling of a stand-in job: the job
+/// has the look, whose tiles it looks for, the partial that of its picture ([`View::drawn_at`]).
 fn stood<'a>(view: &'a mut View, standing: &Standing) -> Option<&'a mut Partial> {
     let (page, ppi, drawn, ceiling) = &standing.of;
-    let same = view.ceiling() == *ceiling;
-    let of = |need: &Need| (need.page, need.ppi, &need.drawn) == (*page, *ppi, drawn);
+    let same = view.ceiling() == *ceiling && view.drawn() == *drawn;
+    let pictured = view.drawn_at(*ppi);
+    let of = |need: &Need| (need.page, need.ppi, &need.drawn) == (*page, *ppi, &pictured);
     view.partial
         .as_mut()
         .filter(|partial| same && of(&partial.need))
@@ -4324,6 +4375,8 @@ pub(super) struct Shown {
     pub wire: Option<Arc<Wire>>,
     /// The page's comments, right over the artwork; none where none is drawn.
     pub comments: Option<Arc<Over>>,
+    /// The weight of lines the cells' tiles were asked with.
+    pub weight: LineWeight,
 }
 
 /// The look of the layout's faults: an overlap in the seam lines' color, a gap in its
@@ -4375,13 +4428,14 @@ pub(super) fn refused_tile(error: DrawError) -> JobError {
 /// else covered by `covering` and composed of `composed`. One ink in black does not lay, and has no
 /// levels here. A smoothed tile is composed with its ring and cropped, so that an edge at its border
 /// is as in one piece. All of that is in the words of the wide RGB; then the tile goes
-/// to sRGB, once, and last the lines of a page of lines alone are mixed with the ground's color.
-///
-pub(super) fn compose_tile(
+/// to sRGB, once, and last the lines of a page of lines alone are mixed with the ground's color,
+/// as those of the `weight` the tile was asked with: its file does not tell it.
+pub(super) fn compose_lined(
     render: &dyn Render,
     document: &Document,
     printed: &Tile,
     inks: (&ShownInks, &ShownInks),
+    weight: LineWeight,
 ) -> Result<Composite, JobError> {
     let covering = inks.0;
     let lays = !covering.black;
@@ -4401,10 +4455,21 @@ pub(super) fn compose_tile(
             grounds.extend(ground.srgb().rgba.first_chunk().copied());
         }
         let Region { x, y, width, .. } = printed.region;
-        let rgba = &mut composite.rgba;
-        lines_over(printed.region, &lines.share, &grounds, rgba, (x, y), width);
+        let (rgba, share) = (&mut composite.rgba, &lines.share);
+        lines_over(printed.region, share, &grounds, rgba, (x, y), width, weight);
     }
     Ok(composite)
+}
+
+/// [`compose_lined`] of a tile whose weight of lines is not scaled: of any picture but the view's own
+/// and its ground.
+pub(super) fn compose_tile(
+    render: &dyn Render,
+    document: &Document,
+    printed: &Tile,
+    inks: (&ShownInks, &ShownInks),
+) -> Result<Composite, JobError> {
+    compose_lined(render, document, printed, inks, LineWeight::default())
 }
 
 /// A tile as [`compose_tile`] has it, the lines in their whole inks, in words of the wide RGB; and
@@ -4535,12 +4600,13 @@ impl Move<'_> {
         bases.iter().map(one).collect()
     }
 
-    /// The move over the base of one tile, its lines mixed with `grounds`.
+    /// The move over the base of one tile, its lines mixed with `grounds` as those
+    /// of the weight the tile was asked with.
     pub(super) fn over(
         &self,
         base: &Composite<u16>,
         (planes, levels): (&FoldPlanes, Option<&TrialLevels>),
-        grounds: &[[u8; 3]],
+        (grounds, weight): (&[[u8; 3]], LineWeight),
         band: &mut [u8],
         at: (u32, u32),
         width: u32,
@@ -4548,7 +4614,8 @@ impl Move<'_> {
         self.lay(base, (planes, levels), band, at, width);
         let tile = planes.tile();
         if let Some(lines) = &tile.lines {
-            lines_over(tile.region, &lines.share, grounds, band, at, width);
+            let share = &lines.share;
+            lines_over(tile.region, share, grounds, band, at, width, weight);
         }
     }
 }
@@ -4669,7 +4736,9 @@ pub(super) fn composite_job(
                                     trial_base(render, document, printed, inks, fold)?;
                                 (None, Some((composite, planes, levels, grounds)))
                             } else {
-                                (Some(compose_tile(render, document, &printed, inks)?), None)
+                                let weight = shown.weight;
+                                let made = compose_lined(render, document, &printed, inks, weight)?;
+                                (Some(made), None)
                             };
                             // The page's comments, right over the artwork; a base keeps them for
                             // the apply. A composite without a cell's own layer is not its last.
@@ -4777,6 +4846,7 @@ pub(super) fn composite_job(
                                     faults,
                                     fade,
                                     outlines,
+                                    weight: shown.weight,
                                 };
                                 out.push(Made::Base(base, Box::new(fold)));
                             }
@@ -4886,6 +4956,7 @@ fn apply_bands(
                             continue;
                         }
                         let of = (&kept.planes, kept.levels.as_ref());
+                        let grounds = (grounds.as_slice(), kept.weight);
                         made.over(base, of, grounds, band, (origin.0, top), width);
                         if let Some(comments) = &kept.comments {
                             comments.lay(region, band, (origin.0, top), width);

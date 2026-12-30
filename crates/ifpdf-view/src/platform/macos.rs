@@ -16,6 +16,9 @@
 //! press, so in a window of ours the keys never reach the menu. ⇧⌘- goes the same way while the map
 //! gives it to a command, for with no item of its own the menu would give it to ⌘-.
 //!
+//! The system's own hotkey for a menu too, Control+Return unless the person set another: from
+//! macOS 15 on the system sends the view `showContextMenuForSelection:`, which winit's does not have.
+//!
 //! Our pointers too. Winit makes a cursor of a picture with a point for each pixel, which a
 //! display of scale 2 doubles. Winit's view gives the system its cursor by a method of `NSView`'s;
 //! the view gets that method of its own, which gives ours in its place, with a picture for each scale.
@@ -40,9 +43,9 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{ClassType, class, ffi, msg_send, msg_send_id, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDelegate, NSBitmapImageFileType, NSBitmapImageRep, NSCursor,
-    NSDeviceRGBColorSpace, NSEventModifierFlags, NSEventType, NSImage, NSPasteboard,
-    NSPasteboardItem,
+    NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSBitmapImageFileType,
+    NSBitmapImageRep, NSCursor, NSDeviceRGBColorSpace, NSEventModifierFlags, NSEventType, NSImage,
+    NSPasteboard, NSPasteboardItem,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSData, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSURL,
@@ -58,8 +61,11 @@ use crate::shell::groups::Came;
 /// Where the paths go: the event loop's proxy and the window they open in.
 static TARGET: OnceLock<Mutex<(EventLoopProxy, WindowId)>> = OnceLock::new();
 
-/// Where a click in the Edit menu goes.
-static EDITS: OnceLock<Box<dyn Fn(Edit) + Send + Sync>> = OnceLock::new();
+/// The paths that came before there was a [`TARGET`].
+static CAME: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Where a click in the Edit menu and the system's key for a menu go: the focused window.
+static FOCUSED: OnceLock<Box<dyn Fn(Signal) + Send + Sync>> = OnceLock::new();
 
 /// Whether a text field has the keys in the focused window of ours ([`set_in_text`]).
 static IN_TEXT: AtomicBool = AtomicBool::new(false);
@@ -68,6 +74,9 @@ static UNDOES: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)
 /// Whether Copy and Select All do something to the help page of that window ([`set_in_text`]).
 static PAGE: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
+/// Whether the program's end would be asked about now ([`set_asks_at_end`]).
+static ASKS_AT_END: AtomicBool = AtomicBool::new(false);
+
 /// The code of the key that the view keeps with ⇧⌘ ([`set_keys`]); [`NO_KEY`]: of none.
 static KEPT: AtomicU32 = AtomicU32::new(NO_KEY);
 /// No code of a key, for each has 16 bits.
@@ -75,6 +84,10 @@ const NO_KEY: u32 = u32::MAX;
 
 /// The type encoding of `- (void)application:(NSApplication *)app openURLs:(NSArray *)urls`.
 const TYPES: &CStr = c"v@:@@";
+
+/// The type encoding of `- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication
+/// *)sender`, the reply an `NSUInteger`.
+const TERMINATE: &CStr = c"Q@:@";
 
 /// The runtime's function of a method, its signature erased.
 type Imp = unsafe extern "C" fn();
@@ -98,49 +111,51 @@ unsafe fn add(class: *const AnyClass, name: Sel, imp: Imp, types: &CStr) -> bool
     Bool::from_raw(added).as_bool()
 }
 
-/// Adds `application:openURLs:` and the Edit menu's actions, sent on by `edits`, to winit's
-/// delegate; call after the event loop is built (winit sets its delegate then) and before it runs.
-pub(crate) fn install(
-    proxy: EventLoopProxy,
-    window: WindowId,
-    edits: impl Fn(Edit) + Send + Sync + 'static,
-) {
+/// Winit's delegate, which it sets as the event loop is built, and its class.
+fn delegate(
+    app: &NSApplication,
+) -> Option<(
+    Retained<ProtocolObject<dyn NSApplicationDelegate>>,
+    *const AnyClass,
+)> {
+    // SAFETY: on the main thread, where alone there is an `NSApplication`; `delegate` only reads the
+    // application's property.
+    let delegate = unsafe { app.delegate() }?;
+    // SAFETY: the delegate is a live object; `object_getClass` only reads its class.
+    let class = unsafe { ffi::object_getClass(Retained::as_ptr(&delegate).cast()) };
+    Some((delegate, class.cast::<AnyClass>()))
+}
+
+/// Adds `application:openURLs:` and `applicationShouldTerminate:` to winit's delegate, once; what
+/// comes before [`install`] is kept ([`came`]), and nothing is asked about at an end. Call after the
+/// event loop is built and before it runs.
+pub(crate) fn listen() {
+    static DONE: AtomicBool = AtomicBool::new(false);
     let Some(mtm) = MainThreadMarker::new() else {
         tracing::warn!("\"open with\" is not installed: not on the main thread");
         return;
     };
-    if TARGET.set(Mutex::new((proxy, window))).is_err() {
+    if DONE.swap(true, Ordering::Relaxed) {
         return;
     }
     let app = NSApplication::sharedApplication(mtm);
-    // SAFETY: on the main thread (`mtm`); `delegate` only reads the application's property.
-    let Some(delegate) = (unsafe { app.delegate() }) else {
+    let Some((delegate, class)) = delegate(&app) else {
         tracing::warn!("\"open with\" is not installed: the application has no delegate");
         return;
     };
-    // SAFETY: the delegate is a live object; `object_getClass` only reads its class.
-    let class = unsafe { ffi::object_getClass(Retained::as_ptr(&delegate).cast()) };
-    let class = class.cast::<AnyClass>();
     let open: unsafe extern "C" fn(&AnyObject, Sel, &AnyObject, &NSArray<NSURL>) = open_urls;
-    let act: unsafe extern "C" fn(&AnyObject, Sel, *const AnyObject) = edit;
-    let asks: unsafe extern "C" fn(&AnyObject, Sel, &AnyObject) -> Bool = validate;
+    let ends: unsafe extern "C" fn(&AnyObject, Sel, &AnyObject) -> NSApplicationTerminateReply =
+        should_terminate;
     // SAFETY: `class` is winit's delegate class, registered with the runtime; each function's
-    // signature is the one its encoding gives (an object, the selector, the objects, no result or
-    // a `BOOL`); the transmutes only erase the signature into the runtime's `IMP`, as it expects.
+    // signature is the one its encoding gives (an object, the selector, the objects, no result or an
+    // `NSUInteger`); the transmutes only erase the signature into the runtime's `IMP`, as it expects.
     let added = unsafe {
-        let act = std::mem::transmute::<unsafe extern "C" fn(&AnyObject, Sel, *const AnyObject), Imp>(
-            act,
-        );
-        let asks = std::mem::transmute::<
-            unsafe extern "C" fn(&AnyObject, Sel, &AnyObject) -> Bool,
+        let ends = std::mem::transmute::<
+            unsafe extern "C" fn(&AnyObject, Sel, &AnyObject) -> NSApplicationTerminateReply,
             Imp,
-        >(asks);
-        let mut edits = add(class, sel!(validateMenuItem:), asks, ASKS);
-        for (action, _) in actions() {
-            edits &= add(class, action, act, ACTION);
-        }
-        if !edits {
-            tracing::warn!("the delegate already has a method of the Edit menu");
+        >(ends);
+        if !add(class, sel!(applicationShouldTerminate:), ends, TERMINATE) {
+            tracing::warn!("the delegate already answers whether to terminate");
         }
         let open = std::mem::transmute::<
             unsafe extern "C" fn(&AnyObject, Sel, &AnyObject, &NSArray<NSURL>),
@@ -148,15 +163,55 @@ pub(crate) fn install(
         >(open);
         add(class, sel!(application:openURLs:), open, TYPES)
     };
-    let _ = EDITS.set(Box::new(edits));
     if added {
-        let delegate: Retained<ProtocolObject<dyn NSApplicationDelegate>> = delegate;
         // The same object winit set, which lives as long as the application (winit keeps it),
         // set again so AppKit reads its methods anew.
         app.setDelegate(Some(&delegate));
     } else {
         tracing::warn!("\"open with\" is not installed: the delegate already has the method");
     }
+}
+
+/// Sends the files the system gives to the `window` from now on ([`listen`]) and adds the Edit
+/// menu's actions, sent on by `focused`, to winit's delegate; call after the event loop is built and
+/// before it runs with the windows.
+pub(crate) fn install(
+    proxy: EventLoopProxy,
+    window: WindowId,
+    focused: impl Fn(Signal) + Send + Sync + 'static,
+) {
+    if TARGET.set(Mutex::new((proxy, window))).is_err() {
+        return;
+    }
+    let class = MainThreadMarker::new()
+        .and_then(|mtm| delegate(&NSApplication::sharedApplication(mtm)))
+        .map(|(_, class)| class);
+    if let Some(class) = class {
+        let act: unsafe extern "C" fn(&AnyObject, Sel, *const AnyObject) = edit;
+        let asks: unsafe extern "C" fn(&AnyObject, Sel, &AnyObject) -> Bool = validate;
+        // SAFETY: as in `listen`; the functions take an object, the selector and an object, and give
+        // no result or a `BOOL`.
+        let added = unsafe {
+            let act = std::mem::transmute::<
+                unsafe extern "C" fn(&AnyObject, Sel, *const AnyObject),
+                Imp,
+            >(act);
+            let asks = std::mem::transmute::<
+                unsafe extern "C" fn(&AnyObject, Sel, &AnyObject) -> Bool,
+                Imp,
+            >(asks);
+            let mut added = add(class, sel!(validateMenuItem:), asks, ASKS);
+            for (action, _) in actions() {
+                added &= add(class, action, act, ACTION);
+            }
+            added
+        };
+        if !added {
+            tracing::warn!("the delegate already has a method of the Edit menu");
+        }
+    }
+    let _ = FOCUSED.set(Box::new(focused));
+    listen();
 }
 
 /// What calls the native menu's item whose action runs now, by the event the system handles: a key
@@ -196,12 +251,56 @@ unsafe extern "C" fn open_urls(
             paths.push(PathBuf::from(path.to_string()));
         }
     }
-    if let Some(target) = TARGET.get()
+    if let Some(target) = TARGET.get() {
+        if let Ok(target) = target.lock() {
+            let came = Came::new(paths, OpenFrom::OpenUrls);
+            send(&target.0, target.1, Signal::Paths(came));
+        }
+    } else if let Ok(mut came) = CAME.lock() {
+        came.extend(paths);
+    }
+}
+
+/// The files the system gave since [`listen`], before [`install`].
+pub(crate) fn came() -> Vec<PathBuf> {
+    (CAME.lock()).map_or_else(|_| Vec::new(), |mut came| std::mem::take(&mut *came))
+}
+
+/// Makes the program the active one, as winit's `focus_window` does, which passes over a window not
+/// shown yet. It comes to the front also where the start that gave its files was not the active
+/// one.
+pub(crate) fn come_forward() {
+    if let Some(mtm) = MainThreadMarker::new() {
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    }
+}
+
+/// Says whether an end by the system would be asked about now ([`crate::ending::Ending`]): set each
+/// round, for the system's question comes while the driver is out of reach.
+pub(crate) fn set_asks_at_end(asks: bool) {
+    ASKS_AT_END.store(asks, Ordering::Relaxed);
+}
+
+/// `applicationShouldTerminate:`: Quit of the Dock's menu, a `quit` by an Apple event and a
+/// log-out come here and not by `app.quit`. With nothing to ask about the program ends, so that one
+/// that no longer answers holds no log-out. Else the termination is called off, a log-out with it
+/// ("To abort the termination sequence, implement this method and return `NSTerminateCancel`",
+/// <https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/Lifecycle.html>),
+/// and the driver asks.
+unsafe extern "C" fn should_terminate(
+    _this: &AnyObject,
+    _cmd: Sel,
+    _app: &AnyObject,
+) -> NSApplicationTerminateReply {
+    if ASKS_AT_END.load(Ordering::Relaxed)
+        && let Some(target) = TARGET.get()
         && let Ok(target) = target.lock()
     {
-        let came = Came::new(paths, OpenFrom::OpenUrls);
-        send(&target.0, target.1, Signal::Paths(came));
+        send(&target.0, target.1, Signal::Terminate);
+        return NSApplicationTerminateReply::NSTerminateCancel;
     }
+    NSApplicationTerminateReply::NSTerminateNow
 }
 
 /// The type encoding of an action, `- (void)copy:(id)sender`.
@@ -263,10 +362,30 @@ fn ours() -> bool {
 unsafe extern "C" fn edit(_this: &AnyObject, selector: Sel, _sender: *const AnyObject) {
     let own = undoing().into_iter().find(|(own, _)| *own == selector);
     let edit = action(selector).or(own.map(|(_, edit)| edit));
-    if let (Some(edit), Some(send)) = (edit, EDITS.get())
+    if let (Some(edit), Some(send)) = (edit, FOCUSED.get())
         && ours()
     {
-        send(edit);
+        send(Signal::Edit(edit));
+    }
+}
+
+/// Whether the system has a hotkey of its own for the menu of what has the focus, macOS 15 and later:
+/// a responder then has the method that takes it.
+pub(crate) fn menu_hotkey() -> bool {
+    static HOTKEY: OnceLock<bool> = OnceLock::new();
+    *HOTKEY.get_or_init(|| {
+        class!(NSResponder)
+            .instance_method(sel!(contextMenuKeyDown:))
+            .is_some()
+    })
+}
+
+/// `showContextMenuForSelection:` of winit's view: the system's hotkey for a menu was pressed, or a
+/// screen reader asked for one.
+unsafe extern "C" fn show_menu(_this: &AnyObject, _cmd: Sel, _sender: *const AnyObject) {
+    tracing::debug!("the system asked for the menu of what has the focus");
+    if let Some(send) = FOCUSED.get() {
+        send(Signal::MenuKey);
     }
 }
 
@@ -332,8 +451,8 @@ const VIEW: &str = "WinitView";
 /// Winit's window.
 const WINDOW: &str = "WinitWindow";
 
-/// Has winit's view take the keys of the Edit menu before the menu does and show our pointers, and
-/// winit's window do Undo and Redo and answer for them; call once a window is there, for winit registers the
+/// Has winit's view take the keys of the Edit menu before the menu does, hear the system's key for a
+/// menu ([`show_menu`]) and show our pointers, and winit's window do Undo and Redo and answer for them; call once a window is there, for winit registers the
 /// classes with the first.
 pub(crate) fn keep_keys() {
     static ONCE: OnceLock<()> = OnceLock::new();
@@ -370,6 +489,18 @@ pub(crate) fn keep_keys() {
             if !added {
                 tracing::warn!("{WINDOW} did not take a method of the Edit menu");
             }
+        }
+        let shows: unsafe extern "C" fn(&AnyObject, Sel, *const AnyObject) = show_menu;
+        // SAFETY: as above, with the signature `ACTION` encodes.
+        let added = AnyClass::get(VIEW).is_some_and(|class| unsafe {
+            let function = std::mem::transmute::<
+                unsafe extern "C" fn(&AnyObject, Sel, *const AnyObject),
+                Imp,
+            >(shows);
+            add(class, sel!(showContextMenuForSelection:), function, ACTION)
+        });
+        if !added {
+            tracing::warn!("{VIEW} did not take the method of the menu key");
         }
         let gives: unsafe extern "C" fn(&AnyObject, Sel, NSRect, &AnyObject) = cursor_rect;
         // SAFETY: as above, with the signature `RECT` encodes.

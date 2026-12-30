@@ -51,11 +51,12 @@ pub struct RowsNear {
 }
 
 impl Session {
-    /// What the list of a panel of the window has places for. Another document leaves it: the list
-    /// tells its places only as they change.
+    /// What the list of a panel of the window has places for. Another document leaves it, in the
+    /// same tab or in another of the window: the list tells its places only as they change.
     pub fn set_rows_near(&mut self, window: WindowId, near: RowsNear) {
-        let panels = self.rows_near.entry(window).or_default();
-        panels.insert(near.panel.clone(), near);
+        if let Some(frame) = self.frame_mut(window) {
+            frame.rows_near.insert(near.panel.clone(), near);
+        }
     }
 
     /// The ranges to ask of the list `id` of `panel`, now of `count` rows: none empty, none past its
@@ -66,8 +67,8 @@ impl Session {
         (panel, id): (&str, &str),
         count: u32,
     ) -> Vec<Range<u32>> {
-        let near = (self.rows_near.get(&window))
-            .and_then(|panels| panels.get(panel))
+        let near = (self.frame(window))
+            .and_then(|frame| frame.rows_near.get(panel))
             .filter(|near| near.id == id);
         (near.into_iter().flat_map(|near| &near.ranges))
             .map(|range| range.start..range.end.min(count))

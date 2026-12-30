@@ -14,7 +14,7 @@ impl Document {
     /// This document with its pages shown by their whole media box, or with `on` false by the crop
     /// box. A clone: what of it depends on the box is told apart by `ifpdf_view_drawing::Drawn::media`.
     /// Where the two show the same, in a file that is not a PDF and in one no page of which is cropped
-    /// ([`Document::cropped`]), it stays as it is.
+    /// ([`Document::cropped`], which `on` reads the pages for), it stays as it is.
     pub fn by_media(&self, on: bool) -> Document {
         Document {
             media: on && self.cropped(),
@@ -28,7 +28,8 @@ impl Document {
     }
 
     /// Whether some page of the PDF has a crop box that is not its media box. Read once, at the first
-    /// call, to the first such page.
+    /// call, to the first such page, or to the last where none has: seconds in a document of millions
+    /// of pages, so on the interface's thread [`Document::cropped_known`] is asked first.
     pub fn cropped(&self) -> bool {
         let Kind::Pdf(engine) = &self.kind else {
             return false;
@@ -40,6 +41,14 @@ impl Document {
                 page.is_some_and(|page| page.crop_box() != page.media_box())
             })
         })
+    }
+
+    /// [`Document::cropped`] where that is read already, or not to be read: never reads a page.
+    pub fn cropped_known(&self) -> Option<bool> {
+        match self.kind {
+            Kind::Pdf(_) => self.cropped.get().copied(),
+            _ => Some(false),
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 //! A start that failed is told on the screen, where nobody reads the program's standard error:
 //! a message box on macOS and Windows, a
-//! notification of the desktop on Linux.
+//! notification of the desktop on Linux. So is the end of a program whose graphics device was lost
+//! for good.
 
 use std::io::IsTerminal as _;
 use std::path::Path;
@@ -41,7 +42,7 @@ impl Words<'_> {
     }
 }
 
-/// Tells the person that the program `identity` did not start and why, with the place of its `log`,
+/// Tells the person that the program `identity` did not start or had to end, and why, with the place of its `log`,
 /// if [`message`] has something to tell.
 pub(crate) fn show(identity: &Identity, error: &RunError, log: Option<&Path>) {
     let platform = Platform::current();
@@ -58,7 +59,7 @@ pub(crate) fn show(identity: &Identity, error: &RunError, log: Option<&Path>) {
         text.push_str("\n\n");
         text.push_str(&words.get("start-log", "path", &path.to_string_lossy()));
     }
-    let title = words.get("start-failed", "error", "");
+    let title = title(error, &words);
     #[cfg(target_os = "linux")]
     crate::platform::notification::show(identity, &title, &text);
     // No parent window: with one, macOS would run its main loop again, and it has ended.
@@ -68,6 +69,14 @@ pub(crate) fn show(identity: &Identity, error: &RunError, log: Option<&Path>) {
         .set_title(title)
         .set_description(text)
         .show();
+}
+
+fn title(error: &RunError, words: &Words<'_>) -> String {
+    let key = match error {
+        RunError::GraphicsLost { .. } => "lost-title",
+        _ => "start-failed",
+    };
+    words.get(key, "error", "")
 }
 
 /// What the screen says of the `error`; none where somebody reads standard error, for a message would
@@ -90,7 +99,7 @@ fn message(
         return None;
     }
     match error {
-        RunError::Scene(_) | RunError::Option { .. } => None,
+        RunError::Scene(_) | RunError::Option { .. } | RunError::Parameter { .. } => None,
         RunError::Graphics { driver: false, .. } => {
             let system = match platform {
                 Platform::Linux => "linux",
@@ -99,6 +108,10 @@ fn message(
             Some(words.get("start-no-driver", "system", system))
         }
         RunError::Graphics { detail, .. } => Some(words.get("start-graphics", "detail", detail)),
+        RunError::GraphicsLost { kept } => {
+            let kept = if *kept { "yes" } else { "no" };
+            Some(words.get("lost-graphics", "kept", kept))
+        }
         RunError::Start(_) | RunError::Windowing(_) => Some(error.to_string()),
     }
 }
@@ -150,11 +163,12 @@ fn redirected() -> Stderr {
 mod tests {
     use ifpdf_view_commands::{Error, Language};
 
-    use super::{Stderr, Words, message};
+    use super::{Stderr, Words, message, title};
     use crate::RunError;
     use crate::menu::Platform;
 
-    /// which failed start is told on the screen, and in which words.
+    /// which failed start is told on the screen, and in which words. a program
+    /// that ran is not told to have failed at its start, and of its files only where they are kept.
     #[test]
     fn what_a_failed_start_says() {
         let words = Words {
@@ -177,6 +191,13 @@ mod tests {
         let on_linux = "No graphics driver was found. Install the Vulkan driver of your graphics \
                         card, then start ifPDF View again.";
         let started = "The graphics could not be started: limits";
+        let kept = "The graphics card stopped working and could not be started again. \
+                    Start ifPDF View again: your files open where they were. If it happens again, \
+                    restart the computer or update the driver of your graphics card.";
+        let not_kept = "The graphics card stopped working and could not be started again. \
+                        If it happens again, restart the computer or update the driver of your \
+                        graphics card.";
+        let lost = |kept| RunError::GraphicsLost { kept };
         let own = "the application did not start: extension.taken";
         let unread = Stderr::Unread;
         let table = [
@@ -184,6 +205,9 @@ mod tests {
             (graphics(false), unread, mac, false, Some(no_driver)),
             (graphics(false), unread, windows, false, Some(no_driver)),
             (graphics(true), unread, linux, false, Some(started)),
+            (lost(true), unread, windows, false, Some(kept)),
+            (lost(false), unread, linux, false, Some(not_kept)),
+            (lost(true), Stderr::Terminal, linux, false, None),
             (refused(), unread, windows, false, Some(own)),
             (option(), unread, windows, false, None),
             (RunError::Scene("no".to_string()), unread, mac, false, None),
@@ -203,6 +227,13 @@ mod tests {
                 says,
                 "{error:?}, {stderr:?}, {platform:?}, {waits}"
             );
+        }
+        for (error, says) in [
+            (graphics(true), "ifPDF View could not start"),
+            (lost(true), "ifPDF View had to close"),
+        ] {
+            let got = title(&error, &words).replace(['\u{2068}', '\u{2069}'], "");
+            assert_eq!(got, says, "{error:?}");
         }
     }
 }

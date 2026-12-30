@@ -129,7 +129,12 @@ pub struct Texts {
     /// The messages of the commands whose extension names one of their own
     /// ([`wire::CommandDecl::title`]), by the messages of their ids.
     commands: BTreeMap<String, String>,
+    /// The program's name ([`Texts::name_program`]); `None`: View's own.
+    app: Option<String>,
 }
+
+/// The name a message is told under where no program has given its own.
+const VIEW: &str = "ifPDF View";
 
 // `Texts` is shared by the windows and the jobs: the plain bundle's memoizer is neither `Send`
 // nor `Sync`, the concurrent one is.
@@ -224,6 +229,11 @@ impl Texts {
         let args = told.as_deref().unwrap_or(args);
         self.format(language.tag(), key, args)
             .or_else(|| self.format(Language::ENGLISH.tag(), key, args))
+    }
+
+    /// Keeps the program's name: `app` of every message asked for without that argument.
+    pub(crate) fn name_program(&mut self, name: &str) {
+        self.app = Some(name.to_string());
     }
 
     /// Keeps the title of the extension `id`, a module's or an outside one.
@@ -326,6 +336,7 @@ impl Texts {
             None => message.value()?,
         };
         let mut fluent = FluentArgs::new();
+        fluent.set("app", self.app.as_deref().unwrap_or(VIEW));
         for (name, value) in args {
             let name = name.as_ref();
             // An argument named `number` picks a plural where it reads as a number; "4+"

@@ -109,6 +109,15 @@ pub(crate) fn widest(
     widths.fold(0.0, f64::max)
 }
 
+/// The height of `lines` lines of text in the toolkit's normal style.
+pub(crate) fn high(ctx: &mut impl TextCtx, lines: usize) -> f64 {
+    let mut styles = StyleSet::new(theme::TEXT_SIZE_NORMAL);
+    theme::default_text_styles(&mut styles);
+    let (font, layout) = ctx.contexts();
+    let breaks = "\n".repeat(lines.saturating_sub(1));
+    f64::from(lay_text(font, layout, &styles, &breaks, None).height())
+}
+
 /// A label of one text whose whole another one tells ([`Elided::says`], [`Elided::tells`]).
 #[derive(Clone)]
 pub(crate) struct Hint {
@@ -121,6 +130,11 @@ impl Hint {
     pub(crate) fn new(text: String) -> Hint {
         let cut = Arc::new(AtomicBool::new(false));
         Hint { text, cut }
+    }
+
+    /// The whole text, while it is cut.
+    pub(crate) fn told(&self) -> Option<&str> {
+        self.cut.load(Ordering::Relaxed).then_some(&self.text)
     }
 }
 
@@ -143,6 +157,14 @@ pub(crate) struct Elided {
     tells: Vec<Hint>,
     /// Cut in its middle: its end stays.
     middle: bool,
+    /// A screen reader is not told of it: what it stands in says it.
+    unheard: bool,
+    /// Not clipped while it is whole.
+    open: bool,
+    /// It stands at the right end of its box.
+    ended: bool,
+    /// What its box leaves before it then.
+    before: f64,
     color: Color,
     /// The bytes of the text drawn in a color of their own.
     part: Option<(Range<usize>, Color)>,
@@ -163,6 +185,10 @@ impl Elided {
             says: None,
             tells: Vec::new(),
             middle: false,
+            unheard: false,
+            open: false,
+            ended: false,
+            before: 0.0,
             color: theme::TEXT_COLOR,
             part: None,
         }
@@ -211,11 +237,48 @@ impl Elided {
         self
     }
 
+    /// In letters of this size.
+    pub(crate) fn size(mut self, size: f32) -> Elided {
+        self.styles.insert(StyleProperty::FontSize(size));
+        self
+    }
+
+    /// Not clipped at its box while it is whole, as the toolkit's `Label`.
+    pub(crate) fn open(self) -> Elided {
+        Elided { open: true, ..self }
+    }
+
+    /// Whether it is cut now.
+    #[cfg(test)]
+    pub(crate) fn is_cut(&self) -> bool {
+        self.shown.is_some()
+    }
+
+    /// At the right end of its box.
+    pub(crate) fn ended(self) -> Elided {
+        Elided {
+            ended: true,
+            ..self
+        }
+    }
+
+    /// Whether a screen reader is told of it; else what it stands in says it.
+    pub(crate) fn heard(mut self, heard: bool) -> Elided {
+        self.unheard = !heard;
+        self
+    }
+
     /// Drawn in `color`. The property `ContentColor` does nothing here: for a widget not in the
     /// toolkit's own set its default is black.
     pub(crate) fn color(mut self, color: Color) -> Elided {
         self.color = color;
         self
+    }
+
+    /// Drawn in `color` from now.
+    pub(crate) fn set_color(this: &mut WidgetMut<'_, Self>, color: Color) {
+        this.widget.color = color;
+        this.ctx.request_render();
     }
 
     /// Another text: laid out again.
@@ -225,6 +288,7 @@ impl Elided {
         this.widget.whole = None;
         this.widget.shown = None;
         this.ctx.request_layout();
+        this.ctx.request_accessibility_update();
     }
 
     /// The bytes `part` of the text drawn in a color of their own, until another text; a text cut in
@@ -237,7 +301,6 @@ impl Elided {
     }
 
     /// The whole text, elided or not.
-    #[cfg(test)]
     pub(crate) fn text(&self) -> &ArcStr {
         &self.text
     }
@@ -302,11 +365,7 @@ impl Widget for Elided {
         } else if let Some(tip) = &self.tip {
             tip::show(ctx, tip, *at);
         } else {
-            let cut = self
-                .tells
-                .iter()
-                .filter(|hint| hint.cut.load(Ordering::Relaxed));
-            let cut = Vec::from_iter(cut.map(|hint| hint.text.as_str()));
+            let cut: Vec<&str> = self.tells.iter().filter_map(Hint::told).collect();
             if !cut.is_empty() {
                 tip::show(ctx, &cut.join("\n"), *at);
             }
@@ -389,10 +448,20 @@ impl Widget for Elided {
         } else {
             ctx.clear_baselines();
         }
+        let wide = shown.or(self.whole.as_ref()).map_or(0.0, |l| l.width());
+        self.before = match self.ended {
+            true => (width - f64::from(wide)).max(0.0),
+            false => 0.0,
+        };
         // With the padding, as a masonry `Label` clips: the status line's text is higher than its
-        // content box.
-        let border_box = size.to_rect() + ctx.border_box_insets();
-        ctx.set_clip_path(border_box);
+        // content box. One in the place of a `Label` that clips nothing does not while it is whole: a
+        // clip at the text's own edge takes from its glyphs.
+        if self.shown.is_some() || !self.open {
+            let border_box = size.to_rect() + ctx.border_box_insets();
+            ctx.set_clip_path(border_box);
+        } else {
+            ctx.clear_clip_path();
+        }
     }
 
     fn paint(
@@ -406,7 +475,7 @@ impl Widget for Elided {
             let part = self.part.as_ref().map_or(self.color, |(_, color)| *color);
             render_text(
                 painter,
-                Affine::IDENTITY,
+                Affine::translate((self.before, 0.0)),
                 layout,
                 &[self.color.into(), part.into()],
                 true,
@@ -424,6 +493,9 @@ impl Widget for Elided {
         _props: &PropertiesRef<'_>,
         node: &mut Node,
     ) {
+        if self.unheard {
+            node.set_hidden();
+        }
         node.set_value(self.text.to_string());
     }
 

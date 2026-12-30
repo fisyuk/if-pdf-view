@@ -2,7 +2,7 @@
 //! a key by the letter or the sign it types, under a layout of another alphabet by its place on the
 //! US one. Primary is Command on macOS and Control elsewhere.
 
-use ifpdf_view_commands::{Chord, Invocation, Key, KeyEvent, Layout, Mods, Platform};
+use ifpdf_view_commands::{Chord, Invocation, Key, KeyEvent, Layout, Mods, Platform, Shortcuts};
 use masonry::app::{RenderRoot, RenderRootSignal};
 use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
 use masonry::core::{ErasedAction, KeyboardEvent, Modifiers, TextEvent, WidgetId};
@@ -11,7 +11,9 @@ use masonry_winit::winit::keyboard::KeyCode;
 
 use crate::help_window::Sheet;
 use crate::view::Tree;
+use crate::widgets::ink_row::InkRow;
 use crate::widgets::menu_bar::Picked;
+use crate::widgets::picker::Picker;
 use crate::widgets::text_edit::{Borrower, MenuAsked, TextEdit};
 use crate::widgets::tool_menu::{Shown, ToolMenu};
 
@@ -148,7 +150,7 @@ impl Presses {
         at.map(|at| self.seen.swap_remove(at)).is_some()
     }
 
-    /// The press of `event` ([`presses`]) went to a text field, which acts on it: it is over with that,
+    /// The press of `event` ([`presses`]) went to who acts on it ([`at_press`]): it is over with that,
     /// and its release reaches nobody, wherever the focus is by then.
     pub(crate) fn over(&mut self, event: &KeyboardEvent) {
         self.seen.retain(|code| *code != event.code);
@@ -158,6 +160,42 @@ impl Presses {
 /// Whether the key is a press of Enter or Space, not a repeat of one.
 pub(crate) fn presses(event: &KeyboardEvent) -> bool {
     event.state == KeyState::Down && !event.repeat && acts(event)
+}
+
+/// Whether who has the keys acts at the press ([`presses`]), and not at the release as a button and a
+/// row do: a text field, and a menu, which gives the focus back to its row at once; at Enter alone the
+/// color picker, which does so too.
+pub(crate) fn at_press(tree: &impl Tree) -> AtPress {
+    let menu = |widget: masonry::core::WidgetRef<'_, dyn masonry::core::Widget>| {
+        let menu = widget.downcast::<ToolMenu>().map(|_| AtPress::Both);
+        menu.or_else(|| widget.downcast::<Picker>().map(|_| AtPress::Enter))
+    };
+    if in_text(tree) {
+        return AtPress::Both;
+    }
+    let found = tree.focused().and_then(|id| tree.look(id, menu).flatten());
+    found.unwrap_or_default()
+}
+
+/// Which of Enter and Space acts at its press where the focus is ([`at_press`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AtPress {
+    #[default]
+    None,
+    Enter,
+    Both,
+}
+
+impl AtPress {
+    /// Whether `event` is the press ([`presses`]) of such a key.
+    pub(crate) fn takes(self, event: &KeyboardEvent) -> bool {
+        let one = match self {
+            AtPress::None => false,
+            AtPress::Enter => event.key == Logical::Named(NamedKey::Enter),
+            AtPress::Both => true,
+        };
+        one && presses(event)
+    }
 }
 
 /// Whether the key is Enter or Space, as the toolkit's button knows them.
@@ -291,7 +329,8 @@ pub(crate) fn take_back(tree: &mut impl Tree) {
 }
 
 /// Whether a key press is the one that opens a menu of what has the focus: Shift+F10 or the
-/// context menu key; none on macOS.
+/// context menu key; none on macOS, whose own is [`asks_menu_by_return`].
+#[cfg(any(not(target_os = "macos"), test, feature = "testing"))]
 pub(crate) fn asks_menu(event: &KeyboardEvent, platform: Platform) -> bool {
     let Logical::Named(key) = &event.key else {
         return false;
@@ -305,19 +344,114 @@ pub(crate) fn asks_menu(event: &KeyboardEvent, platform: Platform) -> bool {
     platform != Platform::MacOs && down && self::mods(event.modifiers) == mods
 }
 
-/// The menu key ([`asks_menu`]): asks for the menu of the text field with the focus, or of the help
-/// page ([`TextMenu::Asked`]). `false`: another key, no such text, or an open menu has the keys.
-pub(crate) fn menu_key(root: &mut RenderRoot, event: &KeyboardEvent, platform: Platform) -> bool {
-    if !asks_menu(event, platform) || lent(root).is_some() {
-        return false;
+/// The same press on macOS: Control+Return, where the system has no hotkey of its own for the
+/// menu. From macOS 15 on it has one, `hotkey`, which the person may change, and it sends the view a
+/// message in place of the key (`platform::macos`).
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn asks_menu_by_return(event: &KeyboardEvent, hotkey: bool) -> bool {
+    let down = event.state == KeyState::Down && !event.repeat;
+    let key = event.key == Logical::Named(NamedKey::Enter);
+    !hotkey && down && key && held(event) == Modifiers::CONTROL
+}
+
+/// Whether a key press moves the row with the focus a place down (`true`) or up its list,
+/// a held key's repeat too: by the system's own keys for a list put
+/// in order, with exactly their modifiers.
+pub(crate) fn moves_item(event: &KeyboardEvent, platform: Platform) -> Option<bool> {
+    let meant = match platform {
+        Platform::MacOs => Modifiers::CONTROL | Modifiers::META,
+        Platform::Windows => Modifiers::ALT | Modifiers::SHIFT,
+        Platform::Linux => Modifiers::ALT,
+    };
+    if event.state != KeyState::Down || held(event) != meant {
+        return None;
     }
-    match focused_text(root) {
-        Some(id) => {
-            root.edit_widget(id, |mut text| TextEdit::ask_menu(&mut text.downcast()));
-            true
+    match event.key {
+        Logical::Named(NamedKey::ArrowDown) => Some(true),
+        Logical::Named(NamedKey::ArrowUp) => Some(false),
+        _ => None,
+    }
+}
+
+/// The keys of [`moves_item`], up and down, then the one that opens a row's menu ([`asks_menu`]; on
+/// macOS the one a person has not changed), as `platform` writes them.
+pub(crate) fn item_keys(platform: Platform) -> [String; 3] {
+    let (mods, menu) = match platform {
+        Platform::MacOs => {
+            let mods = Mods {
+                primary: true,
+                control: true,
+                ..Mods::NONE
+            };
+            let control = Mods {
+                control: true,
+                ..Mods::NONE
+            };
+            (mods, Chord::new(control, Key::Enter))
         }
-        None => crate::help_window::ask_menu(root),
+        Platform::Windows => {
+            let mods = Mods {
+                alt: true,
+                shift: true,
+                ..Mods::NONE
+            };
+            (mods, Chord::new(Mods::SHIFT, Key::F10))
+        }
+        Platform::Linux => {
+            let mods = Mods {
+                alt: true,
+                ..Mods::NONE
+            };
+            (mods, Chord::new(Mods::SHIFT, Key::F10))
+        }
+    };
+    let chords = [Chord::new(mods, Key::Up), Chord::new(mods, Key::Down), menu];
+    // None of them is a sign of the keyboard's layout.
+    let keys = Shortcuts::default();
+    chords.map(|chord| keys.chord_text(chord, platform))
+}
+
+/// The modifiers held at a press, without the locks: as the keyboard has them, whatever system the
+/// program is made for.
+fn held(event: &KeyboardEvent) -> Modifiers {
+    event.modifiers & (Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT | Modifiers::META)
+}
+
+/// What the menu key found in a window ([`menu_key`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuKey {
+    /// A text, the help page or a row has asked for its menu; a row that has none asks in vain.
+    Opened,
+    /// Nothing has the focus: the page has the keys, and the tool is to be asked.
+    Nothing,
+    /// A menu, a list, the picker or a control without a menu has the keys: the key does nothing.
+    Spent,
+}
+
+/// The menu key was pressed ([`asks_menu`]): asks for the menu of the text field with the focus or of
+/// the help page ([`TextMenu::Asked`]), else of the row with the focus, brought into view first
+/// ([`InkRow::ask_menu`]).
+pub(crate) fn menu_key(root: &mut RenderRoot) -> MenuKey {
+    if lent(root).is_some() {
+        return MenuKey::Spent;
     }
+    if let Some(id) = focused_text(root) {
+        root.edit_widget(id, |mut text| TextEdit::ask_menu(&mut text.downcast()));
+        return MenuKey::Opened;
+    }
+    if crate::help_window::ask_menu(root) {
+        return MenuKey::Opened;
+    }
+    // An open menu, a field's open list and the picker hold the focus themselves.
+    let Some(id) = root.focused() else {
+        return MenuKey::Nothing;
+    };
+    if root.look(id, |widget| widget.downcast::<InkRow>().is_some()) != Some(true) {
+        return MenuKey::Spent;
+    }
+    crate::frame::Focus::show_widget(root, id);
+    root.edit_widget(id, |mut row| InkRow::ask_menu(&mut row.downcast()));
+    MenuKey::Opened
 }
 
 /// What a menu asks of the text field with the focus: the field's own and the Edit menu, which on
@@ -458,6 +592,11 @@ pub(crate) fn mods(modifiers: Modifiers) -> Mods {
     }
 }
 
+/// The key a release lets go of, whatever is held with it; none for a press.
+pub(crate) fn released(event: &KeyboardEvent) -> Option<Key> {
+    (event.state == KeyState::Up).then(|| key(event)).flatten()
+}
+
 /// The numpad's digits are the top row's where they type: with NumLock off they are Home, an arrow
 /// and so on, by the logical key, and name nothing.
 fn key(event: &KeyboardEvent) -> Option<Key> {
@@ -572,6 +711,40 @@ mod tests {
         // The menu's two items: the text as before the cut, then as after it.
         assert_eq!(done(Edit::Undo, "").0, "cd");
         assert_eq!(done(Edit::Redo, "").0, "");
+    }
+
+    /// the menu key of macOS where the system has none of its own. Defects: Control+Return taken
+    /// where the system's hotkey has opened the menu already; a menu at a held key's repeat, at its
+    /// release or with one modifier more.
+    #[test]
+    fn who_asks_for_a_menu() {
+        use super::asks_menu_by_return;
+        let press = |modifiers| KeyboardEvent {
+            key: Logical::Named(NamedKey::Enter),
+            modifiers,
+            ..KeyboardEvent::default()
+        };
+        let asks = |event: &KeyboardEvent| asks_menu_by_return(event, false);
+        let control = press(Modifiers::CONTROL);
+        assert!(asks(&control));
+        assert!(!asks_menu_by_return(&control, true), "the system's own");
+        assert!(
+            asks(&press(Modifiers::CONTROL | Modifiers::CAPS_LOCK)),
+            "a lock"
+        );
+        for more in [Modifiers::SHIFT, Modifiers::ALT, Modifiers::META] {
+            assert!(!asks(&press(Modifiers::CONTROL | more)), "{more:?}");
+        }
+        assert!(!asks(&press(Modifiers::empty())));
+        let repeat = KeyboardEvent {
+            repeat: true,
+            ..control.clone()
+        };
+        let release = KeyboardEvent {
+            state: KeyState::Up,
+            ..control
+        };
+        assert!(!asks(&repeat) && !asks(&release));
     }
 
     /// which keys a text field does not get. Defects: a chord's letter typed, in

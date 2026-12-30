@@ -189,8 +189,9 @@ impl Shell {
         let stays = opened_in
             .as_ref()
             .filter(|window| windows.contains(window) && !closes(window))
-            .or_else(|| windows.iter().rev().find(|window| !closes(window)));
-        let Some(&front) = stays.or(windows.last()) else {
+            .or_else(|| windows.iter().rev().find(|window| !closes(window)))
+            .and_then(|window| session.shown_after(*window, |tab| closes(&tab)));
+        let Some(front) = stays.or(windows.last().copied()) else {
             return;
         };
         self.closings.retain(|closing| closing.window != front);
@@ -369,6 +370,7 @@ pub(crate) mod tests {
                 bench.open(0, "c.pdf");
                 bench.shell.settle();
             }
+            bench.inside("this-window");
             bench
         }
 
@@ -398,7 +400,7 @@ pub(crate) mod tests {
             let came = Came {
                 paths,
                 lost: lost.collect(),
-                from: OpenFrom::Drop,
+                ..Came::new(Vec::new(), OpenFrom::Drop)
             };
             (self.windows[0], self.shell.group(self.windows[0], came))
         }
@@ -414,6 +416,13 @@ pub(crate) mod tests {
             let shell = &mut self.shell;
             let mut empty = shell.is_empty(given);
             let mut together = shell.open_here(given, group);
+            if group.tabs && !group.parts.is_empty() {
+                shell.open_tabs(given, group, &mut together);
+                shell.keep(together);
+                let tabs = shell.session().tabs(given).to_vec();
+                (self.windows).extend(tabs.into_iter().filter(|tab| *tab != given));
+                return;
+            }
             if !group.parts.is_empty() {
                 shell.set_front(given);
             }
@@ -720,6 +729,98 @@ pub(crate) mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// documents that come as tabs, from View and from outside it: right of the one
+    /// shown, the first of them shown and in front; an empty window takes the first itself. Dropped on
+    /// the row of the tabs they are tabs whatever is set.
+    /// Defects: a document replaced, a tab opened hidden in front of the one shown.
+    #[test]
+    fn documents_that_come_as_tabs() {
+        use OpenFrom::{Dialog, Drop, OpenUrls, Recent};
+        for (from, set, on_row) in [
+            (Dialog, "new-tab", false),
+            (Drop, "new-tab", false),
+            (OpenUrls, "new-tab", false),
+            (Recent, "new-tab", false),
+            (Drop, "new-window", true),
+            (Drop, "this-window", true),
+        ] {
+            for shows in [false, true] {
+                if on_row && !shows {
+                    continue;
+                }
+                for files in [&["a.pdf"][..], &["a.pdf", "e.pdf", "f.pdf"]] {
+                    if from == Recent && files.len() > 1 {
+                        continue;
+                    }
+                    let row = format!("{from:?}, {set}, on a document {shows}, {files:?}");
+                    let mut bench = Bench::new(shows);
+                    bench.inside(set);
+                    for name in &files[1..] {
+                        std::fs::copy(bench.path("a.pdf"), bench.path(name)).expect("a copy");
+                    }
+                    let given = bench.windows[0];
+                    if from == Recent {
+                        bench.way(from, files[0]);
+                    } else {
+                        let paths = files.iter().map(|name| bench.path(name)).collect();
+                        let mut came = Came::new(paths, from);
+                        came.on_row = on_row;
+                        let group = bench.shell.group(given, came);
+                        bench.open_group(given, &group);
+                    }
+                    bench.shell.settle();
+                    let session = bench.shell.session();
+                    let name = |window: &WindowId| session.view(*window)?.document_name();
+                    let tabs: Vec<_> = session.tabs(given).iter().filter_map(name).collect();
+                    let before = shows.then_some("c.pdf");
+                    let meant: Vec<_> = before.into_iter().chain(files.iter().copied()).collect();
+                    assert_eq!(tabs, meant, "{row}");
+                    let shown = session.shown_tab(given).expect("a tab");
+                    assert_eq!(name(&shown), Some(files[0]), "{row}");
+                    assert_eq!(session.windows_by_front().last(), Some(&shown), "{row}");
+                    assert_eq!(session.rows().len(), 1, "{row}: no window made");
+                }
+            }
+        }
+    }
+
+    /// of three files as tabs the hidden second does not open, then the first, which is
+    /// shown, does not: the tab made for each goes alone, and the message stands in the tab shown
+    /// then. Defects: the closing names the tab shown, or the word is told where nobody looks.
+    #[test]
+    fn a_tab_whose_file_does_not_open_goes_alone() {
+        for (files, left, shown) in [
+            (
+                ["a.pdf", "b.pdf", "e.pdf"],
+                &["c.pdf", "a.pdf", "e.pdf"][..],
+                "a.pdf",
+            ),
+            (
+                ["b.pdf", "a.pdf", "e.pdf"],
+                &["c.pdf", "a.pdf", "e.pdf"],
+                "c.pdf",
+            ),
+            (["b.pdf", "d.pdf", "e.pdf"], &["c.pdf", "e.pdf"], "c.pdf"),
+        ] {
+            let mut bench = Bench::new(true);
+            bench.inside("new-tab");
+            std::fs::copy(bench.path("a.pdf"), bench.path("e.pdf")).expect("a copy");
+            bench.drop(&files, &[]);
+            let told: Vec<_> = (bench.end().into_iter())
+                .filter_map(|(at, message)| Some((bench.windows[at], message?)))
+                .collect();
+            let given = bench.windows[0];
+            let session = bench.shell.session();
+            let name = |window: &WindowId| session.view(*window)?.document_name();
+            let tabs: Vec<_> = session.tabs(given).iter().filter_map(name).collect();
+            assert_eq!(tabs, left, "{files:?}");
+            let front = session.shown_tab(given).expect("a tab");
+            assert_eq!(name(&front), Some(shown), "{files:?}");
+            let windows: Vec<_> = told.iter().map(|(window, _)| *window).collect();
+            assert_eq!(windows, [front], "{files:?}: told in the tab shown");
         }
     }
 

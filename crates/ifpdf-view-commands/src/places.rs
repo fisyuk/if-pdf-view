@@ -519,7 +519,8 @@ impl Session {
             });
             Some(open.clicked + step(since).1?)
         };
-        self.windows.iter().filter_map(of).min()
+        let shown = (self.windows.iter()).filter(|window| self.is_shown(**window));
+        shown.filter_map(of).min()
     }
 
     /// Whether a frame may blink by the system's word on motion; `None` where the session was told
@@ -700,7 +701,8 @@ impl Session {
             });
             Some(brought.at + passing(since, brought.blinks?).1?)
         };
-        self.windows.iter().filter_map(of).min()
+        let shown = (self.windows.iter()).filter(|window| self.is_shown(**window));
+        shown.filter_map(of).min()
     }
 
     /// `remarks.show`: the object `which` of the remark `at`, from 1 in the order of Messages

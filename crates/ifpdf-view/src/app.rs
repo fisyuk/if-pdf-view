@@ -23,15 +23,14 @@ use std::time::{Duration, Instant};
 use ifpdf_view_commands::display::DisplayColor;
 use ifpdf_view_commands::jobs::Wake;
 use ifpdf_view_commands::problem::{NoPicture, REPORT_PASTE};
-use ifpdf_view_commands::reopen::{Again, Reopen, WindowPlace};
+use ifpdf_view_commands::reopen::{Again, FailedSave, Reopen, WindowPlace};
 use ifpdf_view_commands::timing::{Graphics, Parts};
 use ifpdf_view_commands::updates::UpdateState;
 use ifpdf_view_commands::{
-    AppWindow, Chord, Hands, Invocation, Key, Layout, Mods, PointerKind, PointerShape, Source,
-    TextKey, WindowRequest,
+    APP_SETTINGS, AppWindow, Chord, Hands, Invocation, Key, Layout, Mods, PointerKind,
+    PointerShape, Source, TabRowId, TextKey, Values, WindowRequest,
 };
 use ifpdf_view_drawing::EngineRender;
-use imaging_wgpu::wgpu;
 use masonry::app::RenderRootSignal;
 use masonry::core::{CursorIcon, ErasedAction, TextEvent, WidgetId};
 use masonry::peniko::Color;
@@ -44,32 +43,39 @@ use masonry_winit::winit::application::ApplicationHandler;
 #[cfg(target_os = "linux")]
 use masonry_winit::winit::dpi::PhysicalSize;
 use masonry_winit::winit::dpi::{LogicalSize, Position};
+use masonry_winit::winit::error::EventLoopError;
 use masonry_winit::winit::event::{
     DeviceEvent, DeviceId, KeyEvent, MouseButton, StartCause, TouchPhase, WindowEvent,
 };
 use masonry_winit::winit::event_loop::{ActiveEventLoop, ControlFlow};
 use masonry_winit::winit::keyboard::{Key as WinitKey, ModifiersState, PhysicalKey};
+#[cfg(target_os = "macos")]
+use masonry_winit::winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
 use masonry_winit::winit::window::{
     CustomCursor, Fullscreen, Window, WindowAttributes, WindowId as HandleId,
 };
 use tracing::Level;
 
+use crate::ending::{self, Act, Ask, By, Ending, Leave};
 use crate::frame::{self, Fate, Focus};
-use crate::keys::{Edit, TextMenu};
+use crate::keys::{AtPress, Edit, TextMenu};
 use crate::menu::Platform;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use crate::menu::layer::Called;
 use crate::platform::screen_color::{self, ScreenColor};
-use crate::question::{Held, Question};
-use crate::renderer::{Area, DrawnBy, WindowRenderer, no_picture, past_the_toolkit};
-use crate::shell::groups::{Came, Group};
-use crate::shell::{Input, OpenFrom, Shell, Turn};
+use crate::question::{Held, Left, Question};
+use crate::renderer::{Area, DrawnBy, LostFrame, WindowRenderer, no_picture, past_the_toolkit};
+use crate::shell::groups::{Came, Group, Then};
+use crate::shell::{Input, OpenFrom, Shell, Turn, Whole};
 use crate::store::Store;
 use crate::view;
+use crate::widgets::tab_row::TabAct;
 use crate::widgets::text_edit::Borrower;
 use crate::windows::{Fields, KeyRoute, Kind, Route, Show, Windows};
 use crate::{Identity, Launch, RunError};
+use masonry::kurbo::Point;
 
+mod again;
 #[cfg(any(target_os = "windows", test))]
 pub(crate) mod own;
 mod place;
@@ -85,9 +91,10 @@ pub(crate) enum Signal {
     Reopen(Again),
     /// Files that came together.
     Paths(Came),
+    /// The files of this very start, or none, and its values for the program's own parameters.
+    Started(Came, Values),
     /// The files of a copy of the program started beside this one, and where to say whether they
     /// are taken (`copies`). Dropped unanswered, it says they are not.
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
     Given(crate::copies::Request, std::sync::mpsc::Sender<bool>),
     /// A native menu's item was called: its id in the menus' core, and by what.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -95,6 +102,9 @@ pub(crate) enum Signal {
     /// A click in the Edit menu of macOS, for the text field with the focus.
     #[cfg(target_os = "macos")]
     Edit(crate::keys::Edit),
+    /// The system ends the program, and there is something to ask about first.
+    #[cfg(target_os = "macos")]
+    Terminate,
     /// A chord taken from the field in use before Masonry saw its key (`Driver::takes_key`), and
     /// whether the key is held.
     Key(
@@ -110,8 +120,8 @@ pub(crate) enum Signal {
     /// Whether the keys of the window go to a text field (`Application::in_text`), and who has them where
     /// it has lent them.
     InText,
-    /// The key that opens the menu of a text ([`crate::keys::menu_key`]).
-    MenuKey(Box<masonry::core::KeyboardEvent>),
+    /// The key that opens the menu of what has the focus was pressed ([`crate::keys::menu_key`]).
+    MenuKey,
     /// The press, the key or the tap before may have moved the focus: a round where the Edit menu stands
     /// for another text field than the last one did.
     #[cfg(not(target_os = "macos"))]
@@ -141,6 +151,9 @@ pub(crate) enum Signal {
     Redraw,
     /// Draw every window again: the graphics refused something of a frame (`renderer::watch`).
     RedrawAll,
+    /// Nothing of its own: the event loop turns, and the toolkit empties the channel of its windows'
+    /// signals.
+    Settle,
     /// What the reader of the displays' colors found, every display (`platform::screen_color`); given to
     /// every document window, whichever it comes to.
     Colors(Vec<ScreenColor>),
@@ -157,21 +170,22 @@ pub(crate) enum Signal {
     #[cfg(target_os = "windows")]
     Raise,
     /// Show the window: the toolkit has drawn its first frame.
-    #[cfg(target_os = "windows")]
     Show,
-    /// Have every widget describe itself again to the assistive programs (`Application::tell`).
-    #[cfg(target_os = "windows")]
+    /// Have every widget describe itself again to the assistive programs (`Application::tell`, and
+    /// after a lost graphics device).
     Describe,
     /// A command to run in the window that `asked`: a file dialog's answer,
-    /// the chosen path its setting `key`; `document`, where the command is of one, the document it
+    /// the chosen path, or the array of them, its setting `key`; `document`, where the command is of one, the document it
     /// was asked over. With that window closed it comes to the front one ([`Windows::live`],
     /// [`answered`]).
     Run {
         invocation: ifpdf_view_commands::Invocation,
         key: &'static str,
-        asked: WindowId,
+        asked: ifpdf_view_commands::WindowId,
         document: Option<Source>,
     },
+    /// The dialog for a file asked for by a command in this window was closed without one.
+    Unnamed(ifpdf_view_commands::WindowId),
     /// The system's memory pressure changed.
     Pressure(ifpdf_view_commands::Pressure),
     /// The application ends: every window left goes from the screen and is closed ([`Driver::leave`]).
@@ -183,7 +197,15 @@ pub(crate) enum Signal {
     Close,
     /// Close a window made for a file that did not open, as [`Signal::Close`], if its last opening
     /// still has this number and it is not the last one.
-    CloseFailed(u64),
+    CloseFailed(ifpdf_view_commands::WindowId, u64),
+    /// Close this document alone, as [`Signal::Close`]: a tab of the window, which goes with the last
+    /// one of its row. That one and the window itself close by [`Signal::Close`].
+    CloseTab(ifpdf_view_commands::WindowId),
+    /// Close every other document of the window of this one, as [`Signal::Close`], with one question
+    /// about all of them.
+    CloseOthers(ifpdf_view_commands::WindowId),
+    /// Take down the window: its row is gone, its documents stand in others (`Driver::follow_tabs`).
+    Gone,
     /// Close the question's window after its last answer, as [`Signal::Close`], but never as a No:
     /// it stays for a group that came while the windows of those answered Yes opened.
     CloseAnswered,
@@ -195,12 +217,16 @@ pub(crate) enum Signal {
     /// document window.
     #[cfg(target_os = "macos")]
     Over,
-    /// The system opened no browser (`platform::browse`): the error is told in the window as it
-    /// came, if the window is still open.
-    NotBrowsed(ifpdf_view_commands::Error),
+    /// The system opened no browser (`platform::browse`), or not the list of licenses
+    /// ([`crate::licenses`]): the error is told in the window as it came, if the window is still open.
+    /// Of an address a document gave, in that one.
+    NotOpened(
+        Option<ifpdf_view_commands::WindowId>,
+        ifpdf_view_commands::Error,
+    ),
     /// The system's file manager did not show the file (`platform::reveal`): told in the window,
     /// if it is still open.
-    NotRevealed(String),
+    NotRevealed(Option<ifpdf_view_commands::WindowId>, String),
     /// The system did not take a copied text (`platform::wayland`): told in the front document
     /// window.
     #[cfg(target_os = "linux")]
@@ -220,9 +246,9 @@ pub(crate) enum Signal {
     Field(crate::clipboard::Asked, bool),
     /// Look again at the snapshots waiting for their window's frame.
     Shoot,
-    /// A window's snapshot made: its PNG, and its thumbnail's width, height and
-    /// RGBA.
-    Shot(Vec<u8>, (u32, u32, Vec<u8>)),
+    /// A snapshot made: the document window it is of, its PNG, and its thumbnail's
+    /// width, height and RGBA.
+    Shot(ifpdf_view_commands::WindowId, Vec<u8>, (u32, u32, Vec<u8>)),
     /// What came of a picture asked of the clipboard for the report, with the count of Sends it was
     /// asked at.
     Picture(u64, Result<Vec<u8>, NoPicture>),
@@ -337,7 +363,7 @@ fn asked_over(
 }
 
 /// The answer of a file dialog, the one place it comes back to on every system: `invocation`, the
-/// path its setting `key`, runs in the window that `asked`. Not where `document`, the one it was asked
+/// path or paths its setting `key`, runs in the window that `asked`. Not where `document`, the one it was asked
 /// over, is no longer there: the window says so. With that window closed, as
 /// [`Shell::run_left`] has it in the `front` one.
 fn answered(
@@ -359,10 +385,8 @@ fn answered(
         return shell.run(window, invocation);
     }
     tracing::info!(command = %invocation.id, "another document by the file dialog's answer: not run");
-    let path = invocation.settings.get(key).and_then(|path| path.as_str());
-    let name = path.and_then(|path| std::path::Path::new(path).file_name());
-    let name = name.unwrap_or_default().to_string_lossy();
-    let error = ifpdf_view_commands::Error::new("window.another").arg("name", name);
+    let several = "window.another.several";
+    let error = crate::dialog::not_run("window.another", several, &invocation, key);
     shell.refuse(window, error);
 }
 
@@ -414,6 +438,9 @@ const OWED: Duration = Duration::from_millis(100);
 /// deletion of the closed documents' tiles. It repeats `END_WAIT` of the commands crate's
 /// `timing.rs`, by which the logs still wait, and must follow it: a change of one is a change of both.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
+/// The most quitting waits for the tiles in the system's folder: the next start removes what
+/// is left. With the end of their thread (`shell.rs`) a tenth of a second.
+const EXIT_TILES: Duration = Duration::from_millis(80);
 
 /// The attributes of a document window of the last run, its size as `place` has it; where it stands
 /// is set apart, by [`place::back`].
@@ -441,8 +468,9 @@ fn document_attributes(identity: &Identity, size: LogicalSize<f64>) -> WindowAtt
 
 /// Runs the application: one window with the main view, or the windows of the run that ended for an
 /// update; the paths of the command line open in the front one once it exists.
-pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
+pub(crate) fn run(mut launch: Launch) -> Result<(), RunError> {
     let identity = &launch.identity.clone();
+    let (arguments, values) = (take(&mut launch.files), take(&mut launch.values));
     let (help, reclaim) = (launch.help, launch.reclaim.clone());
     let updates = launch.updates.clone();
     let windowing = |error: &dyn std::fmt::Display| RunError::Windowing(error.to_string());
@@ -458,17 +486,27 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     let state_folder = (logs.as_deref())
         .and_then(std::path::Path::parent)
         .map(PathBuf::from);
-    let arguments = crate::files(std::env::args_os().skip(1), cfg!(target_os = "macos"));
     #[cfg(target_os = "linux")]
     let mut token = activation_token();
-    #[cfg(target_os = "windows")]
+    #[cfg(not(target_os = "linux"))]
     let token: Option<String> = None;
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    let (launched, arguments) = match values.is_empty() {
+        true => (None, arguments),
+        false => {
+            let (event_loop, came) = launched().map_err(|error| windowing(&error))?;
+            (Some(event_loop), crate::copies::joined(arguments, came))
+        }
+    };
     let updating = crate::copies::Updating::of(identity, state_folder.clone());
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
-    let claim = match crate::copies::start(identity, &updating, &arguments, token.as_deref()) {
-        crate::copies::Start::Given => return Ok(()),
-        crate::copies::Start::Stay(claim) => claim,
+    // On macOS the system gives a running program its files itself: only values need another way.
+    let claim = if cfg!(target_os = "macos") && launch.named.is_empty() {
+        None
+    } else {
+        match crate::copies::start(identity, &updating, &arguments, &values, token.as_deref()) {
+            crate::copies::Start::Given => return Ok(()),
+            crate::copies::Start::Stay(claim) => claim,
+        }
     };
     let about = crate::about_window::About::of_the_run(identity, None);
     let (version, system) = crate::report_window::facts(&about);
@@ -482,14 +520,14 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     // On Windows the thread that runs the event loop is raised above the work.
     #[cfg(target_os = "windows")]
     crate::platform::priority::raise_interface_thread();
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut builder = EventLoop::with_user_event();
     #[cfg(target_os = "macos")]
-    {
-        use masonry_winit::winit::platform::macos::EventLoopBuilderExtMacOS;
-        builder.with_default_menu(false);
-    }
-    let event_loop = builder.build().map_err(|error| windowing(&error))?;
+    let again = launched.is_some();
+    #[cfg(target_os = "macos")]
+    let built = launched.map_or_else(event_loop, Ok);
+    #[cfg(not(target_os = "macos"))]
+    let built = event_loop();
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut event_loop = built.map_err(|error| windowing(&error))?;
     let proxy = event_loop.create_proxy();
     let main = WindowId::next();
     let wake: Wake = {
@@ -500,10 +538,9 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             }
         })
     };
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
     if let Some(claim) = claim {
         let proxy = Mutex::new(proxy.clone());
-        claim.serve(move |request| {
+        claim.serve(take(&mut launch.named), move |request| {
             let (reply, taken) = std::sync::mpsc::channel();
             if let Ok(proxy) = proxy.lock() {
                 send(&proxy, main, Signal::Given(request, reply));
@@ -566,6 +603,10 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     }));
     shell.set_reports(identity.reports.clone(), &identity.name, identity.site);
     shell.set_site(identity.site.is_some());
+    let licenses = crate::platform::replace::program().and_then(|program| {
+        crate::licenses::List::of(&program, identity.app_id, help_root.clone())
+    });
+    shell.set_licenses(licenses.is_some());
     shell.set_report_facts(version, system);
     shell.set_report_logs(program_logs.unwrap_or_default());
     shell.set_reduced_motion(crate::platform::motion::asked());
@@ -622,11 +663,11 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     let session_window = shell.open_window();
     #[cfg(target_os = "macos")]
     {
-        let edits = Mutex::new(proxy.clone());
+        let signals = Mutex::new(proxy.clone());
         let cell = cell.clone();
-        crate::platform::macos::install(proxy.clone(), main, move |edit| {
-            if let (Ok(proxy), Ok(window)) = (edits.lock(), cell.lock()) {
-                send(&proxy, *window, Signal::Edit(edit));
+        crate::platform::macos::install(proxy.clone(), main, move |signal| {
+            if let (Ok(proxy), Ok(window)) = (signals.lock(), cell.lock()) {
+                send(&proxy, *window, signal);
             }
         });
     }
@@ -647,11 +688,11 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         default_property_set(),
     );
     let profiles = shell.session().start_arrangement().display_profile;
+    let session_row = shell.session().row(session_window);
     let mut application = Application {
         state,
         driver: Driver {
             identity: identity.clone(),
-            #[cfg(any(target_os = "windows", target_os = "linux"))]
             updating,
             #[cfg(target_os = "windows")]
             raised: Vec::new(),
@@ -662,6 +703,8 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
                 kinds
             },
             windows: HashMap::from([(main, session_window)]),
+            dialogs: Vec::new(),
+            rows: session_row.map(|row| (main, row)).into_iter().collect(),
             frames: HashMap::from([(main, frame_state)]),
             settings: HashMap::new(),
             seen: HashMap::new(),
@@ -673,6 +716,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             held: HashMap::new(),
             stood: HashMap::new(),
             front_held: None,
+            let_go: None,
             restored: Vec::new(),
             pending: HashMap::new(),
             abouts: HashMap::new(),
@@ -680,6 +724,9 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             updates: HashMap::new(),
             questions: HashMap::new(),
             question: Question::default(),
+            ending: Ending::default(),
+            #[cfg(target_os = "macos")]
+            terminate: false,
             panels: HashMap::new(),
             file_questions: HashMap::new(),
             file_question_waits: None,
@@ -689,6 +736,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             helps: HashMap::new(),
             help,
             help_root,
+            licenses,
             since,
             titles: HashMap::new(),
             platform,
@@ -703,7 +751,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             surface_asked: HashSet::new(),
             moving: false,
             in_text: false,
-            asked_menu: false,
+            at_press: AtPress::None,
             lent: None,
             focused: None,
             layout: None,
@@ -714,14 +762,20 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
             cursors: HashMap::new(),
             no_cursors: None,
             cursor_shown: HashMap::new(),
-            shots: Vec::new(),
-            thumbnail: None,
-            #[cfg(target_os = "windows")]
-            own: {
-                let mut own = own::Own::default();
-                own.made(main);
-                own
+            report_shots: crate::report_shot::Shots::default(),
+            // As `attributes` of the first window have it.
+            unshown: if cfg!(target_os = "windows") {
+                vec![main]
+            } else {
+                Vec::new()
             },
+            made: Vec::new(),
+            gone: Vec::new(),
+            hides: false,
+            cards: again::Cards::default(),
+            listened: HashSet::new(),
+            #[cfg(target_os = "windows")]
+            own: own::Own::default(),
             #[cfg(target_os = "linux")]
             drops,
             field_took: false,
@@ -732,6 +786,7 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         },
         main,
         reopen,
+        state_folder: state_folder.clone(),
         ready: false,
         failed: None,
         #[cfg(not(target_os = "macos"))]
@@ -739,11 +794,17 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         early: Vec::new(),
         drops: Vec::new(),
         arguments,
+        values,
         modifiers: HashMap::new(),
         presses: HashMap::new(),
         pressed: None,
         #[cfg(target_os = "windows")]
         flat: HashSet::new(),
+        phase: again::Phase::First,
+        losses: again::Losses::default(),
+        search: again::Search::default(),
+        losing: again::Losing::asked(),
+        probed: None,
     };
     let layout = crate::platform::layout::read();
     // On Wayland the first keymap tells it; nobody does under X11.
@@ -757,9 +818,16 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
         let proxy = application.driver.proxy.clone();
         crate::platform::layout::watch(move || send(&proxy, main, Signal::Layout(None)));
     }
-    let ran = event_loop
-        .run_app(&mut application)
-        .map_err(|error| windowing(&error));
+    #[cfg(target_os = "macos")]
+    let ran = if again {
+        // The one that runs a loop once more: `run_app` keeps the end the first run was given.
+        event_loop.run_app_on_demand(&mut application)
+    } else {
+        event_loop.run_app(&mut application)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let ran = event_loop.run_app(&mut application);
+    let ran = ran.map_err(|error| windowing(&error));
     // The windows were not made: the next start is to make them.
     if application.reopen.is_some()
         && let (Some(claimed), Some(folder)) = (&claimed, &state_folder)
@@ -767,7 +835,40 @@ pub(crate) fn run(launch: Launch) -> Result<(), RunError> {
     {
         tracing::warn!(%error, "the files of the last run are not kept for the next start");
     }
-    application.failed.take().map_or(ran, Err)
+    let failed = application.failed.take();
+    application.finish();
+    failed.map_or(ran, Err)
+}
+
+fn event_loop() -> Result<EventLoop, EventLoopError> {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut builder = EventLoop::with_user_event();
+    #[cfg(target_os = "macos")]
+    {
+        use masonry_winit::winit::platform::macos::EventLoopBuilderExtMacOS;
+        builder.with_default_menu(false);
+    }
+    builder.build()
+}
+
+/// The event loop after the launch, and the files the system gave in it: those named before
+/// `--args` of `open`, or by `NSWorkspace`, are not on the command line, and come before the launch
+/// ends. A start that gave its values to the running copy and
+/// ended sooner would lose them.
+#[cfg(target_os = "macos")]
+fn launched() -> Result<(EventLoop, Vec<PathBuf>), EventLoopError> {
+    struct Launch;
+    impl ApplicationHandler<MasonryUserEvent> for Launch {
+        fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+            event_loop.exit();
+        }
+
+        fn window_event(&mut self, _: &ActiveEventLoop, _: HandleId, _: WindowEvent) {}
+    }
+    let mut event_loop = event_loop()?;
+    crate::platform::macos::listen();
+    event_loop.run_app_on_demand(&mut Launch)?;
+    Ok((event_loop, crate::platform::macos::came()))
 }
 
 /// The size a window was made with (`Driver::asked`).
@@ -911,22 +1012,32 @@ struct Application {
     /// Before `state`: dropped first, so the drop worker ends while winit's display lives and,
     /// on quit, the native menus come off windows that still exist.
     driver: Driver,
+    /// Which of the toolkit's states draws. Before `state`: the second one draws into the windows of
+    /// the first.
+    phase: again::Phase,
+    /// The toolkit's first state, which owns the windows. It draws them until a device is lost, and
+    /// every call into it goes by `Application::toolkit`.
     state: MasonryState,
     main: WindowId,
     /// Whether the windows exist; signals before it wait in `early`.
     ready: bool,
-    /// Why the windows could not be made: the toolkit's state is half made, so nothing goes to it any
-    /// more and the loop ends.
+    /// Why the windows could not be made, the toolkit's state being half made, or why they
+    /// can be drawn no more: nothing goes to it any more, and the loop ends.
     failed: Option<RunError>,
     /// The turns the loop made since the windows went at the end (`about_to_wait`).
     #[cfg(not(target_os = "macos"))]
     left: Option<u8>,
-    /// The windows to make for those of the run that ended for an update, until the first signals.
+    /// The windows to make for those of the run that ended for an update or for want of a graphics
+    /// device, until the first signals.
     reopen: Option<Again>,
+    /// Where the next start finds the windows of this one.
+    state_folder: Option<PathBuf>,
     early: Vec<MasonryUserEvent>,
     /// Files dropped since the last `about_to_wait`: one group per window.
     drops: Vec<(HandleId, PathBuf)>,
     arguments: Vec<PathBuf>,
+    /// The values the command line gives for the program's own parameters, told with those files.
+    values: Values,
     /// The modifiers held, per window, from `WindowEvent::ModifiersChanged`.
     modifiers: HashMap<HandleId, ModifiersState>,
     /// Enter and Space pressed, per window, since its last change of focus.
@@ -936,6 +1047,14 @@ struct Application {
     /// The minimized windows, which Windows gives no size.
     #[cfg(target_os = "windows")]
     flat: HashSet<HandleId>,
+    /// The graphics devices lost in this run.
+    losses: again::Losses,
+    /// The look for a card, once one was lost and software draws.
+    search: again::Search,
+    /// Those to be lost on purpose.
+    losing: again::Losing,
+    /// When a window's event last asked whether the device is lost.
+    probed: Option<Instant>,
 }
 
 impl Application {
@@ -948,8 +1067,24 @@ impl Application {
     /// A signal for a window, handled at once, after the event that came before it.
     fn signal(&mut self, event_loop: &ActiveEventLoop, id: WindowId, signal: Signal) {
         let event = MasonryUserEvent::AsyncAction(id, Box::new(signal));
-        self.state
-            .handle_user_event(event_loop, event, &mut self.driver);
+        self.toolkit(|state, driver| state.handle_user_event(event_loop, event, driver));
+    }
+
+    /// Whether a key press asks for the menu of what has the focus, by the system it runs on.
+    #[cfg(not(target_os = "macos"))]
+    fn asks_menu(&self, pressed: &masonry::core::KeyboardEvent) -> bool {
+        crate::keys::asks_menu(pressed, self.driver.platform)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::unused_self)]
+    fn asks_menu(&self, pressed: &masonry::core::KeyboardEvent) -> bool {
+        // Asked as on a system without the hotkey, so that the log tells of a press the system's
+        // hotkey let through.
+        if crate::keys::asks_menu_by_return(pressed, false) {
+            tracing::debug!("Control+Return came as a key press");
+        }
+        crate::keys::asks_menu_by_return(pressed, crate::platform::macos::menu_hotkey())
     }
 
     /// A Tab or an arrow that found the focus on `before` has done its work, by whichever road
@@ -973,20 +1108,8 @@ impl Application {
         self.driver.has_surface = false;
         self.signal(event_loop, id, Signal::Surface { ask });
         if self.driver.has_surface {
-            self.state
-                .set_present_mode(id, wgpu::PresentMode::AutoVsync);
+            self.configure(id);
         }
-    }
-
-    /// The toolkit's own redraw of a window, in the colors of the displays under it.
-    fn redraw(&mut self, event_loop: &ActiveEventLoop, handle: HandleId) {
-        let id = self.driver.handles.get(&handle).copied();
-        let areas = id.and_then(|id| Some((id, self.driver.areas.get(&id)?.clone())));
-        in_colors(areas, || {
-            let redraw = WindowEvent::RedrawRequested;
-            self.state
-                .handle_window_event(event_loop, handle, redraw, &mut self.driver);
-        });
     }
 
     /// The window's pointer (`Driver::set_pointer`). Our pictures are made here, where the event
@@ -1016,6 +1139,7 @@ impl Application {
             return false;
         };
         self.driver.in_text = false;
+        self.driver.at_press = AtPress::None;
         self.driver.lent = None;
         self.signal(event_loop, id, Signal::InText);
         self.driver.in_text
@@ -1098,27 +1222,38 @@ impl Application {
     }
 
     /// The first frames of the windows made hidden: past the toolkit by `own`, else in the
-    /// toolkit's own order, the frame and then the window shown.
-    #[cfg(target_os = "windows")]
+    /// toolkit's own order, the frame and then the window shown. While the graphics device is lost
+    /// they wait.
     fn first_frames(&mut self, event_loop: &ActiveEventLoop) {
-        for id in self.driver.own.take_unshown() {
+        for id in take(&mut self.driver.unshown) {
+            if self.still() {
+                self.driver.unshown.push(id);
+                continue;
+            }
+            #[cfg(target_os = "windows")]
             if past_the_toolkit() {
                 self.signal(event_loop, id, Signal::Draw { first: true });
                 self.driver.first_frame_line();
                 continue;
             }
             let handle = (self.driver.handles.iter()).find(|(_, other)| **other == id);
-            if let Some((&handle, _)) = handle {
-                self.redraw(event_loop, handle);
+            if let Some((&handle, _)) = handle
+                && !self.redraw(event_loop, handle)
+            {
+                self.driver.unshown.push(id);
+                continue;
             }
             self.signal(event_loop, id, Signal::Show);
         }
-        // Where the toolkit draws, it has shown a later window itself.
-        let windows = &self.driver.windows;
-        let question = self.driver.kinds.app(AppWindow::Question);
-        (self.driver.raised).retain(|id| windows.contains_key(id) || question == Some(*id));
-        for id in self.driver.raised.clone() {
-            self.signal(event_loop, id, Signal::Raise);
+        #[cfg(target_os = "windows")]
+        {
+            // Where the toolkit draws, it has shown a later window itself.
+            let windows = &self.driver.windows;
+            let question = self.driver.kinds.app(AppWindow::Question);
+            (self.driver.raised).retain(|id| windows.contains_key(id) || question == Some(*id));
+            for id in self.driver.raised.clone() {
+                self.signal(event_loop, id, Signal::Raise);
+            }
         }
     }
 
@@ -1143,6 +1278,11 @@ impl Application {
         let began = Instant::now();
         // A frame first, so that the kept nodes are what is told.
         self.signal(event_loop, id, Signal::Draw { first: false });
+        // The next device tells the whole tree (`ask_for_all`).
+        if self.still() {
+            self.driver.own.take_news(id);
+            return;
+        }
         if !past_the_toolkit() || !self.driver.own.take_news(id) {
             return;
         }
@@ -1151,11 +1291,13 @@ impl Application {
             return;
         };
         self.signal(event_loop, id, Signal::Describe);
-        let redraw = WindowEvent::RedrawRequested;
-        self.state
-            .handle_window_event(event_loop, handle, redraw, &mut self.driver);
-        self.state.handle_suspended(event_loop);
-        self.state.handle_resumed(event_loop, &mut self.driver);
+        if !self.tell_by_second(event_loop, id) {
+            self.toolkit(|state, driver| {
+                state.handle_window_event(event_loop, handle, WindowEvent::RedrawRequested, driver);
+                state.handle_suspended(event_loop);
+                state.handle_resumed(event_loop, driver);
+            });
+        }
         self.driver.own.told(id, began);
     }
 
@@ -1190,7 +1332,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             return;
         }
         if self.ready {
-            self.state.handle_resumed(event_loop, &mut self.driver);
+            self.toolkit(|state, driver| state.handle_resumed(event_loop, driver));
             return;
         }
         // The toolkit unwraps the graphics device, so without one it panics here.
@@ -1198,8 +1340,12 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             self.state.handle_resumed(event_loop, &mut self.driver);
         }));
         if let Err(cause) = made {
+            let lost = cause
+                .is::<LostFrame>()
+                .then_some("the graphics device is lost");
             let cause = (cause.downcast_ref::<String>().map(String::as_str))
                 .or_else(|| cause.downcast_ref::<&str>().copied())
+                .or(lost)
                 .unwrap_or("no message");
             let display = event_loop.owned_display_handle();
             self.failed = Some(crate::renderer::no_device(display, cause));
@@ -1222,12 +1368,12 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             self.signal(event_loop, self.main, Signal::Reopen(again));
         }
         // After the windows of the last run, in the front one.
-        let arguments = take(&mut self.arguments);
-        if !arguments.is_empty()
+        let (arguments, values) = (take(&mut self.arguments), take(&mut self.values));
+        if !(arguments.is_empty() && values.is_empty())
             && let Some(front) = self.driver.kinds.front()
         {
             let came = Came::new(arguments, OpenFrom::CommandLine);
-            self.signal(event_loop, front, Signal::Paths(came));
+            self.signal(event_loop, front, Signal::Started(came, values));
         }
         // The files to open again are asked for by now.
         self.driver.shell.reopened_asked();
@@ -1240,7 +1386,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         if self.failed.is_some() {
             return;
         }
-        self.state.handle_suspended(event_loop);
+        self.toolkit(|state, _| state.handle_suspended(event_loop));
     }
 
     fn window_event(
@@ -1249,7 +1395,14 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         handle: HandleId,
         mut event: WindowEvent,
     ) {
-        if self.over() {
+        if self.over() || self.is_nobodys(handle) {
+            return;
+        }
+        // The same without a graphics device: the marks of an undrawn window stand, and the rest of
+        // this would count frames nobody drew. The new device asks for a frame of every window.
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.look_for_loss();
+        } else if self.still() {
             return;
         }
         // The toolkit draws nothing into a window of no size and leaves its marks standing, so every
@@ -1428,11 +1581,17 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             let modifiers = self.modifiers.get(&handle).copied().unwrap_or_default();
             let pressed =
                 ui_events_winit::keyboard::from_winit_keyboard_event(key.clone(), modifiers);
+            if let Some(up) = crate::keys::released(&pressed)
+                && let Some((id, _)) = self.driver.session_window(handle)
+                && self.driver.shell.key_up(up, Instant::now())
+            {
+                send(&self.driver.proxy, id, Signal::Wake);
+            }
             if !self.presses.entry(handle).or_default().passes(&pressed) {
                 return;
             }
             let in_text = self.in_text(event_loop, handle);
-            if crate::keys::presses(&pressed) && in_text {
+            if self.driver.at_press.takes(&pressed) {
                 self.presses.entry(handle).or_default().over(&pressed);
             }
             // The Report window takes a picture whatever has the focus, but for a menu open on a text
@@ -1460,15 +1619,14 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 self.followed(event_loop, handle, before);
                 return;
             }
-            // The menu of the text field with the focus, or of the help page.
-            if crate::keys::asks_menu(&pressed, self.driver.platform)
+            // The menu of what has the focus; the key does nothing else: the release
+            // of the Mac's Return would press the button or the row that has the focus.
+            if self.asks_menu(&pressed)
                 && let Some(&id) = self.driver.handles.get(&handle)
             {
-                self.driver.asked_menu = false;
-                self.signal(event_loop, id, Signal::MenuKey(Box::new(pressed.clone())));
-                if self.driver.asked_menu {
-                    return;
-                }
+                self.presses.entry(handle).or_default().over(&pressed);
+                self.signal(event_loop, id, Signal::MenuKey);
+                return;
             }
             // A chord nobody took runs from any text field or types nothing there:
             // the text area would type its letter.
@@ -1500,9 +1658,11 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         // Masonry sees the event: a focused widget may take its own focus change.
         if let WindowEvent::Focused(false) = &event
             && let Some((id, window)) = self.driver.session_window(handle)
-            && self.driver.shell.focus_lost(window)
         {
-            send(&self.driver.proxy, id, Signal::Wake);
+            let closed = self.driver.shell.focus_lost(window);
+            if self.driver.shell.end_swap(Instant::now()) || closed {
+                send(&self.driver.proxy, id, Signal::Wake);
+            }
         }
         #[cfg(target_os = "linux")]
         let event = match event {
@@ -1534,10 +1694,14 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         let began = Instant::now();
         if !(redraw && self.drawn_past(event_loop, handle)) {
             if redraw {
-                self.redraw(event_loop, handle);
+                if !self.redraw(event_loop, handle) {
+                    self.driver.moving = false;
+                    return;
+                }
             } else {
-                self.state
-                    .handle_window_event(event_loop, handle, event, &mut self.driver);
+                self.toolkit(|state, driver| {
+                    state.handle_window_event(event_loop, handle, event, driver);
+                });
             }
             if redraw && let Some(&id) = self.driver.handles.get(&handle) {
                 let times = (began, Instant::now());
@@ -1587,6 +1751,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             if let Some(&id) = self.driver.handles.get(&handle) {
                 self.driver.set_front(id);
                 self.driver.fronted(id);
+                if !self.driver.questions.contains_key(&id) {
+                    self.driver.ending.left();
+                }
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             self.driver.focus(handle);
@@ -1622,13 +1789,23 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         if self.failed.is_some() {
             return;
         }
-        self.state
-            .handle_device_event(event_loop, device, event, &mut self.driver);
+        self.toolkit(|state, driver| {
+            state.handle_device_event(event_loop, device, event, driver);
+        });
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: MasonryUserEvent) {
         if self.over() {
             return;
+        }
+        if let MasonryUserEvent::AccessKit(handle, _) = &event {
+            if self.is_nobodys(*handle) {
+                return;
+            }
+            // Any of its events tells of a listener; the toolkit names their type to nobody.
+            if let Some(&id) = self.driver.handles.get(handle) {
+                self.driver.listened.insert(id);
+            }
         }
         if !self.ready && matches!(event, MasonryUserEvent::AsyncAction(..)) {
             self.early.push(event);
@@ -1659,6 +1836,8 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                         (kinds.front()).or_else(|| self.driver.handles.values().next().copied())
                     }
                     Some(Signal::Layout(_)) => self.driver.handles.values().next().copied(),
+                    // The loop has turned by it, which is all it is for.
+                    Some(Signal::Settle) => None,
                     Some(signal) => kinds.live(id, signal),
                     None => Some(id),
                 };
@@ -1680,8 +1859,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         {
             self.driver.own.asked(id);
         }
-        self.state
-            .handle_user_event(event_loop, event, &mut self.driver);
+        self.toolkit(|state, driver| state.handle_user_event(event_loop, event, driver));
         if let Some(id) = window {
             self.point(event_loop, id);
         }
@@ -1691,6 +1869,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         if self.failed.is_some() {
             return;
         }
+        self.close_stand_ins(event_loop);
         // The windows are closed. On Wayland one turn destroys their surfaces and the start of the
         // next sends that; on Windows a turn takes the posted message that destroys a window.
         #[cfg(not(target_os = "macos"))]
@@ -1712,9 +1891,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             match self.driver.handles.get(&handle) {
                 Some(&window) => {
                     let signal = Signal::Paths(Came::new(paths, OpenFrom::Drop));
-                    let event = MasonryUserEvent::AsyncAction(window, Box::new(signal));
-                    self.state
-                        .handle_user_event(event_loop, event, &mut self.driver);
+                    self.signal(event_loop, window, signal);
                 }
                 None => tracing::warn!(count = paths.len(), "a drop onto an unknown window"),
             }
@@ -1723,6 +1900,9 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         self.driver.shell.save_arrangement();
         // Before the frame's time comes, not at it.
         self.owed_round(event_loop, Turn::Idle);
+        if self.driver.shell.beat_freed() {
+            send(&self.driver.proxy, self.main, Signal::Wake);
+        }
         // masonry_winit 0.5.0 ends the loop on `DriverCtx::exit` only after a window event; a
         // Quit or a Close Window from a native menu comes as a user event.
         #[cfg(target_os = "macos")]
@@ -1733,6 +1913,7 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         // The windows go before `exiting` waits for the disk, then the loop turns twice more.
         #[cfg(not(target_os = "macos"))]
         if self.driver.exit {
+            self.end_graphics(event_loop);
             let any = self.driver.handles.values().next().copied();
             if let Some(id) = any {
                 self.signal(event_loop, id, Signal::Leave);
@@ -1741,7 +1922,16 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
             event_loop.set_control_flow(ControlFlow::Poll);
             return;
         }
+        let cure = match self.ready {
+            true => self.cure(event_loop),
+            false => None,
+        };
+        if self.failed.is_some() {
+            return;
+        }
+        self.first_frames(event_loop);
         let wakes = [
+            cure,
             self.state.next_timer_wakeup(),
             self.driver.wake_at,
             self.driver.shell.owes().map(|since| since + OWED),
@@ -1750,7 +1940,6 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         let wakeup = wakes.into_iter().flatten().min();
         #[cfg(target_os = "windows")]
         let wakeup = {
-            self.first_frames(event_loop);
             for id in self.driver.own.take_due(Instant::now()) {
                 self.signal(event_loop, id, Signal::Redraw);
             }
@@ -1781,12 +1970,16 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         }
         // Before it has its windows the toolkit knows of no action, and warns of each.
         if self.ready {
-            self.state
-                .handle_new_events(event_loop, cause, &mut self.driver);
+            self.toolkit(|state, driver| state.handle_new_events(event_loop, cause, driver));
         }
     }
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        // Nobody answers the system's question of the end any more: a log-out is not to be called off
+        // while the message of a lost graphics device stands.
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::set_asks_at_end(false);
+        self.end_graphics(event_loop);
         if self.failed.is_none()
             && let Some(log) = crate::program_log::current()
         {
@@ -1797,21 +1990,29 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         self.driver.shell.quit();
         // One for the waits below: the deletion of the closed documents' tiles runs
         // while the logs end, and quitting takes no longer than by them alone. The settings first:
-        // a choice is worth more than a log line or a deletion.
+        // a choice is worth more than a log line or a deletion. The windows are gone by now.
         let deadline = Instant::now() + EXIT_WAIT;
         self.driver.shell.finish_arrangement(deadline);
-        self.driver.shell.write_closed();
+        // At that end the list of the windows that stood is in the same file.
+        if !matches!(self.failed, Some(RunError::GraphicsLost { .. })) {
+            self.driver.shell.write_closed();
+        }
+        // Before the timing logs' writer ends: a timing report asks it for its file.
+        self.driver.shell.finish_saves(deadline);
         // The timing logs' writer ends here, after the windows' last lines: on macOS
         // AppKit's terminate calls `exiting`, then never returns from `run_app`, so nothing
         // the application holds is dropped. Its wait is bounded: a hung disk does not hang quit.
         self.driver.shell.set_log_folder(None);
-        self.driver.shell.finish_tiles(deadline);
+        let system = Instant::now() + EXIT_TILES;
+        self.driver.shell.finish_tiles(deadline, system);
         // Before winit drops its connection: `run_app` consumes the event loop.
         #[cfg(target_os = "linux")]
         if let Some(drops) = self.driver.drops.take() {
             drops.stop();
         }
         self.state.handle_exiting(event_loop);
+        // Last, for nothing bounds it, and all above has been written by now.
+        self.driver.shell.finish_appends();
     }
 
     fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
@@ -1849,7 +2050,6 @@ struct Driver {
     /// Who the application is, for the About window.
     identity: Identity,
     /// Whether an update is under way, when another copy gives its files.
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
     updating: crate::copies::Updating,
     /// The windows made for files from outside, to come to the front once they are shown.
     #[cfg(target_os = "windows")]
@@ -1859,6 +2059,11 @@ struct Driver {
     kinds: Windows<WindowId>,
     /// Masonry document windows to the session's.
     windows: HashMap<WindowId, ifpdf_view_commands::WindowId>,
+    /// The row of tabs each of them stands for.
+    rows: HashMap<WindowId, TabRowId>,
+    /// The documents a dialog for the place of a file is open over, each with the one it was told by
+    /// ([`Driver::dialog`]).
+    dialogs: Vec<(ifpdf_view_commands::WindowId, ifpdf_view_commands::WindowId)>,
     /// What each window's frame keeps beside its widgets.
     frames: HashMap<WindowId, frame::FrameState>,
     /// What the Settings window keeps beside its widgets.
@@ -1885,6 +2090,9 @@ struct Driver {
     /// The front one of the windows made again or arranged, since when, held in front of those in full
     /// screen and of the restored ones ([`Driver::hold_front`]).
     front_held: Option<(WindowId, Instant)>,
+    /// The tab let go outside every window of the program, and where, in the space the system places
+    /// windows in: its window is made there ([`Driver::follow_tabs`]).
+    let_go: Option<(ifpdf_view_commands::WindowId, [f64; 2])>,
     /// The minimized windows Window › Arrange brought back, each until it has taken the focus.
     restored: Vec<WindowId>,
     /// A document window's display read at an event an area follows: it goes with the area.
@@ -1895,9 +2103,14 @@ struct Driver {
     reports: HashMap<WindowId, crate::report_window::State>,
     /// What the window of the updates keeps beside its widgets.
     updates: HashMap<WindowId, crate::update_window::State>,
-    /// The same of the question before many windows open, and the files it holds.
+    /// The same of the window that asks or tells, and what it has to (`question.rs`).
     questions: HashMap<WindowId, crate::update_window::State>,
     question: Question,
+    /// Whether the program is to end, and what holds it (`ending.rs`).
+    ending: Ending,
+    /// The system has asked for the end since the last round.
+    #[cfg(target_os = "macos")]
+    terminate: bool,
     /// What the Help window keeps beside its widgets; one at most.
     helps: HashMap<WindowId, crate::help_window::State>,
     /// What each panel's own window keeps beside its widgets.
@@ -1913,6 +2126,8 @@ struct Driver {
     panel_places: HashMap<(ifpdf_view_commands::WindowId, &'static str), Position>,
     /// The tile cache's root, under which the help's pictures are kept.
     help_root: Option<PathBuf>,
+    /// The list `help.licenses` opens; `None`: this copy of the program has none.
+    licenses: Option<crate::licenses::List>,
     /// View's help with what modules add.
     help: &'static ifpdf_view_help::Help,
     /// The build the previous opening kept: What's New's count.
@@ -1939,8 +2154,8 @@ struct Driver {
     focused: Option<WidgetId>,
     /// The answer to the last [`Signal::InText`].
     in_text: bool,
-    /// The answer to the last [`Signal::MenuKey`].
-    asked_menu: bool,
+    /// Whether who has the keys acts at the press, told with `in_text` ([`crate::keys::at_press`]).
+    at_press: AtPress,
     /// Who has the keys of the text field with the focus, told with `in_text`.
     lent: Option<Borrower>,
     /// The keyboard's layout, as last told; none before the first.
@@ -1963,12 +2178,21 @@ struct Driver {
     cursors: HashMap<(PointerShape, u16), CustomCursor>,
     no_cursors: Option<f64>,
     cursor_shown: HashMap<WindowId, (CursorIcon, Option<(PointerShape, u16)>)>,
-    /// The windows whose snapshot waits for their frame, each with the rounds it waited.
-    ///
-    shots: Vec<(WindowId, u32)>,
-    /// The thumbnail of the report's snapshot: its window, width, height and RGBA, which the
-    /// Report window shows.
-    thumbnail: Option<(WindowId, masonry::peniko::ImageData)>,
+    /// The report's snapshots on their way to the draft, and the thumbnail of the one it holds.
+    report_shots: crate::report_shot::Shots,
+    /// Windows made hidden, to be shown with their first frame (`Application::first_frames`).
+    unshown: Vec<WindowId>,
+    /// Windows the toolkit is to draw first and show at the end of the call that makes them: a lost
+    /// device ends that call before.
+    made: Vec<WindowId>,
+    /// The windows closed since their stand-ins were (`again`).
+    gone: Vec<WindowId>,
+    /// A graphics device was lost: the toolkit's first state draws no new window either.
+    hides: bool,
+    /// Whether a graphics card draws, and drew at the start.
+    cards: again::Cards,
+    /// The windows an assistive program listens to.
+    listened: HashSet<WindowId>,
     /// The windows drawn past the toolkit.
     #[cfg(target_os = "windows")]
     own: own::Own,
@@ -1988,19 +2212,28 @@ struct Driver {
 
 impl Driver {
     fn after(&mut self, ctx: &mut DriverCtx<'_>) {
+        self.follow_tabs(ctx);
         // Open Recent's files that need a window of their own.
         for (window, group) in self.shell.take_beside() {
             if let Some(id) = self.masonry_window(window) {
                 self.open_group(id, &group, None, ctx);
             }
         }
-        let (quit, requests) = take_requests(&mut self.shell);
-        if quit {
-            let open = self.settings.keys().chain(self.panels.keys());
-            for id in open.copied().collect::<Vec<_>>() {
-                self.take_typed(id, ctx);
-            }
-            self.end(ctx);
+        // Told as the first window stands, before what the start asks by itself.
+        if matches!(
+            self.question.shown(),
+            Some(crate::question::Shown::Settings(_))
+        ) && self.questions.is_empty()
+        {
+            self.show(AppWindow::Question, ctx);
+        }
+        let now = Instant::now();
+        #[cfg(target_os = "macos")]
+        let by = take(&mut self.terminate).then_some(By::System);
+        #[cfg(not(target_os = "macos"))]
+        let by = None;
+        let (act, requests) = take_requests(&mut self.shell, &mut self.ending, by, now);
+        if self.comes_of(act, ctx) {
             return;
         }
         for request in requests {
@@ -2008,7 +2241,7 @@ impl Driver {
         }
         for (window, number) in self.shell.take_closings() {
             if let Some(id) = self.masonry_window(window) {
-                send(&self.proxy, id, Signal::CloseFailed(number));
+                send(&self.proxy, id, Signal::CloseFailed(window, number));
             }
         }
         let profiles = self.shell.session().start_arrangement().display_profile;
@@ -2019,6 +2252,122 @@ impl Driver {
         self.shoot(ctx);
         #[cfg(target_os = "macos")]
         self.tell_text(ctx);
+        #[cfg(target_os = "macos")]
+        self.tell_end();
+    }
+
+    /// Tells the system's own question of the end whether there is something to ask about, and wakes
+    /// the driver when a file being saved comes to be that.
+    #[cfg(target_os = "macos")]
+    fn tell_end(&mut self) {
+        let (now, risk) = (Instant::now(), self.shell.session().at_risk());
+        let unsaved = !self.shell.session().unsaved(None).is_empty();
+        crate::platform::macos::set_asks_at_end(self.ending.asked_about(risk, unsaved, now));
+        if let Some(at) = self.ending.asked_at(now) {
+            self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
+        }
+    }
+
+    /// The question before something is left is over: its window goes, or shows what else waits.
+    fn end_question(&mut self) {
+        if self.question.leave(None) {
+            for id in self.questions.keys() {
+                // Passed by where it has something else to show.
+                send(&self.proxy, *id, Signal::CloseAnswered);
+            }
+        }
+    }
+
+    /// The question of a round, of what is being left.
+    fn left(&self, ask: Ask) -> Left {
+        let session = self.shell.session();
+        let of = self.ending.leave(None).window();
+        match (ask, of) {
+            (Ask::Unsaved, None) => Left::Unsaved(session.unsaved(None)),
+            (Ask::Unsaved, Some(window)) => {
+                let going = self.shell.going(window).into_iter();
+                Left::Unsaved(going.flat_map(|tab| session.unsaved(Some(tab))).collect())
+            }
+            (Ask::Risk(risk), None) => Left::Program(risk),
+            (Ask::Risk(risk), Some(window)) => {
+                let name = session.view(window).and_then(|view| view.document_name());
+                Left::Document(name.unwrap_or_default().to_string(), risk)
+            }
+        }
+    }
+
+    /// What a round does about a leaving; whether the program ends. No window closes here: each goes
+    /// by a signal.
+    fn comes_of(&mut self, act: Act, ctx: &mut DriverCtx<'_>) -> bool {
+        match act {
+            Act::Nothing => {}
+            Act::Go(leave) => {
+                self.end_question();
+                match leave {
+                    // It looks once more there, in an event of its own.
+                    Leave::Window(window) => {
+                        if let Some(id) = self.masonry_window(window) {
+                            let all = self.shell.going(window) == self.shell.session().tabs(window);
+                            let signal = match self.shell.whole() {
+                                Some(Whole::Others { stays, by }) if by == window => {
+                                    Signal::CloseOthers(stays)
+                                }
+                                _ if all => Signal::Close,
+                                _ => Signal::CloseTab(window),
+                            };
+                            send(&self.proxy, id, signal);
+                        }
+                        self.shell.set_whole(None);
+                    }
+                    Leave::File(window) => {
+                        self.shell.go_on(window);
+                        self.wake_after(true);
+                    }
+                    Leave::Program => {}
+                }
+            }
+            Act::Wait(at) => {
+                self.end_question();
+                self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
+            }
+            Act::Ask { ask, forward } => {
+                let left = self.left(ask);
+                self.question.leave(Some(left));
+                if forward {
+                    self.show(AppWindow::Question, ctx);
+                }
+            }
+            Act::Stay(to) => {
+                self.shell.set_whole(None);
+                self.end_question();
+                match to {
+                    None => {}
+                    Some(FailedSave::Report) => self.show(AppWindow::Report, ctx),
+                    Some(FailedSave::Keys) => {
+                        if let Some(window) = self.kinds.front_session() {
+                            let id = APP_SETTINGS.as_str().to_string();
+                            let settings = serde_json::json!({ "tab": "shortcuts" });
+                            self.shell.run(window, Invocation { id, settings });
+                            self.wake_after(true);
+                        }
+                    }
+                    Some(FailedSave::Window(window)) => {
+                        if let Some(id) = self.masonry_window(window) {
+                            self.front(id, ctx);
+                        }
+                    }
+                }
+            }
+            Act::End => {
+                let open = self.settings.keys().chain(self.panels.keys());
+                for id in open.copied().collect::<Vec<_>>() {
+                    self.take_typed(id, ctx);
+                }
+                self.end(ctx);
+                return true;
+            }
+        }
+        false
     }
 
     /// Tells the Edit menu whether a text field has the keys in the focused window, and what of an
@@ -2036,23 +2385,32 @@ impl Driver {
         crate::platform::macos::set_in_text(on, undoes, page);
     }
 
-    /// The snapshots whose window has no pass pending: drawn now, their PNG and
+    /// The report's snapshots: each of a document that stands
+    /// in its window of the system, where that has no pass pending, is drawn now, its PNG and
     /// thumbnail made on a thread of their own and sent back. A window with one pending waits
     /// for its frame: the round after it looks again, at most 100 times, then draws all the
     /// same.
     fn shoot(&mut self, ctx: &mut DriverCtx<'_>) {
-        let mut waiting = false;
-        for (id, rounds) in std::mem::take(&mut self.shots) {
-            if !self.windows.contains_key(&id) {
-                continue;
+        let (windows, rows, proxy) = (&self.windows, &self.rows, &self.proxy);
+        let mut next = None;
+        let draw = |shell: &mut Shell, asked: ifpdf_view_commands::WindowId, rounds: &mut u32| {
+            let row = shell.session().row(asked);
+            let Some((&id, _)) = rows.iter().find(|(_, of)| Some(**of) == row) else {
+                // Its window of the system is made in the next round.
+                return false;
+            };
+            // That window takes the tab turned to over in the next round.
+            if windows.get(&id) != Some(&asked) {
+                next = Some(id);
+                return false;
             }
             let window = ctx.window(id);
             let base = *window.base_color();
             let root = window.render_root();
-            if (root.needs_rewrite_passes() || root.needs_accessibility()) && rounds < 100 {
-                self.shots.push((id, rounds + 1));
-                waiting = true;
-                continue;
+            if (root.needs_rewrite_passes() || root.needs_accessibility()) && *rounds < 100 {
+                *rounds += 1;
+                next = Some(id);
+                return false;
             }
             let scale = root.scale_factor();
             let mut processor = crate::renderer::Processor::default();
@@ -2060,10 +2418,12 @@ impl Driver {
             let Ok((width, height, rgba)) = crate::renderer::snapshot(root, base, &mut processor)
             else {
                 tracing::warn!("the report's snapshot was not drawn");
-                continue;
+                shell.refuse_report_snapshot();
+                next = Some(id);
+                return true;
             };
             let drawn = drawing.elapsed();
-            let proxy = self.proxy.clone();
+            let proxy = proxy.clone();
             std::thread::spawn(move || {
                 let making = Instant::now();
                 let (width, height, rgba) = crate::renderer::within_bound(width, height, rgba);
@@ -2081,12 +2441,19 @@ impl Driver {
                     png = png.len(),
                     "the report's snapshot"
                 );
-                send(&proxy, id, Signal::Shot(png, thumbnail));
+                send(&proxy, id, Signal::Shot(asked, png, thumbnail));
             });
+            true
+        };
+        let again = self
+            .report_shots
+            .round(&mut self.shell, Instant::now(), draw);
+        if let Some(at) = again {
+            self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
         }
-        if let Some((id, _)) = self.shots.first().filter(|_| waiting) {
-            ctx.window(*id).handle().request_redraw();
-            send(&self.proxy, *id, Signal::Shoot);
+        if let Some(id) = next {
+            ctx.window(id).handle().request_redraw();
+            send(&self.proxy, id, Signal::Shoot);
         }
     }
 
@@ -2098,7 +2465,17 @@ impl Driver {
             }
             WindowRequest::Close(window) => {
                 if let Some(id) = self.masonry_window(window) {
+                    send(&self.proxy, id, Signal::CloseTab(window));
+                }
+            }
+            WindowRequest::CloseAll(window) => {
+                if let Some(id) = self.masonry_window(window) {
                     send(&self.proxy, id, Signal::Close);
+                }
+            }
+            WindowRequest::CloseOthers(window) => {
+                if let Some(id) = self.masonry_window(window) {
+                    send(&self.proxy, id, Signal::CloseOthers(window));
                 }
             }
             WindowRequest::ChooseFile(window) => {
@@ -2120,7 +2497,9 @@ impl Driver {
                     let over = ctx.window(over).handle();
                     let document = asked_over(&self.shell, window, &invocation);
                     let run = (invocation, document);
-                    crate::dialog::save(self.proxy.clone(), id, over, run, key, name);
+                    self.dialog(window, true, false);
+                    let to = (id, window);
+                    crate::dialog::save(self.proxy.clone(), to, over, run, key, name);
                 }
             }
             WindowRequest::OpenFile {
@@ -2128,6 +2507,7 @@ impl Driver {
                 invocation,
                 key,
                 extensions,
+                several,
             } => {
                 if let Some(id) = self.masonry_window(window) {
                     let over = self.kinds.over(window).unwrap_or(id);
@@ -2135,7 +2515,9 @@ impl Driver {
                     let proxy = self.proxy.clone();
                     let document = asked_over(&self.shell, window, &invocation);
                     let run = (invocation, document);
-                    crate::dialog::open(proxy, id, over, run, key, extensions);
+                    self.dialog(window, true, false);
+                    let files = (extensions, several);
+                    crate::dialog::open(proxy, (id, window), over, run, key, files);
                 }
             }
             WindowRequest::Minimize(window) => {
@@ -2159,7 +2541,7 @@ impl Driver {
                 if let Some(id) = self.masonry_window(window) {
                     let proxy = self.proxy.clone();
                     let error = not_browsed_site(&address);
-                    let failed = move || send(&proxy, id, Signal::NotBrowsed(error));
+                    let failed = move || send(&proxy, id, Signal::NotOpened(Some(window), error));
                     crate::platform::browse::browse(address, failed);
                 }
             }
@@ -2167,17 +2549,11 @@ impl Driver {
                 if let Some(id) = self.masonry_window(window) {
                     let proxy = self.proxy.clone();
                     let told = path.display().to_string();
-                    let failed = move || send(&proxy, id, Signal::NotRevealed(told));
+                    let failed = move || send(&proxy, id, Signal::NotRevealed(Some(window), told));
                     crate::platform::reveal::reveal(path, failed);
                 }
             }
-            WindowRequest::Snapshot(window) => {
-                if let Some(id) = self.masonry_window(window)
-                    && !self.shots.iter().any(|(shot, _)| *shot == id)
-                {
-                    self.shots.push((id, 0));
-                }
-            }
+            WindowRequest::Snapshot(window) => self.report_shots.ask(window, Instant::now()),
             WindowRequest::PastePicture(sends) => self.paste_picture(sends),
             WindowRequest::Help { window, page } => {
                 let page = page.unwrap_or_else(|| self.help_context(window, ctx));
@@ -2210,6 +2586,23 @@ impl Driver {
                     );
                     let error = not_browsed(&address);
                     self.browse(address, error);
+                }
+            }
+            WindowRequest::Licenses { window } => {
+                if let Some(list) = &self.licenses {
+                    let window = window.or_else(|| self.kinds.front_session());
+                    let id = window.and_then(|window| self.masonry_window(window));
+                    let proxy = self.proxy.clone();
+                    list.open(move |path| {
+                        let error = ifpdf_view_commands::Error::new("licenses.open");
+                        if let Some(id) = id {
+                            send(
+                                &proxy,
+                                id,
+                                Signal::NotOpened(window, error.arg("path", path.display())),
+                            );
+                        }
+                    });
                 }
             }
             WindowRequest::PanelWindow { window, panel, on } => {
@@ -2537,6 +2930,10 @@ impl Driver {
                 }
             }
         }
+        // A tab turned to shows the picture it had; the next round asks for it.
+        if self.shell.refreshed() {
+            self.wake_at = Some(Instant::now());
+        }
         self.refresh_apps(ctx);
         self.refresh_panels(ctx);
         self.refresh_file_questions(ctx);
@@ -2588,10 +2985,7 @@ impl Driver {
             UpdateState::Opening | UpdateState::NoOpener | UpdateState::Installed
         );
         if opening {
-            for (&id, &window) in &self.windows {
-                let place = self.place_now(id, ctx.window(id).handle());
-                self.shell.set_window_place(window, place);
-            }
+            self.tell_places(ctx);
         }
         // The question answered in Settings: its window has nothing more to show.
         if *self.shell.session().update_state() == UpdateState::Idle {
@@ -2617,11 +3011,16 @@ impl Driver {
         }
         for (id, state) in &mut self.questions {
             let root = ctx.render_root(*id);
-            if let Some(documents) = self.question.documents() {
+            if let Some(shown) = self.question.shown() {
                 let language = self.shell.session().language();
                 let platform = self.shell.session().shortcuts().platform();
-                let of = (self.shell.texts(), &language, platform);
-                crate::question::refresh(root, state, of, documents);
+                let of = (
+                    self.shell.texts(),
+                    &language,
+                    platform,
+                    &*self.identity.name,
+                );
+                crate::question::refresh(root, state, of, shown);
             }
             crate::update_window::repaint(root, state, Instant::now());
             if let Some(at) = crate::update_window::wake(state) {
@@ -2713,7 +3112,7 @@ impl Driver {
         let ids: Vec<WindowId> = self.reports.keys().copied().collect();
         let here = (self.identity.site, self.pastes());
         for id in ids {
-            let thumbnail = self.report_thumbnail().cloned();
+            let thumbnail = self.report_shots.thumbnail(&self.shell).cloned();
             let Some(state) = self.reports.get_mut(&id) else {
                 continue;
             };
@@ -2743,13 +3142,6 @@ impl Driver {
         }
     }
 
-    /// The thumbnail of the report's snapshot when it is of the draft's reported window.
-    fn report_thumbnail(&self) -> Option<&masonry::peniko::ImageData> {
-        let reported = self.shell.session().report_draft().reported()?;
-        let (id, thumbnail) = self.thumbnail.as_ref()?;
-        (self.windows.get(id) == Some(&reported)).then_some(thumbnail)
-    }
-
     /// An address handed to the browser from an application window; where none opens, `error` told
     /// in the front document window.
     fn browse(&mut self, address: String, error: ifpdf_view_commands::Error) {
@@ -2757,7 +3149,7 @@ impl Driver {
             && let Some(id) = self.masonry_window(window)
         {
             let proxy = self.proxy.clone();
-            let failed = move || send(&proxy, id, Signal::NotBrowsed(error));
+            let failed = move || send(&proxy, id, Signal::NotOpened(None, error));
             crate::platform::browse::browse(address, failed);
         }
     }
@@ -2827,17 +3219,9 @@ impl Driver {
                         self.copy(id, text, ctx);
                         self.shell.update_command_copied();
                     }
-                    Some(Asked::Show(path)) => {
-                        let (proxy, told) = (self.proxy.clone(), path.display().to_string());
-                        // Told in a document window's status line, the updates' has none.
-                        let front = self.kinds.front_session();
-                        let front = front.and_then(|window| self.masonry_window(window));
-                        let to = front.unwrap_or(id);
-                        let failed = move || send(&proxy, to, Signal::NotRevealed(told));
-                        crate::platform::reveal::reveal(path, failed);
-                    }
+                    Some(Asked::Show(path)) => self.show_file(id, path),
                     Some(Asked::Close) => send(&self.proxy, id, Signal::Close),
-                    Some(Asked::Yes) | None => {}
+                    Some(Asked::Yes | Asked::Drop) | None => {}
                 }
                 return;
             }
@@ -2847,9 +3231,12 @@ impl Driver {
                     .and_then(|state| crate::update_window::act(state, (widget, &action)));
                 match asked {
                     // With nothing left to ask it only closes.
-                    Some(Asked::Yes) if self.answer(true, ctx) => {
-                        send(&self.proxy, id, Signal::CloseAnswered);
+                    Some(asked @ (Asked::Yes | Asked::Drop)) => {
+                        if self.answer(Some(asked == Asked::Yes), ctx) {
+                            send(&self.proxy, id, Signal::CloseAnswered);
+                        }
                     }
+                    Some(Asked::Show(path)) => self.show_file(id, path),
                     Some(Asked::Close) => send(&self.proxy, id, Signal::Close),
                     _ => {}
                 }
@@ -3158,11 +3545,151 @@ impl Driver {
         Some((id, window, panel))
     }
 
+    /// The window of the system a document stands in, shown there or not.
     fn masonry_window(&self, window: ifpdf_view_commands::WindowId) -> Option<WindowId> {
-        self.windows
-            .iter()
-            .find(|(_, other)| **other == window)
-            .map(|(&id, _)| id)
+        let row = self.shell.session().row(window)?;
+        let mut rows = self.rows.iter();
+        rows.find(|(_, of)| **of == row).map(|(&id, _)| id)
+    }
+
+    /// Brings the windows of the system to the rows of the session, first in every round after
+    /// commands: one whose row shows another document takes it over with all that is told of a window
+    /// once, one without a row goes by a signal of its own
+    /// ([`Driver::close`] says why), and a row without a window gets one.
+    fn follow_tabs(&mut self, ctx: &mut DriverCtx<'_>) {
+        // The program ends: its windows go by the way of that.
+        if self.shell.session().windows().is_empty() {
+            return;
+        }
+        let shown = |driver: &Self, id: &WindowId| {
+            let row = driver.rows.get(id)?;
+            driver.shell.session().row_shown(*row)
+        };
+        let gone = |(id, _): &(WindowId, _)| shown(self, id).is_none();
+        let windows: Vec<_> = self.windows.iter().map(|(&id, &was)| (id, was)).collect();
+        for (id, was) in windows.iter().copied().filter(gone).collect::<Vec<_>>() {
+            // Its document may stand in another window by now.
+            if self.shell.session().view(was).is_some()
+                && let Some(state) = self.frames.get(&id)
+            {
+                frame::leave_field(ctx.render_root(id), state, &mut self.shell, was);
+            }
+            for panel in self.kinds.panels(was) {
+                self.take_typed(panel, ctx);
+                self.kinds.remove(panel);
+                self.panels.remove(&panel);
+                send(&self.proxy, panel, Signal::Gone);
+            }
+            self.panel_places.retain(|(of, _), _| *of != was);
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            self.menus.close(was);
+            self.rows.remove(&id);
+            self.windows.remove(&id);
+            self.kinds.remove(id);
+            send(&self.proxy, id, Signal::Gone);
+        }
+        let turned: Vec<_> = (windows.into_iter())
+            .filter_map(|(id, was)| Some((id, was, shown(self, &id)?)))
+            .filter(|(_, was, now)| was != now)
+            .collect();
+        for (id, was, now) in &turned {
+            self.shell.focus_lost(*was);
+            let display = self.pending.remove(id);
+            let display = display.or_else(|| self.seen.get(id).map(|seen| seen.display.clone()));
+            if let Some(state) = self.frames.get(id) {
+                let root = ctx.render_root(*id);
+                let shell = &mut self.shell;
+                frame::turned(root, state, shell, (*was, *now), display.flatten());
+            }
+        }
+        if !turned.is_empty() {
+            let pairs: Vec<_> = turned.iter().map(|(_, was, now)| (*was, *now)).collect();
+            let of = |window| crate::windows::now_of(&pairs, window);
+            self.kinds.turned(&pairs);
+            for state in self.panels.values_mut() {
+                state.window = of(state.window);
+            }
+            let places = take(&mut self.panel_places).into_iter();
+            self.panel_places = (places.map(|((of_, panel), at)| ((of(of_), panel), at))).collect();
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            self.menus.turned(&pairs);
+        }
+        for (id, was, now) in turned {
+            self.windows.insert(id, now);
+            self.give_color(id);
+            if self.kinds.front() == Some(id) {
+                self.shell.set_front(now);
+            }
+            if self.kinds.focused() == Some(id) {
+                self.shell.focus_on(now, None);
+                if self.shell.turned_in_focus(was, now) {
+                    send(&self.proxy, id, Signal::Wake);
+                }
+            }
+        }
+        for row in self.shell.session().rows() {
+            if !self.rows.values().any(|of| *of == row)
+                && let Some(window) = self.shell.session().row_shown(row)
+                && let Some(front) = self.kinds.front()
+            {
+                let handle = ctx.window(front).handle();
+                let (size, at) = place::beside(handle);
+                let let_go = self.let_go.take_if(|(tab, _)| *tab == window);
+                let at = match let_go {
+                    Some((_, pointer)) => place::at_pointer(handle, size, pointer).or(at),
+                    None => at,
+                };
+                let attributes = document_attributes(&self.identity, size);
+                self.window_of(window, attributes, at, ctx);
+            }
+        }
+    }
+
+    /// The document `tab`, dragged out of the row of the window `id` and let go at `at`, a point of
+    /// its inside or past it: over the frame of its own window it stays; over
+    /// another document window it goes there, over the row at the place, else right of the tab shown;
+    /// elsewhere it gets a window of its own at the pointer.
+    fn tab_away(
+        &mut self,
+        id: WindowId,
+        tab: ifpdf_view_commands::WindowId,
+        at: Point,
+        ctx: &mut DriverCtx<'_>,
+    ) {
+        let Some(&window) = self.windows.get(&id) else {
+            return;
+        };
+        let handle = ctx.window(id).handle();
+        if place::holds(handle, at) {
+            return;
+        }
+        let under = crate::platform::pointer::under(handle);
+        let over = under.and_then(|under| {
+            (self.windows.keys().copied()).find(|id| {
+                let number = crate::platform::pointer::number(ctx.window(*id).handle());
+                number == Some(under)
+            })
+        });
+        tracing::info!(?tab, ?at, ?over, "a tab let go outside its window");
+        let settings = match over {
+            Some(over) if over == id => return,
+            Some(over) => {
+                let at = crate::platform::pointer::within(ctx.window(over).handle());
+                let slot = at.and_then(|at| frame::tab_slot(ctx.render_root(over), at));
+                let to = self.windows.get(&over).map(|window| window.0);
+                match slot {
+                    Some(slot) => serde_json::json!({ "tab": tab.0, "to": to, "at": slot }),
+                    None => serde_json::json!({ "tab": tab.0, "to": to }),
+                }
+            }
+            None => {
+                let pointer = place::on_screen(ctx.window(id).handle(), at);
+                self.let_go = pointer.map(|pointer| (tab, pointer));
+                serde_json::json!({ "tab": tab.0 })
+            }
+        };
+        let run = crate::menu::run(ifpdf_view_commands::TAB_MOVE.as_str(), settings);
+        self.shell.input(window, Input::Run(run));
     }
 
     /// A new document window beside the front one, as large ([`place::beside`]); the system gives it
@@ -3193,14 +3720,15 @@ impl Driver {
     }
 
     /// Files that came together to the window `id`, every way in: each document to a window of its
-    /// own, or all to the window given to ([`Shell::group`]).
+    /// own, or all to the window given to ([`Shell::group`]). The window of the first one; none
+    /// where it could not be made or a question stands first.
     fn open_files(
         &mut self,
         id: WindowId,
         mut came: Came,
         token: Option<String>,
         ctx: &mut DriverCtx<'_>,
-    ) {
+    ) -> Option<ifpdf_view_commands::WindowId> {
         let given = self.kinds.given(id, came.from);
         let Some((id, window, from)) =
             given.and_then(|(id, from)| Some((id, *self.windows.get(&id)?, from)))
@@ -3209,24 +3737,87 @@ impl Driver {
                 files = came.paths.len(),
                 "files for a window that is closed"
             );
-            return;
+            return None;
         };
         came.from = from;
+        if from == OpenFrom::Drop {
+            // winit's drop has no place; its signal comes in the same turn of the loop.
+            let at = came.at;
+            let at = at.or_else(|| crate::platform::pointer::within(ctx.window(id).handle()));
+            came.on_row = at.is_some_and(|at| frame::tab_slot(ctx.render_root(id), at).is_some());
+            tracing::debug!(?at, on_row = came.on_row, "where the files were dropped");
+        }
         let group = self.shell.group(window, came);
         if crate::question::is_asked_of(&group) {
             self.question.ask(Held { window, group });
             self.show_by(AppWindow::Question, token, ctx);
+            None
         } else {
-            self.open_group(id, &group, token, ctx);
+            self.open_group(id, &group, token, ctx)
         }
     }
 
-    /// The question's answer; whether none is left to ask. The groups answered Yes then open, each
+    /// Tells the attendants a start with parameters, once its files are being opened; one without
+    /// is told by its files alone.
+    fn tell_start(
+        &mut self,
+        values: Values,
+        files: &[PathBuf],
+        window: Option<ifpdf_view_commands::WindowId>,
+    ) {
+        if !values.is_empty() {
+            let files = files.iter().map(crate::copies::absolute).collect();
+            let start = ifpdf_view_commands::Start::new(values, files, window);
+            self.shell.session_mut().started(start);
+        }
+    }
+
+    /// Shows the file in its folder, asked in the window `id` of the updates' frame. A failure is told
+    /// in a document window's status line, for that window has none.
+    fn show_file(&self, id: WindowId, path: PathBuf) {
+        let (proxy, told) = (self.proxy.clone(), path.display().to_string());
+        let front = self.kinds.front_session();
+        let front = front.and_then(|window| self.masonry_window(window));
+        let to = front.unwrap_or(id);
+        let failed = move || send(&proxy, to, Signal::NotRevealed(None, told));
+        crate::platform::reveal::reveal(path, failed);
+    }
+
+    /// The question's answer, Yes or, where that is offered, Don't Save, none for Cancel; whether
+    /// none is left to ask. The groups answered Yes then open, each
     /// where it was given to, else at the front document window; the question's window is the
     /// caller's to close.
-    fn answer(&mut self, yes: bool, ctx: &mut DriverCtx<'_>) -> bool {
-        if self.question.documents().is_none() {
-            return false;
+    fn answer(&mut self, save: Option<bool>, ctx: &mut DriverCtx<'_>) -> bool {
+        let yes = save.is_some();
+        match self.question.shown() {
+            None => return false,
+            Some(crate::question::Shown::Leave(left)) => {
+                // The round after this goes on, or brings the report forward.
+                let of = self.ending.leave(None).window();
+                let going = of.map(|window| self.shell.going(window));
+                let going: Vec<_> = match going {
+                    None => vec![None],
+                    Some(going) => going.into_iter().map(Some).collect(),
+                };
+                match (left, save) {
+                    (_, None) => {}
+                    (Left::Unsaved(_), Some(save)) => {
+                        for of in going {
+                            self.shell.session_mut().answer_unsaved(of, save);
+                        }
+                    }
+                    (Left::Program(_) | Left::Document(..), Some(_)) => {
+                        for of in going {
+                            self.shell.session_mut().give_up_saves(of);
+                        }
+                        if of.is_none() {
+                            self.shell.stop_saves();
+                        }
+                    }
+                }
+                self.ending.answer(yes);
+            }
+            Some(_) => {}
         }
         let Some(groups) = self.question.answer(yes) else {
             return false;
@@ -3244,28 +3835,37 @@ impl Driver {
     }
 
     /// Opens a group given to the document window `id`, the front one for files from outside View:
-    /// there, or in windows of their own ([`Windows::for_files`]), each coming to the front, the last
-    /// one's staying there, on Linux by the activation `token`.
+    /// there, in tabs of it, or in windows of their own ([`Windows::for_files`]), each coming to the front, the last
+    /// one's staying there, on Linux by the activation `token`. The window of the first of them.
     fn open_group(
         &mut self,
         id: WindowId,
         group: &Group,
         mut token: Option<String>,
         ctx: &mut DriverCtx<'_>,
-    ) {
-        let Some(&window) = self.windows.get(&id) else {
-            return;
-        };
+    ) -> Option<ifpdf_view_commands::WindowId> {
+        let window = *self.windows.get(&id)?;
         let outside = group.from.outside();
         let mut together = self.shell.open_here(window, group);
+        // What was put aside there runs no job that would wake the round that asks.
+        self.wake_after(true);
         if group.parts.is_empty() {
             self.shell.keep(together);
             // macOS brings the program forward itself.
             if outside && !cfg!(target_os = "macos") {
                 self.bring_forward(id, token, ctx);
             }
-            return;
+            return Some(window);
         }
+        if group.tabs {
+            let first = self.shell.open_tabs(window, group, &mut together);
+            self.shell.keep(together);
+            if outside && !cfg!(target_os = "macos") {
+                self.bring_forward(id, token, ctx);
+            }
+            return first;
+        }
+        let mut first = None;
         if !outside {
             // The new windows stand beside it.
             self.set_front(id);
@@ -3295,10 +3895,12 @@ impl Driver {
             if let Some((held, _)) = &mut self.front_held {
                 *held = id;
             }
+            first = first.or(Some(window));
             let (made, from) = (place.is_none(), group.from);
             (self.shell).open_part(window, made, files, from, &mut together);
         }
         self.shell.keep(together);
+        first
     }
 
     /// Brings a document window to the front with the focus, as far as the system lets this
@@ -3343,20 +3945,23 @@ impl Driver {
 
     /// Whether the files of another copy are taken now: the start still waits, and this copy neither
     /// ends nor is being updated, for then the files would go with it.
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
     fn takes(&self, request: &crate::copies::Request) -> bool {
         request.is_in_time()
             && !self.exit
+            && !self.ending.is_coming()
             && *self.shell.session().update_state() != UpdateState::Starting
             && !self.updating.is_under_way()
     }
 
-    /// The windows of the last run made again: from the back one, which `first`, the window of the
+    /// The windows of the last run made again, one for a row of tabs: from the back one, which `first`, the window of the
     /// start, becomes, to the front one, for on Wayland no program can raise a window. Each at its
     /// place, with its file.
     fn reopen(&mut self, first: WindowId, again: &Again, ctx: &mut DriverCtx<'_>) {
         let mut windows = Vec::new();
-        for kept in &again.windows {
+        for row in again.rows() {
+            let Some(kept) = again.windows.get(row.shown) else {
+                continue;
+            };
             let handle = ctx.window(first).handle();
             let at = (kept.place.as_ref()).and_then(|place| place::back(handle, place));
             let made = if windows.is_empty() {
@@ -3396,6 +4001,14 @@ impl Driver {
         self.shell.reopen(&windows, again);
     }
 
+    /// Tells the session where every document window stands, for the start that makes them again.
+    fn tell_places(&mut self, ctx: &mut DriverCtx<'_>) {
+        for (&id, &window) in &self.windows {
+            let place = self.place_now(id, ctx.window(id).handle());
+            self.shell.set_window_place(window, place);
+        }
+    }
+
     /// Where the document window `id` stands, or stood before it was minimized.
     fn place_now(&self, id: WindowId, window: &Window) -> WindowPlace {
         let stood = (self.stood.get(&id)).filter(|_| window.is_minimized() == Some(true));
@@ -3406,7 +4019,11 @@ impl Driver {
     /// display of `from`, the window the command ran in, side by side or `stacked`. Everything is asked
     /// before anything moves. The focus stays, and the others come right under its window.
     fn arrange(&mut self, from: WindowId, stacked: bool, ctx: &mut DriverCtx<'_>) {
-        let open = self.shell.session().windows().to_vec();
+        // Each window of the system once, by its tab shown.
+        let session = self.shell.session();
+        let open: Vec<_> = (session.rows().into_iter())
+            .filter_map(|row| session.row_shown(row))
+            .collect();
         let focused = self.kinds.focused().unwrap_or(from);
         let mut states = Vec::new();
         let mut windows = Vec::new();
@@ -3538,10 +4155,21 @@ impl Driver {
         at: Option<Position>,
         ctx: &mut DriverCtx<'_>,
     ) -> (WindowId, ifpdf_view_commands::WindowId) {
+        let window = self.shell.open_window();
+        (self.window_of(window, attributes, at, ctx), window)
+    }
+
+    /// The window of the system for `window` of the session, which has none, and so for its row.
+    fn window_of(
+        &mut self,
+        window: ifpdf_view_commands::WindowId,
+        attributes: WindowAttributes,
+        at: Option<Position>,
+        ctx: &mut DriverCtx<'_>,
+    ) -> WindowId {
         crate::content::set_language(self.shell.session().language());
         let (root, state) = frame::frame(self.shell.texts(), self.platform);
         let id = WindowId::next();
-        #[cfg(target_os = "windows")]
         let attributes = self.hidden(id, attributes);
         // GNOME's window manager passes over a place set on a hidden window.
         #[cfg(target_os = "linux")]
@@ -3558,12 +4186,14 @@ impl Driver {
         if let Some(at) = at {
             ctx.window(id).handle().set_outer_position(at);
         }
-        let window = self.shell.open_window();
         self.kinds.add(id, Kind::Document(window));
         self.windows.insert(id, window);
+        self.rows
+            .extend(self.shell.session().row(window).map(|row| (id, row)));
+        self.shell.watch_pointer(window, state.pointer());
         self.frames.insert(id, state);
         self.bind(id, ctx);
-        (id, window)
+        id
     }
 
     /// The keyboard's layout told by the system, at the start and whenever it may be another: the
@@ -3661,7 +4291,6 @@ impl Driver {
             None => attributes,
         };
         let attributes = with_identity(attributes, &self.identity);
-        #[cfg(target_os = "windows")]
         let attributes = self.hidden(id, attributes);
         ctx.create_window(
             NewWindow::new_with_id(id, attributes, root.erased()).with_base_color(WINDOW),
@@ -3681,19 +4310,29 @@ impl Driver {
         self.panels.insert(id, state);
     }
 
-    /// A window about to be made: past the toolkit hidden, to be shown with its first frame
-    /// (`Application::first_frames`).
-    #[cfg(target_os = "windows")]
+    /// A window about to be made: past the toolkit, or once a graphics device was lost, hidden, to be
+    /// shown with its first frame (`Application::first_frames`).
     fn hidden(
         &mut self,
         id: WindowId,
         attributes: masonry_winit::winit::window::WindowAttributes,
     ) -> masonry_winit::winit::window::WindowAttributes {
-        if !past_the_toolkit() {
+        if !past_the_toolkit() && !self.hides && !crate::renderer::lost() {
+            self.made.push(id);
             return attributes;
         }
-        self.own.made(id);
+        self.unshown.push(id);
         attributes.with_visible(false)
+    }
+
+    /// A window about to be closed: nothing waits for it any more.
+    fn gone(&mut self, id: WindowId) {
+        self.unshown.retain(|other| *other != id);
+        self.made.retain(|other| *other != id);
+        self.listened.remove(&id);
+        self.gone.push(id);
+        #[cfg(target_os = "windows")]
+        self.own.closed(id);
     }
 
     /// Closes a panel's own window, its place kept for the next; the panel shows in its place again.
@@ -3710,8 +4349,7 @@ impl Driver {
         self.titles.remove(&id);
         self.panels.remove(&id);
         self.handles.retain(|_, other| *other != id);
-        #[cfg(target_os = "windows")]
-        self.own.closed(id);
+        self.gone(id);
         self.forget_color(id);
         self.move_cell(id);
         #[cfg(target_os = "macos")]
@@ -3803,10 +4441,8 @@ impl Driver {
         };
         let attributes = with_identity(attributes, &self.identity);
         #[cfg(target_os = "windows")]
-        let attributes = {
-            let under = ctx.window(document).handle();
-            self.hidden(id, crate::platform::over::owned(attributes, under))
-        };
+        let attributes = crate::platform::over::owned(attributes, ctx.window(document).handle());
+        let attributes = self.hidden(id, attributes);
         ctx.create_window(
             NewWindow::new_with_id(id, attributes, root.erased())
                 .with_base_color(crate::panel_window::WINDOW),
@@ -3844,8 +4480,7 @@ impl Driver {
         #[cfg(target_os = "macos")]
         self.not_over.retain(|other| *other != id);
         self.handles.retain(|_, other| *other != id);
-        #[cfg(target_os = "windows")]
-        self.own.closed(id);
+        self.gone(id);
         self.forget_color(id);
         self.move_cell(id);
         #[cfg(target_os = "macos")]
@@ -3891,10 +4526,10 @@ impl Driver {
     /// there. The person's close brings no round of its own: where a command ran, a
     /// document window that remains is woken to show it, and off macOS for its Window menu too.
     fn close(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
-        if self.questions.contains_key(&id) && self.question.documents().is_some() {
+        if self.questions.contains_key(&id) && self.question.shown().is_some() {
             // No, whichever way the person closes it. The window stays for the next group that
             // waits, filled anew by the round it is woken for: the title bar's button brings none.
-            if self.answer(false, ctx) {
+            if self.answer(None, ctx) {
                 self.close_app(id, ctx);
             }
             self.wake_after(true);
@@ -3922,14 +4557,32 @@ impl Driver {
             return;
         }
         let mut ran = false;
+        // Asked before anything closes: with the last window the program ends, with another
+        // one its documents go, all of its row by one question.
+        if let Some(&window) = self.windows.get(&id) {
+            let last = self.windows.len() == 1;
+            let leave = match last {
+                true => Leave::Program,
+                false => Leave::Window(window),
+            };
+            (self.shell).set_whole((!last).then_some(Whole::Window { by: window }));
+            if !self.may_go(leave, last, ctx) {
+                return;
+            }
+            self.shell.set_whole(None);
+        }
         if self.windows.len() == 1 && self.windows.contains_key(&id) {
             for settings in self.settings.keys().copied().collect::<Vec<_>>() {
                 ran |= self.take_typed(settings, ctx);
             }
         }
-        let question = (self.windows.get(&id)).and_then(|window| self.kinds.file_question(*window));
-        if let Some(question) = question {
-            self.close_file_question(question, ctx);
+        let tabs =
+            (self.windows.get(&id)).map(|window| self.shell.session().tabs(*window).to_vec());
+        let tabs = tabs.unwrap_or_default();
+        for tab in &tabs {
+            if let Some(question) = self.kinds.file_question(*tab) {
+                self.close_file_question(question, ctx);
+            }
         }
         let own = (self.windows.get(&id)).map(|window| self.kinds.panels(*window));
         for panel in own.unwrap_or_default() {
@@ -3942,6 +4595,133 @@ impl Driver {
         #[cfg(not(target_os = "macos"))]
         if closed.end {
             self.hide_all(ctx);
+        }
+        if let Some(window) = self.windows.remove(&id) {
+            self.panel_places.retain(|(of, _), _| *of != window);
+            // Its bar removed before the window closes (Windows).
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            self.menus.close(window);
+        }
+        self.rows.remove(&id);
+        if let Some(tab) = tabs.first() {
+            self.shell.close_row(*tab);
+        }
+        for tab in tabs {
+            self.dialog(tab, false, true);
+        }
+        self.take_down(id, ctx);
+        for app in closed.apps {
+            self.close_app(app, ctx);
+        }
+        if closed.end || self.windows.is_empty() {
+            self.end(ctx);
+        } else {
+            // Its row goes from the Window menu of the windows that remain.
+            self.wake_after(ran || cfg!(not(target_os = "macos")));
+        }
+    }
+
+    /// Closes the document of `window` alone. One of several goes from its row, and the one shown before
+    /// it comes back by the next round; the last one goes with its window.
+    fn close_tab(&mut self, window: ifpdf_view_commands::WindowId, ctx: &mut DriverCtx<'_>) {
+        let Some(id) = self.masonry_window(window) else {
+            return;
+        };
+        if self.shell.session().tabs(window).len() < 2 {
+            self.close(id, ctx);
+            return;
+        }
+        self.shell.set_whole(None);
+        if self.may_go(Leave::Window(window), false, ctx) {
+            self.end_tabs(id, &[window], ctx);
+            self.wake_after(true);
+        }
+    }
+
+    /// Closes the other documents of the window `stays` stands in, asking about all of them by one
+    /// question, and shows it.
+    fn close_others(&mut self, stays: ifpdf_view_commands::WindowId, ctx: &mut DriverCtx<'_>) {
+        let others = self.shell.others(stays);
+        let (Some(id), Some(&by)) = (self.masonry_window(stays), others.first()) else {
+            return;
+        };
+        self.shell.set_whole(Some(Whole::Others { stays, by }));
+        if !self.may_go(Leave::Window(by), false, ctx) {
+            return;
+        }
+        self.shell.set_whole(None);
+        self.end_tabs(id, &others, ctx);
+        self.wake_after(true);
+    }
+
+    /// The documents of `tabs` go from the row of the window `id`, which keeps another one.
+    fn end_tabs(
+        &mut self,
+        id: WindowId,
+        tabs: &[ifpdf_view_commands::WindowId],
+        ctx: &mut DriverCtx<'_>,
+    ) {
+        for tab in tabs {
+            if let Some(question) = self.kinds.file_question(*tab) {
+                self.close_file_question(question, ctx);
+            }
+            // What is typed in the row's windows is of this document while it is shown.
+            if self.windows.get(&id) == Some(tab) {
+                for panel in self.kinds.panels(*tab) {
+                    self.take_typed(panel, ctx);
+                }
+            }
+        }
+        self.shell.close_windows(tabs);
+        for tab in tabs {
+            self.dialog(*tab, false, true);
+        }
+    }
+
+    /// Whether what `leave` names goes now. Where its documents have unsaved work, or it is the
+    /// program (`always`), it is looked at first, by the one question there is; what comes later comes
+    /// by a signal.
+    fn may_go(&mut self, leave: Leave, always: bool, ctx: &mut DriverCtx<'_>) -> bool {
+        let going = leave.window().map(|window| self.shell.going(window));
+        let worked = |tab: &ifpdf_view_commands::WindowId| self.shell.is_worked_on(*tab);
+        if !always && !going.unwrap_or_default().iter().any(worked) {
+            return true;
+        }
+        let begin = Some((leave, By::Person));
+        let act = end_of(&mut self.shell, &mut self.ending, begin, Instant::now());
+        let goes = match leave {
+            Leave::Program => Act::End,
+            leave => Act::Go(leave),
+        };
+        if act != goes {
+            if !self.comes_of(act, ctx) {
+                self.wake_after(true);
+            }
+            return false;
+        }
+        self.end_question();
+        true
+    }
+
+    /// A dialog for the place of a file opens over the document of `window`, or is over. While all of a
+    /// row are being left it is over what is left, whichever of them asked ([`Shell::goes_by`]).
+    fn dialog(&mut self, window: ifpdf_view_commands::WindowId, open: bool, named: bool) {
+        let stands = self.dialogs.iter().position(|(of, _)| *of == window);
+        let by = match stands.filter(|_| !open) {
+            Some(at) => self.dialogs.remove(at).1,
+            None => self.shell.goes_by(window),
+        };
+        if open {
+            self.dialogs.push((window, by));
+        }
+        self.ending.dialog(by, open, named);
+    }
+
+    /// What the program has of a window of the system goes, and so does the window; its documents are
+    /// closed or stand in another one.
+    fn take_down(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
+        if !self.handles.values().any(|of| *of == id) {
+            return;
         }
         self.frames.remove(&id);
         self.seen.remove(&id);
@@ -3956,16 +4736,8 @@ impl Driver {
         self.restored.retain(|of| *of != id);
         #[cfg(target_os = "linux")]
         self.asked.remove(&id);
-        if let Some(window) = self.windows.remove(&id) {
-            self.panel_places.retain(|(of, _), _| *of != window);
-            // Its bar removed before the window closes (Windows).
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
-            self.menus.close(window);
-            self.shell.close_window(window);
-        }
         self.handles.retain(|_, other| *other != id);
-        #[cfg(target_os = "windows")]
-        self.own.closed(id);
+        self.gone(id);
         self.forget_color(id);
         #[cfg(target_os = "linux")]
         if let Some(drops) = &self.drops {
@@ -3975,14 +4747,18 @@ impl Driver {
         #[cfg(target_os = "macos")]
         crate::platform::macos::show_pointer(ctx.window(id).handle(), None);
         ctx.close_window(id);
-        for app in closed.apps {
-            self.close_app(app, ctx);
-        }
-        if closed.end || self.windows.is_empty() {
-            self.end(ctx);
-        } else {
-            // Its row goes from the Window menu of the windows that remain.
-            self.wake_after(ran || cfg!(not(target_os = "macos")));
+    }
+
+    /// The document an error of the system is told in: `of`, that asked, while it is open, else the one
+    /// shown by the window `id`.
+    fn told_in(
+        &self,
+        id: WindowId,
+        of: Option<ifpdf_view_commands::WindowId>,
+    ) -> Option<ifpdf_view_commands::WindowId> {
+        match of {
+            Some(window) => self.masonry_window(window).map(|_| window),
+            None => self.windows.get(&id).copied(),
         }
     }
 
@@ -4080,8 +4856,7 @@ impl Driver {
         #[cfg(target_os = "linux")]
         self.asked.remove(&id);
         self.handles.retain(|_, other| *other != id);
-        #[cfg(target_os = "windows")]
-        self.own.closed(id);
+        self.gone(id);
         self.forget_color(id);
         self.move_cell(id);
         ctx.close_window(id);
@@ -4169,7 +4944,7 @@ impl Driver {
                 )
             }
             AppWindow::Report => {
-                let thumbnail = self.report_thumbnail();
+                let thumbnail = self.report_shots.thumbnail(&self.shell);
                 let session = self.shell.session();
                 let here = (self.identity.site, self.pastes());
                 let model = crate::report_window::model(session, &mut None, here, thumbnail);
@@ -4248,7 +5023,6 @@ impl Driver {
         let attributes = with_identity(attributes, &self.identity);
         #[cfg(target_os = "linux")]
         let attributes = with_token(attributes, token);
-        #[cfg(target_os = "windows")]
         let attributes = self.hidden(id, attributes);
         ctx.create_window(NewWindow::new_with_id(id, attributes, root).with_base_color(base));
         #[cfg(target_os = "linux")]
@@ -4371,6 +5145,7 @@ impl Driver {
                     &command,
                     |shell, window| {
                         shell.key(window, chord, key);
+                        shell.drop_swap();
                     },
                     ctx,
                 );
@@ -4407,6 +5182,8 @@ impl Driver {
     /// elsewhere the handler ends the loop once the windows went ([`Self::leave`]).
     fn end(&mut self, ctx: &mut DriverCtx<'_>) {
         self.shell.quit();
+        #[cfg(target_os = "macos")]
+        crate::platform::macos::set_asks_at_end(false);
         if cfg!(target_os = "macos") {
             ctx.exit();
         }
@@ -4443,14 +5220,76 @@ impl Driver {
     }
 }
 
-/// The shell's requests of a round: `true` for a Quit, whose other requests are dropped and which
-/// [`Driver::end`] closes the session's windows for; else the requests for the toolkit.
-fn take_requests(shell: &mut Shell) -> (bool, Vec<WindowRequest>) {
-    let requests = shell.take_requests();
-    if requests.contains(&WindowRequest::Quit) {
-        return (true, Vec::new());
+/// The shell's requests of a round for the toolkit, and what comes of a leaving: of the program's end,
+/// asked for `by` the system or among them, or of another file for a window whose document has unsaved
+/// work, one at a time. Where the program ends in this round ([`Driver::end`] closes the
+/// session's windows) the other requests are dropped; where it waits or asks they run, for the
+/// person may go on.
+fn take_requests(
+    shell: &mut Shell,
+    ending: &mut Ending,
+    by: Option<By>,
+    now: Instant,
+) -> (Act, Vec<WindowRequest>) {
+    let mut requests = shell.take_requests();
+    let quit = by.or(requests
+        .contains(&WindowRequest::Quit)
+        .then_some(By::Person));
+    let leaves = requests.extract_if(.., |request| matches!(request, WindowRequest::Leave { .. }));
+    let leaves: Vec<_> = leaves
+        .filter_map(|request| match request {
+            WindowRequest::Leave { window, then } => Some((window, Then::Run(then))),
+            _ => None,
+        })
+        .collect();
+    let file = shell.take_aside(leaves, ending.is_off() && quit.is_none());
+    let begin = (quit.map(|by| (Leave::Program, by)))
+        .or_else(|| file.map(|window| (Leave::File(window), By::Person)));
+    let act = match requests.contains(&WindowRequest::End) {
+        true => Act::End,
+        false => end_of(shell, ending, begin, now),
+    };
+    match act {
+        Act::End => requests.clear(),
+        _ => requests.retain(|request| *request != WindowRequest::Quit),
     }
-    (false, requests)
+    (act, requests)
+}
+
+/// What comes of a leaving now, `begin` where one begins, by what is at risk ([`Ending::look`]).
+fn end_of(shell: &mut Shell, ending: &mut Ending, begin: Option<(Leave, By)>, now: Instant) -> Act {
+    let rests = begin.is_none() && ending.is_off();
+    // At rest a failure of any window is told and over: a leaving that comes later is not for it.
+    let of = match rests {
+        true => None,
+        false => ending.leave(begin.map(|(leave, _)| leave)).window(),
+    };
+    let going: Vec<_> = match of {
+        None => vec![None],
+        Some(window) => shell.going(window).into_iter().map(Some).collect(),
+    };
+    let session = shell.session_mut();
+    let mut seen = ending::Seen {
+        risk: session.at_risk(),
+        ..ending::Seen::default()
+    };
+    // Each one is asked: what it says by this is said once.
+    for of in going {
+        let failed = match of {
+            Some(window) => session.take_failed_save_of(window),
+            None => session.take_failed_save(),
+        };
+        seen.failed = seen.failed.or(failed);
+        seen.writes |= session.append_writes(of);
+        seen.saves |= session.saves_unsaved(of);
+        seen.unsaved += if rests { 0 } else { session.unsaved(of).len() };
+        seen.stays |= session.take_stay(of);
+    }
+    let act = ending.look(begin, seen, now);
+    if matches!(act, Act::Stay(_)) {
+        shell.stay();
+    }
+    act
 }
 
 /// The main view of `window` refreshed from the shell, if the session still has the window,
@@ -4479,6 +5318,12 @@ impl Driver {
         if !std::mem::replace(&mut self.first_frame, true) {
             tracing::info!(ms = self.started.elapsed().as_millis(), "first frame");
             self.shell.first_frame_drawn();
+            if let Some(unread) = self.shell.take_unread() {
+                self.question.tell(unread);
+                if let Some(&id) = self.windows.keys().next() {
+                    send(&self.proxy, id, Signal::Wake);
+                }
+            }
             let (proxy, any) = (self.proxy.clone(), WindowId::next());
             let language = self.shell.session().language();
             let tell = move |colors| send(&proxy, any, Signal::Colors(colors));
@@ -4956,6 +5801,10 @@ impl AppDriver for Driver {
                     }
                     self.give_color(id);
                 }
+                Input::Tab(TabAct::Away(tab, at)) => {
+                    self.pay();
+                    self.tab_away(id, tab, at, ctx);
+                }
                 input => {
                     if self.give(id, ctx, window, input) {
                         return;
@@ -4984,6 +5833,7 @@ impl AppDriver for Driver {
                     }
                     return;
                 }
+                Signal::Settle => return,
                 Signal::Colors(colors) => {
                     self.colors = colors;
                     self.give_all_areas(ctx);
@@ -5015,13 +5865,11 @@ impl AppDriver for Driver {
                     self.draw(id, ctx, first);
                     return;
                 }
-                #[cfg(target_os = "windows")]
                 Signal::Describe => {
                     (ctx.render_root(id))
                         .handle_window_event(masonry::core::WindowEvent::EnableAccessTree);
                     return;
                 }
-                #[cfg(target_os = "windows")]
                 Signal::Show => {
                     ctx.window(id).handle().set_visible(true);
                     return;
@@ -5036,6 +5884,8 @@ impl AppDriver for Driver {
                 Signal::Wake => {
                     self.shell.poll();
                 }
+                #[cfg(target_os = "macos")]
+                Signal::Terminate => self.terminate = true,
                 Signal::Pressure(level) => {
                     self.shell.on_pressure(level);
                 }
@@ -5045,15 +5895,20 @@ impl AppDriver for Driver {
                     return;
                 }
                 Signal::Close => self.close(id, ctx),
-                Signal::CloseFailed(number) => {
-                    if let Some(&window) = self.windows.get(&id)
-                        && self.shell.closes(window, number)
-                    {
-                        self.close(id, ctx);
+                Signal::CloseFailed(window, number) => {
+                    if self.shell.closes(window, number) {
+                        self.close_tab(window, ctx);
                     }
                 }
+                Signal::CloseTab(window) => self.close_tab(window, ctx),
+                Signal::CloseOthers(window) => self.close_others(window, ctx),
+                Signal::Gone => {
+                    self.take_down(id, ctx);
+                    self.wake_after(true);
+                    return;
+                }
                 Signal::CloseAnswered => {
-                    if self.questions.contains_key(&id) && self.question.documents().is_none() {
+                    if self.questions.contains_key(&id) && self.question.shown().is_none() {
                         self.close(id, ctx);
                     }
                 }
@@ -5124,14 +5979,18 @@ impl AppDriver for Driver {
                     }
                     return;
                 }
-                Signal::MenuKey(key) => {
-                    let root = ctx.render_root(id);
-                    self.asked_menu = crate::keys::menu_key(root, &key, self.platform);
-                    return;
+                Signal::MenuKey => {
+                    let found = crate::keys::menu_key(ctx.render_root(id));
+                    let page = found == crate::keys::MenuKey::Nothing;
+                    let Some(&window) = self.windows.get(&id).filter(|_| page) else {
+                        return;
+                    };
+                    self.shell.tool_menu(window);
                 }
                 Signal::InText => {
                     let root = ctx.render_root(id);
                     self.in_text = crate::keys::in_text(root);
+                    self.at_press = crate::keys::at_press(root);
                     self.lent = crate::keys::lent(root);
                     #[cfg(target_os = "macos")]
                     self.tell_text(ctx);
@@ -5210,12 +6069,10 @@ impl AppDriver for Driver {
                         return;
                     }
                 }
-                Signal::Shot(png, (width, height, rgba)) => {
-                    if let Some(&window) = self.windows.get(&id) {
-                        self.shell.set_report_snapshot(window, png);
-                        let thumbnail = crate::report_window::thumbnail(width, height, rgba);
-                        self.thumbnail = Some((id, thumbnail));
-                    }
+                Signal::Shot(window, png, (width, height, rgba)) => {
+                    let thumbnail = crate::report_window::thumbnail(width, height, rgba);
+                    let shots = &mut self.report_shots;
+                    shots.came(&mut self.shell, window, png, thumbnail);
                 }
                 Signal::Picture(sends, came) => {
                     if let Err(error) = self.shell.paste_report_picture(sends, came)
@@ -5238,13 +6095,13 @@ impl AppDriver for Driver {
                     }
                     self.run_paste(id, ctx);
                 }
-                Signal::NotBrowsed(error) => {
-                    if let Some(&window) = self.windows.get(&id) {
+                Signal::NotOpened(of, error) => {
+                    if let Some(window) = self.told_in(id, of) {
                         self.shell.refuse(window, error);
                     }
                 }
-                Signal::NotRevealed(path) => {
-                    if let Some(&window) = self.windows.get(&id) {
+                Signal::NotRevealed(of, path) => {
+                    if let Some(window) = self.told_in(id, of) {
                         let error = ifpdf_view_commands::Error::new("file.reveal");
                         self.shell.refuse(window, error.arg("path", path));
                     }
@@ -5274,7 +6131,6 @@ impl AppDriver for Driver {
                 }
                 Signal::Bind => self.bind(id, ctx),
                 Signal::Reopen(again) => self.reopen(id, &again, ctx),
-                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 Signal::Given(request, reply) => {
                     // The answer first: the start waits for it.
                     let takes = self.takes(&request);
@@ -5282,20 +6138,53 @@ impl AppDriver for Driver {
                     if !takes || told.is_err() {
                         return;
                     }
+                    // Files for the person's work, also where no window gains the focus by them.
+                    self.ending.left();
+                    let files = request.paths.clone();
                     let came = Came::new(request.paths, OpenFrom::OpenUrls);
-                    self.open_files(id, came, request.token, ctx);
+                    let window = self.open_files(id, came, request.token, ctx);
+                    // The start it came from is what the system launched, not this copy.
+                    #[cfg(target_os = "macos")]
+                    {
+                        crate::platform::macos::come_forward();
+                        if window.is_some()
+                            && let Some(front) = self.kinds.front()
+                        {
+                            self.bring_forward(front, None, ctx);
+                        }
+                    }
+                    self.tell_start(request.values, &files, window);
                 }
-                Signal::Paths(came) => self.open_files(id, came, None, ctx),
+                Signal::Paths(came) => {
+                    self.open_files(id, came, None, ctx);
+                }
+                Signal::Started(came, values) => {
+                    let files = came.paths.clone();
+                    // With no file the window is there: nothing is asked of it.
+                    let window = match files.is_empty() {
+                        true => self.windows.get(&id).copied(),
+                        false => self.open_files(id, came, None, ctx),
+                    };
+                    self.tell_start(values, &files, window);
+                }
                 Signal::Run {
                     invocation,
                     key,
                     asked,
                     document,
                 } => {
-                    let of = |id: &WindowId| self.windows.get(id).copied();
-                    let windows = (of(&asked), of(&id));
+                    let asked = Some(asked).filter(|window| self.masonry_window(*window).is_some());
+                    let windows = (asked, self.windows.get(&id).copied());
+                    if let Some(window) = asked {
+                        self.dialog(window, false, true);
+                    }
                     let run = (invocation, key);
                     answered(&mut self.shell, windows, run, document.as_ref());
+                }
+                Signal::Unnamed(window) => {
+                    if self.masonry_window(window).is_some() {
+                        self.dialog(window, false, false);
+                    }
                 }
                 Signal::Key(chord, key, repeat) => match self.kinds.fields(id) {
                     Fields::Document => {
@@ -5392,7 +6281,8 @@ impl AppDriver for Driver {
 
     fn on_root_text_event(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>, event: TextEvent) {
         if let Some(&window) = self.windows.get(&id) {
-            view::text_event(&mut self.shell, window, &event);
+            let focused = ctx.render_root(id).focused_widget().is_some();
+            view::text_event(&mut self.shell, window, &event, focused);
         } else {
             self.app_key(id, &event, ctx);
         }
@@ -5407,15 +6297,30 @@ impl AppDriver for Driver {
         // Before the renderer is made and before the command line's files are opened, so their
         // logs begin with it.
         let info = wgpu.adapter.get_info();
-        let (proxy, any) = (Mutex::new(self.proxy.clone()), WindowId::next());
-        crate::renderer::watch(wgpu.device, move || {
-            if let Ok(proxy) = proxy.lock() {
+        let any = WindowId::next();
+        let frames = Mutex::new(self.proxy.clone());
+        let turns = Mutex::new(self.proxy.clone());
+        let again = move || {
+            if let Ok(proxy) = frames.lock() {
                 send(&proxy, any, Signal::RedrawAll);
             }
-        });
+        };
+        let wake = move || {
+            if let Ok(proxy) = turns.lock() {
+                send(&proxy, any, Signal::Settle);
+            }
+        };
+        crate::renderer::watch(wgpu.device, wgpu.queue, again, wake);
         let past = crate::renderer::chosen(&info) == DrawnBy::Window;
+        #[cfg(target_os = "windows")]
+        let handed_over = past_the_toolkit() && !past;
         crate::renderer::set_past_the_toolkit(past);
         let graphics = crate::renderer::graphics(&info);
+        // Of the windows somebody listens to `Application::ask_for_all` gives the whole tree.
+        #[cfg(target_os = "windows")]
+        if handed_over {
+            self.hand_over(graphics.renderer, "new device", None);
+        }
         tracing::info!(?graphics, "what draws the windows");
         if let Some(log) = crate::program_log::current() {
             let Graphics {
@@ -5428,24 +6333,30 @@ impl AppDriver for Driver {
             log.tell(Level::INFO, &text);
         }
         self.shell.set_graphics(graphics);
+        self.cards.met(info.device_type);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use ifpdf_view_commands::{
-        Command, CommandId, Error, Extension, Invocation, Language, NoOutput, NoSettings, QUIT,
-        Registrar, RunContext, Spec, TextKey, ViewExtension, WindowId, WindowRequest,
+        AppWindow, Attendant, Attending, Command, CommandId, DocumentId, Error, Extension, FLEXO,
+        Invocation, KeysNote, Language, NoOutput, NoSettings, QUIT, Registrar, RunContext, Spec,
+        Text, TextKey, Turn, ViewExtension, WindowId, WindowRequest,
     };
     use masonry::widgets::Flex;
     use masonry_testing::{TestHarness, TestHarnessParams};
     use serde_json::json;
 
-    use super::{answered, asked_over, look, not_browsed_site, refresh_view, take_requests};
+    use super::{
+        Act, Ask, Ending, Leave, answered, asked_over, look, not_browsed_site, refresh_view,
+        take_requests,
+    };
+    use crate::shell::groups::Came;
     use crate::shell::{OpenFrom, Shell};
     use crate::testing::default_property_set;
     use crate::view::tests::{File, Stub, three_pages};
@@ -5486,14 +6397,122 @@ mod tests {
         assert_eq!(wide(1280, Some(2), 2.0), None, "passed on once");
     }
 
-    /// The driver's round on the test harness: the jobs settle, the requests are taken (a
-    /// Quit closes the session's windows and ends the application), the view is refreshed, the
-    /// widgets' actions go to the shell; whether a widget acted, and whether the round ended
-    /// the application.
-    fn round(harness: &mut TestHarness<Flex>, shell: &mut Shell, window: WindowId) -> (bool, bool) {
+    /// The documents this extension has unsaved work in.
+    struct Works(Arc<Mutex<Vec<DocumentId>>>);
+
+    impl Extension for Works {
+        fn name(&self) -> &'static str {
+            "works"
+        }
+
+        fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+            r.program_attendant("test.works", Box::new(Works(Arc::clone(&self.0))))
+        }
+    }
+
+    impl Attendant for Works {
+        fn unsaved(&self, _: WindowId, document: DocumentId) -> Option<Text> {
+            let works = self.0.lock().expect("whole").contains(&document);
+            works.then(|| Text::Plain("1 note".to_string()))
+        }
+
+        fn turn(&mut self, _: &mut Attending<'_>) -> Turn {
+            Turn::default()
+        }
+    }
+
+    /// a document and a file for the tool of the window, dropped together over unsaved work.
+    /// Defect: a command that acts on the document being left.
+    #[test]
+    fn a_group_waits_for_the_answer_about_unsaved_work() {
+        let (open, other) = (
+            File::new("group-over-work", &three_pages()),
+            File::new("group-that-comes", &three_pages()),
+        );
+        let curve = other.path().with_extension("csv");
+        std::fs::write(&curve, ifpdf_view_document::testing::made_csv()).expect("written");
+        let works = Arc::new(Mutex::new(Vec::new()));
+        let (mut shell, window) = one_window(Some(&Works(Arc::clone(&works))));
+        shell.open_path(window, open.path(), OpenFrom::CommandLine);
         shell.settle();
-        let (quit, _) = take_requests(shell);
-        if quit {
+        let id = "app.files.inside".to_string();
+        let settings = json!({ "in": "this-window" });
+        shell.run(window, Invocation { id, settings });
+        let id = "check.pick".to_string();
+        let settings = json!({ "id": FLEXO, "on": true });
+        shell.run(window, Invocation { id, settings });
+        let shown = |shell: &Shell| {
+            let view = shell.session().view(window).expect("the window");
+            view.document().expect("a document")
+        };
+        let first = shown(&shell);
+        works.lock().expect("whole").push(first);
+        shell.settle();
+
+        let mut ending = Ending::default();
+        let mut round = |shell: &mut Shell, yes: Option<bool>| {
+            if let Some(yes) = yes {
+                ending.answer(yes);
+            }
+            take_requests(shell, &mut ending, None, Instant::now()).0
+        };
+        let ask = Act::Ask {
+            ask: Ask::Unsaved,
+            forward: true,
+        };
+        let paths = vec![other.path().to_path_buf(), curve.clone()];
+        for goes in [false, true] {
+            shell.ran.clear();
+            let group = shell.group(window, Came::new(paths.clone(), OpenFrom::Drop));
+            let together = shell.open_here(window, &group);
+            shell.keep(together);
+            assert_eq!(round(&mut shell, None), ask);
+            assert_eq!(shell.ran, [], "nothing before the answer");
+            if goes {
+                (shell.session_mut()).answer_unsaved(Some(window), false);
+                let leave = Leave::File(window);
+                assert_eq!(round(&mut shell, Some(true)), Act::Go(leave));
+                shell.go_on(window);
+            } else {
+                assert_eq!(round(&mut shell, Some(false)), Act::Stay(None));
+                shell.go_on(window);
+            }
+            let settings = json!({ "path": curve });
+            let id = "flexo.curve".to_string();
+            let opens = Invocation::open_path(&other.path().to_string_lossy());
+            let both = vec![Invocation { id, settings }, opens];
+            assert_eq!(shell.ran, if goes { both } else { Vec::new() });
+            shell.settle();
+            assert_eq!(shown(&shell) != first, goes);
+        }
+        std::fs::remove_file(&curve).ok();
+
+        // A save that fails after that leaving is over: a Quit much later is not for it.
+        shell.run(window, Invocation::bare("app.keys.duplicate"));
+        let nowhere = other.path().with_extension("nowhere").join("keys.json");
+        let settings = json!({ "path": nowhere });
+        let id = "app.keys.export".to_string();
+        shell.run(window, Invocation { id, settings });
+        shell.settle();
+        let note = shell.session().keys_note();
+        assert!(matches!(note, Some(KeysNote::Failed(_))), "{note:?}");
+        assert!(!shell.session().at_risk().file);
+        assert_eq!(round(&mut shell, None), Act::Nothing);
+        shell.run(window, Invocation::bare(QUIT.as_str()));
+        assert_eq!(round(&mut shell, None), Act::End);
+    }
+
+    /// The driver's round on the test harness: the jobs settle, the requests are taken (the
+    /// program's end closes the session's windows), the view is refreshed, the widgets' actions go
+    /// to the shell; whether a widget acted, and what comes of the end, with the other requests.
+    fn round(
+        harness: &mut TestHarness<Flex>,
+        (shell, ending): (&mut Shell, &mut Ending),
+        window: WindowId,
+    ) -> (bool, Act, Vec<WindowRequest>) {
+        shell.settle();
+        let (act, requests) = take_requests(shell, ending, None, Instant::now());
+        if act == Act::End {
             shell.quit();
         }
         let _ = refresh_view(harness, shell, window);
@@ -5505,12 +6524,13 @@ mod tests {
                 shell.input(window, input);
             }
         }
-        (acted, quit)
+        (acted, act, requests)
     }
 
     /// Quit with a document shown: the driver's rounds settle, as they do before it,
     /// and Quit's round ends the application
-    /// (the re-check's process waited for the next event).
+    /// (the re-check's process waited for the next event). With a report typed Quit's round closes
+    /// nothing and keeps the round's other request; the answer's round ends the application.
     #[test]
     fn quit_settles() {
         let file = File::new("quit", &three_pages());
@@ -5532,13 +6552,14 @@ mod tests {
         params.window_size = (800, 600).into();
         let mut harness = TestHarness::create_with(default_property_set(), center, params);
         shell.open_path(window, file.path(), OpenFrom::CommandLine);
+        let mut ending = Ending::default();
         // Rounds until no widget acts (at most 100): whether they settled, and whether one of
         // them ended the application.
-        let settle = |harness: &mut TestHarness<Flex>, shell: &mut Shell| {
+        let mut settle = |harness: &mut TestHarness<Flex>, shell: &mut Shell| {
             let mut ended = false;
             for _ in 0..100 {
-                let (acted, quit) = round(harness, shell, window);
-                ended |= quit;
+                let (acted, act, _) = round(harness, (shell, &mut ending), window);
+                ended |= act == Act::End;
                 if !acted {
                     return (true, ended);
                 }
@@ -5554,6 +6575,22 @@ mod tests {
         let (settled, ended) = settle(&mut harness, &mut shell);
         assert!(settled, "Quit's rounds settle");
         assert!(ended, "Quit's round ends the application");
+        assert!(shell.session().windows().is_empty());
+
+        let window = shell.open_window();
+        let id = "report.edit".to_string();
+        let settings = serde_json::json!({ "title": "The page is black" });
+        shell.run(window, Invocation { id, settings });
+        shell.run(window, Invocation::bare("help.about"));
+        shell.run(window, Invocation::bare(QUIT.as_str()));
+        let mut ending = Ending::default();
+        let (_, act, requests) = round(&mut harness, (&mut shell, &mut ending), window);
+        assert!(matches!(act, Act::Ask { forward: true, .. }), "{act:?}");
+        assert_eq!(requests, [WindowRequest::Show(AppWindow::About)]);
+        assert_eq!(shell.session().windows(), [window]);
+        ending.answer(true);
+        let (_, act, _) = round(&mut harness, (&mut shell, &mut ending), window);
+        assert_eq!(act, Act::End);
         assert!(shell.session().windows().is_empty());
     }
 
@@ -5584,7 +6621,8 @@ mod tests {
         meanwhile: impl FnOnce(&mut Shell),
     ) {
         shell.run(window, Invocation::bare(id));
-        let (_, requests) = take_requests(shell);
+        let ending = &mut Ending::default();
+        let (_, requests) = take_requests(shell, ending, None, Instant::now());
         let [
             WindowRequest::SaveFile {
                 invocation, key, ..
@@ -5649,6 +6687,96 @@ mod tests {
             open(shell, &one);
         });
         assert_eq!((message(&shell, window), log.exists()), (None, true));
+    }
+
+    /// An extension with a command of a document that takes several files, asked for by the dialog.
+    struct Picks;
+
+    impl Extension for Picks {
+        fn name(&self) -> &'static str {
+            "picks"
+        }
+
+        fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+            r.command(Picks)?;
+            r.texts(Language::ENGLISH, "command-picks-add = Add\n")
+        }
+    }
+
+    /// The settings of `picks.add`: the files, or none, and the dialog asks.
+    #[derive(Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    struct Picked {
+        paths: Option<Vec<String>>,
+    }
+
+    impl Command for Picks {
+        type Settings = Picked;
+        type Output = NoOutput;
+
+        fn spec(&self) -> Spec {
+            Spec::new(CommandId::new("picks.add"))
+        }
+
+        fn run(&self, cx: &mut RunContext<'_>, picked: Picked) -> Result<NoOutput, Error> {
+            if picked.paths.is_none() {
+                cx.request(WindowRequest::OpenFile {
+                    window: cx.window().expect("a window"),
+                    invocation: Invocation::bare("picks.add"),
+                    key: "paths",
+                    extensions: &["pdf"],
+                    several: true,
+                });
+            }
+            Ok(NoOutput {})
+        }
+    }
+
+    /// several files chosen in a dialog run the command once, with all of them, over the
+    /// document it was asked over; with another one there by then, or its window closed, it does not
+    /// run, and the window says how many files nothing was done with.
+    #[test]
+    fn several_files_run_a_command_once() {
+        let [one, two] = ["several-one", "several-two"].map(|name| File::new(name, &three_pages()));
+        let (mut shell, window) = one_window(Some(&Picks));
+        let picked = ["/b.pdf", "/a.pdf", "/c.pdf"].map(PathBuf::from);
+        let mut picks = |open_then: Option<&File>, closed: bool| {
+            shell.open_path(window, one.path(), OpenFrom::Drop);
+            shell.settle();
+            shell.run(window, Invocation::bare("picks.add"));
+            let (_, requests) =
+                take_requests(&mut shell, &mut Ending::default(), None, Instant::now());
+            let [
+                WindowRequest::OpenFile {
+                    invocation,
+                    key,
+                    several,
+                    ..
+                },
+            ] = &requests[..]
+            else {
+                panic!("{requests:?}");
+            };
+            let document = asked_over(&shell, window, invocation);
+            if let Some(file) = open_then {
+                shell.open_path(window, file.path(), OpenFrom::Drop);
+                shell.settle();
+            }
+            let run = crate::dialog::chosen(invocation.clone(), (key, *several), &picked);
+            shell.ran.clear();
+            let windows = ((!closed).then_some(window), Some(window));
+            let run = (run.expect("they are chosen"), *key);
+            answered(&mut shell, windows, run, document.as_ref());
+            (std::mem::take(&mut shell.ran), message(&shell, window))
+        };
+        let run = Invocation {
+            id: "picks.add".to_string(),
+            settings: json!({ "paths": ["/b.pdf", "/a.pdf", "/c.pdf"] }),
+        };
+        assert_eq!(picks(None, false), (vec![run], None));
+        let another = Error::new("window.another.several").arg("number", 3);
+        assert_eq!(picks(Some(&two), false), (vec![], Some(another)));
+        let closed = Error::new("window.closed.several").arg("number", 3);
+        assert_eq!(picks(None, true), (vec![], Some(closed)));
     }
 
     /// An extension whose command hands a payment page to the browser.
@@ -5719,7 +6847,8 @@ mod tests {
         let (told, report) = tracing::subscriber::with_default(subscriber, || {
             let (mut shell, window) = one_window(Some(&Pays));
             shell.run(window, Invocation::bare("pays.page"));
-            let (_, requests) = take_requests(&mut shell);
+            let ending = &mut Ending::default();
+            let (_, requests) = take_requests(&mut shell, ending, None, Instant::now());
             let [WindowRequest::Browse { address, .. }] = &requests[..] else {
                 panic!("{requests:?}");
             };

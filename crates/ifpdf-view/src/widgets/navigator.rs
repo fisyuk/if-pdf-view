@@ -472,9 +472,11 @@ pub(crate) struct ZoomSlider {
     percent: String,
     /// Whether Tab comes to it and its own keys move it.
     keys: bool,
+    /// How far a key or a screen reader moves the knob.
+    step: f64,
 }
 
-/// How far a key or a screen reader moves the knob.
+/// How far a key or a screen reader moves the knob, unless the slider has its own.
 const STEP: f64 = 0.05;
 
 impl ZoomSlider {
@@ -484,7 +486,13 @@ impl ZoomSlider {
             name,
             percent,
             keys: false,
+            step: STEP,
         }
+    }
+
+    /// Its keys move the knob by `step` of the rail.
+    pub(crate) fn step(self, step: f64) -> ZoomSlider {
+        ZoomSlider { step, ..self }
     }
 
     pub(crate) fn with_keys(self) -> ZoomSlider {
@@ -496,12 +504,22 @@ impl ZoomSlider {
         ctx.set_handled();
     }
 
+    /// [`ZoomSlider::set`], its name too.
+    pub(crate) fn named(this: &mut WidgetMut<'_, Self>, at: f64, name: &str, shown: &str) {
+        if this.widget.name != name {
+            this.widget.name = name.to_string();
+            this.ctx.request_accessibility_update();
+        }
+        ZoomSlider::set(this, at, shown.to_string());
+    }
+
     /// Moves the knob; a drag goes on.
     pub(crate) fn set(this: &mut WidgetMut<'_, Self>, at: f64, percent: String) {
         if this.widget.at != at || this.widget.percent != percent {
             this.widget.at = at;
             this.widget.percent = percent;
             this.ctx.request_render();
+            this.ctx.request_accessibility_update();
         }
     }
 }
@@ -545,8 +563,8 @@ impl Widget for ZoomSlider {
         }
         let Key::Named(named) = &key.key else { return };
         let to = match named {
-            NamedKey::ArrowRight | NamedKey::ArrowUp => self.at + STEP,
-            NamedKey::ArrowLeft | NamedKey::ArrowDown => self.at - STEP,
+            NamedKey::ArrowRight | NamedKey::ArrowUp => self.at + self.step,
+            NamedKey::ArrowLeft | NamedKey::ArrowDown => self.at - self.step,
             NamedKey::Home => 0.0,
             NamedKey::End => 1.0,
             _ => return,
@@ -561,8 +579,8 @@ impl Widget for ZoomSlider {
         event: &AccessEvent,
     ) {
         match event.action {
-            Action::Increment if self.keys => self.slide(ctx, self.at + STEP),
-            Action::Decrement if self.keys => self.slide(ctx, self.at - STEP),
+            Action::Increment if self.keys => self.slide(ctx, self.at + self.step),
+            Action::Decrement if self.keys => self.slide(ctx, self.at - self.step),
             _ => {}
         }
     }

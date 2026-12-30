@@ -1,8 +1,9 @@
 //! The area of the page a window shows: the crop box, or with "Show
 //! Whole Media Box" (`view.media`) the whole media box, of the same open document.
 //! The wish is the
-//! window's, never stored. A turn of the switch acts at once, or as soon as another file on its way
-//! into the window is read ([`Session::turn_area`]): it keeps what the person has there and what is
+//! window's, never stored. A turn of the switch acts at once ([`Session::turn_area`]); as soon as
+//! the first of another file's reading is over; in a document of more pages than [`AT_ONCE`] once
+//! its boxes are read, by a job ([`Session::turn_long`]). It keeps what the person has there and what is
 //! known of the file.
 
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 use ifpdf_view_document::{Document, GivenProfile};
 
 use super::meter::MeterMark;
+use super::thumbnails::AT_ONCE;
 use super::{
     DocumentId, Kind, Next, Open, Session, View, WindowId, draw_error, guarded, raise_picture,
     refuse_page, trial,
@@ -25,6 +27,17 @@ pub(crate) struct Shows {
     pub limit: u64,
     pub whole: bool,
     pub given: Option<Arc<GivenProfile>>,
+}
+
+/// `document` by the area wished, `whole` the media box; as it is where that would read the boxes of
+/// more pages than [`AT_ONCE`] here, on the interface's thread.
+pub(super) fn wished(document: &Document, whole: bool) -> Document {
+    let at_once = document.page_count() <= AT_ONCE || document.cropped_known().is_some();
+    document.by_media(if at_once {
+        whole
+    } else {
+        document.shows_media()
+    })
 }
 
 /// `view.media`'s act: the whole media box wished in the window as `shown` says, or the other way
@@ -123,19 +136,41 @@ impl Session {
 
     /// Shows the document of `window` by the area the window wishes, where that is another one
     /// ([`Document::by_media`]). A document on its way into the window is shown so as it comes. While
-    /// its file is read the one shown stands still: no other picture of it could be drawn, so it
-    /// keeps the one it has and is turned once the reading is over, if it is still there.
+    /// the one shown stands still for the first of a reading, no other picture of it could be drawn, so
+    /// it keeps the one it has and is turned once it lives again, if it is still there. A long one
+    /// whose boxes are not read yet is turned by [`Session::turn_long`].
     pub(super) fn turn_area(&mut self, window: WindowId) {
         let view = self.views.get(&window).filter(|view| !view.stands_still());
         let turned = view.and_then(|view| {
             let id = view.document?;
             let shown = &self.documents.get(&id)?.document;
-            let document = shown.by_media(view.whole_media);
+            let document = wished(shown, view.whole_media);
             (document.shows_media() != shown.shows_media()).then_some((id, document))
         });
         if let Some((id, document)) = turned {
             self.telling_links(|session| session.show_area(window, id, document));
         }
+    }
+
+    /// Turns the windows that wish the whole media box and show a document whose boxes have been read
+    /// since, whole or not; whether there is one.
+    pub(super) fn turn_long(&mut self) -> bool {
+        let waits = |view: &View| {
+            let open = view.document.and_then(|id| self.documents.get(&id));
+            view.whole_media
+                && !view.stands_still()
+                && open.is_some_and(|open| {
+                    !open.document.shows_media() && open.document.cropped_known() == Some(true)
+                })
+        };
+        let windows: Vec<WindowId> = (self.views.iter())
+            .filter(|(_, view)| waits(view))
+            .map(|(window, _)| *window)
+            .collect();
+        for window in &windows {
+            self.turn_area(*window);
+        }
+        !windows.is_empty()
     }
 
     /// Shows `document`, the one of number `old` by its other area. Nothing is opened, read or
@@ -209,7 +244,7 @@ impl Session {
                 Err(error) => refuse_page(view, &error),
             }
         }
-        self.drop_unused_with(old_view);
+        self.drop_unused_with(old_view, Vec::new());
         self.drop_and_reclaim(found, true);
         self.ask_information(id);
         self.refresh_inks(window);

@@ -72,6 +72,8 @@ fn a_refusal_on_the_way() {
     for (case, (scheme, port), blocked) in [
         ("407", http(407), Some(Blocked::ProxyPassword)),
         ("403", http(403), Some(Blocked::Proxy)),
+        ("408", http(408), None),
+        ("429", http(429), None),
         ("502", http(502), None),
         (
             "a refused password",

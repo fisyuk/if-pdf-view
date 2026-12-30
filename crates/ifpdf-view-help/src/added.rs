@@ -15,6 +15,7 @@ pub struct Added {
     /// Who adds it: named in a refusal and in the place of a problem.
     pub by: &'static str,
 
+
     pub pages: &'static [(&'static str, &'static [u8])],
     /// What's New: an entry's name, bytes, number and date (`2026-12-22`).
     pub entries: &'static [(&'static str, &'static [u8], u32, &'static str)],
@@ -28,6 +29,10 @@ pub struct Added {
 
 /// Who brings View's own files, as the registrar names View's extension.
 const VIEW: &str = "view";
+
+/// The one page of View's that a module may bring in its place: how the program is installed, which
+/// a program built on View has its own way of. Its line of the contents and the links to it stay.
+const OWN: &str = "installing";
 
 /// A block of a module's lines with its place in View's contents.
 struct Placed {
@@ -93,6 +98,7 @@ impl Help {
                 }
             };
             let first = match self.pages.get(id) {
+                Some(files) if id == OWN && files.by.is_none() => None,
                 Some(files) => Some(files.by.unwrap_or(VIEW)),
                 None => RESERVED.contains(&id).then_some(VIEW),
             };

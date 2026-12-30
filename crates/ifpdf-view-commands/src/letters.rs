@@ -100,6 +100,16 @@ impl Session {
         held.ok()
     }
 
+    /// The tab of `window` is hidden: the job in flight stops, to be asked again when it is shown. What is
+    /// held stays.
+    pub(super) fn leave_letters(&mut self, window: WindowId) {
+        let reads = (self.views.get(&window)).is_some_and(|view| self.reads(window, view));
+        if reads && let Some(view) = self.views.get_mut(&window) {
+            view.letters.reset();
+            self.stop_jobs(window, Some(Kind::Letters));
+        }
+    }
+
     /// The user's stop holds the job in flight; with none in flight it holds nothing.
     pub(super) fn hold_letters(&mut self, window: WindowId) {
         let reads = (self.views.get(&window)).is_some_and(|view| self.reads(window, view));
@@ -130,7 +140,7 @@ impl Session {
             let reads = self.reads(window, view);
             let wanted = self.letters_wanted(window, view);
             let waits = view.letters.stopped && matches!(view.state, DrawState::Stopped);
-            if wanted && !view.stands_still() && view.letters.held.is_none() && !reads && !waits {
+            if wanted && !view.asks_nothing() && view.letters.held.is_none() && !reads && !waits {
                 self.start_letters(window, key, jobs);
             } else if !wanted && let Some(view) = self.views.get_mut(&window) {
                 view.letters.stopped = false;
@@ -235,7 +245,7 @@ impl Session {
         let device = view.device()?;
         let scale = (device[0] * device[3] - device[1] * device[2]).abs().sqrt();
         // A logical pixel in shown points, then in user units.
-        let reach = CLICK * 72.0 * view.area.scale / f64::from(view.ppi()) / scale;
+        let reach = CLICK * 72.0 * view.area.scale / f64::from(view.window_ppi()) / scale;
         let shown = |run: &LetterRun| {
             let set = run.inks.and_then(|index| held.inks.get(index as usize));
             set.is_none_or(|set| reads(set, &view.inks))

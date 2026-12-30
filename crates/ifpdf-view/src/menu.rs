@@ -18,6 +18,7 @@
 //! whatever has them, before the menu sees them, and a click in the menu reaches the field by the
 //! event loop (`platform::macos`).
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
@@ -25,13 +26,15 @@ use ifpdf_view_commands::HelpTextStep;
 pub(crate) use ifpdf_view_commands::Platform;
 use ifpdf_view_commands::updates::UPDATE_CHECK;
 use ifpdf_view_commands::{
-    ABOUT, APP_EXTENSIONS, APP_SETTINGS, CHECK_PICK, Chord, Invocation, Key, LINK, MenuEntry,
-    MenuId, Mods, QUIT, RECENT_CLEAR, SECTION_FOLD, SECTION_FULL, SECTION_MOVE, SMOOTHING_GROUP,
-    SMOOTHING_SET, SmoothingMode, TOOL_PICK, Text, TextKey, UNLINK, WINDOW_DRAWER, WINDOW_FRONT,
-    WINDOW_SECTION, WINDOW_SIDE, WINDOW_TOOLBAR, WindowId, visible_drawers,
+    ABOUT, APP_EXTENSIONS, APP_SETTINGS, CHECK_PICK, CLOSE_ALL_TABS, CLOSE_WINDOW, Chord,
+    CommandId, Invocation, Key, LINK, LINK_ALONE, MenuEntry, MenuId, Mods, QUIT, RECENT_CLEAR,
+    SECTION_FOLD, SECTION_FULL, SECTION_MOVE, SMOOTHING_GROUP, SMOOTHING_SET, SmoothingMode,
+    TAB_BLINK, TAB_CLOSE_OTHERS, TAB_MOVE, TOOL_PICK, Text, TextKey, Texts, UNLINK,
+    WINDOW_COMPARISON_BAR, WINDOW_DRAWER, WINDOW_FRONT, WINDOW_SECTION, WINDOW_SIDE,
+    WINDOW_TOOLBAR, WindowId, visible_drawers,
 };
-use masonry::core::WidgetId;
-use masonry::kurbo::Point;
+use masonry::core::{FromDynWidget, NewWidget, SubwindowType, Widget, WidgetId, WidgetTag};
+use masonry::kurbo::{Point, Rect};
 use serde_json::json;
 
 use crate::help_window::Sheet;
@@ -40,6 +43,7 @@ use crate::shell::Shell;
 use crate::view::Tree;
 use crate::widgets::menu_bar::bar_rows;
 use crate::widgets::text_edit::TextEdit;
+use crate::widgets::tool_menu::ToolMenu;
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 use crate::windows::Fields;
 
@@ -242,7 +246,7 @@ fn joined(groups: Vec<Vec<Item>>) -> Vec<Item> {
     items
 }
 
-fn run(id: &str, settings: serde_json::Value) -> Invocation {
+pub(crate) fn run(id: &str, settings: serde_json::Value) -> Invocation {
     Invocation {
         id: id.to_string(),
         settings,
@@ -254,12 +258,17 @@ const WINDOWS_MOST: usize = 9;
 /// The most characters of a window's name in its row.
 const NAME_MOST: usize = 50;
 
-/// The document windows in the order they were opened, each by the name its rows have, two of one
+/// The open documents in the order they were opened, each by the name its rows have, two of one
 /// name numbered.
 pub(crate) fn window_names(shell: &Shell) -> Vec<(WindowId, String)> {
+    names_by(shell, shortened)
+}
+
+/// [`window_names`], each name brought to its length by `short`: the row of tabs has its own.
+pub(crate) fn names_by(shell: &Shell, short: impl Fn(&str) -> String) -> Vec<(WindowId, String)> {
     let open = shell.session().windows();
     let names: Vec<String> = (open.iter())
-        .map(|id| shortened(shell.document_name(*id).unwrap_or(shell.name())))
+        .map(|id| short(shell.document_name(*id).unwrap_or(shell.name())))
         .collect();
     (open.iter().zip(&names).enumerate())
         .map(|(at, (id, name))| {
@@ -273,24 +282,110 @@ pub(crate) fn window_names(shell: &Shell) -> Vec<(WindowId, String)> {
         .collect()
 }
 
-/// The rows of the open document windows (Windows and Linux; macOS lists them by itself), in the
-/// order they were opened, the one of `window` checked and always among them.
-fn open_windows(shell: &Shell, window: WindowId) -> Vec<Item> {
-    let mut rows = window_names(shell);
-    let own = rows.iter().position(|(id, _)| *id == window);
-    if let Some(own) = own.filter(|own| *own >= WINDOWS_MOST) {
-        rows.swap(WINDOWS_MOST - 1, own);
+/// The rows of the open documents, one group for each window in the order they were opened, the one of
+/// `window` checked and always among them. macOS lists the windows by itself: there the rows are the
+/// tabs of the window in front alone, where it has several.
+fn open_windows(shell: &Shell, window: WindowId, platform: Platform) -> Vec<Vec<Item>> {
+    let session = shell.session();
+    let mut open: Vec<WindowId> = match platform {
+        Platform::MacOs => session.tabs(window).to_vec(),
+        _ => (session.rows().into_iter())
+            .flat_map(|row| session.row_tabs(row))
+            .copied()
+            .collect(),
+    };
+    if platform == Platform::MacOs && open.len() < 2 {
+        return Vec::new();
     }
-    rows.truncate(WINDOWS_MOST);
-    rows.into_iter()
-        .map(|(id, title)| Item::Run {
-            title,
-            run: run(WINDOW_FRONT.as_str(), json!({ "window": id.0 })),
+    let own = open.iter().position(|id| *id == window);
+    if let Some(own) = own.filter(|own| *own >= WINDOWS_MOST) {
+        open.swap(WINDOWS_MOST - 1, own);
+    }
+    open.truncate(WINDOWS_MOST);
+    let names = window_names(shell);
+    let item = |id: &WindowId| Item::Run {
+        title: name_of(&names, *id),
+        run: front(*id),
+        chord: None,
+        checked: Some(*id == window),
+        enabled: true,
+    };
+    open.chunk_by(|a, b| session.row(*a) == session.row(*b))
+        .map(|row| row.iter().map(item).collect())
+        .collect()
+}
+
+fn name_of(names: &[(WindowId, String)], window: WindowId) -> String {
+    let name = names.iter().find(|(id, _)| *id == window);
+    name.map(|(_, name)| name.clone()).unwrap_or_default()
+}
+
+/// Move Tab to Window: the other windows, each by the name of the document it shows.
+fn other_windows(shell: &Shell, window: WindowId) -> Vec<Item> {
+    let session = shell.session();
+    let names = window_names(shell);
+    (session.rows().into_iter())
+        .filter(|row| Some(*row) != session.row(window))
+        .filter_map(|row| session.row_shown(row))
+        .map(|to| Item::Run {
+            title: name_of(&names, to),
+            run: run(TAB_MOVE.as_str(), json!({ "to": to.0 })),
             chord: None,
-            checked: Some(id == window),
+            checked: None,
             enabled: true,
         })
         .collect()
+}
+
+/// The menu of a tab, whose rows run in its document.
+pub(crate) fn tab_entries() -> Vec<MenuEntry> {
+    let entry = |label, id: CommandId| MenuEntry::Run {
+        label: Text::Key(label),
+        run: Invocation::bare(id.as_str()),
+        checked: None,
+        swatch: None,
+    };
+    vec![
+        entry(TextKey::message("menu-close-tab"), CLOSE_WINDOW),
+        entry(TextKey::command_title(TAB_CLOSE_OTHERS), TAB_CLOSE_OTHERS),
+        MenuEntry::Separator,
+        entry(TextKey::message("menu-tab-new-window"), TAB_MOVE),
+    ]
+}
+
+/// The list of the documents in the window of `window`, the one shown checked.
+pub(crate) fn all_tabs(shell: &Shell, window: WindowId) -> Vec<MenuEntry> {
+    let names = window_names(shell);
+    let tabs = shell.session().tabs(window).iter();
+    tabs.map(|tab| MenuEntry::Run {
+        label: Text::Plain(name_of(&names, *tab)),
+        run: front(*tab),
+        checked: Some(*tab == window),
+        swatch: None,
+    })
+    .collect()
+}
+
+/// The speeds of the blinking of two files, in milliseconds.
+const SPEEDS: [u32; 6] = [300, 500, 800, 1000, 1500, 2000];
+
+/// A row for each of [`SPEEDS`]: its words, what it runs, whether it is the one kept.
+fn speed_rows(shell: &Shell) -> impl Iterator<Item = (Text, Invocation, bool)> {
+    let kept = shell.session().blink_every();
+    SPEEDS.into_iter().map(move |every| {
+        let seconds = (f64::from(every) / 1000.0).to_string();
+        let words = Text::Message {
+            key: TextKey::message("menu-blink-every"),
+            args: vec![("seconds", seconds)],
+        };
+        let run = run(TAB_BLINK.as_str(), json!({ "every": every }));
+        (words, run, every == kept)
+    })
+}
+
+/// The command that brings the document of `window` to the front.
+pub(crate) fn front(window: WindowId) -> Invocation {
+    run(WINDOW_FRONT.as_str(), json!({ "window": window.0 }))
 }
 
 /// Window › Link With: a row for each window that `window` can be linked with, by its
@@ -309,7 +404,7 @@ fn link_rows(shell: &Shell, window: WindowId) -> Vec<(String, Invocation, bool)>
         .collect()
 }
 
-/// The menu of a linked window's sign: the rows of Link With, a line, Unlink.
+/// The menu of a linked window's sign: the rows of Link With, a line, Unlink, whether it moves alone.
 pub(crate) fn link_entries(shell: &Shell, window: WindowId) -> Vec<MenuEntry> {
     let rows = link_rows(shell, window).into_iter();
     let mut entries: Vec<MenuEntry> = rows
@@ -329,7 +424,127 @@ pub(crate) fn link_entries(shell: &Shell, window: WindowId) -> Vec<MenuEntry> {
         checked: None,
         swatch: None,
     });
+    entries.push(MenuEntry::Run {
+        label: Text::Key(TextKey::command_title(LINK_ALONE)),
+        run: Invocation::bare(LINK_ALONE.as_str()),
+        checked: Some(shell.session().linked_alone(window)),
+        swatch: None,
+    });
     entries
+}
+
+/// The menu of a row that the menu key opens: what its right click runs,
+/// checked where the row is `selected`; then of a row in an order of the person's the moves up and
+/// down.
+pub(crate) fn row_entries(
+    context: &Invocation,
+    selected: bool,
+    moves: [Option<Invocation>; 2],
+) -> Vec<MenuEntry> {
+    let entry = |label, run, checked| MenuEntry::Run {
+        label: Text::Key(label),
+        run,
+        checked,
+        swatch: None,
+    };
+    let title = TextKey::message(format!("command-{}", context.id.replace('.', "-")));
+    let mut entries = vec![entry(title, context.clone(), Some(selected))];
+    let moves = (["row-move-up", "row-move-down"].into_iter()).zip(moves);
+    let moves: Vec<_> = moves
+        .filter_map(|(label, run)| Some(entry(TextKey::message(label), run?, None)))
+        .collect();
+    if !moves.is_empty() {
+        entries.push(MenuEntry::Separator);
+        entries.extend(moves);
+    }
+    entries
+}
+
+/// What the menu key at a row asked for: the row, its box in the window, what its right click runs and
+/// whether it is selected.
+pub(crate) struct RowAsked {
+    pub row: WidgetId,
+    pub of: Rect,
+    pub context: Invocation,
+    pub selected: bool,
+}
+
+/// The menu of a row in a window that keeps it itself, a panel's own and Settings: asked for by
+/// the row, opened and taken away by the window's next round.
+#[derive(Default)]
+pub(crate) struct RowMenu {
+    asked: Cell<Option<RowAsked>>,
+    /// The row it is open of, while it is.
+    row: Cell<Option<WidgetId>>,
+}
+
+impl RowMenu {
+    pub(crate) fn ask(&self, asked: RowAsked) {
+        self.asked.set(Some(asked));
+    }
+
+    /// The row whose menu is open.
+    pub(crate) fn row(&self) -> Option<WidgetId> {
+        self.row.get()
+    }
+
+    /// The row is another widget now, made anew, or gone, and the menu goes with it.
+    pub(crate) fn follows(&self, row: Option<WidgetId>) {
+        self.row.set(row);
+    }
+
+    /// The menu closed: the row, which is to have the focus again.
+    pub(crate) fn closed(&self) -> Option<WidgetId> {
+        self.row.take()
+    }
+
+    /// Takes away the menu that is over, and opens the one asked for, attached to the `root`.
+    pub(crate) fn refresh<W: Widget + FromDynWidget + ?Sized>(
+        &self,
+        tree: &mut impl Tree,
+        root: WidgetTag<W>,
+        texts: &Texts,
+    ) {
+        let asked = self.asked.take();
+        if self.row.get().is_none() || asked.is_some() {
+            tree.edit(root, |mut root| {
+                if let Some(id) = root.ctx.get_attached_subwindow::<ToolMenu>() {
+                    root.ctx.remove_subwindow(id);
+                }
+            });
+        }
+        if let Some(asked) = asked {
+            let entries = row_entries(&asked.context, asked.selected, [None, None]);
+            let menu = ToolMenu::of_row(crate::frame::menu_rows(texts, &entries), asked.of);
+            let menu = menu.named(row_name(tree, asked.row));
+            self.row.set(Some(asked.row));
+            tree.edit(root, |mut root| {
+                let menu = NewWidget::new(menu);
+                (root.ctx).create_attached_subwindow(SubwindowType::Other, menu, Point::ZERO);
+            });
+        }
+    }
+}
+
+/// The name of a row, by which its menu is told: the words that name the row itself.
+pub(crate) fn row_name(tree: &impl Tree, row: WidgetId) -> String {
+    use crate::widgets::elided::Elided;
+    use crate::widgets::ink_row::InkRow;
+    let named = tree.look(row, |row| {
+        let row = row.downcast::<InkRow>();
+        row.map_or_else(Vec::new, |row| row.inner().words().to_vec())
+    });
+    let word = |id: &WidgetId| {
+        let text = tree.look(*id, |word| {
+            let label = word.downcast::<masonry::widgets::Label>();
+            let label = label.map(|label| label.inner().text().to_string());
+            let elided = || Some(word.downcast::<Elided>()?.inner().text().to_string());
+            label.or_else(elided)
+        });
+        text.flatten()
+    };
+    let words: Vec<String> = named.iter().flatten().filter_map(word).collect();
+    words.join(" ")
 }
 
 /// `name` of at most [`NAME_MOST`] characters: a longer one loses its middle, so that its end and
@@ -434,17 +649,21 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
     // its rows has it, and the window runs the command's first keys.
     let caught = Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::Minus);
     let caught = keys.run_of(caught).filter(|_| mac).map(|run| (run, caught));
+    let several = session.tabs(window).len() > 1;
     for spec in registrar.registry().specs() {
         let Some(place) = spec.menu else { continue };
         if mac && spec.id == ifpdf_view_commands::MINIMIZE {
             continue;
         }
-        if !session.offers(spec.id.as_str()) {
+        if !session.offers(spec.id.as_str()) || spec.id == CLOSE_ALL_TABS && !several {
             continue;
         }
         let shown = match spec.id {
             id if id == WINDOW_TOOLBAR => Some((arrangement.map(|a| a.toolbar), "toolbar")),
             id if id == WINDOW_SIDE => Some((arrangement.map(|a| a.side), "side-panel")),
+            id if id == WINDOW_COMPARISON_BAR => {
+                Some((Some(session.comparison_bar()), "comparison-bar"))
+            }
             _ => None,
         };
         let checked = match shown {
@@ -464,6 +683,10 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
             id if id == ABOUT => named("menu-about"),
             id if id == QUIT && platform == Platform::MacOs => named("menu-quit"),
             id if id == QUIT && platform == Platform::Windows => named("menu-exit"),
+            id if id == CLOSE_WINDOW && several => text(&TextKey::message("menu-close-tab")),
+            id if id == CLOSE_WINDOW || id == CLOSE_ALL_TABS => {
+                text(&TextKey::message("menu-close-window"))
+            }
             _ => text(&TextKey::command_title(spec.id)),
         };
         let run = Invocation::bare(spec.id.as_str());
@@ -564,6 +787,46 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
         enabled: session.command_available(window, UNLINK.as_str()),
     };
     add(MenuId::Window, 0, 3, unlink);
+    let alone = Item::Run {
+        title: text(&TextKey::command_title(LINK_ALONE)),
+        run: Invocation::bare(LINK_ALONE.as_str()),
+        chord: keys.of_command(LINK_ALONE.as_str()),
+        checked: Some(session.linked_alone(window)),
+        enabled: session.command_available(window, LINK_ALONE.as_str()),
+    };
+    add(MenuId::Window, 0, 3, alone);
+    // the speeds right after Blink Files.
+    let blinks = session.command_available(window, TAB_BLINK.as_str());
+    let speeds = Item::Submenu {
+        title: text(&TextKey::message("menu-blink-speed")),
+        items: speed_rows(shell)
+            .map(|(words, run, kept)| Item::Run {
+                title: words.words(Some(texts), &language),
+                run,
+                chord: None,
+                checked: Some(kept),
+                enabled: blinks,
+            })
+            .collect(),
+    };
+    add(MenuId::Window, 1, 4, speeds);
+    // the two of Move Tab, before Merge All Windows; no other window, no submenu.
+    let out = Item::Run {
+        title: text(&TextKey::message("menu-tab-new-window")),
+        run: Invocation::bare(TAB_MOVE.as_str()),
+        chord: None,
+        checked: None,
+        enabled: several,
+    };
+    add(MenuId::Window, 1, 5, out);
+    let others = other_windows(shell, window);
+    if !others.is_empty() {
+        let to = Item::Submenu {
+            title: text(&TextKey::message("menu-tab-to-window")),
+            items: others,
+        };
+        add(MenuId::Window, 1, 6, to);
+    }
     // Open Recent after Open…, the newest first, then Clear Menu; none listed, no
     // submenu.
     let recent = session.recent();
@@ -630,7 +893,7 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
             checked: Some(open),
             enabled: true,
         };
-        add(MenuId::Window, 2, order as u16, item);
+        add(MenuId::Window, 3, order as u16, item);
     }
     // Help's two report items run `log.report` with `attach` false and true,
     // after "Save Timing Log…" (order 1) and before the setting (order 2).
@@ -659,7 +922,7 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
             checked: Some(state(section.id).is_some_and(|s| s.open)),
             enabled: true,
         };
-        add(MenuId::Window, 3, order as u16, item);
+        add(MenuId::Window, 4, order as u16, item);
     }
     if !sections.is_empty() {
         let submenu =
@@ -698,9 +961,9 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
                 None,
             )
         });
-        add(MenuId::Window, 4, 0, fold);
-        add(MenuId::Window, 4, 1, up);
-        add(MenuId::Window, 4, 2, down);
+        add(MenuId::Window, 5, 0, fold);
+        add(MenuId::Window, 5, 1, up);
+        add(MenuId::Window, 5, 2, down);
     }
     // Every panel with a full mode, a drawer too.
     let with_full: Vec<_> = panels.iter().filter(|spec| spec.full_mode).collect();
@@ -718,7 +981,7 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
                 })
                 .collect(),
         };
-        add(MenuId::Window, 4, 3, full);
+        add(MenuId::Window, 5, 3, full);
     }
 
     let mut groups: BTreeMap<String, Vec<Vec<Item>>> = BTreeMap::new();
@@ -769,6 +1032,7 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
         ];
         let mut with_system = vec![vec![system(SystemItem::Minimize), system(SystemItem::Zoom)]];
         with_system.append(&mut window_menu);
+        with_system.append(&mut open_windows(shell, window, platform));
         with_system.push(vec![system(SystemItem::BringAllToFront)]);
         window_menu = with_system;
     } else {
@@ -777,7 +1041,7 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
             help.push(first);
         }
         file.extend(groups);
-        window_menu.push(open_windows(shell, window));
+        window_menu.append(&mut open_windows(shell, window, platform));
         application = Vec::new();
     }
     let mut out = Vec::new();
@@ -808,7 +1072,8 @@ pub(crate) mod tests {
 
     use ifpdf_view_commands::{
         APP_EXTENSION, Chord, Invocation, KEYS_SET, Key, Language, MINIMIZE, MenuId, Mods, Origin,
-        Registrar, TOOL_PICK, TextKey, ViewExtension, WindowId, WindowRequest,
+        Registrar, TOOL_PICK, TextKey, ViewExtension, WINDOW_COMPARISON_BAR, WINDOW_SIDE,
+        WINDOW_TOOLBAR, WindowId, WindowRequest, menu_place,
     };
     use ifpdf_view_drawing::EngineRender;
     use ifpdf_view_extension as wire;
@@ -851,27 +1116,48 @@ pub(crate) mod tests {
         items.iter().map(line).collect()
     }
 
-    /// Help on the Web stands after Keyboard Shortcuts; a program without a site has it
-    /// not, and the rest of Help stays.
+    /// the two items of Help that open what a program may not have, the help on its
+    /// site and the list of licenses: without it the item is not there, and the rest of Help stays.
     #[test]
     fn no_site_no_help_on_the_web() {
-        let (mut shell, window) = shell();
-        let help = |shell: &Shell| {
-            let menus = model(shell, window, Platform::Linux);
-            lines(&menu(&menus, MenuId::Help).items)
-        };
-        let with = help(&shell);
-        shell.set_site(false);
-        let without = help(&shell);
-        let at = with.iter().position(|title| title == "Help on the Web");
-        let at = at.expect("Help on the Web");
-        assert_eq!(with[at - 1], "Keyboard Shortcuts");
-        let mut rest = with;
-        rest.remove(at);
-        assert_eq!(without, rest);
-        // Run by its id, it is a command nobody registered, not a switched-off extension's.
-        let refused = shell.try_run(window, Invocation::bare("help.site"));
-        assert_eq!(refused.expect_err("no site").code, "command.unknown");
+        type Tell = fn(&mut Shell, bool);
+        let items: [(&str, &str, &str, Tell); 2] = [
+            (
+                "help.site",
+                "Help on the Web",
+                "Keyboard Shortcuts",
+                Shell::set_site,
+            ),
+            (
+                "help.licenses",
+                "Third-Party Licenses",
+                "-",
+                Shell::set_licenses,
+            ),
+        ];
+        for (id, title, before, tell) in items {
+            let (mut shell, window) = shell();
+            let help = |shell: &Shell| {
+                let menus = model(shell, window, Platform::Linux);
+                lines(&menu(&menus, MenuId::Help).items)
+            };
+            let with = help(&shell);
+            tell(&mut shell, false);
+            let without = help(&shell);
+            let at = with.iter().position(|item| item == title);
+            let at = at.unwrap_or_else(|| panic!("{title}"));
+            assert_eq!(with[at - 1], before);
+            let mut rest = with;
+            rest.remove(at);
+            // The separator goes with the only item of its group.
+            if before == "-" {
+                rest.remove(at - 1);
+            }
+            assert_eq!(without, rest);
+            // Run by its id, it is a command nobody registered, not a switched-off extension's.
+            let refused = shell.try_run(window, Invocation::bare(id));
+            assert_eq!(refused.expect_err(title).code, "command.unknown");
+        }
     }
 
     fn menu(menus: &[Menu], id: MenuId) -> &Menu {
@@ -1048,12 +1334,30 @@ pub(crate) mod tests {
                 })
                 .collect();
             for spec in shell.registrar().registry().specs() {
-                let skipped = platform == Platform::MacOs && spec.id == MINIMIZE;
-                // Unlink stands by hand after Link With, with no place of its own.
-                let placed = spec.menu.is_some() || spec.id == super::UNLINK;
+                // Close Window goes with several documents in the window.
+                let skipped = platform == Platform::MacOs && spec.id == MINIMIZE
+                    || spec.id == super::CLOSE_ALL_TABS;
+                // Unlink and the window alone stand by hand after Link With, and
+                // Move Tab to New Window before its submenu, with no place of their own.
+                let by_hand = [super::UNLINK, super::LINK_ALONE, super::TAB_MOVE];
+                let by_hand = by_hand.contains(&spec.id);
+                let placed = spec.menu.is_some() || by_hand;
                 let expected = usize::from(placed && !skipped);
                 let count = runs.iter().filter(|id| **id == spec.id.as_str()).count();
                 assert_eq!(count, expected, "{platform:?}: {}", spec.id.as_str());
+            }
+            // each bar's command stands in the menu `menu_place` names, where the help and
+            // the list of Settings send the user.
+            for bar in [WINDOW_TOOLBAR, WINDOW_COMPARISON_BAR, WINDOW_SIDE] {
+                let registry = shell.registrar().registry();
+                let spec = registry.specs().find(|spec| spec.id == bar);
+                let spec = spec.expect("registered");
+                let placed = menu_place(registry, spec, platform).map(|place| place.0);
+                let holds =
+                    |item: &Item| matches!(item, Item::Run { run, .. } if run.id == bar.as_str());
+                let holder = menus.iter().find(|menu| menu.items.iter().any(holds));
+                let holder = holder.map(|menu| menu.id);
+                assert_eq!(holder, placed, "{platform:?}: {}", bar.as_str());
             }
             // Off macOS what the menu does to a text field comes first, dimmed by the model.
             // Settings… after About on macOS; elsewhere in Edit, between File
@@ -1116,7 +1420,9 @@ pub(crate) mod tests {
                 "Save Report with the File…",
                 "Keep Timing Logs of Files ✓",
                 "-",
-                "Report a Problem…"
+                "Report a Problem…",
+                "-",
+                "Third-Party Licenses"
             ]
         );
         assert_eq!(
@@ -1156,7 +1462,7 @@ pub(crate) mod tests {
         assert!(!window.contains(&"Full Section ›".to_string()));
         let view = lines(&menu(&mac, View).items);
         assert_eq!(
-            view[view.len() - 9..],
+            view[view.len() - 10..],
             [
                 "-",
                 "Page Boxes ·",
@@ -1166,6 +1472,7 @@ pub(crate) mod tests {
                 "Next Comment",
                 "-",
                 "Hide Toolbar",
+                "Hide Comparison Bar",
                 "Hide Side Panel"
             ]
         );
@@ -1296,9 +1603,19 @@ pub(crate) mod tests {
                 "Minimize",
                 "New Window",
                 "Unlink",
+                "Move Linked Window Alone ·",
                 "Timing Log",
                 "-",
+                "Next Tab",
+                "Previous Tab",
+                "Swap Files",
+                "Blink Files ·",
+                "Blink Speed ›",
+                "Move Tab to New Window",
+                "Merge All Windows",
+                "-",
                 "Toolbar ✓",
+                "Comparison Bar ✓",
                 "Side Panel ✓",
                 "-",
                 "Objects ·",
@@ -1325,6 +1642,16 @@ pub(crate) mod tests {
         );
         for item in &menu(&linux, Window).items {
             if let Item::Submenu { title, items } = item {
+                if title == "Blink Speed" {
+                    // The kept speed is checked; one file has no other, so none of them runs.
+                    let speeds = ["0.3", "0.5", "0.8", "1", "1.5", "2"];
+                    let every = speeds.map(|one| {
+                        let mark = if one == "0.8" { "✓" } else { "·" };
+                        format!("Every {one} s {mark}")
+                    });
+                    assert_eq!(lines(items), every);
+                    continue;
+                }
                 let titles: Vec<String> = lines(items)
                     .iter()
                     .map(|line| line.trim_end_matches([' ', '✓', '·']).to_string())
@@ -1534,7 +1861,10 @@ pub(crate) mod tests {
 
         shell.run(w, Invocation::bare("window.toolbar"));
         let view = self::lines(&menu(&model(&shell, w, Platform::MacOs), View).items);
-        assert_eq!(view[view.len() - 2..], ["Show Toolbar", "Hide Side Panel"]);
+        assert_eq!(
+            view[view.len() - 3..],
+            ["Show Toolbar", "Hide Comparison Bar", "Hide Side Panel"]
+        );
         let window = self::lines(&menu(&model(&shell, w, Platform::Windows), Window).items);
         assert!(window.contains(&"Toolbar ·".to_string()));
 
@@ -1648,6 +1978,9 @@ pub(crate) mod tests {
             rows[0]
         );
 
+        let id = "app.files.inside".to_string();
+        let settings = json!({ "in": "this-window" });
+        a.run(wa, Invocation { id, settings });
         a.menu(wa, x_run.clone());
         a.settle();
         a.save_arrangement();
@@ -2064,8 +2397,7 @@ pub(crate) mod tests {
     fn window_rows(shell: &Shell, window: WindowId, platform: Platform) -> Vec<(String, u64)> {
         let menus = model(shell, window, platform);
         let items = &menu(&menus, MenuId::Window).items;
-        let group = items.rsplit(|item| *item == Item::Separator).next();
-        (group.into_iter().flatten())
+        (items.iter())
             .filter_map(|item| match item {
                 Item::Run { run, .. } if run.id == "window.front" => {
                     let of = run.settings.get("window")?.as_u64()?;
@@ -2073,6 +2405,17 @@ pub(crate) mod tests {
                 }
                 _ => None,
             })
+            .collect()
+    }
+
+    /// The rows of [`window_rows`] as their lines divide them.
+    fn window_groups(shell: &Shell, window: WindowId, platform: Platform) -> Vec<Vec<String>> {
+        let menus = model(shell, window, platform);
+        let items = &menu(&menus, MenuId::Window).items;
+        let front = |item: &Item| matches!(item, Item::Run { run, .. } if run.id == "window.front");
+        (items.split(|item| *item == Item::Separator))
+            .filter(|group| group.iter().any(front))
+            .map(lines)
             .collect()
     }
 
@@ -2126,6 +2469,47 @@ pub(crate) mod tests {
         assert_eq!(of(&shell, first), left);
         shell.menu(second, row);
         assert_eq!(shell.take_requests(), [], "no such window any more");
+    }
+
+    /// two windows, one of three tabs with two of one name. The rows
+    /// go by the windows, a line between them; macOS has the tabs of the window in front alone. File
+    /// closes the tab and the window there, and the window alone where it has one document.
+    #[test]
+    fn the_menus_of_a_window_with_tabs() {
+        let (mut shell, alone) = shell();
+        let plain = PdfFile::new("tabs", &three_pages());
+        let first = shell.open_window();
+        let second = shell.session_mut().open_tab(first);
+        // Right of the first, before the second.
+        shell.session_mut().open_tab(first);
+        for window in [first, second] {
+            let settings = json!({ "path": plain.path() });
+            let id = "file.open".to_string();
+            shell.run(window, Invocation { id, settings });
+            shell.settle();
+        }
+        let row = |name: &str, on: bool| format!("{name} {}", if on { "✓" } else { "·" });
+        let tabs = [
+            row("tabs.pdf:1", true),
+            row("ifPDF View:2", false),
+            row("tabs.pdf:2", false),
+        ];
+        for platform in [Platform::Windows, Platform::Linux] {
+            let groups = window_groups(&shell, first, platform);
+            let other = vec![row("ifPDF View:1", false)];
+            assert_eq!(groups, [other, tabs.to_vec()], "{platform:?}");
+        }
+        assert_eq!(window_groups(&shell, first, Platform::MacOs), [tabs]);
+        assert!(window_groups(&shell, alone, Platform::MacOs).is_empty());
+
+        let closes = |window| {
+            let menus = model(&shell, window, Platform::Linux);
+            let items = menu(&menus, MenuId::File).items.iter();
+            let closes = |item: &&Item| matches!(item, Item::Run { run, .. } if run.id.starts_with("window.close"));
+            items.filter(closes).map(line).collect::<Vec<_>>()
+        };
+        assert_eq!(closes(first), ["Close Tab", "Close Window"]);
+        assert_eq!(closes(alone), ["Close Window"]);
     }
 
     /// Link With and Unlink in the Window menu on every system. One window: no Link
@@ -2219,8 +2603,36 @@ pub(crate) mod tests {
         assert!(says(&shell, "Linked: linked names.pdf:3"));
         run(&mut shell, own, "view.link", json!({ "window": second.0 }));
         assert!(says(&shell, "Linked: 3 windows"));
+        // The row of the Window menu and that of the sign's: checked while the window moves alone.
+        let alone = |shell: &Shell| {
+            let menus = model(shell, own, Platform::Linux);
+            let items = menu(&menus, MenuId::Window).items.clone();
+            let in_menu = items.into_iter().find_map(|item| match item {
+                Item::Run {
+                    run,
+                    checked,
+                    enabled,
+                    ..
+                } if run.id == "view.link.alone" => enabled.then_some(checked),
+                _ => None,
+            });
+            let of_sign =
+                super::link_entries(shell, own)
+                    .into_iter()
+                    .find_map(|entry| match entry {
+                        ifpdf_view_commands::MenuEntry::Run { run, checked, .. }
+                            if run.id == "view.link.alone" =>
+                        {
+                            Some(checked)
+                        }
+                        _ => None,
+                    });
+            [in_menu, of_sign].map(|checked| checked.expect("the row"))
+        };
+        assert_eq!(alone(&shell), [Some(false); 2]);
         run(&mut shell, own, "view.link.alone", json!({}));
         assert!(says(&shell, "Linked, moves alone"));
+        assert_eq!(alone(&shell), [Some(true); 2]);
         // Page 1 beside the third's page 3: the third goes to page 1, then the other way round.
         run(&mut shell, third, page, json!({ "page": 3 }));
         run(&mut shell, own, "view.link.alone", json!({ "on": false }));

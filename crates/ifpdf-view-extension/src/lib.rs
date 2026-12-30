@@ -12,6 +12,9 @@
 //! Its types are owned; every struct refuses unknown fields; every request and every query is a
 //! variant of one enum, so a new one is an addition.
 //!
+//! A *window* here is a document's, told by its number: several may stand as tabs in one window of
+//! the system ([`Query::Tabs`]), one of them shown, and a document keeps its number as it moves.
+//!
 //! # The files of a format
 //!
 //! An extension that declares a file format ([`FormatDecl`]) says by [`Gives`] what View does with
@@ -348,7 +351,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 33);
+pub const INTERFACE: (u16, u16) = (0, 38);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -590,10 +593,9 @@ pub struct Declaration {
     /// declares it.
     #[serde(default)]
     pub opacity: bool,
-    /// Its pages of settings in the Settings window ([`Request::SettingsTab`]): each opens by a button
-    /// in the extension's row of the Extensions tab, or stands in the window's row of tabs where it
-    /// asks for it ([`SettingsTabDecl::own_tab`]). An id outside the form or taken is refused at
-    /// registration, as is any of an outside extension.
+    /// Its pages of settings in the Settings window ([`Request::SettingsTab`]), each where it asks to
+    /// stand ([`SettingsTabDecl::place`]). An id outside the form or taken is refused at
+    /// registration, as is any of an outside extension and a second one at [`SettingsPlace::Color`].
     #[serde(default)]
     pub settings_tabs: Vec<SettingsTabDecl>,
     /// The modes of the window it brings, each showing the page by its part of the field
@@ -617,18 +619,46 @@ pub struct ModeDecl {
 
 /// A page of an extension's settings in the Settings window: its id, of the form of a command's,
 /// which `app.settings` takes to show it; its title, a message of the extension's own tables, a
-/// short one. The title names the page's button where the extension has more than one behind its row,
-/// and its tab where it has one of its own.
+/// short one. The title names the page's button where the extension has more than one in its row of
+/// the Extensions tab, and its tab where it has one of its own; one at [`SettingsPlace::Color`] has
+/// its title on that button alone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsTabDecl {
     pub id: String,
     pub title: String,
-    /// It stands in the window's row of tabs, behind View's own and those of the extensions
-    /// registered before it: for settings of the whole program, not of one tool. Without it the page
-    /// opens by a button in the extension's row of the Extensions tab.
+    /// (0.36) Where it stands; a page behind the extension's row where it is left out.
     #[serde(default)]
-    pub own_tab: bool,
+    pub place: SettingsPlace,
+}
+
+/// (0.36) Where a page of an extension's settings stands in the Settings window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsPlace {
+    /// A page of its own, opened by a button in the extension's row of the Extensions tab.
+    #[default]
+    Page,
+    /// A tab in the window's row of tabs, behind View's own and those of the extensions registered
+    /// before it: for settings of the whole program, not of one tool.
+    Tab,
+    /// Rows on View's Color tab, under View's own and those of the extensions registered before it,
+    /// in the same list: for settings of how colors are shown. An extension has at most one page
+    /// here.
+    ///
+    /// The answer to [`Request::SettingsTab`] is a [`Content::List`] of [`Content::Setting`] alone,
+    /// of any number; anything else in it stops the extension. The rows come and go as a whole:
+    /// none, or an empty list, and nothing of the extension is on the tab, neither a title nor a
+    /// gap. When to answer none is the extension's own decision. A [`Content::Entry`] in them
+    /// takes no focus by itself: its `focus` is not looked at.
+    ///
+    /// A failure shows no row and no word here, and neither does an extension that is off or stopped:
+    /// the words of a failure go to the log. What the user must know is a row the extension answers, a
+    /// `Setting` with a [`Content::Label`].
+    ///
+    /// The extension's row of the Extensions tab has a button that opens the Color tab, by the
+    /// declaration alone: it stands also while the extension answers none.
+    Color,
 }
 
 /// The sizes an extension gives the Size Gauge: the tabs of its list, `chosen` the one shown.
@@ -1592,8 +1622,9 @@ pub enum Content {
         /// command with the same settings: one put in another row is another field where its settings
         /// name the row, and so is one whose settings change as the tab is made anew. A text half
         /// typed in another field keeps the focus, and of several that appear at once the first
-        /// takes it. Anywhere else it gives no focus, and a change of it alone may make the content
-        /// around the field anew: leave it as it is there.
+        /// takes it. Anywhere else, the rows at [`SettingsPlace::Color`] (0.36) among them, it gives
+        /// no focus, and a change of it alone may make the content around the field anew: leave it as
+        /// it is there.
         #[serde(default)]
         focus: bool,
     },
@@ -1889,6 +1920,18 @@ pub struct Popup {
     pub clear: Vec<[f64; 4]>,
 }
 
+/// (0.35) The menu of the thing a tool holds on the page, asked by the keyboard's menu key
+/// ([`Request::Menu`]): the entries a right click on that thing opens.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThingMenu {
+    /// None of them: no menu.
+    pub entries: Vec<MenuEntry>,
+    /// The thing's box on the document's surface: left, top, right, bottom, logical pixels. It may
+    /// lie outside the surface in part or whole; the Window opens the menu at the part in sight.
+    pub of: [f64; 4],
+}
+
 /// The unit of the lengths shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1970,11 +2013,23 @@ pub struct LinkedWindow {
 
 /// The link of a window (the answer of [`Query::Linked`]): whether it moves alone for now, and the
 /// other windows, in the order they were linked in.
+/// Those that do not move alone show the same inks too, by name: a command of View's that shows or
+/// hides an ink in one of them does so in all.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Linked {
     pub alone: bool,
     pub windows: Vec<LinkedWindow>,
+}
+
+/// The documents of one window of the system (the answer of [`Query::Tabs`]), by the numbers of
+/// their windows: all of them in the order of the tabs, and the one shown. One document alone is the
+/// only one of its list; with no such window the list is empty and `shown` is 0, no window's number.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tabs {
+    pub shown: u64,
+    pub windows: Vec<u64>,
 }
 
 /// What a window shows (the answer of [`Query::Shows`]): the page (from 1) and the document's count
@@ -2088,8 +2143,10 @@ pub enum Request {
     /// made anew ([`Effect::Remake`], [`Effect::RemakeFile`]), with as many pages and the page shown
     /// of the same size, or the same file with the other area of its pages shown, the whole media box
     /// or the crop box, where the page shown has another size as shown and [`Request::Frame`] comes
-    /// next. Either way what the extension holds in the page's default user space still holds; what
-    /// it holds in points of the page as shown is read again.
+    /// next; or a version of the file that this program wrote itself, with as many pages and the page
+    /// shown of the same size, whose bytes differ. Either way what the extension holds in the page's
+    /// default user space still holds; what it holds in points of the page as shown, and what it read
+    /// from the content of a page, is read again.
     Opened { window: u64, again: bool },
     /// The window shows another page; answered by [`Response::Done`].
     Page { window: u64 },
@@ -2097,6 +2154,12 @@ pub enum Request {
     /// with the others again, or no longer linked; what it is now is told by [`Query::Linked`].
     /// Answered by [`Response::Done`].
     Linked { window: u64 },
+    /// (0.38) The tabs of the window of the system that holds `window` changed: another is shown, or
+    /// one came, went or moved; what they are now is told by [`Query::Tabs`]. Told once for each window
+    /// of the system changed, after the whole change, with its document shown; a document opened in
+    /// a window of its own, and a window closed with all its documents, are no such change. Answered
+    /// by [`Response::Done`].
+    Tabs { window: u64 },
     /// The window shows another stage of the page: a new frame, step or axes of the repeat
     /// (Simulate Seamless Print), or the other area of the page, the whole media box or the crop box;
     /// answered by [`Response::Done`].
@@ -2104,12 +2167,22 @@ pub enum Request {
     /// Another profile given by an extension stands for the window's document, or none any more
     /// ([`Effect::SimulationProfile`]); what it is now is told by [`Query::SimulationProfile`].
     /// Answered by [`Response::Done`]. Not sent for a profile carried over to the document made anew,
-    /// read again or shown by the other area of its pages: after [`Request::Opened`] it is asked anew.
+    /// read again or shown by the other area of its pages, nor for one laid on as a file opens
+    /// ([`Effect::SimulationOnOpen`]): after [`Request::Opened`] it is asked anew.
     Simulation { window: u64 },
     /// The profile the extension gave as `name` is not taken, for `reason`; what stood before it
     /// stands. To the extension that gave it alone; answered by [`Response::Done`].
     SimulationRefused {
         window: u64,
+        name: String,
+        reason: ProfileRefused,
+    },
+    /// (0.37) The profile the extension gave as `name` for the files opened from then on
+    /// ([`Effect::SimulationOnOpen`]) is not taken, for `reason`; what stood before it stands, with
+    /// the files that one was for. Told once, to the extension that gave it alone; answered by
+    /// [`Response::Done`]. It comes to no extension that does not give the effect: one whose `match`
+    /// names every request needs an arm that answers `Done`, and no more.
+    SimulationOnOpenRefused {
         name: String,
         reason: ProfileRefused,
     },
@@ -2119,6 +2192,10 @@ pub enum Request {
     Tags { window: u64, tool: String },
     /// The box the tool keeps over the document; answered by [`Response::Popup`].
     Popup { window: u64, tool: String },
+    /// (0.35) The menu of the thing the tool holds, asked as the menu key is pressed with the page
+    /// in focus and at no other time; answered by [`Response::Menu`], none: it holds nothing, or the
+    /// thing has no menu.
+    Menu { window: u64, tool: String },
     /// The rows under the check's icon while it is on in the window; answered by
     /// [`Response::Contents`].
     CheckSettings { window: u64, check: String },
@@ -2161,7 +2238,9 @@ pub enum Request {
     Window { window: u64, panel: String },
     /// The content of its tab `tab` of the Settings window ([`Declaration::settings_tabs`]);
     /// answered by [`Response::Content`], none: an empty tab. Asked at each round of the window
-    /// while the tab shows, the end of a job a command of its own started among them.
+    /// while the tab shows, the end of a job a command of its own started among them. (0.36) Of a page
+    /// at [`SettingsPlace::Color`]: asked while View's Color tab shows; a `List` of `Setting` alone,
+    /// or none, as said there.
     ///
     /// The kinds for a tab, which the window acts on: `Setting`, `Label`, `Note`, `Warning`,
     /// `List`, `Part`, `Rule`, `Choice`, `Pick`, `Toggle`, `Button`, `Amount`, `Stepped`, `Entry`,
@@ -2336,6 +2415,7 @@ pub enum Response {
     Showing,
     Tags(Vec<Tag>),
     Popup(Option<Popup>),
+    Menu(Option<ThingMenu>),
     Contents(Vec<Content>),
     Text(Text),
     Note(Option<Text>),
@@ -2583,22 +2663,73 @@ pub enum Effect {
     /// stopped, and so is one that gives a longer answer.
     RemakeFile { answer: Value },
     /// Show the document of the window the command ran in through the CMYK profile `given`, as if
-    /// its output intent had it, in place of the file's own; none: the file's again. The file is
-    /// not changed, and the ink values of its `DeviceCMYK` and spot colors are not. View reads it
-    /// in a job, the page unmoved, and tells it by [`Request::Simulation`] or
-    /// [`Request::SimulationRefused`]. The one in force given again by the same extension, with the
-    /// same bytes and name, brings no news: that it is read is told by `reading` of
-    /// [`Query::SimulationProfile`]. One given while another is read takes its place, and that one
-    /// is told no more. It stands while the document is in the window, the document made anew, read
-    /// again after a change of its file or shown by the other area of its pages among them, and
-    /// until any extension gives another: only the one that gave it takes it back, and under it
-    /// lies the file's. It goes with the extension switched off or stopped. A built-in extension's
-    /// alone (an outside one is stopped for asking), and without JSON, for the bytes.
+    /// its output intent had it, in place of the file's own; none: the file's again, not the one
+    /// given for the files opened ([`Effect::SimulationOnOpen`]). The file is not changed, and the
+    /// ink values of its `DeviceCMYK` and spot colors are not. View reads it in a job, the page
+    /// unmoved, and tells it by [`Request::Simulation`] or [`Request::SimulationRefused`]. The one
+    /// in force given again by the same extension, with the same bytes and name, brings no news:
+    /// that it is read is told by `reading` of [`Query::SimulationProfile`]. One given while
+    /// another is read takes its place, and that one is told no more. It stands while the document
+    /// is in the window, the document made anew, read again after a change of its file or shown by
+    /// the other area of its pages among them, and until any extension gives another: only the one
+    /// that gave it takes it back, and under it lies the file's. It goes with the extension
+    /// switched off or stopped. A built-in extension's alone (an outside one is stopped for
+    /// asking), and without JSON, for the bytes.
     #[serde(skip)]
     SimulationProfile { given: Option<ProfileFile> },
+    /// (0.37) Show the files opened from then on, those of `files`, through the CMYK profile `given`,
+    /// each from its first picture on; none: take it back. Of no window: a command run in none gives
+    /// it too.
+    ///
+    /// Opened is what a person opens in any window: a file, the one already shown opened again, a
+    /// document of a host program, a file opened again after an update of the program; and what
+    /// counts is the moment the document comes into the window. Not opened is what comes in for the
+    /// document a window shows: that one made anew, read again after a change of its file, written by
+    /// this program, or saved as a copy the window goes over to. Such a window keeps the profile it
+    /// has, or none, and so does every window that shows a document as the profile is given, replaced
+    /// or taken back.
+    ///
+    /// Laid on, it is the window's as one given by [`Effect::SimulationProfile`] is, of the same
+    /// extension. That it was laid on brings no news: [`Query::SimulationProfile`] after
+    /// [`Request::Opened`] tells it, by `given`.
+    ///
+    /// `files` is asked of each file once, as it opens. To change it, give the same profile again with
+    /// the other value; with none given it is not read.
+    ///
+    /// One profile stands for all of View, the last one given by any extension; only the one that gave
+    /// it takes it back, and it goes with that extension switched off or stopped. View reads it in a
+    /// job, and a file opened meanwhile waits for it where it may be for that file. Taken, it brings no
+    /// news; refused, [`Request::SimulationOnOpenRefused`]. One given while another is read takes its
+    /// place, and that one is told no more.
+    ///
+    /// View stores nothing of it: the extension keeps the person's choice and brings it back whenever
+    /// it is switched on, at the start of the program too. Its attendant asks at `News::On`, in that
+    /// very call, for a command of the extension's own by `WindowRequest::Run` with no window, and the
+    /// command answers with this effect and the bytes. Then it is there for the first file too: the
+    /// files wait for that news. One given later is too late for the files open by then.
+    ///
+    /// A built-in extension's alone (an outside one is stopped for asking), and without JSON, for the
+    /// bytes.
+    #[serde(skip)]
+    SimulationOnOpen {
+        given: Option<ProfileFile>,
+        files: OpenedFiles,
+    },
 }
 
-/// An ICC profile as [`Effect::SimulationProfile`] gives it.
+/// (0.37) The files opened that a profile given for them is laid on
+/// ([`Effect::SimulationOnOpen`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenedFiles {
+    /// Every one, in place of its own profile too.
+    Every,
+    /// Only one whose own profile View does not use: without the given one it shows
+    /// [`Simulation::BuiltIn`], for any reason, a file that is not a PDF too. One that shows
+    /// [`Simulation::Own`] keeps its own.
+    WithoutOwn,
+}
+
+/// An ICC profile as [`Effect::SimulationProfile`] and [`Effect::SimulationOnOpen`] give it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProfileFile {
     /// What View calls it on the screen: trimmed and cut to 200 characters; the profile's own
@@ -2616,6 +2747,9 @@ pub enum Query {
     /// The windows linked with the window; answered by [`Answer::Linked`], `None` where it is not
     /// linked.
     Linked { window: u64 },
+    /// (0.38) The documents that stand as tabs in the window of the system that holds `window`;
+    /// answered by [`Answer::Tabs`].
+    Tabs { window: u64 },
     /// The application's unit of lengths; answered by [`Answer::Unit`].
     Unit,
     /// The tool in hand in the window; answered by [`Answer::Tool`].
@@ -2743,6 +2877,7 @@ pub enum Query {
 pub enum Answer {
     Shows(Option<Shows>),
     Linked(Option<Linked>),
+    Tabs(Tabs),
     Unit(Unit),
     Tool(Option<String>),
     Text(Text),
@@ -4273,7 +4408,7 @@ mod tests {
         let page = SettingsTabDecl {
             id: "shop.settings".to_string(),
             title: "shop".to_string(),
-            own_tab: false,
+            place: SettingsPlace::Page,
         };
         assert_eq!(read.settings_tabs, [page]);
     }

@@ -58,6 +58,7 @@ impl Letters {
     }
 
     /// `/Flags` of the font's descriptor (ISO 32000-2, 9.8.2): not symbolic, with serifs, of one width.
+    #[cfg(feature = "guest")]
     pub(crate) fn flags(self) -> u32 {
         match self {
             Letters::Sans => 32,
@@ -91,6 +92,7 @@ impl Letters {
 
     /// The corners of the box round letters, for a font of size 1: as long as they are, and from the
     /// descent to the ascent.
+    #[cfg(feature = "guest")]
     pub(crate) fn corners(self, words: &Words) -> [Point; 4] {
         let [ascent, descent, _] = self.heights();
         let long: f64 = (words.string.chars())

@@ -309,42 +309,33 @@ impl Known {
         self.list.is_empty() && self.unread_pages.is_empty()
     }
 
-    /// Takes the engine's answers to the drawings of `document` under `layers`, its lines of the
-    /// weight `lines` or of 1, by which an area is read.
-    pub fn hear(
-        &mut self,
-        cache: &TileCache,
-        document: &Document,
-        (layers, lines): (&LayerChoice, LineWeight),
-    ) {
+    /// Takes the engine's answers to the drawings of `document` under `layers`, whatever the weight of
+    /// its lines ([`TileCache::drawn_notes`]).
+    pub fn hear(&mut self, cache: &TileCache, document: &Document, layers: &LayerChoice) {
         let mut heard = false;
-        let mut weights = vec![LineWeight::default(), lines];
-        weights.dedup();
         for profiles in [ObjectProfiles::Used, ObjectProfiles::Ignored] {
             for images in [ImageFilter::Document, ImageFilter::Off] {
-                for &lines in &weights {
-                    let drawn = Drawn {
-                        layers: layers.clone(),
-                        images,
-                        profiles,
-                        opaque: false,
-                        comments: false,
-                        lines,
-                        output: output_key(document),
-                        media: document.shows_media(),
-                    };
-                    for (page, notes) in cache.drawn_notes(document, &drawn) {
-                        for profile in notes.profiles() {
-                            let asked = profiles == ObjectProfiles::Ignored
-                                || self.intent == Some(profile.sha256);
-                            let kept = asked && !profile.replaced;
-                            let told = (self.told.entry(profile.sha256)).or_insert_with(|| Told {
-                                description: profile.description.clone(),
-                                ..Told::default()
-                            });
-                            heard |= told.pages.insert(page) || kept && !told.kept;
-                            told.kept |= kept;
-                        }
+                let drawn = Drawn {
+                    layers: layers.clone(),
+                    images,
+                    profiles,
+                    opaque: false,
+                    comments: false,
+                    lines: LineWeight::default(),
+                    output: output_key(document),
+                    media: document.shows_media(),
+                };
+                for (page, notes) in cache.drawn_notes(document, &drawn) {
+                    for profile in notes.profiles() {
+                        let asked = profiles == ObjectProfiles::Ignored
+                            || self.intent == Some(profile.sha256);
+                        let kept = asked && !profile.replaced;
+                        let told = (self.told.entry(profile.sha256)).or_insert_with(|| Told {
+                            description: profile.description.clone(),
+                            ..Told::default()
+                        });
+                        heard |= told.pages.insert(page) || kept && !told.kept;
+                        told.kept |= kept;
                     }
                 }
             }
@@ -534,8 +525,7 @@ impl Session {
         self.profiles_heard = notes;
         for view in self.views.values() {
             if let Some(open) = view.document.and_then(|id| self.documents.get_mut(&id)) {
-                let drawn = (&view.layers.choice, view.drawn().lines);
-                (open.profiles).hear(&self.cache, &open.document, drawn);
+                (open.profiles).hear(&self.cache, &open.document, &view.layers.choice);
             }
         }
     }

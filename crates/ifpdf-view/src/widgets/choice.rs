@@ -8,6 +8,9 @@
 //! (<https://www.w3.org/WAI/ARIA/apg/patterns/radio/>): the group has the focus, and the chosen segment,
 //! else the first, stands for it, with the ring around it. An arrow sends the press of the segment
 //! beside that one, around the ends too; Space or Enter the press of that one itself.
+//!
+//! In a panel ([`Fill::Last`]) the words that do not fit side by side go on in the next row:
+//! equal columns, [`columns`]. The arrows and a screen reader go by the words' order as before.
 
 use masonry::accesskit::{Action, Node, Role, Toggled};
 use masonry::core::{
@@ -19,11 +22,12 @@ use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Rect, Size, Stroke};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::peniko::Color;
-use masonry::properties::ContentColor;
-use masonry::widgets::{ButtonPress, Label};
+use masonry::widgets::ButtonPress;
 use tracing::{Span, trace_span};
 
-use crate::widgets::{icon, ring, strip};
+use crate::widgets::elided::Elided;
+use crate::widgets::line::given;
+use crate::widgets::{icon, ring, strip, tip};
 
 /// The border of the segments.
 pub(crate) const BORDER: Color = Color::from_rgb8(0x55, 0x55, 0x55);
@@ -36,26 +40,30 @@ pub(crate) const CHOSEN_TEXT: Color = Color::WHITE;
 /// A segment's height and its text's room on each side.
 pub(crate) const HEIGHT: f64 = 26.0;
 pub(crate) const PAD: f64 = 12.0;
+/// The room a text wider than its segment keeps on each side, its end cut.
+const EDGE: f64 = 4.0;
 
 /// One option.
 pub(crate) struct Segment {
-    label: WidgetPod<Label>,
+    label: WidgetPod<Elided>,
     text: String,
     chosen: bool,
     /// Its place among the segments, from 0.
     place: usize,
+    /// Whether the end of its text is cut, by the last layout: a resting pointer shows it whole.
+    cut: bool,
 }
 
 impl Segment {
     fn new(text: &str, chosen: bool, place: usize) -> Segment {
         let color = if chosen { CHOSEN_TEXT } else { TEXT };
-        let label =
-            NewWidget::new(Label::new(text.to_string())).with_props(ContentColor::new(color));
+        let label = NewWidget::new(Elided::new(text).open().color(color));
         Segment {
             label: label.to_pod(),
             text: text.to_string(),
             chosen,
             place,
+            cut: false,
         }
     }
 
@@ -65,15 +73,17 @@ impl Segment {
         }
         this.widget.chosen = chosen;
         let color = if chosen { CHOSEN_TEXT } else { TEXT };
-        this.ctx
-            .get_mut(&mut this.widget.label)
-            .insert_prop(ContentColor::new(color));
+        Elided::set_color(&mut this.ctx.get_mut(&mut this.widget.label), color);
         this.ctx.request_render();
     }
 }
 
 impl Widget for Segment {
     type Action = ButtonPress;
+
+    fn accepts_tooltips(&self) -> bool {
+        true
+    }
 
     /// The press goes on to the group, which takes the focus.
     fn on_pointer_event(
@@ -109,8 +119,10 @@ impl Widget for Segment {
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
-        if matches!(event, Update::HoveredChanged(_) | Update::ActiveChanged(_)) {
-            ctx.request_render();
+        match event {
+            Update::HoveredChanged(_) | Update::ActiveChanged(_) => ctx.request_render(),
+            Update::TooltipRequested(at) if self.cut => tip::show(ctx, &self.text, *at),
+            _ => {}
         }
     }
 
@@ -131,17 +143,25 @@ impl Widget for Segment {
                 let auto: LenDef = len_req.into();
                 let context = LayoutSize::maybe(axis.cross(), cross_length);
                 let text = ctx.compute_length(&mut self.label, auto, context, axis, cross_length);
-                (text.get() + 2.0 * PAD).px()
+                let beside = if len_req == LenReq::MinContent {
+                    EDGE
+                } else {
+                    PAD
+                };
+                (text.get() + 2.0 * beside).px()
             }
             Axis::Vertical => HEIGHT.px(),
         }
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
-        let text = ctx.compute_size(&mut self.label, SizeDef::fit(size), size.into());
+        let whole = ctx.compute_size(&mut self.label, SizeDef::MAX, size.into());
+        let room = (size.width - 2.0 * EDGE).max(0.0);
+        self.cut = whole.width > room + 0.01;
+        let text = Size::new(whole.width.min(room), whole.height);
         ctx.run_layout(&mut self.label, text);
         let at = Point::new(
-            ((size.width - text.width) / 2.0).max(0.0),
+            (size.width - text.width) / 2.0,
             ((size.height - text.height) / 2.0).max(0.0),
         );
         ctx.place_child(&mut self.label, at);
@@ -204,11 +224,26 @@ pub(crate) enum Fill {
     Text,
     /// Equal parts of the room.
     Equal,
-    /// Each as wide as its text, the last one the rest of the room, never less than its text.
+    /// Each as wide as its text, the last one the rest of the room; where they do not fit in it side by
+    /// side, equal parts of it in rows, as [`columns`] says.
     Last,
 }
 
-/// The control: its segments side by side.
+/// How many of the segments `words` wide stand in a row `width` wide: all of them if they fit, else as
+/// many equal ones as let the widest in, one at the least. Adjoining, two of them share a border.
+fn columns(words: &[f64], width: f64) -> usize {
+    // A sum of the same widths comes back with a float's error.
+    let width = width + 0.01;
+    let count = words.len().max(1);
+    if words.iter().sum::<f64>() - (count - 1) as f64 <= width {
+        return count;
+    }
+    let widest = words.iter().copied().fold(0.0, f64::max);
+    let fits = |columns: &usize| widest * *columns as f64 - (columns - 1) as f64 <= width;
+    (1..count).rev().find(fits).unwrap_or(1)
+}
+
+/// The control: its segments side by side, or in rows.
 pub(crate) struct Choice {
     label: String,
     described: Option<String>,
@@ -260,7 +295,7 @@ impl Choice {
         this.widget.label = label;
         for (pod, text) in this.widget.segments.iter_mut().zip(options) {
             let mut segment = this.ctx.get_mut(pod);
-            Label::set_text(
+            Elided::set_text(
                 &mut segment.ctx.get_mut(&mut segment.widget.label),
                 text.clone(),
             );
@@ -279,6 +314,29 @@ impl Choice {
         if this.widget.chosen != chosen {
             this.widget.chosen = chosen;
             this.ctx.request_render();
+        }
+    }
+
+    /// The words' own widths, each with its room.
+    fn words(&mut self, mut width: impl FnMut(&mut WidgetPod<Segment>) -> Length) -> Vec<f64> {
+        (self.segments.iter_mut())
+            .map(|segment| width(segment).get())
+            .collect()
+    }
+
+    /// The segments in rows of `columns`, on `width`: the last row's share it among them.
+    fn in_rows(&mut self, ctx: &mut LayoutCtx<'_>, columns: usize, width: f64) {
+        for (row, segments) in self.segments.chunks_mut(columns).enumerate() {
+            let count = segments.len() as f64;
+            let wide = ((width + count - 1.0) / count).max(0.0);
+            for (at, segment) in segments.iter_mut().enumerate() {
+                ctx.run_layout(segment, Size::new(wide, HEIGHT));
+                let x = at as f64 * (wide - 1.0).max(0.0);
+                let origin = Point::new(x, row as f64 * (HEIGHT - 1.0));
+                ctx.place_child(segment, origin);
+                let end = origin + ctx.child_size(segment).to_vec2();
+                (self.boxes).push(Rect::from_points(origin.round(), end.round()));
+            }
         }
     }
 
@@ -384,6 +442,11 @@ impl Widget for Choice {
                 let auto: LenDef = len_req.into();
                 let context = LayoutSize::maybe(axis.cross(), cross_length);
                 let mut width = 0.0;
+                // Together they are cut at the room there is, not each.
+                let auto = match len_req {
+                    LenReq::FitContent(_) => LenDef::MaxContent,
+                    _ => auto,
+                };
                 for segment in &mut self.segments {
                     width += ctx
                         .compute_length(segment, auto, context, axis, cross_length)
@@ -394,12 +457,24 @@ impl Widget for Choice {
                 match (len_req, self.fill) {
                     // It widens no list it stands in.
                     (LenReq::MinContent, Fill::Last) => Length::ZERO,
-                    (LenReq::FitContent(space), Fill::Last) => space.max(words),
-                    (LenReq::FitContent(space), Fill::Equal) => space,
+                    (LenReq::FitContent(space), Fill::Last | Fill::Equal) => space,
+                    (LenReq::FitContent(space), Fill::Text) => width.px().min(space),
+                    (_, Fill::Last) => words,
                     _ => width.px(),
                 }
             }
-            Axis::Vertical => HEIGHT.px(),
+            Axis::Vertical => {
+                let Some(width) = cross_length.filter(|_| self.fill == Fill::Last) else {
+                    return HEIGHT.px();
+                };
+                let (most, none) = (LenDef::MaxContent, LayoutSize::NONE);
+                let words = self.words(|segment| {
+                    ctx.compute_length(segment, most, none, Axis::Horizontal, None)
+                });
+                let rows = words.len().div_ceil(columns(&words, width.get())).max(1);
+                // Adjoining borders take a pixel from each row after the first.
+                (HEIGHT + (rows - 1) as f64 * (HEIGHT - 1.0)).px()
+            }
         }
     }
 
@@ -407,15 +482,29 @@ impl Widget for Choice {
         let (fill, count) = (self.fill, self.segments.len());
         let mut x = 0.0;
         self.boxes.clear();
-        for (at, segment) in self.segments.iter_mut().enumerate() {
-            // Adjoining borders take a pixel from each segment after the first.
-            let mut wide = match fill {
-                Fill::Equal => (size.width + count as f64 - 1.0) / count as f64,
-                Fill::Text | Fill::Last => {
-                    ctx.compute_size(segment, SizeDef::fit(size), size.into())
-                        .width
-                }
-            };
+        if fill == Fill::Last {
+            let (most, none) = (LenDef::MaxContent, LayoutSize::NONE);
+            let words = self
+                .words(|segment| ctx.compute_length(segment, most, none, Axis::Horizontal, None));
+            let columns = columns(&words, size.width);
+            if columns < count {
+                return self.in_rows(ctx, columns, size.width);
+            }
+        }
+        // Adjoining borders take a pixel from each segment after the first.
+        let room = size.width + count as f64 - 1.0;
+        let wides = match fill {
+            Fill::Equal => vec![room / count as f64; count],
+            Fill::Text | Fill::Last => {
+                let mut asked = |auto: LenDef| {
+                    let (none, axis) = (LayoutSize::NONE, Axis::Horizontal);
+                    self.words(|segment| ctx.compute_length(segment, auto, none, axis, None))
+                };
+                let (whole, least) = (asked(LenDef::MaxContent), asked(LenDef::MinContent));
+                given(&whole, &least, room)
+            }
+        };
+        for (at, (segment, mut wide)) in self.segments.iter_mut().zip(wides).enumerate() {
             if fill == Fill::Last && at + 1 == count {
                 wide = wide.max(size.width - x);
             }
@@ -442,11 +531,14 @@ impl Widget for Choice {
         if ctx.is_focus_target()
             && let Some(area) = self.boxes.get(at)
         {
-            // The next one's left border is over its right one.
-            let covered = if at + 1 == self.boxes.len() { 0.0 } else { 1.0 };
+            // The next one's left border is over its right one, the next row's upper over its lower one.
+            let later = self.boxes.get(at + 1..).unwrap_or_default();
+            let covered = |over: bool| if over { 1.0 } else { 0.0 };
+            let right = covered(later.first().is_some_and(|next| next.y0 == area.y0));
+            let under = covered(later.iter().any(|next| next.y0 > area.y0));
             ring::draw(
                 painter,
-                Rect::new(area.x0, area.y0, area.x1 - covered, area.y1),
+                Rect::new(area.x0, area.y0, area.x1 - right, area.y1 - under),
             );
         }
     }
@@ -613,5 +705,60 @@ mod tests {
         assert_eq!(bench.told(), says("One", &[0]), "nothing is chosen by it");
         ask(&mut bench.harness, third, Action::Click);
         assert_eq!(bench.sent(), [2]);
+    }
+
+    /// how many words stand in a row, and a panel's control of the least width: its height
+    /// tells the row under it, and a click there chooses what is drawn there.
+    #[test]
+    fn words_go_on_in_the_next_row() {
+        // Side by side 10 + 20 + 30 + 40 less three borders; else columns of 40, of a border less.
+        let four = [10.0, 20.0, 30.0, 40.0];
+        for (width, expected) in [
+            (97.0, 4),
+            (96.0, 2),
+            (79.0, 2),
+            (78.0, 1),
+            (40.0, 1),
+            (9.0, 1),
+        ] {
+            assert_eq!(columns(&four, width), expected, "{width}");
+        }
+        assert_eq!(columns(&[40.0; 3], 100.0), 2);
+        assert_eq!(columns(&[], 100.0), 1);
+
+        const WIDTH: f64 = 148.0;
+        let long = "A word no panel of the least width shows whole";
+        for (names, rows) in [
+            (["Auto", "256", "512", "1024"], 2),
+            (["Auto", "256", "512", long], 4),
+        ] {
+            let names = names.map(str::to_string);
+            let (choice, options) = Choice::new("Choice", &names, Some(0));
+            let choice = NewWidget::new(choice.filled(Fill::Last)).with_tag(CHOICE);
+            let under = NewWidget::new(Checkbox::new(false, "After"));
+            let after = under.id();
+            let line = NewWidget::new(Flex::column().with_fixed(choice).with_fixed(under));
+            let size = (WIDTH as u32, 200);
+            let mut harness = TestHarness::create_with_size(default_property_set(), line, size);
+            let own = crate::testing::rect_in(&harness, harness.get_widget(CHOICE).id());
+            let height = HEIGHT + (rows - 1) as f64 * (HEIGHT - 1.0);
+            assert_eq!((own.width(), own.height()), (WIDTH, height));
+            assert!(crate::testing::rect_in(&harness, after).y0 >= own.y1);
+            for option in options {
+                let at = crate::testing::rect_in(&harness, option);
+                assert!(own.contains_rect(at), "{at:?} in {own:?}");
+                harness.mouse_move(at.center());
+                harness.mouse_button_press(Some(PointerButton::Primary));
+                harness.mouse_button_release(Some(PointerButton::Primary));
+                let sent = harness.pop_action::<ButtonPress>().map(|(_, id)| id);
+                assert_eq!(sent, Some(option));
+            }
+            let segments = harness.get_widget(CHOICE).children();
+            let cut = segments.iter().map(|segment| {
+                let segment = segment.downcast::<Segment>().expect("a segment");
+                segment.inner().cut
+            });
+            assert_eq!(cut.collect::<Vec<_>>(), names.map(|name| name == long));
+        }
     }
 }

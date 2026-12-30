@@ -25,6 +25,10 @@ ifpdf-view-extension = { path = "../ifpdf-view-extension" }
 lz4_flex = { workspace = true }
 tracing = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# The folders next to a PDF by their handles, on Linux the access lists.
+rustix = { workspace = true, features = ["fs", "process"] }
+
 [dev-dependencies]
 ifpdf-view-document = { path = "../ifpdf-view-document", features = ["testing"] }
 # The shapes the filler of areas is given, in its tests and its example alone.

@@ -6,6 +6,10 @@
 //! and by a resize, a new frame of the repeat or the end of a movement of the zoom that changes its
 //! scale. While followers are moved, and while one step goes on by several moves
 //! ([`Session::in_one_step`]), nothing leads.
+//!
+//! Linked windows show the same inks too: a command that changes which inks a window shows
+//! changes them in the others ([`Session::lead_inks`]). It moves nothing and makes no leader. What an
+//! ink is in its file, its color, kind and place, stays each window's own, as layers do.
 
 use ifpdf_view_extension as wire;
 use schemars::JsonSchema;
@@ -15,6 +19,7 @@ use super::{RunContext, Session, WindowId};
 use crate::Error;
 use crate::extension::{Registrar, Text};
 use crate::history::Spot;
+use crate::inks::Inks;
 use crate::link::{Follow, Links, Place, Stand, follow};
 use crate::registry::{Command, CommandId, NoOutput, NoSettings, Spec};
 use crate::texts::TextKey;
@@ -170,7 +175,7 @@ impl Command for Unlink {
     }
 }
 
-/// `view.link.alone`: this window without the ones linked with it, or with them again.
+/// `view.link.alone`: this window without the ones linked with it, its inks too, or with them again.
 struct Alone;
 
 impl Command for Alone {
@@ -203,6 +208,9 @@ pub(crate) struct Linked {
     steps: usize,
     /// A change goes on that ends by telling of the links ([`Session::telling_links`]).
     telling: bool,
+    /// The window whose inks the others took last, until it has composed them itself or a window
+    /// leads.
+    pub(super) inked: Option<WindowId>,
 }
 
 /// `shift` of a pair turned by `turn`, from the crop boxes' corners to the shown pages' (`way` 1) or
@@ -233,7 +241,7 @@ fn wire_pair(stand: &Stand, own: [f64; 2], other: [f64; 2]) -> wire::LinkPair {
 }
 
 /// The name of `window` by `names`.
-fn name_of(names: &[(WindowId, String)], window: WindowId) -> String {
+pub(super) fn name_of(names: &[(WindowId, String)], window: WindowId) -> String {
     let named = names.iter().find(|(of, _)| *of == window);
     named.map_or_else(String::new, |(_, name)| name.clone())
 }
@@ -325,6 +333,40 @@ impl Session {
         (leader != window && !links.alone(leader)).then_some(leader)
     }
 
+    /// The window whose inks `window` took last and that still composes them, where neither moves alone.
+    pub(super) fn inked_by(&self, window: WindowId) -> Option<WindowId> {
+        let links = &self.linked.links;
+        let by = self.linked.inked.filter(|by| *by != window)?;
+        let both = !links.alone(window) && !links.alone(by) && links.between(window, by).is_some();
+        both.then_some(by)
+    }
+
+    /// A command changed which inks `window` shows: each window linked with it shows them so too, by
+    /// name, after it did `first`. None that moves alone, waits for its level or has no document.
+    /// Only one whose inks shown differ then composes again.
+    pub(crate) fn lead_inks(&mut self, window: WindowId, first: fn(&mut Inks)) {
+        if !self.may_lead(window) {
+            return;
+        }
+        let Some(led) = self.views.get(&window).map(|view| view.inks.clone()) else {
+            return;
+        };
+        self.linked.inked = Some(window);
+        for other in self.linked.links.others(window) {
+            if self.linked.links.alone(other) || self.waiting(other) {
+                continue;
+            }
+            let before = self.shown_inks(other);
+            let Some(mut inks) = self.take_inks(other) else {
+                continue;
+            };
+            first(&mut inks);
+            inks.show_as(&led);
+            self.put_inks(other, inks, false);
+            self.compose_if_shown_differs(other, &before);
+        }
+    }
+
     /// The person moved `window` from `from`: where it stands elsewhere now, it leads the windows
     /// linked with it. Not by [`Spot::near`], for which every Fit of a page is one place.
     pub(crate) fn lead_from(&mut self, window: WindowId, from: Option<Spot>) {
@@ -344,6 +386,7 @@ impl Session {
         let view = self.views.get(&window);
         if view.is_some_and(|view| view.has_area() && view.size.is_some()) {
             self.linked.links.lead(window);
+            self.linked.inked = None;
             self.move_by(window, person);
         }
     }
@@ -435,6 +478,16 @@ impl Session {
         if zoomed && (led_last || !self.pulls_off(window)) {
             self.lead(window, false);
         } else {
+            self.follow_last(window);
+        }
+    }
+
+    /// [`Session::sized_anew`] of a tab not drawn: another scale of its own takes the lead
+    /// from nobody, so it leads only where it led last.
+    pub(crate) fn sized_unseen(&mut self, window: WindowId, scale: f64) {
+        if self.linked.links.leader(window) == Some(window) {
+            self.sized_anew(window, scale);
+        } else if self.may_lead(window) {
             self.follow_last(window);
         }
     }
@@ -605,6 +658,10 @@ impl Session {
             session.link_again(window);
             session.link_again(other);
             let together = session.linked.links.between(window, other).is_some();
+            // `window` leaves those it was linked with.
+            if !together {
+                session.stop_blinking_of(window);
+            }
             let stand = pair.or_else(|| {
                 let read = || session.stand_read(window, other);
                 (!together).then(read).flatten()
@@ -640,6 +697,7 @@ impl Session {
 
     /// Takes `window` out of the linked ones; nothing where it is not linked.
     pub(crate) fn unlink(&mut self, window: WindowId) {
+        self.stop_blinking_of(window);
         self.telling_links(|session| session.linked.links.leave(window));
     }
 
@@ -663,6 +721,11 @@ impl Session {
     /// Whether `window` is linked and moves alone for now.
     pub fn linked_alone(&self, window: WindowId) -> bool {
         self.linked.links.alone(window)
+    }
+
+    /// The page the last leader asks of `window` and it has not.
+    pub(super) fn linked_missing(&self, window: WindowId) -> Option<i64> {
+        self.linked.links.missing(window)
     }
 
     /// The windows linked with `window`, in the order they were linked in.

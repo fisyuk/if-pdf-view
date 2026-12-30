@@ -62,7 +62,7 @@ pub(crate) fn why(code: &str) -> &'static str {
     match code {
         "render.not_ready" | "pdf.unsupported" | "pdf.encrypted" => "feature",
         "pdf.malformed" => "damaged",
-        "render.limit" | "pdf.limit" => "complex",
+        "render.limit" | "pdf.limit" | "geometry.limit" => "complex",
         ifpdf_view_document::MANY_PROFILES => "profiles",
         _ => "other",
     }
@@ -84,9 +84,9 @@ pub(crate) fn info_refused(refused: &Refused) -> Error {
     }
 }
 
-/// Every error code of this crate; each has the message `error-<code, '.' replaced by '-'>` in
-/// English and Russian.
-pub const ERROR_CODES: [&str; 157] = [
+/// Every error code of this crate and those of `ifpdf_view_updates` it tells; each has the message
+/// `error-<code, '.' replaced by '-'>` in English and Russian.
+pub const ERROR_CODES: [&str; 165] = [
     "command.id",
     "command.taken",
     "command.chord",
@@ -136,7 +136,9 @@ pub const ERROR_CODES: [&str; 157] = [
     "open.pdf",
     "structure.read",
     "file.reveal",
+    "licenses.open",
     "window.closed",
+    "window.closed.several",
     "page.picture",
     "save.open",
     "open.empty",
@@ -240,6 +242,12 @@ pub const ERROR_CODES: [&str; 157] = [
     "update.format",
     "update.changed",
     "update.open",
+    "update.package",
+    "update.exchange",
+    "update.installed",
+    "update.start",
+    "update.refused",
+    "update.still-open",
     "update.interrupted",
     "update.denied",
     "reopen.gone",

@@ -1234,8 +1234,12 @@ fn a_profile_an_extension_gave_is_told_as_not_kept() {
     let mut bench = Bench::new();
     let window = bench.window;
     assert_eq!(bench.session.not_kept(), []);
-    let profile = ifpdf_view_document::testing::cmyk_profile("Paper");
-    (bench.session).give_profile(window, "strips.shop", "Shop".to_string(), profile.into());
+    let profile: Arc<[u8]> = ifpdf_view_document::testing::cmyk_profile("Paper").into();
+    let shop = |bench: &mut Bench| {
+        let (name, icc) = ("Shop".to_string(), Arc::clone(&profile));
+        (bench.session).give_profile(window, "strips.shop", name, icc);
+    };
+    shop(&mut bench);
     bench.until("the profile in force", |bench| {
         bench.session.view(window).unwrap().given().is_some()
     });
@@ -1246,6 +1250,16 @@ fn a_profile_an_extension_gave_is_told_as_not_kept() {
     let line = told(bench.registrar.text_tables(), line);
     let given = ": the simulation profile “Shop” of the extension Strips";
     assert!(line.ends_with(given), "{line}");
+    // One that stands for the files opened, this one among them, is there again as it is opened.
+    let on_open = |bench: &mut Bench, files| {
+        let (name, icc) = ("Shop".to_string(), Arc::clone(&profile));
+        (bench.session).give_on_open("strips.shop", name, icc, files);
+        bench.until("the profile stands", |bench| !bench.session.busy());
+    };
+    on_open(&mut bench, wire::OpenedFiles::Every);
+    assert_eq!(bench.session.not_kept(), []);
+    bench.session.take_back_on_open("strips.shop");
+    assert_eq!(bench.session.not_kept(), lines);
     bench.session.take_back_profile(window, "strips.shop");
     assert_eq!(bench.session.not_kept(), []);
 
@@ -1265,6 +1279,10 @@ fn a_profile_an_extension_gave_is_told_as_not_kept() {
         bench.session.view(window).unwrap().given().is_some()
     });
     assert_eq!(bench.session.not_kept(), []);
+    // The file opens again under its own.
+    shop(&mut bench);
+    on_open(&mut bench, wire::OpenedFiles::WithoutOwn);
+    assert_eq!(bench.session.not_kept().len(), 1);
     std::fs::remove_file(&path).unwrap();
 }
 
@@ -1307,9 +1325,11 @@ fn is_news(request: &wire::Request) -> bool {
         R::Opened { .. }
         | R::Page { .. }
         | R::Linked { .. }
+        | R::Tabs { .. }
         | R::Frame { .. }
         | R::Simulation { .. }
         | R::SimulationRefused { .. }
+        | R::SimulationOnOpenRefused { .. }
         | R::Closed { .. }
         | R::Read { .. }
         | R::Shown { .. }
@@ -1323,6 +1343,7 @@ fn is_news(request: &wire::Request) -> bool {
         | R::Aim { .. }
         | R::Tags { .. }
         | R::Popup { .. }
+        | R::Menu { .. }
         | R::CheckSettings { .. }
         | R::CheckStatus { .. }
         | R::CheckNote { .. }
@@ -1369,10 +1390,15 @@ fn every_news(id: &str, window: u64) -> Vec<wire::Request> {
         },
         R::Page { window },
         R::Linked { window },
+        R::Tabs { window },
         R::Frame { window },
         R::Simulation { window },
         R::SimulationRefused {
             window,
+            name: "Shop".to_string(),
+            reason: wire::ProfileRefused::Damaged,
+        },
+        R::SimulationOnOpenRefused {
             name: "Shop".to_string(),
             reason: wire::ProfileRefused::Damaged,
         },

@@ -3,7 +3,8 @@
 //! status and replies; on the page the same number at the top left corner of each comment's place, as
 //! shown, and a frame round the one chosen. View's job reads the file ([`CommentsAsk`]); the
 //! extension shows what it is told and holds, by window, which comment is chosen and which run of
-//! the list shows.
+//! the list shows. The comments of the FDF and XFDF files beside the PDF
+//! go on behind the PDF's own, each file's under a heading.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -16,8 +17,8 @@ use ifpdf_view_extension::{
 use serde_json::{Value, json};
 
 use crate::ask::{
-    CommentsAsk, CommentsRefused, CommentsRefusedAsk, CommentsTold, Date, FileComment,
-    FileComments, FileStatus,
+    CommentsAsk, CommentsRefused, CommentsRefusedAsk, CommentsTold, FileBeside, FileComment,
+    FileComments, FileRefused, FileStatus, FileVersion, Written,
 };
 use crate::document::refused_args;
 use crate::{TREE_CAP, about, out_of_place, shows};
@@ -44,9 +45,10 @@ const COLOR: [u8; 3] = [0x7a, 0x4f, 0xb5];
 // Should one take over 1 ms of a move: 25 for `RUN` with 4,000 for `CHOSEN_SHOWN`, and 500 or else
 // 200 for `NUMBERED`.
 
-/// The comments of one run of the list.
+/// The comments of one run of the list, and the statuses told of a file beside the PDF.
 const RUN: usize = TREE_CAP;
-/// The numbers on a page, the chosen comment's always over them. As many as are listed at most: all.
+/// The numbers on a page, the chosen comment's always over them. As many as are listed of one file
+/// at most.
 const NUMBERED: usize = 5_000;
 /// The most characters of a comment's text in the list.
 const TEXT_SHOWN: usize = 300;
@@ -63,6 +65,8 @@ struct Chosen {
     n: Option<usize>,
     /// The first comment of the run shown, from 0.
     first: usize,
+    /// The reading of the files beside the PDF the comment was chosen in.
+    reading: u64,
 }
 
 /// The guest.
@@ -186,7 +190,11 @@ fn dotted(parts: Vec<Text>) -> Text {
     Text::Join(line)
 }
 
-fn date(date: Date) -> Text {
+fn date(date: &Written) -> Text {
+    let date = match date {
+        Written::Date(date) => date,
+        Written::Words(words) => return plain(cut_reason(words)),
+    };
     let two = |n: u8| format!("{n:02}");
     Text::message(
         "comments-date",
@@ -267,7 +275,9 @@ fn block(comment: &FileComment, index: usize, pages: bool, chosen: bool, rows: &
         },
         run: go.clone(),
     });
-    let mut parts: Vec<Text> = comment.date.map(date).into_iter().collect();
+    let to = comment.reply_to.map(|to| count("comments-reply-to", to));
+    rows.extend(to.map(Content::Note));
+    let mut parts: Vec<Text> = comment.date.as_ref().map(date).into_iter().collect();
     parts.extend(comment.status.as_ref().map(status));
     if !chosen && !comment.replies.is_empty() {
         parts.push(count("comments-replies", comment.replies.len()));
@@ -289,7 +299,7 @@ fn block(comment: &FileComment, index: usize, pages: bool, chosen: bool, rows: &
             break;
         }
         let mut parts = vec![author(reply.author.as_ref())];
-        parts.extend(reply.date.map(date));
+        parts.extend(reply.date.as_ref().map(date));
         rows.push(Content::Note(dotted(parts)));
         let (shown, taken) = words(&reply.text, left);
         left -= taken;
@@ -309,10 +319,12 @@ fn block(comment: &FileComment, index: usize, pages: bool, chosen: bool, rows: &
     }
 }
 
-/// The lines over the list: what of it prints, where it is cut, what could not be read.
+/// The lines over the list on the PDF's own comments: what of them prints, where they are cut, what
+/// could not be read.
 fn heads(comments: &FileComments, rows: &mut Vec<Content>) {
-    let all = comments.items.len();
-    let print = comments.items.iter().filter(|item| item.prints).count();
+    let all = comments.own;
+    let own = comments.items.iter().take(all);
+    let print = own.filter(|item| item.prints).count();
     if print > 0 {
         let args = vec![("number", print.to_string()), ("all", all.to_string())];
         let id = if print == all {
@@ -346,7 +358,78 @@ fn heads(comments: &FileComments, rows: &mut Vec<Content>) {
     }
 }
 
-/// Whether nothing of the file's comments was left unread.
+/// The files beside the PDF, each with the index of its first comment.
+fn files(comments: &FileComments) -> impl Iterator<Item = (usize, &FileBeside)> {
+    comments.files.iter().scan(comments.own, |next, file| {
+        let start = *next;
+        *next += file.comments;
+        Some((start, file))
+    })
+}
+
+fn heading(file: &FileBeside) -> Text {
+    let name = vec![("name", cut_reason(&file.name))];
+    Text::message("comments-file", name)
+}
+
+/// The heading of a file beside the PDF and what is to be said of the file.
+fn file_head(file: &FileBeside, rows: &mut Vec<Content>) {
+    // A label, which gives a name longer than the drawer is wide whole in its tooltip; a heading of
+    // an extension is cut without a sign.
+    rows.push(Content::Label(heading(file)));
+    let mut lines = Vec::new();
+    match file.version {
+        FileVersion::Other => lines.push(key("comments-file-version")),
+        FileVersion::OtherPdf => lines.push(key("comments-file-other")),
+        FileVersion::Same | FileVersion::Unknown => {}
+    }
+    if file.comments > 0 {
+        lines.push(key("comments-file-numbers"));
+    }
+    // The drawer shows none for a reply, of the PDF's own neither.
+    let shown = (file.statuses.iter()).filter(|given| given.reply.is_none());
+    let mut others = file.statuses_unplaced + file.statuses.len();
+    for given in shown.take(RUN) {
+        others -= 1;
+        let given_by = FileStatus {
+            state: given.state,
+            author: given.author.clone(),
+        };
+        let parts = vec![
+            count("comments-file-status", given.comment),
+            status(&given_by),
+        ];
+        lines.push(dotted(parts));
+    }
+    let counts = [
+        ("comments-file-statuses", others),
+        ("comments-file-repeated", file.repeated),
+        ("comments-file-elsewhere", file.elsewhere),
+        ("comments-unread", file.unread),
+    ];
+    let counts = counts.into_iter().filter(|(_, n)| *n > 0);
+    lines.extend(counts.map(|(id, n)| count(id, n)));
+    // Without a number: the bound is on what is read, and of that the repeats are not listed.
+    if file.cut {
+        lines.push(key("comments-file-cut"));
+    }
+    if let Some(at) = file.damaged {
+        let at = vec![("at", at.to_string())];
+        lines.push(Text::message("comments-file-damaged", at));
+    }
+    lines.extend(file.refused.map(|refused| match refused {
+        FileRefused::Large { mib } => {
+            Text::message("comments-file-large", vec![("mib", mib.to_string())])
+        }
+        FileRefused::Form => key("comments-file-form"),
+        FileRefused::Encoding => key("comments-file-encoding"),
+        FileRefused::Encrypted => key("comments-file-encrypted"),
+        FileRefused::Closed => key("comments-file-closed"),
+    }));
+    rows.extend(lines.into_iter().map(Content::Note));
+}
+
+/// Whether nothing of the PDF's own comments was left unread.
 fn all_read(comments: &FileComments) -> bool {
     comments.unread == 0 && comments.unread_pages.is_empty() && !comments.cut
 }
@@ -396,8 +479,13 @@ fn number(id: &str, settings: &Value) -> Result<Option<usize>, Failure> {
     .transpose()
 }
 
-/// The date as data, `2026-12-26T14:02:00+03:00`, without the offset where the file has none.
-fn stamp(date: Date) -> String {
+/// The date as data, `2026-12-26T14:02:00+03:00`, without the offset where the file has none; what is
+/// no date as written.
+fn stamp(date: &Written) -> String {
+    let date = match date {
+        Written::Date(date) => date,
+        Written::Words(words) => return words.clone(),
+    };
     let zone = date.offset.map_or_else(String::new, |minutes| {
         let sign = if minutes < 0 { '-' } else { '+' };
         let minutes = minutes.unsigned_abs();
@@ -419,17 +507,23 @@ fn status_data(status: Option<&FileStatus>) -> Value {
 /// The comments as data, the names and the texts as the file has them.
 fn data(told: Option<&CommentsTold>) -> Value {
     let none = FileComments::default();
-    let (state, reason, comments) = match told {
-        None | Some(CommentsTold::Reading) => ("reading", None, &none),
-        Some(CommentsTold::Failed(reason)) => ("failed", Some(reason), &none),
-        Some(CommentsTold::Ready(comments)) => ("ready", None, &**comments),
+    let (state, reason, comments, files_reading) = match told {
+        None | Some(CommentsTold::Reading) => ("reading", None, &none, true),
+        Some(CommentsTold::Failed(reason)) => ("failed", Some(reason), &none, false),
+        Some(CommentsTold::Ready {
+            comments,
+            files_reading,
+        }) => ("ready", None, &**comments, *files_reading),
     };
-    let items = comments.items.iter().enumerate().map(|(index, item)| {
+    let own = std::iter::repeat_n(None, comments.own);
+    let of = comments.files.iter();
+    let of = own.chain(of.flat_map(|file| std::iter::repeat_n(Some(&file.name), file.comments)));
+    let items = (comments.items.iter().zip(of).enumerate()).map(|(index, (item, file))| {
         let replies = item.replies.iter().map(|reply| {
             json!({
                 "kind": reply.kind,
                 "author": reply.author,
-                "date": reply.date.map(stamp),
+                "date": reply.date.as_ref().map(stamp),
                 "text": reply.text,
                 "status": status_data(reply.status.as_ref()),
                 "name": reply.name,
@@ -442,7 +536,7 @@ fn data(told: Option<&CommentsTold>) -> Value {
             "kind": item.kind,
             "place": item.place,
             "author": item.author,
-            "date": item.date.map(stamp),
+            "date": item.date.as_ref().map(stamp),
             "text": item.text,
             "attachment": item.attachment,
             "prints": item.prints,
@@ -450,6 +544,42 @@ fn data(told: Option<&CommentsTold>) -> Value {
             "replies": replies.collect::<Vec<_>>(),
             "name": item.name,
             "object": item.object,
+            "file": file,
+            "reply_to": item.reply_to,
+        })
+    });
+    let files = comments.files.iter().map(|file| {
+        let statuses = file.statuses.iter().map(|given| {
+            json!({
+                "comment": given.comment,
+                "reply": given.reply,
+                "state": given.state,
+                "author": given.author,
+            })
+        });
+        json!({
+            "name": file.name,
+            "state": if file.refused.is_some() { "failed" } else { "ready" },
+            "reason": match file.refused {
+                Some(FileRefused::Large { .. }) => Some("large"),
+                Some(FileRefused::Form) => Some("form"),
+                Some(FileRefused::Encoding) => Some("encoding"),
+                Some(FileRefused::Encrypted) => Some("encrypted"),
+                Some(FileRefused::Closed) => Some("closed"),
+                None => file.damaged.map(|_| "damaged"),
+            },
+            "version": match file.version {
+                FileVersion::Same => "same",
+                FileVersion::Other => "other",
+                FileVersion::OtherPdf => "other_pdf",
+                FileVersion::Unknown => "unknown",
+            },
+            "repeated": file.repeated,
+            "elsewhere": file.elsewhere,
+            "unread": file.unread,
+            "cut": file.cut,
+            "statuses": statuses.collect::<Vec<_>>(),
+            "statuses_unplaced": file.statuses_unplaced,
         })
     });
     json!({
@@ -459,6 +589,8 @@ fn data(told: Option<&CommentsTold>) -> Value {
         "cut": comments.cut,
         "unread": comments.unread,
         "unread_pages": comments.unread_pages,
+        "files": files.collect::<Vec<_>>(),
+        "files_state": if files_reading { "reading" } else { "ready" },
     })
 }
 
@@ -496,7 +628,8 @@ fn list_output() -> Value {
     });
     let date = json!({
         "type": ["string", "null"],
-        "description": "In its writer's time zone, with the offset where the file gives it.",
+        "description": "In its writer's time zone, with the offset where the file gives it; what is no date \
+                        as the file has it.",
     });
     let reply = json!({
         "kind": { "type": "string" }, "author": text, "date": date, "text": { "type": "string" },
@@ -516,6 +649,58 @@ fn list_output() -> Value {
         "description": "It is set to print: a RIP that prints annotations prints it.",
     });
     comment["replies"] = list(object(reply, true));
+    comment["file"] = json!({
+        "type": ["string", "null"],
+        "description": "The FDF or XFDF file beside the PDF it is from; null: the PDF itself.",
+    });
+    comment["reply_to"] = json!({
+        "type": ["integer", "null"],
+        "description": "The number of the PDF's comment that this one of a file answers.",
+    });
+    let given = json!({
+        "comment": { "type": "integer", "description": "The number of the PDF's comment." },
+        "reply": {
+            "type": ["string", "null"],
+            "description": "The name of a reply to that comment, where the status is the reply's.",
+        },
+        "state": {
+            "type": "string",
+            "description": "accepted, rejected, canceled, completed, or none, which takes one back.",
+        },
+        "author": text,
+    });
+    let file = json!({
+        "name": { "type": "string" },
+        "state": { "type": "string", "enum": ["ready", "failed"] },
+        "reason": {
+            "type": ["string", "null"],
+            "description": "Why it was not read: large, form, encoding, encrypted or closed; \
+                            damaged: read to where it breaks off.",
+        },
+        "version": {
+            "type": "string",
+            "enum": ["same", "other", "other_pdf", "unknown"],
+            "description": "The PDF it was made for: this version, another saved one, another PDF.",
+        },
+        "repeated": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Its comments and statuses that are listed already.",
+        },
+        "elsewhere": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Its comments on pages the PDF does not have.",
+        },
+        "unread": whole,
+        "cut": { "type": "boolean", "description": "It has more than is listed." },
+        "statuses": list(object(given, true)),
+        "statuses_unplaced": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Its statuses of comments that are not found or not listed.",
+        },
+    });
     object(
         json!({
             "state": {
@@ -532,6 +717,12 @@ fn list_output() -> Value {
                 "items": { "type": "array", "items": whole },
                 "description": "Ranges of pages whose comments could not be read.",
             },
+            "files": list(object(file, true)),
+            "files_state": {
+                "type": "string",
+                "enum": ["reading", "ready"],
+                "description": "Of the files beside the PDF. While reading, ask again later.",
+            },
         }),
         true,
     )
@@ -540,7 +731,7 @@ fn list_output() -> Value {
 /// The comments that are read, for a command that acts on one of them.
 fn listed(reach: &mut dyn Reach, window: u64) -> Result<Arc<FileComments>, Failure> {
     match told(reach, window)? {
-        Some(CommentsTold::Ready(comments)) => Ok(comments),
+        Some(CommentsTold::Ready { comments, .. }) => Ok(comments),
         Some(CommentsTold::Failed(reason)) => {
             Err(Failure::new("comments.read").arg("reason", reason))
         }
@@ -561,14 +752,17 @@ impl CommentsDrawer {
         CommentsDrawer::default()
     }
 
-    /// What the window has chosen in the document it shows, among `all` comments.
-    fn chosen(&self, window: u64, document: Option<u64>, all: usize) -> Chosen {
+    /// What the window has chosen in the document it shows, among its `comments`: one of a file
+    /// beside the PDF only until the next reading of these files.
+    fn chosen(&self, window: u64, document: Option<u64>, comments: &FileComments) -> Chosen {
+        let all = comments.items.len();
         let kept = self.windows.get(&window).copied().unwrap_or_default();
         if document.is_some_and(|document| document != kept.document) {
             return Chosen::default();
         }
+        let holds = |n: &usize| *n <= comments.own || *n <= all && kept.reading == comments.reading;
         Chosen {
-            n: kept.n.filter(|n| *n <= all),
+            n: kept.n.filter(holds),
             first: if kept.first < all { kept.first } else { 0 },
             ..kept
         }
@@ -576,8 +770,11 @@ impl CommentsDrawer {
 
     fn panel(&self, reach: &mut dyn Reach, window: u64) -> Result<Content, Failure> {
         let one = |id: &str| Ok(Content::List(vec![Content::Label(key(id))]));
-        let comments = match told(reach, window)? {
-            Some(CommentsTold::Ready(comments)) => comments,
+        let (comments, files_reading) = match told(reach, window)? {
+            Some(CommentsTold::Ready {
+                comments,
+                files_reading,
+            }) => (comments, files_reading),
             Some(CommentsTold::Failed(reason)) => {
                 // Only a panic's words come here: no reading is refused by a code.
                 let reason = refused_args(&cut_reason(&reason), None);
@@ -589,8 +786,14 @@ impl CommentsDrawer {
             None => return one("view-empty"),
         };
         let all = comments.items.len();
-        if all == 0 && all_read(&comments) {
-            return one("comments-none");
+        // What stands in the place of the PDF's own comments where it has none.
+        let none = (comments.own == 0 && all_read(&comments)).then_some(if files_reading {
+            "comments-reading"
+        } else {
+            "comments-none"
+        });
+        if let Some(none) = none.filter(|_| comments.files.is_empty()) {
+            return one(none);
         }
         let mut rows = Vec::new();
         let on = all > 0 && on_page(reach)?;
@@ -610,6 +813,10 @@ impl CommentsDrawer {
             )));
         }
         heads(&comments, &mut rows);
+        rows.extend(none.map(|none| Content::Label(key(none))));
+        for (_, file) in files(&comments).filter(|(_, file)| file.comments == 0) {
+            file_head(file, &mut rows);
+        }
         let shown = shows(reach, COMMENTS, window)?;
         let pages = shown.is_none_or(|shown| shown.pages > 1);
         if let Some(shown) = shown.as_ref().filter(|_| on) {
@@ -618,13 +825,25 @@ impl CommentsDrawer {
                 rows.push(Content::Note(count("comments-numbers-cut", NUMBERED)));
             }
         }
-        let chosen = self.chosen(window, shown.map(|shown| shown.document), all);
+        let chosen = self.chosen(window, shown.map(|shown| shown.document), &comments);
         let first = chosen.first;
+        let end = all.min(first + RUN);
+        let starts = || files(&comments).filter(|(_, file)| file.comments > 0);
+        for (start, file) in starts().filter(|(start, _)| !(first..end).contains(start)) {
+            rows.push(Content::Button {
+                label: heading(file),
+                run: run(FROM, json!({ "n": start + 1 })),
+                enabled: true,
+                tip: None,
+            });
+        }
         if first > 0 {
             rows.push(more(first, first));
         }
-        let end = all.min(first + RUN);
         for (index, comment) in comments.items.iter().enumerate().take(end).skip(first) {
+            for (_, file) in starts().filter(|(start, _)| *start == index) {
+                file_head(file, &mut rows);
+            }
             let open = chosen.n == Some(index + 1);
             block(comment, index, pages, open, &mut rows);
         }
@@ -637,7 +856,7 @@ impl CommentsDrawer {
     /// The numbers of the comments of the page shown and the frame round the chosen one; none
     /// while they are hidden and while the page's boxes are not read.
     fn marks(&self, reach: &mut dyn Reach, window: u64) -> Result<Vec<Mark>, Failure> {
-        let Some(CommentsTold::Ready(comments)) = told(reach, window)? else {
+        let Some(CommentsTold::Ready { comments, .. }) = told(reach, window)? else {
             return Ok(Vec::new());
         };
         if comments.items.is_empty() || !on_page(reach)? {
@@ -649,7 +868,7 @@ impl CommentsDrawer {
         let Some(device) = shown.device else {
             return Ok(Vec::new());
         };
-        let chosen = self.chosen(window, Some(shown.document), comments.items.len());
+        let chosen = self.chosen(window, Some(shown.document), &comments);
         let mark = |shape| Mark {
             space: Space::Page(shown.page),
             shape,
@@ -671,7 +890,7 @@ impl CommentsDrawer {
                     top,
                 }));
             }
-            // At most 5,000 are listed.
+            // At most 5,000 are listed of each of three files.
             let n = u16::try_from(index + 1).unwrap_or(u16::MAX);
             marks.push(mark(Shape::Number {
                 at: corner(comment.place, &shown, device),
@@ -718,7 +937,7 @@ impl CommentsDrawer {
                 let comments = listed(reach, window)?;
                 let all = comments.items.len();
                 let document = shows(reach, COMMENTS, window)?.map(|shown| shown.document);
-                let kept = self.chosen(window, document, all);
+                let kept = self.chosen(window, document, &comments);
                 let document = document.unwrap_or(kept.document);
                 if all == 0 {
                     return Err(Failure::new("comments.none"));
@@ -740,6 +959,7 @@ impl CommentsDrawer {
                     document,
                     n: Some(n),
                     first,
+                    reading: comments.reading,
                 };
                 self.windows.insert(window, n_chosen);
                 Ok(Response::Ran {
@@ -843,11 +1063,12 @@ impl Guest for CommentsDrawer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ask::FileReply;
+    use crate::ask::{FileReply, GivenStatus};
 
     /// A made-up View: a document of two pages, its comments and the settings kept.
     struct Told {
         comments: Arc<FileComments>,
+        files_reading: bool,
         page: usize,
         device: Option<[f64; 6]>,
         kept: Value,
@@ -863,8 +1084,10 @@ mod tests {
             const SAME: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
             Ok(match query {
                 Query::Native(question) if question.of::<CommentsAsk>().is_some() => {
-                    let comments = Some(CommentsTold::Ready(self.comments.clone()));
-                    Answer::Native(Native::new(comments))
+                    Answer::Native(Native::new(Some(CommentsTold::Ready {
+                        comments: self.comments.clone(),
+                        files_reading: self.files_reading,
+                    })))
                 }
                 Query::Native(question) if question.of::<CommentsRefusedAsk>().is_some() => {
                     Answer::Native(Native::new(None::<CommentsRefused>))
@@ -901,9 +1124,11 @@ mod tests {
     fn view(items: Vec<FileComment>) -> Told {
         Told {
             comments: Arc::new(FileComments {
+                own: items.len(),
                 items,
                 ..Default::default()
             }),
+            files_reading: false,
             page: 2,
             device: Some(UPRIGHT),
             kept: Value::Null,
@@ -971,10 +1196,28 @@ mod tests {
                     label: Text::Message { args, .. },
                     run,
                     ..
-                } => Some((args[0].1.clone(), run.settings["n"].as_u64()?)),
+                } if run.id == FROM => Some((args[0].1.clone(), run.settings["n"].as_u64()?)),
                 _ => None,
             })
             .collect()
+    }
+
+    /// A file beside the PDF with `comments` of the list.
+    fn file(name: &str, comments: usize) -> FileBeside {
+        FileBeside {
+            name: name.to_string(),
+            comments,
+            ..Default::default()
+        }
+    }
+
+    /// The place of the heading of the file `name` among the rows.
+    fn headed(rows: &[Content], name: &str) -> Option<usize> {
+        let of = |row: &Content| {
+            matches!(row, Content::Label(Text::Message { key, args })
+                if key == "comments-file" && args[0].1 == name)
+        };
+        rows.iter().position(of)
     }
 
     fn numbered(marks: &[Mark]) -> Vec<(u16, [f64; 2])> {
@@ -1047,6 +1290,45 @@ mod tests {
         assert_eq!(marks(&mut guest, &mut told), []);
         ran(&mut guest, &mut told, ON_PAGE, json!({ "shown": true }));
         assert_eq!(numbered(&marks(&mut guest, &mut told)), upright);
+
+        // those of a file beside the PDF go on behind its own.
+        let of = |items: Vec<FileComment>, reading| {
+            Arc::new(FileComments {
+                own: 2,
+                files: vec![file("a.xfdf", items.len() - 2)],
+                items,
+                reading,
+                ..Default::default()
+            })
+        };
+        let mut all = items(3);
+        all[0].prints = true;
+        told.comments = of(all, 1);
+        assert_eq!(numbered(&marks(&mut guest, &mut told)), upright);
+        for (n, stays) in [(3, false), (2, true)] {
+            ran(&mut guest, &mut told, SHOW, json!({ "n": n }));
+            let shown = rows(&mut guest, &mut told);
+            assert!(listed_in(&shown).contains(&(n, true)));
+            let third = |row: &Content| matches!(row, Content::Row { run: Some(run), .. } if run.settings["n"] == 3);
+            let third = shown.iter().position(third).expect("the file's comment");
+            let head = headed(&shown, "a.xfdf").expect("the file's heading");
+            assert!(head < third && listed_in(&shown[..head]).len() == 2);
+            let print = vec![("number", "1".to_string()), ("all", "2".to_string())];
+            assert!(shown.contains(&Content::Note(Text::message("comments-print", print))));
+
+            let listed = ran(&mut guest, &mut told, LIST, json!({}));
+            let Response::Output(listed) = listed else {
+                panic!("{listed:?}");
+            };
+            let files: Vec<&Value> = (0..3).map(|at| &listed["comments"][at]["file"]).collect();
+            assert_eq!(files, [&Value::Null, &Value::Null, &json!("a.xfdf")]);
+
+            // Another reading of the file may give its number to another comment.
+            let reading = told.comments.reading + 1;
+            told.comments = of(told.comments.items.clone(), reading);
+            let kept = listed_in(&rows(&mut guest, &mut told));
+            assert_eq!(kept.iter().any(|(_, chosen)| *chosen), stays, "{n}");
+        }
     }
 
     /// the list shows a run at a time, and of a comment as much as
@@ -1093,13 +1375,13 @@ mod tests {
         let mut guest = CommentsDrawer::new();
         let closed = rows(&mut guest, &mut told);
         assert_eq!(texts(&closed), [format!("{}…", "t".repeat(300))]);
-        let Some(Content::Row { items, .. }) =
+        let Some(Content::Row { items: head, .. }) =
             closed.iter().find(|row| matches!(row, Content::Row { .. }))
         else {
             panic!("{closed:?}");
         };
         let name = Text::Join(vec![plain("1\u{2002}"), plain("Anna K. evil")]);
-        assert_eq!(items[0], Content::Label(name));
+        assert_eq!(head[0], Content::Label(name));
 
         ran(&mut guest, &mut told, SHOW, json!({ "n": 1 }));
         let open = rows(&mut guest, &mut told);
@@ -1108,5 +1390,69 @@ mod tests {
         assert_eq!(shown.len(), 25);
         assert_eq!(shown.concat().chars().count(), 10_000);
         assert_eq!(open.last(), Some(&Content::Note(count("info-more", 27))));
+
+        // a file's heading out of the run shown has a button above the list.
+        let mut told = view(items(61));
+        let named = |statuses: usize| FileBeside {
+            statuses: vec![
+                GivenStatus {
+                    comment: 3,
+                    state: "accepted",
+                    ..Default::default()
+                };
+                statuses
+            ],
+            statuses_unplaced: 2,
+            cut: true,
+            ..file("b.fdf", 0)
+        };
+        told.comments = Arc::new(FileComments {
+            items: items(61),
+            own: 55,
+            files: vec![file("a.xfdf", 6), named(53)],
+            ..Default::default()
+        });
+        let mut guest = CommentsDrawer::new();
+        let first = rows(&mut guest, &mut told);
+        let to = |n: &str, at| (n.to_string(), at);
+        assert_eq!(buttons(&first), [to("a.xfdf", 56), to("11", 51)]);
+        assert_eq!(headed(&first, "a.xfdf"), None);
+        // The lines of a file with no comment listed stand above the list, 50 statuses and a count.
+        let row = first
+            .iter()
+            .position(|row| matches!(row, Content::Row { .. }));
+        let head = headed(&first, "b.fdf").expect("its heading");
+        let above = &first[head + 1..row.expect("a comment")];
+        let given = Text::Join(vec![
+            count("comments-file-status", 3),
+            plain(" · "),
+            key("comments-status-accepted"),
+        ]);
+        let given = Content::Note(given);
+        assert_eq!(above.iter().filter(|line| **line == given).count(), 50);
+        assert!(above.contains(&Content::Note(count("comments-file-statuses", 5))));
+        // Cut, it says so with no comment of it listed.
+        assert!(above.contains(&Content::Note(key("comments-file-cut"))));
+        ran(&mut guest, &mut told, FROM, json!({ "n": 56 }));
+        let second = rows(&mut guest, &mut told);
+        assert_eq!(buttons(&second), [to("50", 50)]);
+        let head = headed(&second, "a.xfdf").expect("its heading");
+        assert_eq!(listed_in(&second[..head]).len(), 5);
+
+        // Of a PDF without comments nothing is said while the file beside it is read.
+        told.comments = Arc::default();
+        for (files_reading, says) in [(true, "comments-reading"), (false, "comments-none")] {
+            told.files_reading = files_reading;
+            let only = rows(&mut guest, &mut told);
+            assert_eq!(only, [Content::Label(key(says))]);
+        }
+        told.comments = Arc::new(FileComments {
+            files: vec![named(1)],
+            ..Default::default()
+        });
+        let shown = rows(&mut guest, &mut told);
+        let none = Content::Label(key("comments-none"));
+        let none = shown.iter().position(|row| *row == none).expect("no own");
+        assert!(headed(&shown, "b.fdf").is_some_and(|head| none < head));
     }
 }

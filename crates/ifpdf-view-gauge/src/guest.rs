@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::given::{given, mm};
-use crate::tool::{Edge, GAUGE_ICON, Sight, SizeGauge, size_held};
+use crate::tool::{Edge, GAUGE_ICON, Sight, SizeGauge, band_menu, size_held};
 use crate::*;
 
 /// The settings of a command that takes none.
@@ -1004,6 +1004,14 @@ impl Guest for Gauge {
                     Some(failure) => Err(failure),
                     None => Ok(Response::Popup(popup)),
                 }
+            }
+            // The held band's menu by the key: that of its right click, at the band.
+            Request::Menu { window, .. } => {
+                let Some(view) = self.sight(reach, window)? else {
+                    return Ok(Response::Menu(None));
+                };
+                let kept = refresh(&mut self.kept, reach)?;
+                Ok(Response::Menu(band_menu(kept, &view)))
             }
             // The picker of the lines' color, the application's: always.
             Request::Pick { command, settings } if command == GAUGE_COLOR => {

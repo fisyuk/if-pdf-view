@@ -2,10 +2,15 @@
 //! store: which
 //! tiles ([`finer`]) and their plates reduced to the cell's ppi
 //! ([`Finer::reduce`]), a stand-in until the cell's own tile is drawn. Where the ratio is the
-//! window's 2 or 4 and the finer tiles are of k 1, it is the own tile, byte for byte: the engine
-//! averages the same samples. Lines of width 0, and those thinner than a pixel with `/SA true`,
-//! aside: the own tile has them a pixel wide (`Options::output_pixel`), the finer tiles a pixel of
-//! their own, so here they stay gray until the own tile comes. So do the straight horizontal
+//! window's 2 or 4 and the finer tiles are of k 1, it is the own tile, byte for byte, on a page whose
+//! sides are whole pixels: the engine averages the same samples. On another the pixels in which a
+//! side of the page ends are whole or empty in the own tile, as without smoothing,
+//! and here a mean of the finer pixels, which end nearer to that side; and as the own tile's
+//! samples are no more those of the finer raster but the cell's raster times k, the sample whose
+//! corner alone a slanted edge touches may be painted in one of the two only. Lines of
+//! width 0, and those thinner than a pixel with `/SA true`, aside: the own tile has them a pixel wide
+//! (`Options::output_pixel`), the finer tiles a pixel of their own, so here they stay gray until the
+//! own tile comes. So do the straight horizontal
 //! and vertical lines of any width with `/SA true`: the own tile has them on its whole pixels, the
 //! finer tiles on theirs.
 

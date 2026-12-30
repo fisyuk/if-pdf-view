@@ -27,6 +27,7 @@ A sheet of codes whole, and after a drag around one of its barcodes with {tool:v
 - On a page taller than the window, a wheel set to **Pages** only moves the page up and down: it does not go on to the next page.
 - A trackpad moves the page, and zooms with Cmd or Ctrl held. On Windows it follows the **Wheel** rows instead, so two fingers zoom at first: to move the page with them, choose **Up and Down** in the **Wheel** row. There, **Off** in the row with Ctrl may also switch off zooming by pinching.
 - In any tool, hold {key:Space} or the middle mouse button to move the page as with {tool:view.hand}.
+- The arrow keys move the page with every tool too: see {page:the-window}.
 - Any spot of a page larger than the window can be brought to the middle of the window, so gray may show beside the page. A page no wider or no taller than the window stays centered in that direction.
 - Zoom out or in and back about the same point, open and close a panel, or resize the window and back: the page returns to where you put it.
 - When you zoom with the wheel, the point under the pointer stays under it, even if the mouse shifts by a few pixels. While the page is smaller than the window and centered, the point may drift, and it comes back as the page grows.

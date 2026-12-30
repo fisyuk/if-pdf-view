@@ -196,7 +196,7 @@ impl Session {
 
     /// Whether the check of a window's page is left to do: its tool Total Ink Coverage, on,
     /// with its setting on and no repeat; a page shown, not stopped nor refused, in a window
-    /// where no other file is being read; the file information read or failed, for before it the
+    /// whose document does not stand still; the file information read or failed, for before it the
     /// kinds are not known; blocks left and none failed.
     pub(crate) fn check_due(&self, window: WindowId) -> bool {
         let Some(view) = self.views.get(&window) else {
@@ -204,7 +204,7 @@ impl Session {
         };
         if view.check != Some(COVERAGE)
             || view.repeats()
-            || view.stands_still()
+            || view.asks_nothing()
             || view.size.is_none()
             || matches!(view.state, DrawState::Stopped | DrawState::Refused(_))
             || !self.measured()
@@ -428,7 +428,8 @@ impl Session {
 
     /// Whether a window waits for its level, or has one that goes first and may start.
     pub(super) fn level_comes(&self) -> bool {
-        self.windows.iter().any(|window| {
+        let mut shown = (self.windows.iter()).filter(|window| !self.hidden(**window));
+        shown.any(|window| {
             self.waiting(*window) || (self.level_first(*window) && self.prepare_ready(*window))
         })
     }

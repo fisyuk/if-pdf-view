@@ -4,7 +4,8 @@
 //!
 //!
 //! An extension of its own reads a drawing by [`read_dxf`] and takes its paths, at a unit and a
-//! scale, by [`DxfDrawing::paths`].
+//! scale, by [`DxfDrawing::paths`]. So does a program that is no extension, without the feature
+//! `guest`: the crate is the reader alone then, and nothing of View's interface comes with it.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -19,21 +20,23 @@
 
 mod aside;
 mod dos;
+#[cfg(feature = "guest")]
 mod guest;
 mod hatches;
 mod letters;
 mod line_types;
 mod names;
+#[cfg(feature = "guest")]
 mod page;
 mod pairs;
 mod read;
 mod texts;
+#[cfg(feature = "guest")]
 mod unit;
 
 use std::cell::Cell;
 use std::fmt;
 
-use ifpdf_view_extension::Stopped;
 use ifpdf_view_shapes::flatten::Budget;
 use ifpdf_view_shapes::model::{
     FLATNESS_MM, MAX_SEGMENTS, POINTS_PER_MM, Path, Point, Segment, ShapeError, coordinate_ok,
@@ -41,6 +44,7 @@ use ifpdf_view_shapes::model::{
 
 use line_types::LineType;
 
+#[cfg(feature = "guest")]
 pub use guest::guest;
 pub use names::{name_of, readable};
 
@@ -82,6 +86,27 @@ impl fmt::Display for DxfError {
 }
 
 impl std::error::Error for DxfError {}
+
+/// What ends a reading or a making of paths from outside; without the feature `guest` nothing does.
+#[derive(Clone)]
+pub(crate) struct Stopped(Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>);
+
+impl Stopped {
+    pub(crate) fn never() -> Stopped {
+        Stopped(None)
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.as_ref().is_some_and(|look| look())
+    }
+}
+
+#[cfg(feature = "guest")]
+impl From<ifpdf_view_extension::Stopped> for Stopped {
+    fn from(stopped: ifpdf_view_extension::Stopped) -> Stopped {
+        Stopped(Some(std::sync::Arc::new(move || stopped.is_set())))
+    }
+}
 
 /// The stop is looked at once in so many passes.
 const PASSES_A_LOOK: u32 = 1024;

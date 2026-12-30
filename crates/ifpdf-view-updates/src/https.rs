@@ -166,11 +166,13 @@ fn read(answer: Answer, stop: &Stop, take: &mut Take<'_>) -> Result<(), SourceEr
     }
 }
 
-/// A server's own fault (<https://www.rfc-editor.org/rfc/rfc9110#section-15.6>) may pass.
+/// A server's own fault (<https://www.rfc-editor.org/rfc/rfc9110#section-15.6>) may pass, and so may
+/// what it says "not now" by: 408 (<https://www.rfc-editor.org/rfc/rfc9110#section-15.5.9>) and 429
+/// (<https://www.rfc-editor.org/rfc/rfc6585#section-4>).
 fn status(status: u16) -> SourceError {
     let text = format!("the status {status}");
     match status {
-        500..=599 => SourceError::Unavailable(text),
+        408 | 429 | 500..=599 => SourceError::Unavailable(text),
         _ => SourceError::Answer(text),
     }
 }

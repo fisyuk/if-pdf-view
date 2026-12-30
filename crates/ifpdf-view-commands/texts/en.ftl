@@ -11,13 +11,29 @@ command-window-arrange-side = Arrange Windows Side by Side
     .description = Put the document windows side by side on one display, sharing its whole area. Minimized windows stay minimized while two others are on the screen.
 command-window-arrange-stacked = Arrange Windows Stacked
     .description = Put the document windows one above the other on one display, sharing its whole area. Minimized windows stay minimized while two others are on the screen.
-command-window-close = Close Window
-    .description = Close the window the command runs in.
+command-window-close = Close Tab or Window
+    .description = Close this document; its window closes with the last one.
+command-window-close-all = Close Window with All Tabs
+    .description = Close the window and every document in it.
+command-window-tab-next = Next Tab
+    .description = Show the next document of this window.
+command-window-tab-previous = Previous Tab
+    .description = Show the previous document of this window.
+command-window-tab-swap = Swap Files
+    .description = Show the other of two files in linked tabs at the same place. Hold the key to see it only as long as you hold it.
+command-window-tab-blink = Blink Files
+    .description = Show two files in linked tabs by turns at the same place.
+command-window-tab-move = Move Tab
+    .description = Give this document a window of its own, or move it to another window or to another place among the tabs.
+command-window-tab-close-others = Close Other Tabs
+    .description = Close every other document of this window.
+command-window-merge = Merge All Windows
+    .description = Bring the documents of all windows into this one, each as a tab.
 command-window-front = Bring Window to Front
     .description = Bring an open window to the front, a minimized one too.
 command-help-about = About
     .description = Show the version of the application, its build and the system it runs on.
-command-help-show = ifPDF View Help
+command-help-show = { $app } Help
     .description = Open the help at the page of what you work with, or at the page asked.
 command-help-news = What's New
     .description = Open the help at What's New: what changed in each build.
@@ -25,9 +41,11 @@ command-help-shortcuts = Keyboard Shortcuts
     .description = Open the help at the list of hot keys, by menu.
 command-help-site = Help on the Web
     .description = Open the help on the site in the browser, at the start page or at the page asked.
+command-help-licenses = Third-Party Licenses
+    .description = Open the list of the libraries, fonts and data this program is built with, and their licenses.
 
 command-file-open = Open…
-    .description = Open a PDF, or another file that View reads, from a disk: one file opens in the window or in a new one, as set in Settings › View; several open in a window each.
+    .description = Open a PDF, or another file that View reads, from a disk: in a new tab, in this window or in a new one, as set in Settings › View.
 command-file-recent-clear = Clear Menu
     .description = Forget the files listed in File › Open Recent.
 menu-open-recent = Open Recent
@@ -75,11 +93,11 @@ command-view-mirror = Mirror
 command-view-back = Back Side
     .description = Show the print from its back, as through a clear substrate: flipped left to right about the center of the window.
 command-view-link = Link with Window
-    .description = Link this window with another one, so that they move, zoom, turn and change pages together, or take the other one out of the link.
+    .description = Link this window with another one, so that they move, zoom, turn and change pages together and show the same inks, or take the other one out of the link.
 command-view-unlink = Unlink Window
     .description = Take this window out of the linked ones.
 command-view-link-alone = Move Linked Window Alone
-    .description = Move this window without the ones linked with it. Run again, it links them as the pages stand then.
+    .description = Move this window and change its inks without the ones linked with it. Run again, it links them as the pages stand then.
 command-view-orientation-reset = Reset Orientation
     .description = Show the page upright and from the front.
 command-view-draw-stop = Stop Drawing
@@ -93,6 +111,8 @@ command-view-page-go = Go to Page
     .description = Show the page of the given number, from 1.
 command-window-toolbar = Toolbar
     .description = Show or hide the toolbar.
+command-window-comparison-bar = Comparison Bar
+    .description = Show or hide the bar of two linked files: Swap Files, Blink Files and the speed.
 command-window-side = Side Panel
     .description = Show or hide the side panel.
 command-window-drawer = Drawer
@@ -145,6 +165,10 @@ command-ink-kind = Ink Kind
     .description = Show an ink as normal, opaque (it hides the inks printed before it), semi-opaque (it covers them by the percent that the file, the program that opened the document or the printing method gives), technical (not printed, drawn over all inks) or varnish (drawn over all inks at half strength). Nothing in the document changes.
 command-ink-method = Printing Method
     .description = Set the printing method of an ink on the screen. Nothing in the document changes.
+command-ink-opacity = Set Ink Opacity
+    .description = Set how much an ink covers the inks printed before it, from 1 to 99 percent. Nothing in the document changes.
+command-method-opacity = Set Printing Method Opacity
+    .description = Set how much the spot inks of a printing method cover the inks printed before them, from 1 to 99 percent. Nothing in the document changes.
 command-ink-order-move = Move in Print Order
     .description = Move an ink to another place in the print order shown on the screen. Nothing in the document changes.
 command-meter-point = Measure a Point
@@ -510,6 +534,7 @@ comments-status-accepted = Accepted
 comments-status-rejected = Rejected
 comments-status-canceled = Canceled
 comments-status-completed = Completed
+comments-status-none = None
 comments-replies = Replies: { $n }
 comments-no-author = No author
 comments-attachment = Attachment: { $name }. It is not opened here.
@@ -517,6 +542,22 @@ comments-sound = A sound. It is not played here.
 comments-cut = Only the first { $n } comments are listed.
 comments-unread = Comments that cannot be read: { $n }
 comments-unread-pages = Comments cannot be read on pages: { $list }
+comments-file = From the file beside it: { $name }
+comments-file-version = Made for another saved version of this PDF.
+comments-file-other = Made for another PDF: the places may not fit.
+comments-file-numbers = The page shows the numbers of these comments, not their shapes.
+comments-file-repeated = Also in the PDF or in the file above, not listed twice: { $n }
+comments-file-elsewhere = On pages this PDF does not have: { $n }
+comments-file-cut = Only the first comments of this file are read.
+comments-file-damaged = The file is damaged: what stands after byte { $at } is not read.
+comments-file-large = Not read: the file is larger than { $mib } MiB.
+comments-file-form = Not read: this is not an FDF or XFDF file.
+comments-file-encoding = Not read: the text of the file is not UTF-8.
+comments-file-encrypted = Not read: the file is encrypted.
+comments-file-closed = Not read: the file cannot be opened.
+comments-reply-to = Reply to comment { $n }
+comments-file-status = Status of comment { $n }
+comments-file-statuses = Other statuses in this file: { $n }
 comments-kind-note = Note
 comments-kind-text = Text
 comments-kind-line = Line
@@ -593,6 +634,8 @@ menu-zoom = Zoom
 menu-bring-all-to-front = Bring All to Front
 menu-hide-toolbar = Hide Toolbar
 menu-show-toolbar = Show Toolbar
+menu-hide-comparison-bar = Hide Comparison Bar
+menu-show-comparison-bar = Show Comparison Bar
 menu-hide-side-panel = Hide Side Panel
 menu-show-side-panel = Show Side Panel
 frame-tooltip = { $title } ({ $chord })
@@ -731,8 +774,8 @@ omitted-reason-font-missing = The font is not embedded in the file, and there is
 omitted-reason-resource-missing = A resource the content names is missing from its resources.
 omitted-reason-resource-kind = An object is not of the type its place requires.
 omitted-reason-external-file = The data is in an external file that is not available or not named.
-omitted-reason-form = The form XObject cannot be drawn: it has no object number or no usable bounding box, or it is not a form.
-omitted-reason-form-loop = A form, a pattern cell or a glyph procedure runs inside itself.
+omitted-reason-form = The Form XObject cannot be drawn: it has no object number or no usable bounding box, or it is not a Form XObject.
+omitted-reason-form-loop = A Form XObject, a pattern cell or a glyph procedure runs inside itself.
 omitted-reason-group = The transparency group's color space is not one a group may have.
 omitted-reason-image-dict = The image dictionary holds a key or value the standard forbids, or it does not define an image.
 omitted-reason-image-data = The image data does not decode, wholly or in part.
@@ -747,6 +790,7 @@ omitted-reason-cut = The content ends at an error under the stop-on-error readin
 omitted-reason-draft = Draft mode leaves out this kind of object.
 omitted-reason-limit = A limit of the engine leaves the object out.
 omitted-reason-stream-data = The content stream's data does not decode in full: the rest of it is not drawn.
+omitted-reason-truncated = The content stream ends in the middle of an operand, an operator, a path or an inline image: what followed is lost.
 omitted-reason-pattern = The tiling pattern's cell cannot run: no object number, a zero step, or a box or matrix that is not numbers.
 omitted-reason-unmodeled = The engine does not draw this kind of object yet: the object is in the file, only the screen lacks it.
 status-repaired = Drawn with repairs ({ $number ->
@@ -835,7 +879,10 @@ status-unfinished = Picture not finished, fine details may be missing
 status-opening = Opening…
 status-changed = Changed on disk
 status-reloading = Reloading…
+status-gone = Not found on disk
 status-waiting-file = Waiting for the file…
+# Two files that blink: before the link.
+status-blink-waits = Blinking waits for “{ $name }”
 # Linked windows: after the page and the file's state.
 status-linked = Linked: { $name }
 status-linked-many = Linked: { $count } windows
@@ -955,6 +1002,8 @@ inks-hide = Hide { $ink }
 inks-show = Show { $ink }
 inks-not-on-page = Not on page { $page }
 inks-black = Show one ink in black
+inks-keys = { $up } and { $down } move an ink. { $menu } opens its menu.
+ink-moved = { $ink }, { $place } of { $count }
 meter-hint = Click: a point · Shift-click: one more · Hold and drag: live · Right-click: clear
 meter-hint-area = Drag: an area · Right-click: clear
 meter-hint-deeper = Click: a point · Shift-click: one more · Hold and drag: live · Alt: deeper
@@ -1330,6 +1379,7 @@ picker-kind = Kind
 picker-order = Print order
 picker-opacity = Opacity
 picker-opacity-value = { $percent } %
+ink-opacity-range = From 1 to 99 %. An ink that covers nothing is Normal, one that covers fully is Opaque: choose these in Kind.
 picker-method = Printing method
 picker-manage-methods = Printing Methods…
 picker-ready = Ready colors
@@ -1369,9 +1419,12 @@ error-keys-unknown = There is no command, set or key “{ $what }”.
 error-keys-ready = A ready set of keys is not renamed, deleted or exported.
 error-keys-read = { $file } cannot be read: it is not there, or View may not open it.
 error-keys-large = { $file } is too large for a set of keys.
-error-keys-form = { $file } is not a set of keys saved by ifPDF View.
-error-keys-newer = { $file } was saved by a newer ifPDF View. Update the program to import it.
-error-keys-write = The set of keys is not saved: { $reason }
+error-keys-form = { $file } is not a set of keys saved by { $app }.
+error-keys-newer = { $file } was saved by a newer { $app }. Update the program to import it.
+error-keys-write = { $reason ->
+    [Kept] { save-kept }
+   *[other] The set of keys is not saved: { $reason }
+}
 error-panel-unknown = There is no panel “{ $id }” of that kind.
 error-tool-unknown = There is no tool “{ $id }”.
 error-tool-unavailable = The tool “{ $id }” is unavailable now.
@@ -1437,19 +1490,40 @@ read-why =
 pdf-why-bomb-advice = If you trust the file, turn the protection off (Settings › { settings-tab-log } › { command-app-debug }, then the { panel-view-debug } drawer), open the file again, then turn the protection back on.
 error-structure-read = The page could not be read: { read-why }.
 error-file-reveal = The file manager did not show the file. The file: { $path }
+error-licenses-open = The list of licenses did not open. The file: { $path }
 error-window-closed = The document was closed, so nothing was done with “{ $name }”.
+error-window-closed-several = The document was closed, so nothing was done with the { $number } files chosen for it.
 error-window-another = “{ $name }” was chosen for a document no longer open in this window, so nothing was done with it.
+error-window-another-several = { $number } files were chosen for a document no longer open in this window, so nothing was done with them.
 error-page-picture = The page's picture cannot be drawn: { $reason }.
-error-save-open = Not saved: { $name } is open in ifPDF View. Choose another name.
+error-save-open = Not saved: { $name } is open in { $app }. Choose another name.
+# A save whose last step failed, its new file kept: { $name } the file asked for, { $file } the one there is, { $kind } the system's reason.
+save-kept = “{ $name }” is not saved under its name: { $kind }. What you saved is in the same folder, in the file “{ $file }”: rename it to “{ $name }”.
 error-open-empty = The document “{ $name }” has no pages.
 error-open-command = The file “{ $name }” can be opened only from a folder on this computer.
 error-open-path = The path “{ $path }” cannot be opened: its name is not valid Unicode.
+# { $what }: what of a drawn page a viewing mode has to leave out; without it the page itself.
 error-draw-page =
-    { $why ->
-        [feature] This version of the program cannot draw the page: { $message }.
-        [damaged] The page cannot be drawn: its data is damaged.
-        [complex] The page cannot be drawn: it is too large or too complex.
-       *[other] The page cannot be drawn: { $message }.
+    { $what ->
+        [outlines]
+            { $why ->
+                [feature] This version of the program cannot show the outlines of the page's objects: { $message }.
+                [damaged] The outlines of the page's objects cannot be shown: the page's data is damaged.
+                [complex] The outlines of the page's objects cannot be shown: the page is too large or too complex.
+               *[other] The outlines of the page's objects cannot be shown: { $message }.
+            }
+        [crosses]
+            { $why ->
+                [complex] The images' frames are shown without crosses: the page is too large or too complex.
+               *[other] The images' frames are shown without crosses: the crosses could not be computed.
+            }
+       *[page]
+            { $why ->
+                [feature] This version of the program cannot draw the page: { $message }.
+                [damaged] The page cannot be drawn: its data is damaged.
+                [complex] The page cannot be drawn: it is too large or too complex.
+               *[other] The page cannot be drawn: { $message }.
+            }
     }
 error-draw-empty = The page has nothing to draw: { $message }.
 error-info-read = The file information could not be read: { read-why }.
@@ -1580,8 +1654,12 @@ panel-timing-repeated = repeated: { $count }
 panel-timing-overtaken = interrupted by the next action
 menu-report-without = Save Report without the File…
 menu-report-with = Save Report with the File…
-error-log-write = The timing log is not saved: { $reason }
+error-log-write = { $reason ->
+    [Kept] { save-kept }
+   *[other] The timing log is not saved: { $reason }
+}
 error-report-write = { $reason ->
+    [Kept] { save-kept }
     [TooLarge] The report is not saved: the file is too large to go into a zip. Save the report without the file.
    *[other] The report is not saved: { $reason }
 }
@@ -1600,6 +1678,7 @@ error-report-picture = { $reason ->
     [late] The picture is not added: Send was pressed before it came.
    *[kind] “{ $name }” is not added: it is not a PNG or JPEG picture.
 }
+error-report-snapshot = The snapshot was not taken: the document was closed or its page was not drawn in time.
 error-report-large = The report is { $size } bytes, over the { $limit } the upload page takes: remove a picture or the snapshot.
 error-report-service = This build sends no reports: save the report as a zip and upload it at the page.
 error-report-field = { $field ->
@@ -1804,6 +1883,7 @@ log-row-widths = stroke widths for the Tape Measure
 log-row-letters = the page's text for Size Gauge
 log-row-catch = finding the edge under the pointer
 log-row-objects = reading the page's objects
+log-row-memberships = finding the forms hidden by layers
 log-row-thumbnail = page thumbnail
 log-row-ended-plates = plates of the page
 log-row-ended-ground = coarse level of the page
@@ -1857,16 +1937,31 @@ log-s = { $value } s
 ## Edge smoothing
 
 command-view-smoothing = Smooth Edges
-    .description = Smooth the edges of the page in this window by the grid of samples per pixel chosen in Settings, or draw them unsmoothed. The setting stays.
+    .description = Smooth the edges of this document's pages by the grid of samples per pixel chosen in Settings, or draw them unsmoothed. The setting stays.
 command-view-smoothing-set = Edge Smoothing
-    .description = Set the edge smoothing of this window: off, 2 × 2 or 4 × 4 samples per pixel.
+    .description = Set the edge smoothing of this document's pages: off, 2 × 2 or 4 × 4 samples per pixel.
 # Window › Arrange.
 menu-arrange = Arrange
 menu-arrange-side = Side by Side
 menu-arrange-stacked = Stacked
+# The menu of a row, by the menu key.
+row-move-up = Move Up
+row-move-down = Move Down
 # Linked windows: the menu, the sign on the page.
 menu-link-with = Link With
+menu-blink-speed = Blink Speed
+menu-blink-every = Every { $seconds } s
+title-blink = { $one } / { $two }
 menu-unlink = Unlink
+tabs-name = Documents
+tabs-close = Close { $name }
+tabs-all = All Tabs
+compare-every = Every
+compare-seconds = { $seconds } s
+menu-close-tab = Close Tab
+menu-close-window = Close Window
+menu-tab-new-window = Move Tab to New Window
+menu-tab-to-window = Move Tab to Window
 sign-link = Linked windows
 sign-link-tip = Linked with { $name }. Click to move this window alone
 sign-link-tip-many = Linked with { $count } other windows. Click to move this window alone
@@ -1912,17 +2007,17 @@ command-app-deeper = Times of the Deeper Zoom
 command-app-deeper-reticle = Reticle of the Deeper Zoom
     .description = Choose what marks the point in the deeper zoom: chevrons with type sizes, or a cross.
 command-app-cache-memory = Memory Cache
-    .description = Set how much memory drawn pieces may take.
+    .description = Set how much memory the drawn tiles of pages may take.
 command-app-cache-disk = Disk Cache
-    .description = Set how much disk space drawn pieces may take.
+    .description = Set how much disk space the drawn tiles of pages may take.
 command-app-cache-disk-location = Disk Cache Location
     .description = Set where the disk cache is written: the system folder, a folder next to each PDF, or both.
 command-app-cache-clear = Clear Cache
-    .description = Drop the drawn pieces no window shows, in memory and on disk.
+    .description = Drop the drawn tiles no window shows, in memory and on disk.
 command-app-cache-free = Free Cached Tiles from Memory on Document Close
-    .description = Drop a closed document's cached tiles from memory when its last window closes.
+    .description = Drop a closed document's cached tiles from memory when its last tab or window closes.
 command-app-cache-free-disk = Delete Cached Tiles from Disk on Document Close
-    .description = Delete a closed document's cached tiles from the disk when its last window closes.
+    .description = Delete a closed document's cached tiles from the disk when its last tab or window closes.
 
 ## The Settings window
 
@@ -1949,17 +2044,19 @@ settings-extensions-other = Other extensions
 settings-extension-stopped = Stopped for this session. What was not saved in this extension may be lost. Reason: { $reason }
 settings-units = Units:
 command-app-files = Files from Other Programs
-    .description = Set where a file opened from outside View opens: in a window of its own, or in place of the document in the window in front.
+    .description = Set where a file opened from outside View opens: in a tab of the window in front, in a window of its own, or in place of the document in the window in front.
 settings-files = Files from Other Programs:
+settings-files-new-tab = New Tab
 settings-files-new-window = New Window
 settings-files-front-window = Front Window
-settings-note-files = For a file opened from outside View. New Window: an empty window takes it if there is one, and your document stays. Front Window: it replaces the document in the window in front.
+settings-note-files = For a file opened from outside View. New Tab: beside the documents of the window in front. New Window: an empty window takes it if there is one, and your document stays. Front Window: it replaces the document in the window in front.
 command-app-files-inside = File › Open and Drop
-    .description = Choose where a file opens by File › Open, Open Recent or a drop onto a window: in that window, or in a new one.
+    .description = Choose where a file opens by File › Open, Open Recent or a drop onto a window: in a new tab, in that window, or in a new one.
 settings-files-inside = File › Open and Drop:
+settings-files-inside-new-tab = New Tab
 settings-files-inside-this-window = This Window
 settings-files-inside-new-window = New Window
-settings-note-files-inside = For File › Open, Open Recent and a file dropped on a window. This Window: the file replaces the document there. New Window: the window takes the file if it is empty, else a new window opens beside it.
+settings-note-files-inside = For File › Open, Open Recent and a file dropped on a window. New Tab: beside the document of that window. This Window: the file replaces the document there. New Window: the window takes the file if it is empty, else a new window opens beside it.
 command-app-changed = When an Open File Changes
     .description = Set what View does when another program saves the file of an open document: offer to reload it, or show the new version by itself.
 settings-changed = When an Open File Changes:
@@ -2037,7 +2134,7 @@ keys-more = { $name }, { $slot ->
 keys-refused-stop = Esc stops drawing and ends whatever is going on.
 keys-refused-minimize = macOS minimizes a window with these keys.
 keys-refused-windows = View and the system work the windows with this key.
-keys-refused-alt = This key holds the magnifier, opens the menus and types characters.
+keys-refused-alt = This key shows the Deeper Zoom, opens the menus and types characters.
 keys-refused-editing = These keys edit text in fields.
 keys-refused-system = These keys belong to the system.
 keys-refused-typing = On many keyboards Ctrl+Alt types characters.
@@ -2118,10 +2215,10 @@ settings-note-line-weight = At once in every open window and in new ones. How th
 settings-note-overlay = At once in every open window and in new ones. Simulation: an ink covers by its opacity, mixed as light. Simple: it covers fully or not at all.
 settings-note-process = At once in every open window and in new ones. From the File: Inks lists only the inks the file has. Always All Four: Cyan, Magenta, Yellow and Black are listed for every file; those it does not have are marked Not on page.
 settings-note-prepare = Builds the tiles of the whole page and of 100 % before the page shows, so a zoom to 100 % shows the page at once and sharp a little later. Esc opens at once. Off: the page shows sooner and its tiles are built while you look.
-settings-note-profiles = How files open. Use: CMYK objects whose embedded profile differs from the simulation profile are converted to it. Ignore: their ink values stay as in the file. The menu View changes it for one window; files already open stay as they are.
+settings-note-profiles = How files open. Use: CMYK objects whose embedded profile differs from the simulation profile are converted to it. Ignore: their ink values stay as in the file. The menu View changes it for one document; files already open stay as they are.
 settings-note-piece = The side, in screen pixels, of the square one drawing call asks. Auto chooses per page by its measured cost. A choice redraws the window's view from scratch.
 settings-note-unlimited = Up to half of this computer's memory: { $n } GB
-settings-note-disk = How much disk space drawn pieces may take. Files opened again and again open faster with “{ command-app-cache-free-disk }” switched off.
+settings-note-disk = How much disk space the drawn tiles of pages may take. Files opened again and again open faster with “{ command-app-cache-free-disk }” switched off.
 settings-note-disk-location = Next to the File: in a folder beside each PDF you open, so that another computer opens the same file at once. Where View cannot write there, it uses the system folder. The size above counts for each folder by itself.
 settings-note-disk-location-flatpak = { settings-note-disk-location } In the Flatpak, View cannot write next to a file opened from the Open dialog or the file manager: its cache stays in the system folder.
 settings-note-free-on-close = On: returns the memory of a closed document's cached tiles to the system.
@@ -2160,6 +2257,8 @@ extension-view-document-about = Lists the document’s information and fonts.
 extension-view-comments-about = Lists the comments in the file and shows them on the page with their numbers.
 extension-view-dxf = DXF Drawings
 extension-view-dxf-about = Opens DXF drawings at their real size, with their colors and layers.
+extension-view-opacity = Custom Ink Opacity
+extension-view-opacity-about = Lets you set how much an ink covers the inks under it, from 1 to 99 %, for one ink or for a printing method, and add printing methods of your own.
 
 ## The background of DXF drawings
 
@@ -2383,6 +2482,13 @@ report-sent-stopped = Stop came too late: the service has the report, number { $
 report-status = Its status:
 report-pdf-uploading = Sending the PDF: part { $part } of { $parts }.
 report-pdf-interrupted = The PDF stopped at part { $part } of { $parts }: { $reason }
+# The reason in the two lines about a PDF that did not go, the report itself received.
+report-pdf-network = { $reason ->
+    [proxy-password] the network's proxy did not let the connection through: it asks for a name and a password.
+    [proxy] the network's proxy did not let the connection through.
+    [certificate] a certificate shown on the way to the report service is not trusted on this computer.
+   *[other] the report service cannot be reached ({ $reason }).
+}
 report-pdf-received = The PDF arrived.
 report-pdf-canceled = The PDF was not sent.
 report-pdf-failed = The PDF was not sent: { $reason }
@@ -2396,8 +2502,41 @@ open-many-title = { $number ->
    *[other] Open { $number } documents?
 }
 open-many-text = Each opens in a window of its own.
+open-many-text-tabs = Each opens in a tab of its own.
 open-many-cancel = Cancel
 open-many-open = Open
+quit-title = Quit { $app }?
+quit-yes = Quit
+exit-title = Exit { $app }?
+exit-yes = Exit
+quit-report = The problem report you have typed is neither sent nor saved. It will be lost.
+quit-sending = A report is still being sent. It may not arrive.
+quit-pdf = The PDF of your report is not fully sent. The report will stay without it.
+quit-file = A file is still being saved. It will not be written.
+
+## Unsaved work, before its document goes. The number is 2 or more.
+unsaved-title = Save changes to “{ $name }”?
+unsaved-titles = { $number ->
+    [one] Save changes to { $number } document?
+   *[other] Save changes to { $number } documents?
+}
+# What it is stands in the words of an extension: "3 notes".
+unsaved-what = Not saved: { $what }.
+# The last line of a list of documents.
+unsaved-more = and { $number } more
+unsaved-save = Save
+unsaved-save-all = Save All
+unsaved-drop = Don't Save
+close-title = Close “{ $name }”?
+close-yes = Close
+close-writing = The document is still being written. It closes when that is done.
+quit-writing = A document is still being written. { $app } closes when that is done.
+
+## The settings file the start does not take; the file's path stands under the text.
+settings-unread = The settings file could not be read
+settings-newer = The settings were saved by a newer version of { $app }
+settings-aside = Settings, key sets and the panels are as at the first start. The old file is kept:
+settings-stuck = Settings, key sets and the panels are as at the first start. Changes you make now will not be kept, so that the old file stays as it is:
 
 ## The updates.
 update-sends = { $app } sends nothing about you or your files.
@@ -2494,6 +2633,7 @@ update-open-failed = { $kind ->
 # The program replaces itself.
 update-ready = Version { update-new } is ready
 update-ready-more = { $app } will close, update and open the same files again.
+update-ready-lost = { $app } will close, update and start again. What will not come back is listed below.
 update-restart = Restart and Update
 update-stop-update = Stop and Update
 update-install-failed = The update did not install
@@ -2507,6 +2647,7 @@ update-system-asks = Your system may ask once whether { $app } may update itself
 update-installing = Installing version { update-new }
 update-installed = Version { update-new } is installed
 update-installed-more = It starts the next time you open { $app }. Restart now, and the same files open again.
+update-installed-lost = It starts the next time you open { $app }. If you restart now, what is listed below will not come back.
 update-start-again = Restart
 update-not-yet = This version is not in the repository yet. Try again in a few minutes.
 update-in-front = Keep this window in front and press Update again.
@@ -2547,7 +2688,11 @@ update-lost-points = { $number ->
    *[other] { $number } measured points
     }
 update-lost-host = opened by another program, will not open again
+# What it is follows, in the words of an extension: "1 note".
+update-lost-unsaved = not saved:
 update-lost-report = the problem report you have typed
+update-lost-pdf = the PDF of the report you sent, not fully sent
+update-work-writing = A document is still being written.
 update-work-report = A report is still being sent.
 update-work-file = A file is still being saved.
 update-wait = Wait
@@ -2588,7 +2733,7 @@ command-app-update-checks = Set Checking for Updates
 command-app-update-install = Install Update
     .description = Check the downloaded file, close the application and open the file.
 
-# A start that failed, told in a message box or a notification.
+# A start that failed, or graphics lost for good, told in a message box or a notification.
 start-failed = { $program } could not start
 start-no-driver = { $system ->
     [linux] No graphics driver was found. Install the Vulkan driver of your graphics card, then start { $program } again.
@@ -2596,3 +2741,8 @@ start-no-driver = { $system ->
 }
 start-graphics = The graphics could not be started: { $detail }
 start-log = Details are in { $path }
+lost-title = { $program } had to close
+lost-graphics = { $kept ->
+    [yes] The graphics card stopped working and could not be started again. Start { $program } again: your files open where they were. If it happens again, restart the computer or update the driver of your graphics card.
+   *[no] The graphics card stopped working and could not be started again. If it happens again, restart the computer or update the driver of your graphics card.
+}

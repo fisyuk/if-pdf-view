@@ -31,7 +31,7 @@ pub(crate) fn owned(
 
 /// A window of the program as its system knows it.
 #[cfg(target_os = "macos")]
-pub(crate) struct Own(objc2::rc::Retained<objc2_app_kit::NSWindow>);
+pub(crate) struct Own(pub(super) objc2::rc::Retained<objc2_app_kit::NSWindow>);
 
 #[cfg(target_os = "macos")]
 impl Own {

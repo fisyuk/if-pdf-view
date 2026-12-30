@@ -11,8 +11,8 @@ use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
 
 use crate::{
-    At, Digest, DocumentInfo, Documents, Handle, HostError, InkDefinition, Resources, Stop,
-    VersionTag,
+    Appended, At, Digest, DocumentInfo, Documents, Handle, HostError, InkDefinition, Resources,
+    Stop, VersionTag,
 };
 
 /// The test host "in memory".
@@ -176,7 +176,11 @@ impl Documents for MemoryHost {
         doc: &Handle,
         base: &VersionTag,
         addition: &[u8],
-    ) -> Result<DocumentInfo, HostError> {
+        stop: &Stop,
+    ) -> Result<Appended, HostError> {
+        if stop.is_stopped() {
+            return Err(HostError::Stopped);
+        }
         let mut state = self.state();
         let current = state.current(doc)?;
         if current.info.version != *base {
@@ -184,7 +188,12 @@ impl Documents for MemoryHost {
         }
         let mut bytes = current.bytes.clone();
         bytes.extend_from_slice(addition);
-        state.push(doc, bytes, Some(base.clone()))
+        let info = state.push(doc, bytes, Some(base.clone()))?;
+        // Memory outlasts no loss of power.
+        Ok(Appended {
+            info,
+            synced: false,
+        })
     }
 }
 

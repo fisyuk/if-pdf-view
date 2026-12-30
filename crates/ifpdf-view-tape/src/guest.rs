@@ -606,9 +606,10 @@ impl Guest for Tape {
                     Vec::new()
                 }))
             }
-            // The Window asks the tool in hand for both at every frame; the tape has neither,
-            // and a `Done` there would stop it.
+            // The Window asks the tool in hand for the box and the tags at every frame and for the menu
+            // at its key; the tape has none, and a `Done` there would stop it.
             Request::Popup { .. } => Ok(Response::Popup(None)),
+            Request::Menu { .. } => Ok(Response::Menu(None)),
             Request::Tags { .. } => Ok(Response::Tags(Vec::new())),
             // The requests of what the tape does not hold: nothing to do.
             _ => Ok(Response::Done),

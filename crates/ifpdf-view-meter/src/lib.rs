@@ -701,6 +701,7 @@ impl Guest for Inkspector {
                 Ok(Response::Content(Some(self.options(reach, window)?)))
             }
             Request::Popup { window, .. } => Ok(Response::Popup(popup::popup(reach, window)?)),
+            Request::Menu { .. } => Ok(Response::Menu(None)),
             Request::Tags { .. } => Ok(Response::Tags(Vec::new())),
             Request::Closed { window } => {
                 self.presses.remove(&window);

@@ -7,8 +7,8 @@ use std::mem::discriminant;
 
 use ifpdf_view_extension::{
     About, Answer, CommandDecl, Content, Declaration, Draft, ENDED, Effect, Failure, FormatDecl,
-    Gives, Guest, Invocation, Level, Query, Reach, Remark, Request, Response, SettingsTabDecl,
-    Stopped, Text,
+    Gives, Guest, Invocation, Level, Query, Reach, Remark, Request, Response, SettingsPlace,
+    SettingsTabDecl, Text,
 };
 use ifpdf_view_shapes::ShapeError;
 use schemars::JsonSchema;
@@ -20,7 +20,7 @@ use crate::line_types::LISTS;
 use crate::names::readable;
 use crate::page::{Background, Paged, Unpaged, page};
 use crate::unit::{self, Answer as Answered, UNIT};
-use crate::{By, DxfDrawing, DxfError, DxfNote, DxfUnit, Passes, read};
+use crate::{By, DxfDrawing, DxfError, DxfNote, DxfUnit, Passes, Stopped, read};
 
 /// The extension's id, and its format's.
 const DXF: &str = "view.dxf";
@@ -91,7 +91,7 @@ impl Guest for Dxf {
             settings_tabs: vec![SettingsTabDecl {
                 id: BACKGROUND.to_string(),
                 title: "settings-tab-dxf".to_string(),
-                own_tab: false,
+                place: SettingsPlace::Page,
             }],
             ..Default::default()
         }
@@ -234,7 +234,7 @@ fn make(reach: &mut dyn Reach, length: u64, answer: Option<Answered>) -> Result<
         return Err(Failure::new("dxf.large"));
     }
     let background = background(reach)?;
-    let stopped = reach.stopped();
+    let stopped = Stopped::from(reach.stopped());
     let going = || match stopped.is_set() {
         true => Err(Failure::new(ENDED)),
         false => Ok(()),
@@ -535,7 +535,8 @@ mod tests {
         let looks = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&looks);
         let look = move || counted.fetch_add(1, Ordering::Relaxed) + 1 >= from;
-        (Stopped::new(Arc::new(look)), looks)
+        let stopped = ifpdf_view_extension::Stopped::new(Arc::new(look));
+        (Stopped::from(stopped), looks)
     }
 
     /// View's side of a making: the file, no settings, and the stop.
@@ -560,8 +561,9 @@ mod tests {
             Ok(())
         }
 
-        fn stopped(&self) -> Stopped {
-            self.stopped.clone()
+        fn stopped(&self) -> ifpdf_view_extension::Stopped {
+            let own = self.stopped.clone();
+            ifpdf_view_extension::Stopped::new(Arc::new(move || own.is_set()))
         }
     }
 

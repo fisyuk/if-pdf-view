@@ -149,6 +149,12 @@ pub(super) fn popup(popup: &wire::Popup) -> Result<(), String> {
         .try_for_each(|[l, t, r, b]| points(&[[*l, *t], [*r, *b]], what))
 }
 
+/// The menu of a thing: its box.
+pub(super) fn thing_menu(menu: &wire::ThingMenu) -> Result<(), String> {
+    let [l, t, r, b] = menu.of;
+    points(&[[l, t], [r, b]], "a menu")
+}
+
 /// A tool's aim: its point and its line's angle.
 pub(super) fn aim(aim: &wire::Aim) -> Result<(), String> {
     match aim {

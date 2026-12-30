@@ -26,7 +26,7 @@ use super::{AppWindow, Kind, RunContext, Session, WindowId, WindowRequest};
 use crate::Error;
 use crate::extension::Invocation;
 use crate::info::InfoState;
-use crate::jobs::{Job, JobError, JobHandle, Jobs};
+use crate::jobs::{Job, JobError, JobHandle, JobStop, Jobs};
 use crate::keys::{Chord, Key, Mods};
 use crate::milestones::{Inputs, Rule, Tracker};
 use crate::problem::zip::{self, Method, Zip, ZipError};
@@ -347,6 +347,8 @@ pub struct Summary {
 #[derive(Clone, Debug, PartialEq)]
 struct State {
     document: Option<DocumentId>,
+    /// Behind another tab of its window.
+    hidden: bool,
     opening: u64,
     page: usize,
     ppi: u32,
@@ -618,6 +620,9 @@ pub struct Timing {
     resident_reader: Option<fn() -> Option<u64>>,
     /// The saves running, by window, each with its file's name.
     saves: Vec<(Option<WindowId>, String, JobHandle)>,
+    /// The window that tells the error of a save that failed, until the program's end asks
+    /// ([`Session::take_failed_save`]).
+    failed: Option<WindowId>,
     /// Each window's last save's end: the file's name, or the error.
     saved: HashMap<WindowId, Result<String, Error>>,
     /// The windows whose status bar still tells the save that succeeded.
@@ -673,6 +678,7 @@ impl Timing {
             resident: None,
             resident_reader: None,
             saves: Vec::new(),
+            failed: None,
             saved: HashMap::new(),
             told: HashSet::new(),
             classes: None,
@@ -1128,9 +1134,11 @@ fn civil(days: i64) -> (i64, u32, u32) {
 
 
 
+
 fn settings(value: &Json) -> Option<Json> {
     match value {
         Json::Number(_) | Json::Bool(_) => Some(value.clone()),
+        Json::Array(items) if !items.is_empty() && items.iter().all(Json::is_string) => None,
         Json::Array(items) => Some(Json::Array(items.iter().filter_map(settings).collect())),
         Json::Object(map) => Some(Json::Object(
             map.iter()
@@ -1147,6 +1155,8 @@ fn kind(before: &State, after: &State) -> &'static str {
         "open"
     } else if before.document.is_none() || after.document.is_none() {
         "none"
+    } else if before.hidden != after.hidden {
+        "tab"
     } else if before.page != after.page {
         "page"
     } else if before.ppi != after.ppi {
@@ -1215,6 +1225,7 @@ impl Session {
         let view = self.views.get(&window)?;
         Some(State {
             document: view.document,
+            hidden: view.hidden,
             opening: view.opening_generation,
             page: view.page,
             ppi: view.ppi(),
@@ -1247,7 +1258,7 @@ impl Session {
             visible,
             full_k: self
                 .timing
-                .full_k(id, (view.page, ppi, view.ceiling()), &view.drawn()),
+                .full_k(id, (view.page, ppi, view.ceiling()), &view.picture_drawn()),
         })
     }
 
@@ -1659,11 +1670,14 @@ impl Session {
         }
     }
 
-    /// Whether a job of the window runs: its own `running` entries, but for the making of another
-    /// document's PDF, and its document's file information, not the session-wide `busy()`.
+    /// Whether a job of the window runs: its own `running` entries, and its document's file
+    /// information, not the session-wide `busy()`. The reading of another document's file from
+    /// its first [`READING`](super::READING) on, the making of its PDF and a reload go beside the
+    /// document shown and are no work of what was asked of it.
     fn window_busy(&self, window: WindowId) -> bool {
         let document = self.views.get(&window).and_then(|view| view.document);
-        (self.running.iter()).any(|job| job.window == window && job.kind != Kind::Making)
+        let beside = |kind| matches!(kind, Kind::Making | Kind::Reload);
+        (self.running.iter()).any(|job| job.window == window && !beside(job.kind))
             || self
                 .info_job
                 .as_ref()
@@ -2216,6 +2230,7 @@ impl Session {
             Kind::Letters => "letters",
             Kind::Catch => "catch",
             Kind::Objects => "objects",
+            Kind::Memberships => "memberships",
         }
     }
 
@@ -2248,7 +2263,8 @@ impl Session {
                 Kind::Widths => Kind::Letters,
                 Kind::Letters => Kind::Catch,
                 Kind::Catch => Kind::Objects,
-                Kind::Objects => return None,
+                Kind::Objects => Kind::Memberships,
+                Kind::Memberships => return None,
             })
         };
         std::iter::successors(Some(Kind::Plates), |kind| next(*kind))
@@ -2527,15 +2543,37 @@ impl Command for SaveLog {
             None => {
                 let window = window
                     .ok_or_else(|| Error::new("command.window").arg("id", LOG_SAVE.as_str()))?;
+                let name = cx.session().file_name("timing", "jsonl");
                 cx.request(WindowRequest::SaveFile {
                     window,
                     invocation: Invocation::bare(LOG_SAVE.as_str()),
                     key: "path",
-                    name: format!("ifpdf-view-timing-{}.jsonl", stamp(SystemTime::now())),
+                    name,
                 });
             }
         }
         Ok(NoOutput {})
+    }
+}
+
+impl Session {
+    /// Takes the program's id ([`crate::Registrar::program`]).
+    pub(crate) fn set_program(&mut self, id: &str) {
+        self.program = id.to_string();
+    }
+
+    /// The program's id, with which the names of the files it suggests begin.
+    pub(crate) fn program(&self) -> &str {
+        &self.program
+    }
+
+    /// The name suggested for a file of the kind `of` saved now, `<id>-<of>-<time>.<ending>`.
+    pub(crate) fn file_name(&self, of: &str, ending: &str) -> String {
+        format!(
+            "{}-{of}-{}.{ending}",
+            self.program,
+            stamp(SystemTime::now())
+        )
     }
 }
 
@@ -2555,7 +2593,8 @@ pub fn stamp(time: SystemTime) -> String {
 /// `\\` doubled (as JSON writes it) and with `/` for `\\`, becomes `~`; the user name as a whole
 /// word (bounded by characters that are not letters or digits), when it has 3 characters or
 /// more, becomes `<user>`. The timing log holds no path or name by its design; the scrub keeps
-/// a later field or a system message from bringing one into a report.
+/// a later field or a system message from bringing one into a report. The program's own name
+/// ([`PROGRAM`]) standing in a sentence stays whole for a user named as a part of it.
 ///
 /// In a line of the timing log (`{"t":`, as `Event::write` writes it) a string of letters,
 /// digits and `.`, `-`, `_`, `:` alone is one of the log's own codes or ids and keeps the
@@ -2592,8 +2631,34 @@ pub fn scrub(text: &str, home: &str, user: &str) -> String {
     scrubbed
 }
 
+/// The program's name as its logs write it.
+const PROGRAM: &str = "ifpdf-view";
+
+/// Whether the `user` at `at` of `text` is a part of [`PROGRAM`] standing as a word of a sentence:
+/// between spaces, quotes, brackets or a sentence's marks. In a path or a longer name it is not one,
+/// and a user named as the whole of it is not a part.
+fn of_the_program(text: &str, at: usize, user: &str) -> bool {
+    let word = |start: usize| {
+        let Some((before, rest)) = text.split_at_checked(start) else {
+            return false;
+        };
+        let Some(after) = rest.strip_prefix(PROGRAM) else {
+            return false;
+        };
+        let opens = |c: char| c.is_whitespace() || "\"'`([".contains(c);
+        let ends = |c: char| c.is_whitespace() || "\"'`)],;:!?".contains(c);
+        let after = after.strip_prefix('.').map_or_else(
+            || after.chars().next().is_none_or(ends),
+            |after| after.chars().next().is_none_or(char::is_whitespace),
+        );
+        before.chars().next_back().is_none_or(opens) && after
+    };
+    user != PROGRAM
+        && (PROGRAM.match_indices(user)).any(|(from, _)| at.checked_sub(from).is_some_and(word))
+}
+
 /// `text` into `out`, the user name as a whole word (bounded by characters that are not letters
-/// or digits) written as `<user>`.
+/// or digits) written as `<user>`, but for the program's own name ([`of_the_program`]).
 fn scrub_word(text: &str, user: &str, out: &mut String) {
     let mut last = 0;
     for (at, _) in text.match_indices(user) {
@@ -2602,6 +2667,7 @@ fn scrub_word(text: &str, user: &str, out: &mut String) {
         if at < last
             || before.is_some_and(char::is_alphanumeric)
             || after.is_some_and(char::is_alphanumeric)
+            || of_the_program(text, at, user)
         {
             continue;
         }
@@ -2662,8 +2728,8 @@ impl Session {
         let snapshot = self.timing.snapshot();
         let open = self.open_files();
         let name = file_name(&path);
-        let handle = jobs.spawn(Job::new(move |_| {
-            write_whole(&open, &path, snapshot.text().as_bytes(), "log.write")
+        let handle = jobs.spawn(Job::new(move |stop| {
+            write_whole(&open, &path, snapshot.text().as_bytes(), "log.write", stop)
                 .map_err(JobError::Failed)?;
             Ok(Box::new(()))
         }));
@@ -2728,7 +2794,37 @@ impl Session {
         !self.timing.saves.is_empty()
     }
 
-    /// Takes the ended saves at a poll, each by [`Session::end_save`].
+    /// The program's end: waits for the saves still running, by [`crate::jobs::finish`]. A large
+    /// copy begun shortly before does not end in that time (a log-out does not wait for more): it
+    /// is stopped, and a line in the program's log is all that tells it.
+    pub fn finish_saves(&mut self, deadline: Instant) {
+        let mut saves = self.take_key_exports();
+        saves.extend(self.report.take_saves());
+        let logs = std::mem::take(&mut self.timing.saves);
+        saves.extend(logs.into_iter().map(|(_, _, handle)| handle));
+        crate::jobs::finish(saves, deadline);
+    }
+
+    /// Tells the saves running to stop, without a wait: the person has given them up.
+    pub fn stop_saves(&self) {
+        let logs = self.timing.saves.iter().map(|(_, _, handle)| handle);
+        for save in logs.chain(self.report.saves()).chain(self.key_exports()) {
+            save.stop();
+        }
+    }
+
+    /// The window that tells a save's failure since the last call: any, or `window` alone.
+    pub(crate) fn take_failed_log(&mut self, window: Option<WindowId>) -> Option<WindowId> {
+        (self.timing.failed).take_if(|failed| window.is_none_or(|window| window == *failed))
+    }
+
+    /// An extension's own save failed in `window`, which tells the error.
+    pub(crate) fn save_failed(&mut self, window: WindowId) {
+        self.timing.failed = Some(window);
+    }
+
+    /// Takes the ended saves at a poll, each by [`Session::end_save`]. The error of one whose
+    /// window is gone, or that was asked for in none, is told in the front window.
     pub(crate) fn poll_saves(&mut self) -> bool {
         let mut changed = false;
         for (window, name, handle) in std::mem::take(&mut self.timing.saves) {
@@ -2736,11 +2832,19 @@ impl Session {
                 self.timing.saves.push((window, name, handle));
                 continue;
             };
-            if let Some(window) = window {
-                self.end_save(
-                    window,
-                    result.map(|_| name).map_err(|error| error.to_error()),
-                );
+            let end = result.map(|_| name).map_err(|error| error.to_error());
+            let window = window.filter(|window| self.views.contains_key(window));
+            if end.is_err() {
+                self.timing.failed = window.or_else(|| self.windows_by_front().pop());
+            }
+            match (window, end) {
+                (Some(window), end) => self.end_save(window, end),
+                (None, Err(error)) => {
+                    if let Some(front) = self.timing.failed {
+                        self.refuse(front, error);
+                    }
+                }
+                (None, Ok(_)) => {}
             }
             changed = true;
         }
@@ -3944,6 +4048,7 @@ impl Command for Report {
                 Some(file) => serde_json::json!({ "attach": attach, "file": file }),
                 None => serde_json::json!({ "attach": attach }),
             };
+            let name = cx.session().file_name("report", "zip");
             cx.request(WindowRequest::SaveFile {
                 window,
                 invocation: Invocation {
@@ -3951,7 +4056,7 @@ impl Command for Report {
                     settings: asked,
                 },
                 key: "path",
-                name: format!("ifpdf-view-report-{}.zip", stamp(SystemTime::now())),
+                name,
             });
         }
         Ok(NoOutput {})
@@ -4086,8 +4191,8 @@ impl Session {
         let job = self.report_job(Some(window), attach)?;
         let open = self.open_files();
         let name = file_name(&path);
-        let handle = jobs.spawn(Job::new(move |_| {
-            write_report(&job, &open, &path, zip::MAX).map_err(JobError::Failed)?;
+        let handle = jobs.spawn(Job::new(move |stop| {
+            write_report(&job, &open, &path, zip::MAX, stop).map_err(JobError::Failed)?;
             Ok(Box::new(()))
         }));
         self.timing.saves.push((Some(window), name, handle));
@@ -4215,6 +4320,7 @@ pub(crate) fn write_report(
     open: &OpenFiles,
     target: &Path,
     limit: u64,
+    stop: &JobStop,
 ) -> Result<(), Error> {
     fill_report(
         job,
@@ -4222,6 +4328,7 @@ pub(crate) fn write_report(
             open,
             target,
             limit,
+            stop,
         },
     )
 }
@@ -4255,6 +4362,7 @@ enum Sink<'a> {
         open: &'a OpenFiles,
         target: &'a Path,
         limit: u64,
+        stop: &'a JobStop,
     },
     Entries(&'a mut Vec<(&'static str, Vec<u8>)>),
 }
@@ -4327,7 +4435,7 @@ fn fill_report(job: &ReportJob, sink: &mut Sink<'_>) -> Result<(), Error> {
         logs.push(("file-log.jsonl", scrubbed(text)));
     }
     logs.push(("session-log.jsonl", scrubbed(&session_log)));
-    let (open, target, limit) = match sink {
+    let (open, target, limit, stop) = match sink {
         Sink::Entries(entries) => {
             entries.push(("about.txt", about.into_bytes()));
             entries.append(&mut logs);
@@ -4340,7 +4448,8 @@ fn fill_report(job: &ReportJob, sink: &mut Sink<'_>) -> Result<(), Error> {
             open,
             target,
             limit,
-        } => (*open, *target, *limit),
+            stop,
+        } => (*open, *target, *limit, *stop),
     };
     // The document's file, opened and measured before the zip's is made.
     let mut document = None;
@@ -4357,7 +4466,7 @@ fn fill_report(job: &ReportJob, sink: &mut Sink<'_>) -> Result<(), Error> {
         }
         document = Some((attached, file));
     }
-    write_streamed(open, target, "report.write", |out| {
+    write_streamed(open, target, "report.write", stop, |out| {
         let mut zip = Zip::over(out, limit, SystemTime::now());
         let (name, told) = match document {
             Some((attached, mut file)) => {
@@ -5089,7 +5198,8 @@ mod tests {
             hash: [0; 32],
         });
         let zip = Scratch::new("scrub.zip");
-        write_report(&job, &session.open_files(), &zip.0, zip::MAX).unwrap();
+        let stop = JobStop::new();
+        write_report(&job, &session.open_files(), &zip.0, zip::MAX, &stop).unwrap();
         let saved = String::from_utf8(system_unzip(&zip.0, "about.txt")).unwrap();
         let entries = job.entries().unwrap();
         let sent = std::str::from_utf8(&entries[0].1).unwrap();
@@ -5109,6 +5219,16 @@ mod tests {
             ),
             "{saved}"
         );
+    }
+
+    /// The paths of several files stay out of an action's line as the path of one does, and leave
+    /// no empty list behind.
+    #[test]
+    fn an_action_tells_no_path() {
+        let told = |paths: Json| settings(&serde_json::json!({ "at": paths, "page": 2 }));
+        let one = told(serde_json::json!("/a.pdf"));
+        assert_eq!(one, Some(serde_json::json!({ "page": 2 })));
+        assert_eq!(told(serde_json::json!(["/a.pdf", "/b.pdf"])), one);
     }
 
     #[test]

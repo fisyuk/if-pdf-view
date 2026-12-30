@@ -419,13 +419,20 @@ pub(crate) fn pixel_under(
     at: [f64; 2],
     ppi: u32,
 ) -> Option<(Field, [i64; 2])> {
-    let Some(field) = repeat.and_then(|repeat| Field::repeat(sheet, page, &repeat, ppi)) else {
+    let repeated = repeat.and_then(|repeat| {
+        let field = Field::repeat(sheet, page, &repeat, ppi)?;
+        Some((repeat, field))
+    });
+    let Some((repeat, field)) = repeated else {
         let one = pixel_region(at, ppi, sheet)?;
         return Some((Field::page(sheet), [i64::from(one.x), i64::from(one.y)]));
     };
     let per = f64::from(ppi) / 72.0;
-    // The rows from the sheet's bottom, as the field's.
-    let [x, y] = [at[0] * per, f64::from(sheet.1) - (page[1] - at[1]) * per];
+    // The rows from where the page's top stands, as the field's.
+    let [x, y] = [
+        at[0] * per,
+        at[1] * per + repeat.down(sheet.1, page[1], per),
+    ];
     let [left, top] = field.corner;
     Some((field, [x.floor() as i64 - left, y.floor() as i64 - top]))
 }
@@ -965,6 +972,7 @@ impl Session {
                 step,
                 repeats,
                 faults: self.layout_faults().then(|| self.seam_rgb()),
+                bottom: self.on_bottom_row(view),
             },
             trimmed,
             trim_why: [across_why, down_why],
@@ -1018,7 +1026,8 @@ impl Session {
             let Some(view) = self.views.get(&window) else {
                 continue;
             };
-            let effect = view.repeat.then(|| self.repeat_effect(view)).flatten();
+            let asks = view.repeat && !view.hidden;
+            let effect = asks.then(|| self.repeat_effect(view)).flatten();
             let asked = effect.and_then(|effect| {
                 let frame = (effect.ink)
                     .filter(|(_, state)| *state == InkState::Reading)

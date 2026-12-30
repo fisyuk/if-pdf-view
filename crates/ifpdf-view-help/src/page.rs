@@ -28,6 +28,8 @@ pub enum Reference {
     Check(String),
     Key(Key),
     Page(String),
+    /// The program's name.
+    App,
 }
 
 /// An inline run: text or a reference, bold or not.
@@ -514,6 +516,8 @@ fn reference(inner: &str, line: usize) -> Result<Reference, ParseError> {
                 format!("`{{{inner}}}`: no key `{id}` (`Enter`, `Tab`, `F1`)"),
             ),
         },
+        "app" if id == "name" => Ok(Reference::App),
+        "app" => fail(line, format!("`{{{inner}}}`: of the program only `name`")),
         "page" if is_page_id(id) => Ok(Reference::Page(id.to_string())),
         "page" => fail(line, format!("`{{{inner}}}`: `{id}` is no page id")),
         "scene" | "diagram" => fail(
@@ -524,7 +528,7 @@ fn reference(inner: &str, line: usize) -> Result<Reference, ParseError> {
             line,
             format!(
                 "`{{{inner}}}`: the kind of a reference is `cmd`, `menu`, `tool`, `panel`, \
-                 `check`, `key` or `page`"
+                 `check`, `key`, `page` or `app`"
             ),
         ),
     }

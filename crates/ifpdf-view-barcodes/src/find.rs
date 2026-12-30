@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use crate::bits::{Bits, Stretch};
 use crate::linear::{self, Reading, Runs};
 use crate::matrix::matrix_codes;
-use crate::pharmacode::{self, Paint};
+use crate::pharmacode::{self, Beyond, Paint};
 use crate::upright::{self, Upright};
 use crate::zones::{Asked, Zones};
 use crate::{
@@ -47,13 +47,13 @@ impl Page<'_> {
 /// What comes nearer than this to the edge of the area is left out, in millimeters. Half a
 /// millimeter under the 3 drawn around a candidate at an angle ([`AROUND`]), which may come out
 /// that much larger than it was seen; a straight place's second look has more ([`crate::AROUND`]).
-const EDGE: f64 = 2.5;
+pub(crate) const EDGE: f64 = 2.5;
 /// The least height of what looks like a linear code, for a second look and to be told, in
 /// millimeters.
 const PLACE: f64 = 2.0;
 pub(crate) const TOLD: f64 = 4.0;
-/// Pixels a module below which a linear code is read with doubt, and a check is not called wrong.
-///
+/// Pixels a module below which a linear code is read with doubt, and a check is not called wrong,
+/// which a first look never does.
 pub(crate) const SURE: f64 = 3.0;
 const WRONG: f64 = 6.0;
 /// The resolution of a linear code's second look.
@@ -706,10 +706,15 @@ struct Seen {
     gain: f64,
     /// A light margin beside it is short ([`Reading::tight`]).
     tight: bool,
-    /// A Pharmacode's bars all alike near the width that tells thin from thick.
+    /// A Pharmacode's bars all alike near the width that tells thin from thick; of the other types
+    /// a wrong check of what looks damaged ([`Reading::stray`]), or a code that no check proves at
+    /// the page's edge ([`Seen::at_edge`]).
     doubt: bool,
-    /// A Pharmacode that a cut end of the stretch cuts.
+    /// A cut end of the stretch cuts it: a Pharmacode, or a code that asks for a margin and may be
+    /// a part of a longer one ([`Seen::at_edge`]).
     cut: bool,
+    /// Where the row of bars goes on beyond a Pharmacode ([`pharmacode::Reading::beyond`]).
+    beyond: [Option<[i32; 2]>; 2],
 }
 
 impl From<Reading> for Seen {
@@ -724,13 +729,37 @@ impl From<Reading> for Seen {
             module: reading.module,
             gain: reading.gain,
             tight: reading.tight,
-            doubt: false,
+            doubt: reading.stray,
             cut: false,
+            beyond: [None; 2],
         }
     }
 }
 
 impl Seen {
+    /// The light at an edge counts as far as it is seen, for the types that ask for a margin:
+    /// `at_end` as [`Reading::at_end`], `cut` whether the
+    /// edge of what is read cuts that side. A cut side with so little light that it may be a space
+    /// of a longer code cuts the code: a larger area reads it whole. At the page's own edge nothing
+    /// more can be drawn: under a margin a right check proves the code, which gets the word of the
+    /// quiet zone, and without one it is in doubt.
+    fn at_edge(mut self, at_end: [Option<f64>; 2], cut: [bool; 2]) -> Seen {
+        if !asks_margin(self.kind) {
+            return self;
+        }
+        for (light, cut) in at_end.into_iter().zip(cut) {
+            let Some(light) = light else { continue };
+            if cut {
+                self.cut |= light < linear::INSIDE;
+            } else if light < linear::MARGIN {
+                let right = self.verdict == Verdict::Right;
+                self.tight |= right;
+                self.doubt |= !right;
+            }
+        }
+        self
+    }
+
     fn pharmacode(reading: pharmacode::Reading, paint: Paint) -> Seen {
         Seen {
             kind: Type::Pharmacode,
@@ -744,6 +773,7 @@ impl Seen {
             tight: false,
             doubt: reading.doubt,
             cut: reading.cut,
+            beyond: reading.beyond,
         }
     }
 }
@@ -762,8 +792,10 @@ struct Group {
     gain: f64,
     /// The lines beside which a light margin is short.
     tight: u32,
-    /// A line in doubt.
-    doubt: bool,
+    /// The lines in doubt.
+    doubt: u32,
+    /// The lines on which the row of bars goes on before a Pharmacode, and after it.
+    beyond: [Vec<Beyond>; 2],
     add_ons: Vec<(String, u32)>,
 }
 
@@ -774,8 +806,62 @@ impl Group {
         self.module += reading.module;
         self.gain += reading.gain;
         self.tight += u32::from(reading.tight);
-        self.doubt |= reading.doubt;
+        self.doubt += u32::from(reading.doubt);
+        self.go_on(at, reading.beyond);
         self.note(reading.add_on);
+    }
+
+    fn go_on(&mut self, at: At, beyond: [Option<[i32; 2]>; 2]) {
+        let ends = [at.from, at.to];
+        for ((rows, bars), end) in self.beyond.iter_mut().zip(beyond).zip(ends) {
+            let line = at.line;
+            rows.extend(bars.map(|bars| Beyond { line, end, bars }));
+        }
+    }
+
+    /// Where it begins (0) or ends (1) along `line`.
+    fn end_at(&self, end: usize, line: u32) -> f64 {
+        let along = |at: At| f64::from(if end == 0 { at.from } else { at.to });
+        let lines = f64::from(self.last.line - self.first.line).max(1.0);
+        let slope = (along(self.last) - along(self.first)) / lines;
+        along(self.first) + slope * (f64::from(line) - f64::from(self.first.line))
+    }
+
+    /// Whether a Pharmacode read as `code`, by lines along the rows or `down` the columns, is a part
+    /// of a longer row of bars ([`pharmacode::goes_on`]). `all`: the groups of the field. A bar that
+    /// is the end of a linear code beside it is none of the row's, as in [`beside_codes`], also
+    /// where that code is read on other lines alone: a Pharmacode in its margin hides it.
+    fn in_a_row(&self, field: &Field<'_>, down: bool, code: &Code, all: &[Group]) -> bool {
+        let [x0, y0, x1, y1] = code.rect();
+        let ends = if down { [x0, x1] } else { [y0, y1] };
+        let lines = f64::from(self.last.line - self.first.line).max(1.0);
+        let slope = f64::from(self.last.from - self.first.from) / lines;
+        let bar = |along: f64, line: f64| {
+            let [x, y] = if down { [line, along] } else { [along, line] };
+            field.bits.get(x.floor() as i64, y.floor() as i64) == Some(!self.light)
+        };
+        let gap = GAP * field.mm;
+        let codes: Vec<&Group> = (all.iter())
+            .filter(|other| other.reading.kind != Type::Pharmacode)
+            .filter(|other| other.light == self.light && other.lines >= AGREE)
+            .filter(|other| f64::from(other.first.line) <= f64::from(self.last.line) + gap)
+            .filter(|other| f64::from(self.first.line) <= f64::from(other.last.line) + gap)
+            .collect();
+        (self.beyond.iter().zip([false, true])).any(|(rows, after)| {
+            let free = |row: &&Beyond| {
+                let [near, _] = row.bars;
+                let near = f64::from(if after {
+                    row.end + near
+                } else {
+                    row.end - near
+                });
+                let steady = f64::from(pharmacode::STEADY);
+                !(codes.iter())
+                    .any(|code| (code.end_at(usize::from(!after), row.line) - near).abs() <= steady)
+            };
+            let rows: Vec<Beyond> = rows.iter().filter(free).copied().collect();
+            pharmacode::goes_on(&rows, self.lines, after, ends, slope, field.mm, &bar)
+        })
     }
 
     fn note(&mut self, add_on: Option<String>) {
@@ -783,6 +869,15 @@ impl Group {
         match self.add_ons.iter_mut().find(|(text, _)| *text == add_on) {
             Some((_, lines)) => *lines += 1,
             None => self.add_ons.push((add_on, 1)),
+        }
+    }
+
+    /// Whether its lines leave it in doubt: a Pharmacode one of them, for it has no check; a code
+    /// of another type fewer than [`AGREE`] that are sure.
+    fn doubt(&self) -> bool {
+        match self.reading.kind {
+            Type::Pharmacode => self.doubt > 0,
+            _ => self.lines - self.doubt < AGREE,
         }
     }
 
@@ -878,8 +973,15 @@ fn linear_codes(
         done.extend(over);
     }
     done.extend(open);
-    for group in done.into_iter().filter(|group| group.lines >= AGREE) {
-        let code = code(field, down, &group);
+    for group in done.iter().filter(|group| group.lines >= AGREE) {
+        let code = code(field, down, group);
+        if group.reading.cut && code.kind != Type::Pharmacode {
+            found.cut.push(Cut {
+                rect: code.rect(),
+                told: true,
+            });
+            continue;
+        }
         if code.kind == Type::Pharmacode {
             // Its bars as high as `high`, a pixel aside; a cut one is named, not read. One as high
             // as a frame asks and lower than `high` is held back, sure and whole ([`Answer::held`]).
@@ -891,6 +993,10 @@ fn linear_codes(
             }
             // Its bars' ends and gaps clear on every plate, or it is dropped (rule (C)).
             if plates.is_some_and(|plates| !pharmacode::clear(&code, field.bits, plates, false)) {
+                continue;
+            }
+            // On a plate a row of bars that goes on beside it proves it is no code.
+            if !upright && group.in_a_row(field, down, &code, &done) {
                 continue;
             }
             let held = lower(high);
@@ -905,14 +1011,14 @@ fn linear_codes(
             }
             if held {
                 let code = code.upward();
-                if !(doubt(&code) || group.doubt) {
+                if !(doubt(&code, field.mm) || group.doubt()) {
                     found.held.push(code);
                 }
                 continue;
             }
         }
         let code = code.upward();
-        if doubt(&code) || group.doubt {
+        if doubt(&code, field.mm) || group.doubt() {
             found
                 .places
                 .push(Place::straight(code.rect(), Some(code), AGAIN, true));
@@ -956,8 +1062,74 @@ fn read_stretch(
     upright: bool,
     out: &mut Vec<((bool, bool), Seen)>,
 ) {
-    let runs = stretch.edges.len().saturating_sub(1);
+    let first = out.len();
     read_pharmacodes(stretch, cut, paint, out);
+    let mut codes = Vec::new();
+    read_codes(stretch, cut, upright, out, &mut codes);
+    if let Some(pharmacodes) = out.get_mut(first..) {
+        beside_codes(pharmacodes, &codes);
+    }
+}
+
+/// The row of bars beyond a Pharmacode is none of its own where the nearest bar there is another
+/// code's: the first or the last one of a linear code of `codes`, each its color and its two ends;
+/// or that of another Pharmacode beyond which it does not go on, while it goes on at no other side
+/// of this one. So two side by side stay, and of three in a row, which groups of equal strokes make
+/// too, all go.
+fn beside_codes(read: &mut [((bool, bool), Seen)], codes: &[(bool, [i32; 2])]) {
+    // The near edge of the nearest bar at a side.
+    let near = |seen: &Seen, side: usize| match (side, seen.beyond) {
+        (0, [Some([bar, _]), _]) => Some(seen.from - bar),
+        (1, [_, Some([bar, _])]) => Some(seen.to + bar),
+        _ => None,
+    };
+    for ((light, _), seen) in read.iter_mut() {
+        for side in [0, 1] {
+            let own = |(color, ends): &(bool, [i32; 2])| {
+                color == light && ends.get(1 - side).copied() == near(seen, side)
+            };
+            if codes.iter().any(own)
+                && let Some(beyond) = seen.beyond.get_mut(side)
+            {
+                *beyond = None;
+            }
+        }
+    }
+    // Of each Pharmacode its color, its ends and where the row goes on.
+    let all: Vec<(bool, [i32; 2], [bool; 2])> = (read.iter())
+        .filter(|(_, seen)| seen.kind == Type::Pharmacode)
+        .map(|((light, _), seen)| {
+            let on = seen.beyond.map(|beyond| beyond.is_some());
+            (*light, [seen.from, seen.to], on)
+        })
+        .collect();
+    for ((light, _), seen) in read.iter_mut() {
+        let side = match seen.beyond {
+            [Some(_), None] => 0,
+            [None, Some(_)] => 1,
+            _ => continue,
+        };
+        let ends_there = |(color, ends, on): &(bool, [i32; 2], [bool; 2])| {
+            color == light
+                && ends.get(1 - side).copied() == near(seen, side)
+                && on.get(side) == Some(&false)
+        };
+        if all.iter().any(ends_there) {
+            seen.beyond = [None; 2];
+        }
+    }
+}
+
+/// The linear codes of a stretch as [`read_stretch`] has them, and into `codes` of each its color
+/// and its two ends along the line, its add-on with it.
+fn read_codes(
+    stretch: &Stretch,
+    cut: [bool; 2],
+    upright: bool,
+    out: &mut Vec<((bool, bool), Seen)>,
+    codes: &mut Vec<(bool, [i32; 2])>,
+) {
+    let runs = stretch.edges.len().saturating_sub(1);
     if runs < 25 {
         // No code has fewer: Code 128 of one character.
         return;
@@ -972,22 +1144,32 @@ fn read_stretch(
             } else {
                 stretch.dark
             };
+            // The upright drawing has short margins of its own making: its edge cuts nothing.
+            let cut = match (upright, back) {
+                (true, _) => [false; 2],
+                (false, true) => [cut[1], cut[0]],
+                (false, false) => cut,
+            };
             let runs = Runs {
                 edges: if back { &turned } else { &stretch.edges },
                 first_bar: usize::from(dark == light),
-                // The upright drawing has short margins of its own making: its edge cuts nothing.
-                cut: match (upright, back) {
-                    (true, _) => [false; 2],
-                    (false, true) => [cut[1], cut[0]],
-                    (false, false) => cut,
-                },
+                cut,
             };
             linear::read(&runs, &mut found);
             out.extend(found.drain(..).map(|mut reading| {
+                let (from, end) = (reading.from, reading.end);
+                codes.push((light, if back { [-end, -from] } else { [from, end] }));
                 if back {
                     (reading.from, reading.to) = (-reading.to, -reading.from);
                 }
-                ((light, back), Seen::from(reading))
+                let at_end = reading.at_end;
+                let seen = Seen::from(reading);
+                let seen = if upright {
+                    seen
+                } else {
+                    seen.at_edge(at_end, cut)
+                };
+                ((light, back), seen)
             }));
         }
     }
@@ -1034,18 +1216,30 @@ fn group(at: At, (light, back): (bool, bool), mut reading: Seen) -> Group {
         module: reading.module,
         gain: reading.gain,
         tight: u32::from(reading.tight),
-        doubt: reading.doubt,
+        doubt: u32::from(reading.doubt),
+        beyond: [Vec::new(), Vec::new()],
         add_ons: Vec::new(),
         reading,
     };
+    group.go_on(at, group.reading.beyond);
     group.note(add_on);
     group
 }
 
+/// The types read only with light beside them, [`linear::MARGIN`].
+fn asks_margin(kind: Type) -> bool {
+    matches!(kind, Type::Itf | Type::Itf14 | Type::UpcE)
+}
+
 /// Whether the reading may be at fault instead of the code: every line of a vector code crosses
-/// the same pixel columns and repeats one rounding error, so lines that agree prove nothing.
-fn doubt(code: &Code) -> bool {
+/// the same pixel columns and repeats one rounding error, so lines that agree prove nothing. A wrong
+/// check of a first look always, for at its few pixels damage passes for rounding, but where a
+/// second look, which has [`crate::AROUND`] beside the place, could not show the margin the type
+/// asks for ([`Seen::at_edge`]). `mm`: pixels a millimeter.
+fn doubt(code: &Code, mm: f64) -> bool {
+    let seen_again = !asks_margin(code.kind) || code.module * linear::MARGIN < crate::AROUND * mm;
     let least = match code.verdict {
+        Verdict::Wrong { .. } if mm * 25.4 < FIRST && seen_again => return true,
         Verdict::Wrong { .. } => WRONG,
         _ => SURE,
     };

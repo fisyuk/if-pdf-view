@@ -97,8 +97,8 @@ impl MethodKind {
     }
 }
 
-/// What an entry of the library is set to: a kind, or Semi-opaque with its percent, which no
-/// command of View's sets.
+/// What an entry of the library is set to: a kind, or Semi-opaque with its percent, which only an
+/// extension's command sets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Brought {
     Kind(MethodKind),

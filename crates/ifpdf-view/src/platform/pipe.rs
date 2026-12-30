@@ -1,24 +1,15 @@
 //! The channel between two copies of the program on Windows: a named pipe that the person's own
 //! account alone may open. The running copy holds its first instance; a start writes one request
-//! and reads one byte.
-//!
-//! Whatever its version, a request begins with that version and the length of the rest, four bytes
-//! each, the lowest first. The rest of this version: `until` in eight bytes, the count of the paths
-//! in four, and of each path the count of its UTF-16 units in four and the units.
+//! and reads one byte ([`crate::copies::bytes`]).
 
 #![allow(unsafe_code)]
 
-use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read as _, Write as _};
-use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+use std::io;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL,
@@ -47,17 +38,9 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use crate::Identity;
-use crate::copies::{BYTES, Claimed, Given, PATHS, Request, pipe_name};
+use crate::copies::bytes::{self, One};
+use crate::copies::{Claimed, Given, PAUSE, Request, pipe_name};
 
-const VERSION: u32 = 1;
-/// The longest rest of a request.
-const REST: usize = 8 + 4 + 4 * PATHS + 2 * BYTES;
-const NOT_NOW: u8 = 0;
-const TAKEN: u8 = 1;
-const REFUSED: u8 = 2;
-/// The connections served at once.
-const SERVED: usize = 32;
-const PAUSE: Duration = Duration::from_millis(20);
 /// What the system sets aside for each direction of a pipe.
 const BUFFER: u32 = 64 * 1024;
 
@@ -77,7 +60,7 @@ pub(crate) struct Claim {
 }
 
 /// What the system gave by `LocalAlloc`.
-struct Local(HLOCAL);
+pub(super) struct Local(pub HLOCAL);
 
 impl Drop for Local {
     fn drop(&mut self) {
@@ -104,21 +87,7 @@ impl Channel {
     /// (<https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-createnamedpipew>).
     fn instance(&self, first: bool) -> io::Result<File> {
         let sid = &self.sid;
-        let rights = wide(&format!("O:{sid}D:P(A;;GA;;;{sid})"));
-        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: `rights` ends with a zero and, as `descriptor`, outlives the call.
-        let made = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                rights.as_ptr(),
-                SDDL_REVISION_1,
-                &raw mut descriptor,
-                null_mut(),
-            )
-        };
-        if made == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let descriptor = Local(descriptor);
+        let descriptor = descriptor(&format!("O:{sid}D:P(A;;GA;;;{sid})"))?;
         let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: descriptor.0,
@@ -178,7 +147,7 @@ impl Channel {
     /// Gives the request to the running copy, with the right to come to the front, and waits for its
     /// answer.
     pub(crate) fn give(&self, request: &Request) -> Given {
-        self.ask(&written(VERSION, request))
+        self.ask(&bytes::written(request))
     }
 
     fn ask(&self, request: &[u8]) -> Given {
@@ -203,16 +172,7 @@ impl Channel {
                 AllowSetForegroundWindow(server);
             }
         }
-        let mut answer = [0];
-        let asked = (&pipe).write_all(request);
-        match asked.and_then(|()| (&pipe).read_exact(&mut answer)) {
-            Ok(()) => match answer {
-                [TAKEN] => Given::Taken,
-                [NOT_NOW] => Given::NotNow,
-                _ => Given::Refused,
-            },
-            Err(_) => Given::Gone,
-        }
+        bytes::ask(&pipe, request)
     }
 
     /// The pipe's other end may learn who asks, and not act as them.
@@ -226,17 +186,20 @@ impl Channel {
 }
 
 impl Claim {
-    /// Answers every request from now on: by what `take` says, whether the files are taken. Each
-    /// connection has a thread of its own, so one that stops halfway holds up only itself.
-    pub(crate) fn serve(self, take: impl Fn(Request) -> bool + Send + Sync + 'static) {
+    /// Answers every request from now on: by what `take` says, whether the files are taken; one with
+    /// a value for a parameter not `named` is refused. Each connection has a thread of its own, so
+    /// one that stops halfway holds up only itself.
+    pub(crate) fn serve(
+        self,
+        named: Vec<&'static str>,
+        take: impl Fn(Request) -> bool + Send + Sync + 'static,
+    ) {
         let Claim { channel, first } = self;
-        let (take, served) = (Arc::new(take), Arc::new(AtomicUsize::new(0)));
+        let (take, served) = (Arc::new((named, take)), Arc::default());
         let work = move || {
             let mut pipe = first;
             loop {
-                while served.load(Ordering::Acquire) >= SERVED {
-                    std::thread::sleep(PAUSE);
-                }
+                One::wait(&served);
                 // SAFETY: the pipe is open, and the call waits: it needs no `OVERLAPPED`.
                 let connected = unsafe { ConnectNamedPipe(pipe.as_raw_handle(), null_mut()) };
                 if connected == 0 && !is(&io::Error::last_os_error(), ERROR_PIPE_CONNECTED) {
@@ -253,7 +216,10 @@ impl Claim {
                 let thread = std::thread::Builder::new().name("another copy".to_string());
                 let thread = thread.spawn(move || {
                     let _one = one;
-                    if let Err(error) = answer(&connected, &*take) {
+                    let (named, take) = &*take;
+                    // The end of the pipe would take the answer with it.
+                    let answered = bytes::answer(&connected, named, take);
+                    if let Err(error) = answered.and_then(|()| connected.sync_all()) {
                         tracing::info!(%error, "another copy asked nothing whole");
                     }
                 });
@@ -269,22 +235,6 @@ impl Claim {
     }
 }
 
-/// One of the connections served.
-struct One(Arc<AtomicUsize>);
-
-impl One {
-    fn of(served: &Arc<AtomicUsize>) -> One {
-        served.fetch_add(1, Ordering::AcqRel);
-        One(served.clone())
-    }
-}
-
-impl Drop for One {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 /// The next instance of the pipe, tried for a second.
 fn next(channel: &Channel) -> Option<File> {
     for _ in 0..50 {
@@ -297,91 +247,31 @@ fn next(channel: &Channel) -> Option<File> {
     None
 }
 
-/// Reads one request and answers it. An error: it was cut short.
-fn answer(pipe: &File, take: &impl Fn(Request) -> bool) -> io::Result<()> {
-    let mut pipe = pipe;
-    let mut head = [0; 8];
-    pipe.read_exact(&mut head)?;
-    let mut head = &head[..];
-    let version = number(&mut head);
-    let length = number(&mut head).and_then(|length| usize::try_from(length).ok());
-    // Nothing is set aside for one that is too long.
-    let length = length.filter(|length| *length <= REST);
-    let request = match length {
-        Some(length) => {
-            let mut rest = vec![0; length];
-            // One of another version too: what asks writes to the end before it reads.
-            pipe.read_exact(&mut rest)?;
-            (version == Some(VERSION)).then(|| read(&rest)).flatten()
-        }
-        None => None,
-    };
-    let answer = match request.filter(Request::is_sound) {
-        Some(request) => match take(request) {
-            true => TAKEN,
-            false => NOT_NOW,
-        },
-        None => {
-            tracing::info!(?version, "what another copy asked is no request");
-            REFUSED
-        }
-    };
-    pipe.write_all(&[answer])?;
-    // The end of the pipe would take the answer with it.
-    pipe.sync_all()
-}
-
-/// The bytes of a request of the version `version`.
-fn written(version: u32, request: &Request) -> Vec<u8> {
-    let four = |number: usize| u32::try_from(number).unwrap_or(u32::MAX).to_le_bytes();
-    let mut rest = request.until.to_le_bytes().to_vec();
-    rest.extend(four(request.paths.len()));
-    for path in &request.paths {
-        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
-        rest.extend(four(units.len()));
-        rest.extend(units.into_iter().flat_map(u16::to_le_bytes));
-    }
-    [&version.to_le_bytes()[..], &four(rest.len()), &rest].concat()
-}
-
-/// The request in the rest of one; none where a count does not fit it.
-fn read(rest: &[u8]) -> Option<Request> {
-    let rest = &mut &*rest;
-    let until = u64::from_le_bytes(cut(rest, 8)?.try_into().ok()?);
-    let count = usize::try_from(number(rest)?).ok()?;
-    if count > PATHS {
-        return None;
-    }
-    let mut paths = Vec::with_capacity(count);
-    for _ in 0..count {
-        let length = usize::try_from(number(rest)?).ok()?.checked_mul(2)?;
-        let units = cut(rest, length)?.as_chunks().0.iter();
-        let units: Vec<u16> = units.map(|unit| u16::from_le_bytes(*unit)).collect();
-        paths.push(PathBuf::from(OsString::from_wide(&units)));
-    }
-    rest.is_empty().then_some(Request {
-        until,
-        paths,
-        token: None,
-    })
-}
-
-fn cut<'a>(rest: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
-    let (cut, left) = rest.split_at_checked(length)?;
-    *rest = left;
-    Some(cut)
-}
-
-fn number(rest: &mut &[u8]) -> Option<u32> {
-    Some(u32::from_le_bytes(cut(rest, 4)?.try_into().ok()?))
-}
-
 fn is(error: &io::Error, code: u32) -> bool {
     error.raw_os_error().and_then(|raw| u32::try_from(raw).ok()) == Some(code)
 }
 
-fn wide(text: &str) -> Vec<u16> {
+pub(super) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+/// The security descriptor of its text.
+pub(super) fn descriptor(text: &str) -> io::Result<Local> {
+    let text = wide(text);
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: `text` ends with a zero and, as `descriptor`, outlives the call.
+    let made = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            text.as_ptr(),
+            SDDL_REVISION_1,
+            &raw mut descriptor,
+            null_mut(),
+        )
+    };
+    if made == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Local(descriptor))
 }
 
 /// The text of an SID.
@@ -391,6 +281,11 @@ fn text(sid: PSID) -> Option<String> {
     if unsafe { ConvertSidToStringSidW(sid, &raw mut text) } == 0 {
         return None;
     }
+    taken(text)
+}
+
+/// A text the system made by `LocalAlloc`, which goes with it.
+pub(super) fn taken(text: *mut u16) -> Option<String> {
     let _text = Local(text.cast());
     // SAFETY: the system's text ends with a zero.
     let units = unsafe {
@@ -434,7 +329,7 @@ fn token() -> Option<OwnedHandle> {
 }
 
 /// The SID of the account the process runs as.
-fn own_sid() -> Option<String> {
+pub(super) fn own_sid() -> Option<String> {
     let token = token()?;
     // The user and its SID, which has at most 68 bytes; of eight-byte words, for the pointer in it.
     let mut user = [0_u64; 32];
@@ -477,6 +372,11 @@ pub(crate) fn is_elevated() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+    use std::io::Write as _;
+    use std::os::windows::ffi::OsStringExt as _;
+    use std::path::PathBuf;
+
     use super::*;
     use crate::copies::tests::shared;
 
@@ -508,28 +408,31 @@ mod tests {
         let channel = &channel("no-request");
         let name = OsString::from_wide(&[0x43, 0x3A, 0x5C, 0xD800, 0x61]);
         shared::after_no_request(channel, PathBuf::from(name), || {
-            // Cut short; a length over the limit; a count over what follows.
-            let open = || channel.open().expect("it is served");
-            open().write_all(&[1, 0, 0]).expect("written");
-            let of = |rest: &[u8]| [&VERSION.to_le_bytes()[..], rest].concat();
-            // As the start's rule does: the pipe is busy until its next instance waits.
-            let ask = |request: &[u8]| loop {
-                match channel.ask(request) {
-                    Given::NotNow => std::thread::sleep(PAUSE),
-                    given => return given,
-                }
-            };
-            assert_eq!(ask(&of(&[0xFF; 4])), Given::Refused);
-            let counted = [&[12, 0, 0, 0][..], &[0; 8], &[0xFF; 4]].concat();
-            assert_eq!(ask(&of(&counted)), Given::Refused);
-            let relative = Request {
-                until: u64::MAX,
-                paths: vec![PathBuf::from("a.pdf")],
-                token: None,
-            };
-            assert_eq!(ask(&written(VERSION, &relative)), Given::Refused);
-            let later = written(VERSION + 1, &Request::default());
-            assert_eq!(ask(&later), Given::Refused);
+            let mut cut = channel.open().expect("it is served");
+            cut.write_all(&[1, 0, 0]).expect("written");
+            shared::wrong_bytes(|request| channel.ask(request));
         });
+    }
+
+    #[test]
+    fn a_start_with_values() {
+        shared::a_start_with_values(&channel("values"));
+    }
+
+    /// a start without values has the bytes a copy of before takes.
+    #[test]
+    fn a_start_without_values() {
+        let request = Request {
+            until: 0x0102,
+            paths: vec![PathBuf::from(r"C:\a")],
+            ..Request::default()
+        };
+        let head = [1, 0, 0, 0, 24, 0, 0, 0];
+        let until = [2, 1, 0, 0, 0, 0, 0, 0];
+        let path = [1, 0, 0, 0, 4, 0, 0, 0, b'C', 0, b':', 0, b'\\', 0, b'a', 0];
+        assert_eq!(
+            bytes::written(&request),
+            [&head[..], &until, &path].concat()
+        );
     }
 }

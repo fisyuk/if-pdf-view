@@ -5,8 +5,8 @@
 use ifpdf_view_extension::{
     Aim, Answer, Content, Estimate, Failure, GivenSize, Icon, Invocation, KeyEvent, Letter, Mark,
     MenuEntry, Mods, PagePoint, PointerButton, PointerEvent, PointerKind, PointerShape, Popup,
-    Query, Reach, Reply, Shape, Shows, SizeTable, SnapKind, Space, Style, Takes, Text, Unit, apply,
-    invert, length,
+    Query, Reach, Reply, Shape, Shows, SizeTable, SnapKind, Space, Style, Takes, Text, ThingMenu,
+    Unit, apply, invert, length,
 };
 use ifpdf_view_guests::look::look_line;
 use ifpdf_view_guests::signs;
@@ -1604,6 +1604,39 @@ pub(crate) fn menu(
         entries.extend(group);
     }
     entries
+}
+
+/// The menu of the held band and the band's box on the surface, for the menu key; none with
+/// no band held on the page shown.
+pub(crate) fn band_menu(kept: &Kept, view: &Sight) -> Option<ThingMenu> {
+    let of = band_box(view, &held(view)?)?;
+    let entries = menu(kept, view.units(), Some(view), &view.gauge);
+    Some(ThingMenu { entries, of })
+}
+
+/// The box on the surface of the part of a band that lies on the stage: left, top, right, bottom.
+fn band_box(view: &Sight, band: &Band) -> Option<[f64; 4]> {
+    let (device, [left, top, right, bottom]) = view.frame()?;
+    let [from, to] = places(device, band);
+    let mut part = vec![[left, top], [right, top], [right, bottom], [left, bottom]];
+    // The stage cut by each line of the band, on the band's side.
+    for (line, side) in [(from.min(to), 1.0), (from.max(to), -1.0)] {
+        let off = |at: [f64; 2]| side * (along(at, band.angle) - line);
+        let ends = part.iter().zip(part.iter().cycle().skip(1));
+        let kept = ends.flat_map(|(&a, &b)| {
+            let (here, next) = (off(a), off(b));
+            let crossed = (here < 0.0) != (next < 0.0);
+            let by = here / (here - next);
+            let cut = [a[0] + (b[0] - a[0]) * by, a[1] + (b[1] - a[1]) * by];
+            [(here >= 0.0).then_some(a), crossed.then_some(cut)]
+        });
+        part = kept.flatten().collect();
+    }
+    let mut points = part.into_iter().filter_map(|at| view.area_point(at));
+    let [x, y] = points.next()?;
+    Some(points.fold([x, y, x, y], |[x0, y0, x1, y1], [x, y]| {
+        [x0.min(x), y0.min(y), x1.max(x), y1.max(y)]
+    }))
 }
 
 impl SizeGauge {

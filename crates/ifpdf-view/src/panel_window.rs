@@ -22,7 +22,7 @@ use masonry::core::{
     WidgetTag, find_widget_under_pointer,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{Axis, Point, Size};
+use masonry::kurbo::{Axis, Point, Rect, Size};
 use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::peniko::Color;
 use masonry::properties::types::CrossAxisAlignment;
@@ -35,6 +35,8 @@ use crate::frame::{
     Focus, Note, areas, asked_by, blank, closing_run, escaped, field_chord, of_field, show, shows,
     step_in, stepped, takes_hands, typed_into, typed_run,
 };
+use crate::hold::{self, Pointer};
+use crate::menu::{RowAsked, RowMenu};
 use crate::open_picker::OpenPicker;
 use crate::picker::{PickerInput, mark_command};
 use crate::shell::{Input, Shell};
@@ -46,6 +48,7 @@ use crate::widgets::listing::{Lay, Listing};
 use crate::widgets::picture::PictureView;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::swatch::SwatchPressed;
+use crate::widgets::tool_menu::Closed;
 use crate::widgets::zoom_field::{ZoomAct, opens_list};
 
 /// The window's first size, logical pixels, and its least.
@@ -59,6 +62,8 @@ pub(crate) const WINDOW: Color = Color::from_rgb8(0x2a, 0x2a, 0x2a);
 const COLUMN: f64 = 280.0;
 const TOP: f64 = 36.0;
 const STATUS: f64 = 24.0;
+/// The part above the picture among the parts of the window: no panel has this id.
+const ABOVE: &str = "above the picture";
 /// Between the column's items.
 const GAP: f64 = 6.0;
 
@@ -74,17 +79,27 @@ pub(crate) struct State {
     pub(crate) panel: &'static str,
     /// The picture's widget, and its binding where the panel gives one.
     picture: (WidgetId, Option<Bound>),
+    /// The document window the picture was last brought to.
+    pictured: SessionId,
     /// What it shows, and in which language.
     shown: Option<WindowContent>,
     language: Option<ifpdf_view_commands::Language>,
     above: Vec<(WidgetId, Bound)>,
     beside: Vec<(WidgetId, Bound)>,
+    /// Where the bindings of each item of the column end among those, the column's list and its scroll.
+    ///
+    ends: Vec<usize>,
+    list: WidgetId,
+    /// Where the pointer is, shared with [`PanelRoot`].
+    pointer: Rc<Pointer>,
     /// The field typed into that has the focus ([`takes_key`], [`gives_key`]).
     field: Cell<Option<WidgetId>>,
     /// A choice from a list that took the focus, to be scrolled into view ([`into_view`]).
     focused: Cell<Option<WidgetId>>,
     /// The row of a tree an arrow leads to, to be given the focus ([`into_view`]).
     going: Cell<Option<WidgetId>>,
+    /// The menu of a row, by the menu key.
+    menu: RowMenu,
     /// The control that acted last, until the next [`round`], as the frame's.
     acted: Cell<Option<WidgetId>>,
     /// The row [`round`] gave the focus back to, whose next `Focused` scrolls nothing.
@@ -121,6 +136,7 @@ pub(crate) struct PanelRoot {
     clicked: Rc<Cell<Option<WidgetId>>>,
     /// Shared with [`State`].
     second: Rc<SecondPress>,
+    pointer: Rc<Pointer>,
     /// Shared with [`State`].
     pub(crate) noted: Note,
 }
@@ -158,6 +174,7 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
         gap: GAP.px(),
     };
     let items = NewWidget::new(Listing::new(String::new(), lay, Vec::new())).with_tag(ITEMS);
+    let list = items.id();
     // A sortable list looks for a scroll of the toolkit's column.
     let items = Flex::column()
         .cross_axis_alignment(CrossAxisAlignment::Stretch)
@@ -170,6 +187,7 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
         NewWidget::new(SizedBox::new(line)).with_props(Padding::from_vh(3.0.px(), 8.0.px()));
     let clicked = Rc::new(Cell::new(None));
     let second = Rc::new(SecondPress::default());
+    let pointer = Rc::new(Pointer::default());
     let noted = Note::default();
     let root = PanelRoot {
         above: above.to_pod(),
@@ -185,20 +203,26 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
         },
         clicked: clicked.clone(),
         second: second.clone(),
+        pointer: pointer.clone(),
         noted: noted.clone(),
     };
     let state = State {
         window,
         panel,
         picture: (id, None),
+        pictured: window,
         shown: None,
         language: None,
         above: Vec::new(),
         beside: Vec::new(),
+        ends: Vec::new(),
+        list,
+        pointer,
         field: Cell::new(None),
         focused: Cell::new(None),
         going: Cell::new(None),
         given_back: Cell::new(None),
+        menu: RowMenu::default(),
         acted: Cell::new(None),
         noted,
         clicked,
@@ -243,6 +267,7 @@ pub(crate) fn round(
     let clicked = (state.acted.get().filter(|_| focused.is_none())).and_then(place);
     let clicked = clicked.filter(|(_, stood)| stood.of_row());
     let before = state.before.get().and_then(place);
+    let menu = state.menu.row().and_then(place);
     refresh(tree, state, session, texts, content);
     let new = all(state);
     let acted = state.acted.take();
@@ -277,6 +302,8 @@ pub(crate) fn round(
     }
     // Its row may be built anew: a text typed or a color picked is shown so.
     state.before.set(before.as_ref().and_then(now));
+    state.menu.follows(menu.as_ref().and_then(now));
+    state.menu.refresh(tree, ROOT, shell.texts());
     let own = |command: &Invocation| {
         let opens = |bound: &Bound| matches!(bound, Bound::Swatch(run) if mark_command(run).as_ref() == Some(command));
         state.bound().any(|(_, bound)| opens(bound))
@@ -358,12 +385,32 @@ pub(crate) fn refresh(
         id: picture.id.clone(),
     });
     let another = bound.is_some() && bound != state.picture.1;
+    // A turn to another tab: the sizes given by the pictures that stay in their places were for the
+    // one before. From here each counts as given what the new one has for that place, if anything.
+    let turned = std::mem::replace(&mut state.pictured, state.window) != state.window;
+    let window = state.window;
+    let has = |bound: &Bound| match bound {
+        Bound::Picture { panel, id } => session.picture_size_at(window, panel, id, true),
+        _ => None,
+    };
+    if turned {
+        for (id, bound) in state.above.iter().chain(&state.beside) {
+            if matches!(bound, Bound::Picture { .. }) {
+                tree.edit_id(*id, |mut view| {
+                    PictureView::turned_to(&mut view.downcast(), has(bound));
+                });
+            }
+        }
+    }
     // In one edit, so another picture is told the size of its place among the parts there are now.
     tree.edit(ROOT, |mut root| {
         PanelRoot::set_parts(&mut root, parts);
         let mut view = root.ctx.get_mut(&mut root.widget.picture);
         if another {
             PictureView::renew(&mut view);
+        }
+        if turned {
+            PictureView::turned_to(&mut view, bound.as_ref().and_then(has));
         }
         PictureView::set(&mut view, picture, name);
     });
@@ -380,6 +427,11 @@ pub(crate) fn refresh(
     let none = Content::List(Vec::new());
     let title = title(texts, &shown);
     let _titled = content::titled(&title);
+    let control = (last.filter(|_| !state.waits)).and_then(|last| {
+        let beside = last.beside.as_ref().unwrap_or(&none);
+        let panels = [state.over(), state.column(beside)];
+        hold::control(tree, &panels, state.second.control()?)
+    });
     let above = shown.above.as_ref().unwrap_or(&none);
     let old = last.map(|last| last.above.as_ref().unwrap_or(&none));
     if !in_place(tree, &state.above, texts, old, above) {
@@ -390,17 +442,18 @@ pub(crate) fn refresh(
     }
     let beside = shown.beside.as_ref().unwrap_or(&none);
     let old = last.map(|last| last.beside.as_ref().unwrap_or(&none));
+    let before = (old.filter(|old| *old != beside && state.pointer.over().is_some()))
+        .map(|old| hold::before(tree, &state.pointer, &[state.column(old)]));
     if !in_place(tree, &state.beside, texts, old, beside) {
-        let items = match beside {
-            Content::List(items) => items.as_slice(),
-            other => std::slice::from_ref(other),
+        let (mut bound, mut ends) = (Vec::new(), Vec::new());
+        let mut build = |item| {
+            let widget = content::listed(item, content::build(texts, item, false, &mut bound));
+            ends.push(bound.len());
+            widget
         };
-        let mut bound = Vec::new();
-        let mut build =
-            |item| content::listed(item, content::build(texts, item, false, &mut bound));
-        let items = items.iter().map(&mut build).collect();
+        let items = items_of(beside).iter().map(&mut build).collect();
         tree.edit(ITEMS, |mut list| Listing::set_all(&mut list, items));
-        state.beside = bound;
+        (state.beside, state.ends) = (bound, ends);
     }
     if last.is_none_or(|last| last.title != shown.title) {
         tree.edit(ITEMS, |mut list| Listing::set_name(&mut list, &title));
@@ -410,10 +463,25 @@ pub(crate) fn refresh(
         let text = status.map_or_else(String::new, |status| content::text(texts, status));
         tree.edit(LINE, |mut line| Label::set_text(&mut line, text));
     }
+    if let Some(before) = before {
+        hold::after(tree, &state.pointer, before, &[state.column(beside)]);
+    }
+    if let Some(control) = control {
+        let panels = [state.over(), state.column(beside)];
+        let now = control.under(tree, &state.pointer, &panels);
+        state.second.stands(now);
+    }
     if clicked.is_some_and(|row| state.bound().all(|(id, _)| id != row)) {
         state.clicked.set(None);
     }
     state.shown = Some(shown);
+    // The places are the new tab's by now: each picture tells its size where the tab lacks it.
+    if turned {
+        let bound = state.bound();
+        for (id, _) in bound.filter(|(_, bound)| matches!(bound, Bound::Picture { .. })) {
+            tree.edit_id(id, |mut view| PictureView::tell(&mut view.downcast()));
+        }
+    }
     // A row built anew took its field with it, which tells nothing then.
     let field = state.field.get();
     let there = |field: &WidgetId| state.bound().any(|(id, _)| id == *field);
@@ -458,7 +526,47 @@ fn in_place(
     true
 }
 
+/// The items of the column.
+fn items_of(beside: &Content) -> &[Content] {
+    match beside {
+        Content::List(items) => items,
+        other => std::slice::from_ref(other),
+    }
+}
+
 impl State {
+    /// The part above the picture, for a second press to know its control.
+    fn over(&self) -> hold::Panel<'_, '_> {
+        hold::Panel {
+            id: ABOVE,
+            folded: false,
+            head: &[],
+            shown: &[],
+            items: vec![&self.above],
+            list: None,
+            body: None,
+            whole: None,
+        }
+    }
+
+    /// The column that shows `beside`, for what is under the pointer in it to stay.
+    fn column<'a>(&self, beside: &'a Content) -> hold::Panel<'_, 'a> {
+        let begins = [0].into_iter().chain(self.ends.iter().copied());
+        let items = begins.zip(&self.ends);
+        hold::Panel {
+            id: self.panel,
+            folded: false,
+            head: &[],
+            shown: items_of(beside),
+            items: (items.map(|(from, to)| self.beside.get(from..*to)))
+                .map(Option::unwrap_or_default)
+                .collect(),
+            list: Some(self.list),
+            body: None,
+            whole: None,
+        }
+    }
+
     /// The window's widgets that act, each with its binding.
     pub(crate) fn bound(&self) -> impl Iterator<Item = (WidgetId, &Bound)> {
         let picture = (self.picture.1.iter()).map(|bound| (self.picture.0, bound));
@@ -492,6 +600,9 @@ pub(crate) fn gives_key(
     event: &KeyboardEvent,
     bound: impl Fn(Chord) -> bool,
 ) -> Option<(Chord, KeyEvent)> {
+    if let Some(turns) = crate::frame::turns_tab(event, &bound) {
+        return Some(turns);
+    }
     state.field.get()?;
     (crate::keys::of(event).filter(|(chord, _)| takes_key(state, *chord).is_some()))
         .or_else(|| stepped(of_field(state.bound(), state.field.get()), event))
@@ -526,7 +637,9 @@ pub(crate) fn hands(tree: &impl Tree, state: &State) -> Hands {
     }
     let mut fields = state.bound().filter(|(_, bound)| takes_hands(bound));
     let lent = crate::keys::lent(tree).is_some();
-    if lent || state.picker.widget().is_some() || fields.any(|(id, _)| typed_into(tree, id)) {
+    let menu = state.menu.row().is_some();
+    if lent || menu || state.picker.widget().is_some() || fields.any(|(id, _)| typed_into(tree, id))
+    {
         Hands::Busy
     } else {
         Hands::Off
@@ -552,19 +665,27 @@ pub(crate) fn act(state: &State, widget: WidgetId, action: ErasedAction) -> Opti
     if matches!(input, Some(Input::Run(_))) {
         state.acted.set(Some(widget));
     }
+    if matches!(input, Some(Input::Run(_) | Input::Again { .. })) {
+        state.second.acted(widget);
+    }
     input
 }
 
 fn asked_of(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Input> {
     if let Some(PressedAgain(run)) = action.downcast_ref() {
         return Some(Input::Again {
-            run: Some(run.clone()),
+            run: run.clone(),
             fold: None,
             even: false,
         });
     }
     if state.picker.widget() == Some(widget) {
         return Some(Input::Picker(*action.downcast::<PickerInput>().ok()?));
+    }
+    if let Some(Closed(run)) = action.downcast_ref() {
+        // The row has the focus again, and is told as one an arrow leads to.
+        state.going.set(state.menu.closed());
+        return run.clone().map(Input::Run);
     }
     let bound = (state.bound())
         .find(|(id, _)| *id == widget)
@@ -636,6 +757,7 @@ fn asked_of(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Inp
             context,
             tree,
             eye,
+            fold,
             ..
         } => {
             let click = match *action.downcast::<RowAct>().ok()? {
@@ -646,7 +768,16 @@ fn asked_of(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Inp
                     }
                     return None;
                 }
-                RowAct::Hover(_) => return None,
+                RowAct::Hover(_) | RowAct::Left => return None,
+                RowAct::Menu(of, selected) => {
+                    state.menu.ask(RowAsked {
+                        row: widget,
+                        of,
+                        context: context?,
+                        selected,
+                    });
+                    return None;
+                }
                 RowAct::Step(step) => {
                     let bound: Vec<_> = state.bound().collect();
                     return match content::step_among(&bound, widget, step)? {
@@ -665,7 +796,7 @@ fn asked_of(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Inp
             (state.second).clicked(run.as_ref().filter(|_| context.is_none()));
             match context {
                 Some(context) => Some(Input::Run(context)),
-                None => content::clicked(click, run, tree, eye),
+                None => content::clicked(click, run, tree, (eye, fold)),
             }
         }
         Bound::Swatch(run) if run.id == MARK_PICKER => {
@@ -772,6 +903,9 @@ impl Widget for PanelRoot {
             ctx.run_layout(&mut self.status, Size::new(size.width, status));
             ctx.place_child(&mut self.status, Point::new(0.0, top + middle));
         }
+        let place = Rect::from_origin_size((picture, top), (column, middle));
+        let beside = parts.beside.then(|| (self.beside.id(), place));
+        self.pointer.placed(ctx, beside.into_iter().collect());
     }
 
     fn paint(
@@ -827,6 +961,7 @@ impl Subwindow for PanelRoot {
         _props: &mut PropertiesMut<'_>,
         event: &PointerEvent,
     ) {
+        self.pointer.capture(ctx, event);
         if let Some(again) = self.second.capture(event) {
             ctx.submit_action::<PressedAgain>(again);
         }
@@ -1075,11 +1210,202 @@ mod tests {
             let again = std::iter::from_fn(|| harness.pop_action_erased())
                 .filter_map(|(action, widget)| super::act(shown, widget, action));
             let again = Vec::from_iter(again);
-            let of = listed(!leads);
-            assert!(
-                matches!(again.as_slice(), [Input::Again { run: Some(run), .. }] if *run == of),
-                "{leads}: {again:?}"
-            );
+            // Else the other row, now in its place, is not pressed.
+            let own = match again.as_slice() {
+                [Input::Again { run, .. }] => leads && *run == listed(false),
+                other => !leads && other.is_empty(),
+            };
+            assert!(own, "{leads}: {again:?}");
+        }
+    }
+
+
+
+    #[test]
+    fn a_button_stays_under_the_pointer_in_a_panels_own_window() {
+        use crate::testing::acme::{Beside, LIST, Says, registrar_with};
+        use ifpdf_view_extension as wire;
+
+        let under = |lines: usize| {
+            let line = |line| wire::Content::Label(wire::Text::Plain(format!("Line {line}")));
+            let mut own = Vec::from_iter((0..lines).map(line));
+            own.push(wire::Content::Button {
+                label: wire::Text::Plain("Next".to_string()),
+                run: wire::Invocation {
+                    id: LIST.to_string(),
+                    settings: listed(true).settings,
+                },
+                enabled: true,
+                tip: None,
+            });
+            Some(own)
+        };
+        let beside = Beside::default();
+        *beside.lock().expect("whole") = under(4);
+        let (registrar, _) = registrar_with(Says::default(), Arc::clone(&beside));
+        let render = Arc::new(crate::view::tests::Stub);
+        let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
+        bench.run(acme::WINDOW, json!({}));
+        bench.ran();
+        let next = |bench: &mut Bench| {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let (harness, shown) = own.parts();
+            let of = |(_, bound): &&(WidgetId, Bound)| matches!(bound, Bound::Run(_));
+            let (widget, _) = shown.beside.iter().find(of).expect("the button");
+            crate::testing::rect_in(harness, *widget)
+        };
+        let was = next(&mut bench);
+        for lines in [3, 1] {
+            *beside.lock().expect("whole") = under(lines);
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            press_at(own.parts().0, was.center(), Button::Primary, false, 1);
+            bench.settle();
+            assert_eq!(bench.ran(), [listed(true)]);
+            assert_eq!(next(&mut bench), was, "{lines} lines");
+        }
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        let leave = masonry::core::PointerEvent::Leave(masonry_testing::PRIMARY_MOUSE);
+        own.parts().0.process_pointer_event(leave);
+        assert!(next(&mut bench).y0 < was.y0, "right under its line");
+    }
+
+
+
+    #[test]
+    fn rows_close_up_in_a_panels_own_window() {
+        use crate::testing::acme::{Beside, LIST, Says, registrar_with};
+        use ifpdf_view_extension as wire;
+
+        // Three rows, and under the open one lines and a button.
+        let rows = |open: usize| {
+            let text = |text: &str| wire::Text::Plain(text.to_string());
+            let run = |on| wire::Invocation {
+                id: LIST.to_string(),
+                settings: listed(on).settings,
+            };
+            let mut own = Vec::new();
+            for (at, on) in [false, false, true].into_iter().enumerate() {
+                own.push(wire::Content::Row {
+                    items: vec![wire::Content::Label(text(&format!("Row {at}")))],
+                    selected: at == open,
+                    dimmed: false,
+                    tooltip: None,
+                    run: Some(run(on)),
+                    context: None,
+                    tree: None,
+                    hover: None,
+                });
+                if at == open {
+                    own.extend((0..3).map(|_| wire::Content::Label(text("Line"))));
+                    own.push(wire::Content::Button {
+                        label: text("Zoom"),
+                        run: run(false),
+                        enabled: true,
+                        tip: None,
+                    });
+                }
+            }
+            Some(own)
+        };
+        let beside = Beside::default();
+        *beside.lock().expect("whole") = rows(0);
+        let (registrar, _) = registrar_with(Says::default(), Arc::clone(&beside));
+        let render = Arc::new(crate::view::tests::Stub);
+        let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
+        bench.run(acme::WINDOW, json!({}));
+        bench.ran();
+        let found = |bench: &mut Bench| {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let (harness, shown) = own.parts();
+            let row = |(id, bound): &(WidgetId, Bound)| {
+                let row = matches!(bound, Bound::Row { under: false, .. });
+                row.then(|| crate::testing::rect_in(harness, *id))
+            };
+            Vec::from_iter(shown.beside.iter().filter_map(row))
+        };
+        let was = found(&mut bench);
+        *beside.lock().expect("whole") = rows(2);
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        press_at(own.parts().0, was[2].center(), Button::Primary, false, 1);
+        bench.settle();
+        assert_eq!(bench.ran(), [listed(true)]);
+        let under = found(&mut bench);
+        assert!(under[2].y0 < was[2].y0, "the lines went");
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        let leave = masonry::core::PointerEvent::Leave(masonry_testing::PRIMARY_MOUSE);
+        own.parts().0.process_pointer_event(leave);
+        assert_eq!(found(&mut bench), under);
+    }
+
+    /// a control above the picture that goes at its press leaves the second press of a double
+    /// click to nothing, be it another control above that comes under the pointer or a row of the
+    /// column; a click later acts there.
+    #[test]
+    fn a_second_press_above_a_picture_hits_no_neighbor() {
+        use crate::testing::acme::{Above, Beside, LIST, Says, registrar_of};
+        use ifpdf_view_extension as wire;
+
+        let plain = |text: &str| wire::Text::Plain(text.to_string());
+        let run = |on| wire::Invocation {
+            id: LIST.to_string(),
+            settings: listed(on).settings,
+        };
+        let button = |on: bool| wire::Content::Button {
+            label: plain("Close"),
+            run: run(on),
+            enabled: true,
+            tip: None,
+        };
+        let row = wire::Content::Row {
+            items: vec![wire::Content::Label(plain("Row"))],
+            selected: false,
+            dimmed: false,
+            tooltip: None,
+            run: Some(run(false)),
+            context: None,
+            tree: None,
+            hover: None,
+        };
+        let bar = |needed| wire::Content::Bar {
+            needed,
+            last: None,
+            under: Vec::new(),
+        };
+        // The second of a line stands at the right edge, over the column.
+        let title = Box::new(wire::Content::Label(plain("Title")));
+        let over = wire::Content::Line(title, Box::new(button(true)));
+        for (name, before, after) in [
+            (
+                "a control above",
+                bar(vec![button(true), button(false)]),
+                Some(bar(vec![button(false)])),
+            ),
+            ("a row of the column", over, None),
+        ] {
+            let above: Above = Arc::new(std::sync::Mutex::new(Some(before)));
+            let beside = Beside::default();
+            *beside.lock().expect("whole") = Some(vec![row.clone()]);
+            let (registrar, _) = registrar_of(Says::default(), Arc::clone(&above), beside);
+            let render = Arc::new(crate::view::tests::Stub);
+            let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
+            bench.run(acme::WINDOW, json!({}));
+            bench.ran();
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let (harness, shown) = own.parts();
+            let goes = |(_, bound): &&(WidgetId, Bound)| matches!(bound, Bound::Run(run) if *run == listed(true));
+            let (goes, _) = shown.above.iter().find(goes).expect("the control");
+            let at = crate::testing::rect_in(harness, *goes).center();
+            *above.lock().expect("whole") = after;
+            for (count, runs) in [
+                (1, vec![listed(true)]),
+                (2, vec![]),
+                (1, vec![listed(false)]),
+            ] {
+                let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+                press_at(own.parts().0, at, Button::Primary, false, count);
+                bench.settle();
+                assert_eq!(bench.ran(), runs, "{name}, press {count}");
+            }
         }
     }
 
@@ -1282,6 +1608,7 @@ mod tests {
             settings,
         };
         let plain = |text: &str| wire::Text::Plain(text.to_string());
+        let paint = |n: usize| json!({ "n": n, "r": 0, "g": 0, "b": 0 });
         // `First` and `Second`, two leaves under the open second.
         let tree = |second_open: bool| {
             let row = |name: &str, open: Option<bool>| {
@@ -1297,7 +1624,7 @@ mod tests {
                     dimmed: false,
                     tooltip: None,
                     run: None,
-                    context: Some(run(PAINT, json!({ "n": name.len() }))),
+                    context: Some(run(PAINT, paint(name.len()))),
                     tree: Some(wire::TreeItem {
                         level: 1 + u32::from(open.is_none()),
                         expanded: open,
@@ -1343,6 +1670,39 @@ mod tests {
         key(&mut bench, Key::Down);
         assert_eq!(at(&mut bench), (4, Some(1)));
         assert_eq!(bench.ran(), []);
+        // the menu key at the row, whose menu opens by it in this window; Escape and a
+        // choice give the focus back to it.
+        for picks in [false, true] {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            own.key_event(KeyboardEvent {
+                key: Logical::Named(NamedKey::ContextMenu),
+                ..Default::default()
+            });
+            let (harness, shown) = own.parts();
+            let row = shown.menu.row().expect("a row's menu");
+            let row = crate::testing::rect_in(harness, row);
+            let menu = harness.focused_widget_id().expect("it has the keys");
+            let menu = harness.get_widget_with_id(menu);
+            let menu = menu
+                .downcast::<crate::widgets::tool_menu::ToolMenu>()
+                .expect("a menu")
+                .inner()
+                .seen();
+            assert!((menu[0].0.y0 - row.y1).abs() <= 1.0, "{menu:?} by {row:?}");
+            if picks {
+                key(&mut bench, Key::Down);
+                key(&mut bench, Key::Enter);
+                let paint = Invocation {
+                    id: PAINT.to_string(),
+                    settings: paint("Second".len()),
+                };
+                assert_eq!(bench.ran(), [paint]);
+            } else {
+                key(&mut bench, Key::Escape);
+                assert_eq!(bench.ran(), []);
+            }
+            assert_eq!(at(&mut bench), (4, Some(1)), "the focus on the row again");
+        }
         *beside.lock().expect("whole") = tree(false);
         key(&mut bench, Key::Left);
         assert_eq!(bench.ran(), [listed(false)]);
@@ -1533,7 +1893,7 @@ mod tests {
             let mut own = bench.panel_window(acme::PANEL).expect("it is open");
             let button = own.find(LIST, &go.settings)[0].widget();
             let button = own.parts().0.get_widget_with_id(button);
-            let words = button.children()[0].downcast::<masonry::widgets::Label>();
+            let words = button.children()[0].downcast::<crate::widgets::elided::Elided>();
             words.expect("a label").inner().text().to_string()
         };
         // A number typed, then the button pressed: the number's command changes the column.
@@ -1852,12 +2212,13 @@ mod tests {
         assert_ne!(first, before, "its first field");
         digits(&mut bench, "116");
         let mut round = vec![first];
-        for _ in 0..3 {
+        // The fields, the switch, the ready colors, Cancel and OK.
+        for _ in 0..7 {
             key(&mut bench, Key::Tab);
             round.push(focused(&mut bench));
         }
         assert!(round[1] != first && round[2] != first && round[1] != round[2]);
-        assert_eq!(round[3], first, "Tab round its fields");
+        assert_eq!(round[7], first, "Tab once round");
         assert_eq!(bench.ran(), []);
         key(&mut bench, Key::Enter);
         let now = (open(&mut bench), focused(&mut bench));

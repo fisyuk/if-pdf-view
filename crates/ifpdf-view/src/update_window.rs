@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::log_rows::EVERY;
+use ifpdf_view_commands::reopen::WRITING;
 use ifpdf_view_commands::updates::{
     Checks, UPDATE_CANCEL, UPDATE_CHECK, UPDATE_CHECKS, UPDATE_DOWNLOAD, UPDATE_INSTALL,
     UPDATE_PAUSE, UpdateState, UpdateStep,
@@ -67,6 +68,8 @@ pub(crate) enum Asked {
     Show(PathBuf),
     /// Yes to the question of another window of this frame (`question.rs`).
     Yes,
+    /// Don't Save, there.
+    Drop,
     Close,
 }
 
@@ -256,6 +259,11 @@ fn model(
             Line::Note(lines.join("\n"))
         })
     };
+    // The sentence over that list points at it; with none, all opens again.
+    let ready_more = |more: &str, lost: &str| match session.not_kept().is_empty() {
+        true => text(more),
+        false => text(lost),
+    };
 
     // The source's button, when the program has its command.
     let of_source = |command: Option<&str>| {
@@ -361,7 +369,8 @@ fn model(
             (vec![Line::Head(head), Line::Progress(part)], vec![cancel])
         }
         UpdateState::Installed | UpdateState::Starting => {
-            let mut lines = vec![ready, text("update-installed-more")];
+            let more = ready_more("update-installed-more", "update-installed-lost");
+            let mut lines = vec![ready, more];
             lines.extend(lost());
             let mut buttons = vec![later];
             if *session.update_state() == UpdateState::Installed {
@@ -409,7 +418,7 @@ fn model(
                 }
                 lines.extend(command.clone().map(Line::Note));
             } else {
-                lines.push(text("update-ready-more"));
+                lines.push(ready_more("update-ready-more", "update-ready-lost"));
             }
             lines.extend(lost());
             lines.extend(session.update_line().map(|line| Line::Note(line.into())));
@@ -450,13 +459,13 @@ fn model(
                 false if installed => "update-stop-update",
                 false => "update-stop-work",
             };
-            (
-                vec![ready, Line::Note(say.say(work))],
-                vec![
-                    install(ends, stop),
-                    button("update-wait", bare(UPDATE_CANCEL)),
-                ],
-            )
+            let wait = button("update-wait", bare(UPDATE_CANCEL));
+            // An append hears no stop: there is nothing but to wait for it.
+            let buttons = match *work == WRITING {
+                true => vec![wait],
+                false => vec![install(ends, stop), wait],
+            };
+            (vec![ready, Line::Note(say.say(work))], buttons)
         }
         UpdateState::Copies => (
             vec![ready, Line::Note(say.say("update-copies"))],
@@ -777,7 +786,8 @@ fn of_flatpak(info: &str, identity: &crate::Identity) -> bool {
             .any(|line| line.strip_prefix("name=") == Some(id))
 }
 
-/// Tells its words to a screen reader when they change, and shows nothing.
+/// Tells its words to a screen reader when they change, and shows nothing. They are its node's name: of
+/// a live node the systems announce the name, not the value.
 pub(crate) struct Spoken(pub(crate) String);
 
 impl Widget for Spoken {
@@ -806,7 +816,9 @@ impl Widget for Spoken {
 
     fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
         node.set_live(Live::Polite);
-        node.set_value(self.0.clone());
+        if !self.0.is_empty() {
+            node.set_label(self.0.clone());
+        }
     }
 
     fn children_ids(&self) -> ChildrenIds {

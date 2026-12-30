@@ -127,6 +127,44 @@ fn t9_the_scrub_keeps_the_logs_own_words() {
     assert_eq!(scrub(&later, home, "view"), expected);
 }
 
+/// The program's own name in a sentence stays whole for a user named as a part of it, and that
+/// user's name goes from every path and value as any other's; so does a name equal to the program's.
+#[test]
+fn the_scrub_keeps_the_programs_name() {
+    use crate::timing::scrub;
+    for user in ["file", "view", "ifpdf"] {
+        let home = format!("/home/{user}");
+        for own in [
+            "2026-12-29 INFO ifpdf-view 0.1.0 starts on Linux\n",
+            "stopped: \"ifpdf-view\" (ifpdf-view, ifpdf-view: ifpdf-view).",
+            "This is ifpdf-view.",
+        ] {
+            assert_eq!(scrub(own, &home, user), own, "{user}");
+        }
+        for (text, clean) in [
+            (format!("{home}/a.pdf"), "~/a.pdf"),
+            (format!("/data/{user}/a.pdf"), "/data/<user>/a.pdf"),
+            (format!(r"D:\{user}\a.pdf"), r"D:\<user>\a.pdf"),
+            (format!("denied for {user}"), "denied for <user>"),
+            (
+                format!("ifpdf-view: denied for {user}."),
+                "ifpdf-view: denied for <user>.",
+            ),
+        ] {
+            assert_eq!(scrub(&text, &home, user), clean);
+        }
+    }
+    // In a path the program's name may be another's folder.
+    for (text, clean) in [
+        ("/data/ifpdf-view/a.pdf", "/data/ifpdf-<user>/a.pdf"),
+        ("a ifpdf-view.pdf", "a ifpdf-<user>.pdf"),
+    ] {
+        assert_eq!(scrub(text, "/home/view", "view"), clean);
+    }
+    let whole = scrub("ifpdf-view starts", "/home/ifpdf-view", "ifpdf-view");
+    assert_eq!(whole, "<user> starts");
+}
+
 /// A session with View's commands and one window of 800 × 600.
 struct Bench {
     session: crate::Session,
@@ -1054,7 +1092,7 @@ impl Stub {
 
 /// One request read and replied to as the plan says.
 fn serve(stream: std::net::TcpStream, plan: &Plan, seen: &std::sync::Mutex<Vec<Request>>) {
-    use std::io::{BufRead, Read, Write};
+    use std::io::{BufRead, Read};
     let Ok(clone) = stream.try_clone() else {
         return;
     };
@@ -1114,13 +1152,29 @@ fn serve(stream: std::net::TcpStream, plan: &Plan, seen: &std::sync::Mutex<Vec<R
                      {}\r\nConnection: close\r\n{more}\r\n",
                     body.len()
                 );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(body.as_bytes());
-                let _ = stream.flush();
+                answer(&mut stream, &mut reader, [head, body].concat().as_bytes());
                 return;
             }
         }
     }
+}
+
+/// The answer's bytes in one write, the end told, and the connection held until the client has ended
+/// it too: a socket closed at once may take the answer's last bytes with it (RFC 9112, 9.6), and the
+/// client then has `UnexpectedEof` where the test expects a status (Windows, 2026-12-30).
+fn answer(
+    stream: &mut std::net::TcpStream,
+    reader: &mut std::io::BufReader<std::net::TcpStream>,
+    bytes: &[u8],
+) {
+    use std::io::{Read, Write};
+    // A client stopped by its test is gone, no fault; the kind is in the output of a test that fails.
+    if let Err(error) = stream.write_all(bytes) {
+        eprintln!("the stub's answer did not go out: {:?}", error.kind());
+        return;
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = std::io::copy(&mut reader.by_ref(), &mut std::io::sink());
 }
 
 /// A part of a form: its name, file name, media type and bytes.
@@ -1415,6 +1469,10 @@ fn t11_the_pdf_resumes() {
     };
     bench.until(interrupted);
     assert!(bench.session.report_draft().busy(), "the draft waits");
+    // the report is there, its PDF is not; nothing runs.
+    let lost = crate::extension::Text::Key(crate::TextKey::message("update-lost-pdf"));
+    assert_eq!(bench.session.not_kept(), [lost]);
+    assert_eq!(bench.session.running_work(), None);
     let Pdf::Interrupted { error, .. } = &bench.session.report_draft().pdf else {
         unreachable!("waited for it");
     };
@@ -1997,6 +2055,9 @@ fn the_answers_after_a_stop() {
         bench.until(|session| session.report_draft().state != State::Stopping);
         let told: &[u64] = if status == 201 { &[1234] } else { &[] };
         assert_eq!(program.end(&mut bench), told, "{status}: the program");
+        // saved nowhere, it is lost with the program unless the service has it.
+        let lost = !bench.session.not_kept().is_empty();
+        assert_eq!(lost, status != 201, "{status}: lost");
         let draft = bench.session.report_draft();
         if status != 201 {
             assert_eq!(draft.state, State::Failed(error), "{status}");

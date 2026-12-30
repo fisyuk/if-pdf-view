@@ -8,6 +8,7 @@
 //! Its language is its own: the interface's when it opens, then its `EN | RU`'s, for
 //! its life, saved nowhere.
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -333,6 +334,11 @@ struct Laid {
 }
 
 impl Laid {
+    fn rect(&self) -> Rect {
+        let size = (self.layout.width().into(), self.layout.height().into());
+        Rect::from_origin_size(self.at, size)
+    }
+
     /// Where in the sheet these bytes of it stand, a box a line.
     fn boxes(&self, bytes: &Range<usize>) -> Vec<Rect> {
         let end = |byte, side| Cursor::from_byte_index(&self.layout, byte, side);
@@ -402,6 +408,41 @@ impl Sheet_ {
     }
 }
 
+/// How much of a sheet is painted above what is seen of it and below, a share of the seen part's height.
+/// The drawer draws in each frame all that is painted, which asks for a narrow margin; a step past
+/// the margin has it painted anew, which asks for a wide one. Half the height takes two steps of the wheel
+/// in a window of the usual size, and a frame then has two heights of the window, whatever its size.
+const AHEAD: f64 = 0.5;
+/// How far a line, a frame or a letter may reach out of its own box.
+const INK: f64 = 4.0;
+
+/// A stretch of a sheet from the one height to the other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Band {
+    top: f64,
+    bottom: f64,
+}
+
+impl Band {
+    /// It with the margin above and below in which a scroll needs no painting.
+    fn ahead(self) -> Band {
+        let more = (self.bottom - self.top) * AHEAD;
+        Band {
+            top: self.top - more,
+            bottom: self.bottom + more,
+        }
+    }
+
+    fn holds(self, other: Band) -> bool {
+        self.top <= other.top && other.bottom <= self.bottom
+    }
+
+    /// Whether anything that stands in `rect` may be seen in it.
+    fn meets(self, rect: Rect) -> bool {
+        rect.y0 - INK < self.bottom && self.top < rect.y1 + INK
+    }
+}
+
 /// A callout's badge, a circle with its number: one piece of code for the Help window, which paints
 /// it over the picture, and for the export of the help, which paints it into the picture
 /// ([`Picture::with_badges`]).
@@ -446,9 +487,16 @@ impl Badge {
 
 /// Paints badges with their lines, all lines under all badges. `at` maps the units of the places,
 /// where a badge has its own size, to the painter's.
-pub(crate) fn paint_badges(badges: &[(Beside, Badge)], painter: &mut Painter<'_>, at: Affine) {
-    let lines =
-        || (badges.iter().map(|(place, _)| place)).filter(|place| place.center != place.end);
+pub(crate) fn paint_badges<B: Borrow<(Beside, Badge)>>(
+    badges: &[B],
+    painter: &mut Painter<'_>,
+    at: Affine,
+) {
+    let badges = || badges.iter().map(Borrow::borrow);
+    let lines = || {
+        let places = badges().map(|(place, _)| place);
+        places.filter(|place| place.center != place.end)
+    };
     for ((wide, dot), color) in POINTER.into_iter().zip(DOT).zip([Color::WHITE, CURRENT]) {
         for place in lines() {
             let line = masonry::kurbo::Line::new(place.center, place.end);
@@ -462,7 +510,7 @@ pub(crate) fn paint_badges(badges: &[(Beside, Badge)], painter: &mut Painter<'_>
             .draw();
         }
     }
-    for (place, badge) in badges {
+    for (place, badge) in badges() {
         badge.paint(painter, at * Affine::translate(place.center.to_vec2()));
     }
 }
@@ -767,6 +815,9 @@ pub(crate) struct Sheet {
     /// The scroll the page stands in; its box in the window and its offset, as it told last.
     scroll: Option<WidgetId>,
     seen: Option<(Rect, f64)>,
+    /// What of it the toolkit keeps painted; none before the first painting, and after one of the whole
+    /// sheet, which nothing had told what is seen.
+    painted: Option<Band>,
 }
 
 impl Sheet {
@@ -789,6 +840,7 @@ impl Sheet {
             held: None,
             scroll: None,
             seen: None,
+            painted: None,
         }
     }
 
@@ -1312,6 +1364,7 @@ impl Sheet {
         back: Option<WidgetId>,
     ) {
         let menu = ToolMenu::of_page(rows, at, this.ctx.widget_id(), back);
+        let menu = menu.named(this.widget.name.clone());
         let menu = NewWidget::new(menu);
         (this.ctx).create_attached_subwindow(SubwindowType::Other, menu, Point::ZERO);
     }
@@ -1353,11 +1406,27 @@ impl Sheet {
         }
     }
 
-    /// Told by the scroll around it of its box and offset: a drag goes on over what moved under the
-    /// pointer, whoever scrolled it.
+    /// What of the sheet its scroll shows. `None` in no scroll.
+    fn shown(&self) -> Option<Band> {
+        let (view, offset) = self.seen?;
+        // Past the sheet's end there is nothing to paint.
+        Some(Band {
+            top: offset,
+            bottom: (offset + view.height()).min(self.tall),
+        })
+    }
+
+    /// Told by the scroll around it of its box and offset, before the frame is painted: what came into
+    /// sight unpainted is painted in that frame; a drag goes on over what moved under the pointer,
+    /// whoever scrolled it.
     fn told(mut sheet: WidgetMut<'_, dyn Widget>, view: Rect, offset: f64) {
         let mut sheet = sheet.downcast::<Sheet>();
         sheet.widget.seen = Some((view, offset));
+        let (shown, painted) = (sheet.widget.shown(), sheet.widget.painted);
+        let kept = painted.zip(shown);
+        if !kept.is_some_and(|(painted, shown)| painted.holds(shown)) {
+            sheet.ctx.request_paint_only();
+        }
         let held = sheet.widget.held.as_ref().filter(|held| held.dragged);
         let Some(pointer) = held.map(|held| held.pointer) else {
             return;
@@ -1387,6 +1456,12 @@ impl Sheet {
 
     /// The boxes the selection is drawn as: of the taken stretches and marks, those that are copied.
     fn selected(&self) -> Vec<Rect> {
+        self.selected_in(None)
+    }
+
+    /// Those of [`Sheet::selected`] that `band` meets; with none, all.
+    fn selected_in(&self, band: Option<Band>) -> Vec<Rect> {
+        let meets = |rect: &Rect| band.is_none_or(|band| band.meets(*rect));
         let mut boxes = Vec::new();
         let Some(laid) = &self.laid else {
             return boxes;
@@ -1399,18 +1474,58 @@ impl Sheet {
             };
             match text.of {
                 Of::Mark { item } if item == next.item && next.mark => {
-                    let layout = &text.layout;
-                    let size = Size::new(f64::from(layout.width()), f64::from(layout.height()));
-                    boxes.push(Rect::from_origin_size(text.at, size));
+                    boxes.extend(Some(text.rect()).filter(meets));
                 }
                 Of::Words { item, cell } if (item, cell) == (next.item, next.cell) => {
-                    boxes.extend(text.boxes(&next.bytes));
+                    if meets(&text.rect()) {
+                        boxes.extend(text.boxes(&next.bytes).into_iter().filter(meets));
+                    }
                     taken.next();
                 }
                 _ => {}
             }
         }
         boxes
+    }
+
+    /// Paints what `band` meets; with none, the whole sheet.
+    fn draw(&self, painter: &mut Painter<'_>, band: Option<Band>) {
+        let Some(laid) = &self.laid else {
+            return;
+        };
+        let meets = |rect: Rect| band.is_none_or(|band| band.meets(rect));
+        for (rect, color) in laid.grounds.iter().filter(|(rect, _)| meets(*rect)) {
+            painter.fill_rect(*rect, *color);
+        }
+        for rect in self.selected_in(band) {
+            painter.fill_rect(rect, CURRENT);
+        }
+        let rules = laid.rules.iter();
+        for (from, to) in rules.filter(|(from, to)| meets(Rect::from_points(*from, *to))) {
+            let line = masonry::kurbo::Line::new(*from + (0.0, 0.5), *to + (0.0, 0.5));
+            painter.stroke(line, &Stroke::new(1.0), DIVIDER).draw();
+        }
+        for frame in laid.frames.iter().filter(|frame| meets(**frame)) {
+            painter
+                .stroke(frame.inset(-0.5), &Stroke::new(1.0), FRAME)
+                .draw();
+        }
+        for (image, at) in &laid.images {
+            let size = Size::new(image.image.width.into(), image.image.height.into());
+            if meets(at.transform_rect_bbox(size.to_rect())) {
+                painter.draw_image(image, *at);
+            }
+        }
+        let badges = laid.badges.iter().filter(|(place, _)| {
+            let line = Rect::from_points(place.center, place.end);
+            meets(line.inflate(Badge::REACH, Badge::REACH))
+        });
+        paint_badges(&Vec::from_iter(badges), painter, Affine::IDENTITY);
+        let brushes = brushes();
+        for text in laid.texts.iter().filter(|text| meets(text.rect())) {
+            let at = Affine::translate(text.at.to_vec2());
+            render_text(painter, at, &text.layout, &brushes, true);
+        }
     }
 }
 
@@ -1628,7 +1743,7 @@ impl Widget for Sheet {
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
         match event {
             // The one time the toolkit tells what a widget stands in.
-            Update::WidgetAdded if self.role == Role::Document => {
+            Update::WidgetAdded => {
                 self.scroll = ctx.nearest_ancestor::<Scroll<Sheet>>().map(|(_, id)| id);
                 let own = ctx.widget_id();
                 if let Some(scroll) = self.scroll {
@@ -1732,33 +1847,9 @@ impl Widget for Sheet {
         _props: &PropertiesRef<'_>,
         painter: &mut Painter<'_>,
     ) {
-        let Some(laid) = &self.laid else {
-            return;
-        };
-        for (rect, color) in &laid.grounds {
-            painter.fill_rect(*rect, *color);
-        }
-        for rect in self.selected() {
-            painter.fill_rect(rect, CURRENT);
-        }
-        for (from, to) in &laid.rules {
-            let line = masonry::kurbo::Line::new(*from + (0.0, 0.5), *to + (0.0, 0.5));
-            painter.stroke(line, &Stroke::new(1.0), DIVIDER).draw();
-        }
-        for frame in &laid.frames {
-            painter
-                .stroke(frame.inset(-0.5), &Stroke::new(1.0), FRAME)
-                .draw();
-        }
-        for (image, at) in &laid.images {
-            painter.draw_image(image, *at);
-        }
-        paint_badges(&laid.badges, painter, Affine::IDENTITY);
-        let brushes = brushes();
-        for text in &laid.texts {
-            let at = Affine::translate(text.at.to_vec2());
-            render_text(painter, at, &text.layout, &brushes, true);
-        }
+        let band = self.shown().map(Band::ahead);
+        self.draw(painter, band);
+        self.painted = band;
     }
 
     fn accessibility_role(&self) -> Role {
@@ -2862,12 +2953,16 @@ mod tests {
     };
     use ifpdf_view_help::{Help, Span as Run};
     use masonry::accesskit::{Action, ActionRequest, AriaCurrent, Node, Role, TreeId};
+    use masonry::app::VisualLayerKind;
     use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
     use masonry::core::{
         BrushIndex, ErasedAction, FromDynWidget, KeyboardEvent, Modifiers, NewWidget,
-        PointerButton, TextEvent, Widget, WidgetId, WidgetMut, WidgetTag,
+        PointerButton, TextEvent, Widget, WidgetId, WidgetMut, WidgetTag, WindowEvent,
     };
-    use masonry::kurbo::{Point, Rect, Size, Vec2};
+    use masonry::dpi::PhysicalSize;
+    use masonry::imaging::record::{Command, Draw, Scene};
+    use masonry::imaging::{PaintSink, Painter};
+    use masonry::kurbo::{Point, Rect, Shape, Size, Vec2};
     use masonry::parley::{Affinity, Cursor, Layout, Selection};
     use masonry::widgets::ButtonPress;
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
@@ -4761,6 +4856,259 @@ mod tests {
         harness.animate_ms(20);
         let offset = harness.edit_widget(PAGE_SCROLL, |scroll| scroll.widget.offset());
         assert!(offset < 60.0, "{offset}");
+    }
+
+    /// A help of `sections` sections of every kind of block on its page `long`, a link at the end, and of
+    /// as many pages under it in the contents.
+    fn long(sections: usize) -> &'static Help {
+        let mut contents = "long\n".to_string();
+        let mut page = "# Long\n".to_string();
+        let mut pages = Vec::new();
+        for n in 0..sections {
+            contents += &format!("  p{n}\n");
+            pages.push((format!("en/p{n}.md"), format!("# Page {n}\n\nText {n}.\n")));
+            page += &format!(
+                "\n## Heading {n}\n\nA paragraph {n} with **bold words**.\n\n- An item {n}.\n\n\
+                 | Name | What it does |\n|---|---|\n| One | Row {n} |\n\n> A note {n}.\n\n\
+                 {{scene:two-callouts}}\n"
+            );
+        }
+        page += "\nThe end, and {page:p0}.\n";
+        pages.push(("en/long.md".to_string(), page));
+        pages.push(("contents.txt".to_string(), contents));
+        let scene = include_str!("../tests/fixtures/help/scenes/two-callouts.txt");
+        pages.push(("scenes/two-callouts.txt".to_string(), scene.to_string()));
+        let files = pages.iter().map(|(name, text)| (&**name, text.as_bytes()));
+        Box::leak(Box::new(Help::new(&Vec::from_iter(files), &[])))
+    }
+
+    /// The window of [`long`] at its long page.
+    fn long_window(shell: &Shell, sections: usize) -> (TestHarness<HelpRoot>, State) {
+        let (mut harness, mut state) = window(shell, long(sections), (1000, 500));
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        let session = shell.session();
+        go(
+            &mut harness,
+            &mut state,
+            session,
+            registrar,
+            texts,
+            "long",
+            1.0,
+        );
+        (harness, state)
+    }
+
+    fn draws(scene: &Scene) -> impl Iterator<Item = &Draw> {
+        scene.commands().iter().filter_map(|command| match command {
+            Command::Draw(id) => Some(scene.draw_op(*id)),
+            _ => None,
+        })
+    }
+
+    /// What the next frame gives to the painter.
+    fn frame(harness: &mut TestHarness<HelpRoot>) -> Vec<Draw> {
+        let (plan, _) = harness.redraw();
+        let scenes = plan.layers.iter().filter_map(|layer| match &layer.kind {
+            VisualLayerKind::Scene(scene) => Some(scene),
+            _ => None,
+        });
+        scenes.flat_map(draws).cloned().collect()
+    }
+
+    /// From where to where a draw stands in the window, top to bottom; a text by its glyphs' baselines.
+    fn stands(draw: &Draw) -> (f64, f64) {
+        let rect = match draw {
+            Draw::Fill {
+                transform, shape, ..
+            }
+            | Draw::Stroke {
+                transform, shape, ..
+            } => transform.transform_rect_bbox(shape.to_path(0.1).bounding_box()),
+            Draw::GlyphRun(run) => {
+                let points = run.glyphs.iter().map(|glyph| {
+                    let at = run.transform * Point::new(glyph.x.into(), glyph.y.into());
+                    Rect::from_points(at, at)
+                });
+                points.reduce(|a, b| a.union(b)).unwrap_or(Rect::ZERO)
+            }
+            Draw::BlurredRoundedRect(_) => unreachable!("no sheet has one"),
+        };
+        (rect.y0, rect.y1)
+    }
+
+    /// The next frame has all of both sheets that stands in their seen parts: the whole sheet painted aside
+    /// says what that is.
+    fn all_seen_is_painted(harness: &mut TestHarness<HelpRoot>, when: &str) {
+        let frame = frame(harness);
+        for (sheet, scroll) in [(PAGE, PAGE_SCROLL), (CONTENTS_SHEET, CONTENTS_SCROLL)] {
+            let view = harness.get_widget(scroll).ctx().bounding_box();
+            let whole = harness.edit_widget(sheet, |sheet| {
+                let (mut own, mut whole) = (Scene::new(), Scene::new());
+                let sink: &mut dyn PaintSink = &mut own;
+                sheet.widget.draw(&mut Painter::new(sink), None);
+                whole.append_transformed(&own, sheet.ctx.window_transform());
+                whole
+            });
+            let mut seen = 0;
+            for draw in draws(&whole) {
+                let (top, bottom) = stands(draw);
+                if top < view.y1 && view.y0 < bottom.max(top + 0.01) {
+                    assert!(frame.contains(draw), "{when}: not painted: {draw:?}");
+                    seen += 1;
+                }
+            }
+            assert!(seen > 0, "{when}: nothing in {view:?}");
+        }
+    }
+
+    /// what a frame gives to the painter is of the window, not of the page: ten times the page and
+    /// the contents, everything selected, ask for no more.
+    #[test]
+    fn a_longer_page_paints_no_more() {
+        let shell = shell();
+        // Some 38 lines of the contents fill what is painted of them: 20 sections are too few.
+        let [short, long] = [40, 400].map(|sections| {
+            let (mut harness, _state) = long_window(&shell, sections);
+            assert!(edit(harness.render_root(), Edit::SelectAll, || None));
+            let tall = harness.edit_widget(PAGE, |sheet| sheet.widget.tall);
+            (tall, frame(&mut harness).len())
+        });
+        assert!(long.0 > 9.0 * short.0, "{short:?}, {long:?}");
+        assert_eq!(long.1, short.1);
+    }
+
+    /// whatever comes into sight is painted in the same frame, by each way it comes.
+    #[test]
+    fn what_comes_into_sight_is_painted() {
+        let mut shell = shell();
+        let (mut harness, mut state) = long_window(&shell, 40);
+        let harness = &mut harness;
+        let key = |harness: &mut TestHarness<HelpRoot>, name: NamedKey| {
+            typed(harness, &Logical::Named(name), Modifiers::empty())
+        };
+        all_seen_is_painted(harness, "the page opened");
+
+        for (over, scroll) in [(700.0, PAGE_SCROLL), (100.0, CONTENTS_SCROLL)] {
+            harness.mouse_move(Point::new(over, 250.0));
+            for step in [-120.0, -120.0, -120.0, -400.0, -100.0, 300.0] {
+                harness.mouse_wheel(Vec2::new(0.0, step));
+                all_seen_is_painted(harness, "the wheel");
+            }
+            assert!(harness.edit_widget(scroll, |scroll| scroll.widget.offset()) > 0.0);
+        }
+
+        let bar = harness.edit_widget(PAGE_SCROLL, |scroll| {
+            let thumb = scroll.widget.thumb().expect("a bar");
+            scroll.ctx.to_window(thumb.center())
+        });
+        harness.mouse_move(bar);
+        down_at(harness, bar, Button::Primary, false, 1);
+        for y in [300.0, 200.0] {
+            let to = Point::new(bar.x, y);
+            harness.mouse_move(to);
+            all_seen_is_painted(harness, "the bar");
+        }
+        up_at(harness, Point::new(bar.x, 200.0), Button::Primary, false, 1);
+
+        for name in [
+            NamedKey::Home,
+            NamedKey::PageDown,
+            NamedKey::PageDown,
+            NamedKey::ArrowDown,
+            NamedKey::End,
+            NamedKey::PageUp,
+            NamedKey::Home,
+            NamedKey::Tab,
+        ] {
+            let there = key(harness, name);
+            assert_eq!(there > 0.0, name != NamedKey::Home, "{name:?}");
+            all_seen_is_painted(harness, &format!("{name:?}"));
+        }
+
+        // The link at the end, which Tab came to: the page it opens, Back to it, Forward.
+        let mut acts = |harness: &mut TestHarness<HelpRoot>, shell: &Shell, when: &str| {
+            let mut last = Some(harness.pop_action_erased().expect(when));
+            while let Some((action, id)) = last {
+                let (registrar, texts) = (shell.registrar(), shell.texts());
+                act(harness, &mut state, registrar, texts, (id, &action));
+                last = harness.pop_action_erased();
+            }
+            all_seen_is_painted(harness, when);
+        };
+        key(harness, NamedKey::Enter);
+        acts(harness, &shell, "another page");
+        for (tag, when) in [(BACK, "Back"), (FORWARD, "Forward"), (BACK, "Back again")] {
+            harness.focus_on(tag);
+            key(harness, NamedKey::Enter);
+            acts(harness, &shell, when);
+        }
+        let offset = harness.edit_widget(PAGE_SCROLL, |scroll| scroll.widget.offset());
+        assert!(offset > 0.0, "Back brought the link into view");
+
+        // The finds of a search, and what is under them.
+        harness.mouse_move_to_unchecked(SEARCH_FIELD);
+        harness.mouse_button_press(Some(PointerButton::Primary));
+        harness.mouse_button_release(Some(PointerButton::Primary));
+        harness.keyboard_type_chars("text");
+        acts(harness, &shell, "a search");
+        harness.edit_widget(PAGE_SCROLL, |mut scroll| Scroll::by(&mut scroll, 900.0));
+        all_seen_is_painted(harness, "down the finds");
+        let russian = harness.get_widget(RUSSIAN).ctx().bounding_box().center();
+        harness.mouse_move(russian);
+        press_at(harness, russian, Button::Primary, false, 1);
+        acts(harness, &shell, "another language");
+
+        let (registrar, texts) = (shell.registrar(), shell.texts());
+        let session = shell.session();
+        go(harness, &mut state, session, registrar, texts, "long", 1.0);
+        harness.edit_widget(PAGE_SCROLL, |mut scroll| Scroll::by(&mut scroll, 3000.0));
+        all_seen_is_painted(harness, "the page again");
+        for percent in [200, 100] {
+            resize(&mut shell, (harness, &mut state), percent);
+            all_seen_is_painted(harness, "another text size");
+        }
+        for (width, height) in [(1000, 1400), (720, 1400), (1100, 480)] {
+            harness.process_window_event(WindowEvent::Resize(PhysicalSize::new(width, height)));
+            all_seen_is_painted(harness, "another size of the window");
+        }
+
+        let from = Point::new(600.0, 300.0);
+        harness.mouse_move(from);
+        down_at(harness, from, Button::Primary, false, 1);
+        harness.mouse_move(Point::new(600.0, 520.0));
+        let before = harness.edit_widget(PAGE_SCROLL, |scroll| scroll.widget.offset());
+        harness.animate_ms(0);
+        for _ in 0..20 {
+            harness.animate_ms(50);
+            all_seen_is_painted(harness, "a drag past the edge");
+        }
+        let after = harness.edit_widget(PAGE_SCROLL, |scroll| scroll.widget.offset());
+        assert!(after > before + 480.0, "{before}, {after}");
+    }
+
+    /// a step inside the margin asks for no painting, one past it does. Each painting is around
+    /// what is seen at its time, so the same stretch painted is no painting.
+    #[test]
+    fn a_step_inside_the_margin_paints_nothing() {
+        let shell = shell();
+        let (mut harness, _state) = long_window(&shell, 80);
+        let harness = &mut harness;
+        for (over, sheet) in [(700.0, PAGE), (100.0, CONTENTS_SHEET)] {
+            harness.mouse_move(Point::new(over, 250.0));
+            let mut step = |by: f64| {
+                harness.mouse_wheel(Vec2::new(0.0, -by));
+                harness.redraw();
+                let painted = harness.edit_widget(sheet, |sheet| sheet.widget.painted);
+                painted.expect("told what is seen")
+            };
+            let first = step(400.0);
+            let margin = (first.bottom - first.top) / 4.0;
+            for by in [margin * 0.6, margin * 0.3, -margin * 1.8] {
+                assert_eq!(step(by), first, "{by}");
+            }
+            assert_ne!(step(-margin * 0.2), first);
+        }
     }
 
     /// The action of a press on the widget of `tag`, and whose it is.

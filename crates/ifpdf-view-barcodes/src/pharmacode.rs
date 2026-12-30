@@ -5,7 +5,8 @@
 
 use std::ops::RangeInclusive;
 
-use crate::{Bits, Code};
+use crate::find::{EDGE, SURE};
+use crate::{Bits, Code, look};
 
 /// The values a code of 2 to 16 bars may have (PG, 4.1, 4.3, 4.9.2).
 const VALUES: RangeInclusive<u32> = 3..=131_070;
@@ -29,6 +30,13 @@ const GAPS: f64 = 1.6;
 ///
 const MARGIN: f64 = 3.0;
 const MARGIN_GAPS: f64 = 2.0;
+/// The free zone PG asks on labels, in millimeters: with less
+/// light than this a row of bars may go on beyond a code ([`Reading::beyond`]).
+const FREE: f64 = 6.0;
+/// Millimeters within which a bar of such a row ends with the code's own, up or down.
+const LEVEL: f64 = 1.0;
+/// Pixels within which it stands at one distance from the code on its lines.
+pub(crate) const STEADY: i32 = 2;
 
 /// A Pharmacode read on one line, in the line's own direction.
 pub(crate) struct Reading {
@@ -46,6 +54,9 @@ pub(crate) struct Reading {
     /// A short run before or after it reaches a cut end of the stretch: a larger area may read it
     /// whole, and a shorter value would be read here.
     pub cut: bool,
+    /// Before and after it, where the row of bars goes on: the pixels from its end to the near edge
+    /// of each of the next two bars.
+    pub beyond: [Option<[i32; 2]>; 2],
 }
 
 /// How the pixels of a line count: the engine paints every pixel
@@ -137,9 +148,13 @@ impl Line<'_> {
         at % 2 == self.first_bar % 2
     }
 
-    /// The run's width as counted, in millimeters: a run of ink less the gain, a light one with
-    /// it.
+    /// The run's width as counted, in millimeters.
     fn width(&self, at: usize) -> f64 {
+        self.counted(at) / self.paint.mm
+    }
+
+    /// The run's width as counted, in pixels: a run of ink less the gain, a light one with it.
+    fn counted(&self, at: usize) -> f64 {
         let pixels = match (self.edges.get(at), self.edges.get(at + 1)) {
             (Some(from), Some(to)) => f64::from(to - from),
             _ => 0.0,
@@ -149,7 +164,7 @@ impl Line<'_> {
         } else {
             self.paint.gain
         };
-        (pixels + gain) / self.paint.mm
+        pixels + gain
     }
 
     /// Millimeters each width is allowed either way.
@@ -166,6 +181,56 @@ impl Line<'_> {
     fn margin(&self, at: usize, widest: f64) -> bool {
         let allowed = self.allowed();
         self.wide(at) && self.width(at) + allowed >= MARGIN_GAPS * (widest - allowed)
+    }
+
+    /// Whether a light run is under [`FREE`], by a pixel at least.
+    fn short(&self, at: usize) -> bool {
+        self.width(at) + self.allowed() < FREE
+    }
+
+    /// Where the row of bars goes on beyond the margin `at`, after the code or before it: two bars
+    /// more, with short light runs before each. `end`: the code's own edge there. A bar counts from
+    /// the width on at which the first look reads a sound code by its narrow ones, so a neighbor too
+    /// thin for that look, which the second may read, is none. A row that the edge of what is read
+    /// cuts says nothing: a sound code cut there is not read either.
+    fn beyond(&self, at: usize, after: bool, end: i32) -> Option<[i32; 2]> {
+        let on = |by: usize| {
+            let run = if after {
+                at.checked_add(by)
+            } else {
+                at.checked_sub(by)
+            };
+            run.filter(|run| *run < self.runs())
+        };
+        let bar = |run: usize| {
+            (THIN[0]..=look::RUN).contains(&self.width(run)) && self.counted(run) > SURE
+        };
+        let (one, light, two) = (on(1)?, on(2)?, on(3)?);
+        if !(self.short(at) && self.short(light) && bar(one) && bar(two)) {
+            return None;
+        }
+        let row = (4..)
+            .map_while(on)
+            .take_while(|run| self.is_bar(*run) || self.short(*run));
+        let last = row.last().unwrap_or(two);
+        let ends = if after {
+            last + 1 == self.runs()
+        } else {
+            last == 0
+        };
+        let cut = self
+            .cut
+            .get(usize::from(after))
+            .copied()
+            .unwrap_or_default();
+        if ends && cut && (self.is_bar(last) || self.width(last) < EDGE) {
+            return None;
+        }
+        let near = |run: usize| {
+            let edge = self.edges.get(if after { run } else { run + 1 })?;
+            Some((edge - end).abs())
+        };
+        Some([near(one)?, near(two)?])
     }
 
     /// The widest gap between the bars, in millimeters.
@@ -264,6 +329,10 @@ impl Line<'_> {
             (!chosen.is_empty()).then(|| chosen.iter().sum::<f64>() / chosen.len() as f64)
         };
         let module = mean(false).or_else(|| mean(true).map(|thick| thick / 3.0));
+        let beyond = |side: Side, after: bool, end: i32| match side {
+            Side::Margin(at) => self.beyond(at, after, end),
+            Side::Cut => None,
+        };
         out.push(Reading {
             text: value_of(thick).to_string(),
             from,
@@ -271,6 +340,7 @@ impl Line<'_> {
             module: module.unwrap_or_default(),
             doubt,
             cut,
+            beyond: [beyond(left, false, from), beyond(right, true, to)],
         });
     }
 }
@@ -321,6 +391,67 @@ pub(crate) fn passes(widths: &[f64], gaps: &[f64], allowed: f64) -> bool {
 
 pub(crate) fn margin(widest: f64) -> f64 {
     MARGIN.max(MARGIN_GAPS * widest)
+}
+
+/// A line of a Pharmacode beside which the row of bars goes on.
+#[derive(Clone, Copy)]
+pub(crate) struct Beyond {
+    pub line: u32,
+    /// The code's own edge at that side.
+    pub end: i32,
+    /// [`Reading::beyond`].
+    pub bars: [i32; 2],
+}
+
+/// Whether a Pharmacode is a part of a longer row of bars:
+/// of its `lines`, nine of ten go on at the side of which `rows` tells, `after` it or before,
+/// both bars at one distance, and the nearest bar ends with its own, up or down. Bars run on from
+/// line to line, the cells of a matrix code and letters do not; a rule of a table runs on past both
+/// ends. `ends`: its first and its last pixel line; `slope`: how far it moves along the lines from
+/// one to the next; `bar`: whether the pixel at a place along a line, and the line, has its color.
+pub(crate) fn goes_on(
+    rows: &[Beyond],
+    lines: u32,
+    after: bool,
+    ends: [f64; 2],
+    slope: f64,
+    mm: f64,
+    bar: &dyn Fn(f64, f64) -> bool,
+) -> bool {
+    let middle = [0, 1].map(|which: usize| {
+        let mut all: Vec<i32> = (rows.iter())
+            .filter_map(|row| row.bars.get(which).copied())
+            .collect();
+        all.sort_unstable();
+        all.get(all.len() / 2).copied().unwrap_or_default()
+    });
+    let steady: Vec<&Beyond> = (rows.iter())
+        .filter(|row| {
+            (row.bars.iter().zip(middle)).all(|(at, middle)| (at - middle).abs() <= STEADY)
+        })
+        .collect();
+    if 10 * steady.len() < 9 * lines as usize {
+        return false;
+    }
+    let Some(row) = steady.get(steady.len() / 2) else {
+        return false;
+    };
+    // Half the least bar inside its near edge.
+    let [near, _] = row.bars;
+    let inside = f64::from(near) + THIN[0] * mm / 2.0;
+    let along = f64::from(row.end) + if after { inside } else { -inside };
+    let on = |line: f64| bar(along + slope * (line - f64::from(row.line)), line);
+    let [first, last] = ends;
+    let level = LEVEL * mm;
+    // From the line on, out to beyond the code's end: where the bar ends.
+    let ends_at = |end: f64, way: f64| {
+        let mut line = f64::from(row.line);
+        while on(line) && (line - end) * way <= level {
+            line += way;
+        }
+        (line - end).abs() <= level
+    };
+    ends_at(first, -1.0) || ends_at(last, 1.0)
 }
 
 /// Pixels a turned code's corners and painted steps may stand off, beyond the bars' ends and

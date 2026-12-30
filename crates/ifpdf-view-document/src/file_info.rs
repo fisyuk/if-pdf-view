@@ -78,6 +78,9 @@ pub struct FileInfo {
     pub configurations: Vec<Layers>,
     /// The others of `/Configs` left out of `configurations`.
     pub configurations_left: usize,
+    /// The membership dictionaries (ISO 32000-2, 8.11.2.2) that are objects of their own and that a
+    /// form of the report stands under, by `[number, generation]`, in order, each once.
+    pub memberships: Vec<[u32; 2]>,
     /// The file's ink values, worked out when the report stands; default on a
     /// refusal. The report's raw trees, which only these read, are then dropped.
     pub values: FileValues,
@@ -247,8 +250,8 @@ impl FileInfo {
     /// could not read or left unread at a limit: more than an empty list says. A repair is
     /// none, for the file was read, nor `info.value`, which harmless things have too, nor
     /// `info.messages`, which a long file gets for harmless notes alone; so an error past the
-    /// engine's hundredth note is not here, while a page not read is in [`FileInfo::unread`] all
-    /// the same. None on a refusal.
+    /// engine's hundredth note is here only as the first of its code, while a page not read is in
+    /// [`FileInfo::unread`] all the same. None on a refusal.
     pub fn gaps(&self) -> impl Iterator<Item = String> {
         (self.report.iter())
             .flat_map(|report| &report.notes)
@@ -432,10 +435,12 @@ impl Document {
             }
             Err(refused) => (Err(refused.clone()), Default::default()),
         };
+        let memberships = report.as_ref().map(|report| memberships(&report.data));
         FileInfo {
             layers,
             configurations,
             configurations_left,
+            memberships: memberships.unwrap_or_default(),
             values,
             screens,
             document_inks,
@@ -451,6 +456,15 @@ impl Document {
             made: self.made().map(|made| made.format.clone()),
         }
     }
+}
+
+/// [`FileInfo::memberships`].
+fn memberships(data: &info::Data) -> Vec<[u32; 2]> {
+    let forms = data.forms.iter().flatten();
+    let entries = (forms.flat_map(|form| &form.placements)).flat_map(|placement| &placement.oc);
+    let ids = entries.filter_map(|entry| entry.object.filter(|_| entry.membership));
+    let ids: std::collections::BTreeSet<[u32; 2]> = ids.collect();
+    ids.into_iter().collect()
 }
 
 /// The PDF/X claims by the engine's recognition.

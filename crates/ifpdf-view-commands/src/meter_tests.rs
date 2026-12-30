@@ -1104,6 +1104,7 @@ fn a_failed_opening_leaves_no_point_unread() {
             bench.session.poll(&bench.jobs);
             assert_eq!(meter_jobs(&bench), 1, "the point's job waits");
         }
+        let readings = bench.hold_readings();
         bench.open(&broken);
         bench.session.poll(&bench.jobs);
         assert!(bench.view().opening());
@@ -1112,6 +1113,7 @@ fn a_failed_opening_leaves_no_point_unread() {
             running.iter().all(|stop| stop.is_stopped()),
             "no meter job during an opening"
         );
+        drop(readings);
         bench.drain(&stub);
         assert_eq!(bench.message(), Some("open.pdf"), "started {started}");
         check_read(&bench, &[p], |_| true, "after the opening");

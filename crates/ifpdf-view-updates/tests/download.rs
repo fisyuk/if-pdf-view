@@ -214,10 +214,13 @@ fn a_redirect_away_from_https() {
     assert!(matches!(answer, Err(Error::Answer(_))), "{answer:?}");
     assert_eq!(asks.lock().unwrap().len(), 1);
 
-    // a fault of the server is told from an answer of no use.
-    let (source, _) = serve(|_, _, connection| send(connection, "503 Unavailable", 0, b""));
-    let answer = run(&download, &source);
-    assert!(matches!(answer, Err(Error::Unavailable(_))), "{answer:?}");
+    // "not now" is told from an answer of no use.
+    for status in ["408 Timeout", "429 Too Many", "503 Unavailable"] {
+        let (source, _) = serve(move |_, _, connection| send(connection, status, 0, b""));
+        let answer = run(&download, &source);
+        let again = matches!(answer, Err(Error::Unavailable(_)));
+        assert!(again, "{status}: {answer:?}");
+    }
 }
 
 /// Runs a try on a thread; gives what it held after each piece, its stop and its end.

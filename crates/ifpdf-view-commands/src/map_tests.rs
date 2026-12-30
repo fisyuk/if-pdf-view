@@ -2,11 +2,12 @@
 //! lens's are at the lens's ppi, four times the view's; they are told apart by the job running.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use ifpdf_view_drawing::{Own, TileStore};
 use serde_json::json;
 
 use super::super::super::{A4, Bench, Folder, Stub, pdf};
@@ -14,19 +15,30 @@ use super::{aim, calls, cells, deep_ppi};
 use crate::map::MAP_KEPT_BYTES;
 use crate::session::Kind;
 use crate::session::held_frame::Finder;
-use crate::{Around, Pressure, RestOrder};
+use crate::{Around, Prepare, Pressure, RestOrder, SettingsTab};
 
 /// A bench of `pages` A4 pages at 0.8 in an area of `side` × `side`, its tile cache of `bound`
 /// over a disk store of 1 GiB in `folder`, the view drawn and at rest with the ring and the map
 /// off; the fake engine's gates closed, a call stopped comes back as stopped.
 fn bench_in(folder: &Path, pages: usize, side: f64, bound: u64) -> (Bench, Arc<Stub>) {
+    let store = TileStore::open(&folder.join("tiles"), 1 << 30).unwrap();
+    bench_over(folder, pages, side, bound, store)
+}
+
+/// [`bench_in`] over `store`.
+fn bench_over(
+    folder: &Path,
+    pages: usize,
+    side: f64,
+    bound: u64,
+    store: TileStore,
+) -> (Bench, Arc<Stub>) {
     let path = folder.join("a.pdf");
     if !path.exists() {
         std::fs::write(&path, pdf(&vec![[595, 842]; pages])).unwrap();
     }
     let stub = Stub::new(A4, true);
     let mut bench = Bench::new(stub.clone(), 2);
-    let store = ifpdf_view_drawing::TileStore::open(&folder.join("tiles"), 1 << 30).unwrap();
     let cache = ifpdf_view_drawing::TileCache::new(bound, Some(store));
     // A later launch over the same folder is to find the tiles.
     bench.run("app.cache.free.disk", json!({ "on": false }));
@@ -644,4 +656,94 @@ fn the_work_at_rest_starts_by_itself() {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+/// while another copy of the program has the cache's folder nothing is drawn ahead for it: no
+/// ring, no level, no wait for one; the map stops where its pins are full, and the Memory tab tells of
+/// the memory alone and looks again. Once the folder is free the store's wake is called, and the work
+/// at rest goes on, the map's too, with the view as it was.
+#[test]
+fn a_shut_store_is_drawn_for_once_it_opens() {
+    // The quarter for the pins holds any piece, of 64 tiles at most.
+    let tile = 256 * 256 * 6;
+    let bound = 4 * 100 * tile;
+    let folder = Folder::new("two-copies");
+    let tiles = folder.0.join("tiles");
+    let woken = Arc::new(AtomicBool::new(false));
+    let copy = || {
+        let woken = Arc::clone(&woken);
+        let own = Own {
+            lets_go: Duration::from_secs(60),
+            again: Duration::from_millis(2),
+            wake: Arc::new(move || woken.store(true, Ordering::SeqCst)),
+        };
+        TileStore::open_own(&tiles, 1 << 30, own).unwrap()
+    };
+    let other = copy();
+    let store = copy();
+    assert!(store.shut());
+    let (mut bench, stub) = bench_over(&folder.0, 1, 800.0, bound, store.clone());
+    bench.session.set_around(Around::One);
+    bench.session.set_prepare(Prepare::Open);
+    bench.session.set_map(true);
+    bench.open(&folder.file("b.pdf", &pdf(&[[595, 842]; 2])));
+    bench.drain(&stub);
+    bench.run("view.zoom.set", json!({ "scale": 1.6 }));
+    let line = |bench: &Bench| {
+        let content = bench.session.settings_content(SettingsTab::Memory, None);
+        format!("{content:?}").contains("settings-in-use-memory")
+    };
+    let of = |bench: &Bench| {
+        let open = &bench.session.documents[&bench.view().document().unwrap()];
+        (open.around_bytes, open.prepare_bytes, open.map_bytes)
+    };
+    // The first piece has its room; for the next one a tile is left, as if the pins were full.
+    let first = map_call(&mut bench, &stub);
+    bench.session.map_pinned = bound / 4;
+    stub.open(first);
+    rest(&mut bench, &stub, None);
+    assert!(!bench.view().map.pieces.is_empty(), "more to draw");
+    bench.session.map_pinned = bound / 4 - tile;
+
+    rest(&mut bench, &stub, None);
+    let view = bench.view();
+    assert!(view.map.pieces.is_empty(), "no room for the next one");
+    assert!(view.around.key.is_none(), "no ring");
+    assert!(view.prepare.waits.is_none() && view.prepare.done.is_empty());
+    assert!(view.prepare.level.is_none(), "no level");
+    assert_eq!(of(&bench), (0, 0, 0));
+    let pins: HashSet<_> = view.map.pins.keys().copied().collect();
+    let before = deep_cells(&bench, &stub, 0);
+    assert!(!pins.is_empty() && pins == before, "one piece, pinned");
+    assert!(line(&bench) && bench.session.disk_settling());
+    assert!(!woken.load(Ordering::SeqCst));
+
+    let (from, seen) = (stub.calls(), bench.view().origin());
+    drop(other);
+    let start = crate::hang_tests::start();
+    while !woken.load(Ordering::SeqCst) {
+        start.check("the store's wake");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    rest(&mut bench, &stub, None);
+    written(&bench);
+    let (_, level, map) = of(&bench);
+    assert!(level > 0 && map > 0, "{level} {map}");
+    assert!(bench.view().around.key.is_some(), "the ring");
+    assert_eq!(bench.view().origin(), seen, "the view did not move");
+    let more = deep_cells(&bench, &stub, from);
+    assert!(!more.is_empty() && more.is_disjoint(&pins));
+    // The names of the tiles at the map's ppi, in the revision's folder, the document's.
+    let inside = |folder: PathBuf| {
+        let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        entries.map(|entry| entry.path()).collect::<Vec<_>>()
+    };
+    let documents = inside(tiles.clone()).into_iter().flat_map(inside);
+    let names = documents
+        .flat_map(inside)
+        .map(|path| path.display().to_string());
+    let deep = format!("-1-{}-", deep_ppi(&bench));
+    let held = names.filter(|name| name.ends_with(".tile") && name.contains(&deep));
+    assert_eq!(held.count(), more.len(), "the map's tiles");
+    assert!(!line(&bench) && !bench.session.disk_settling());
 }

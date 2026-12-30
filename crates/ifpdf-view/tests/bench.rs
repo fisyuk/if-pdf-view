@@ -415,6 +415,8 @@ struct Sketch {
     /// The own window's picture is another one; the next step of a drag brings it.
     other: bool,
     swaps: bool,
+    /// The sheet is a drawer, not a section of the side panel; set before the window is made.
+    drawer: bool,
     /// The board the column's rows have chosen, and what each board is long.
     chosen: usize,
     long: [String; 2],
@@ -465,7 +467,10 @@ impl wire::Guest for Sheet {
                 .into(),
             panels: vec![wire::PanelDecl {
                 id: SHEET.to_string(),
-                place: wire::PanelPlace::Side,
+                place: match self.0.lock().unwrap().drawer {
+                    true => wire::PanelPlace::Drawer(wire::Icon("M4 4H20V20H4Z".to_string())),
+                    false => wire::PanelPlace::Side,
+                },
                 contexts: Vec::new(),
                 full_mode: false,
                 title: "panel-sketch-sheet".to_string(),
@@ -713,9 +718,10 @@ fn a_picture_in_the_window() {
     let by = 0.125;
     assert_eq!(acts(), [PictureDo::Pinch { by, at: share }]);
 
-    // A press let go 3 logical pixels off is a click, there; 4 off, a drag.
-    let drag = |step, button, shift| PictureDo::Drag {
+    // A press let go 3 logical pixels off is a click, there; 4 off, a drag from the place pressed.
+    let drag = |step, from, button, shift| PictureDo::Drag {
         step,
+        from,
         button,
         shift,
     };
@@ -723,9 +729,11 @@ fn a_picture_in_the_window() {
     let there = [at[0] + 3.0 * scale, at[1]];
     assert_eq!(acts(), [click(there, Button::Primary, false)]);
     bench.drag_by(picture, &[[0.0, 4.0]], Button::Primary, false);
-    assert_eq!(acts(), [drag([0.0, 4.0], Button::Primary, false)]);
+    let one = drag([0.0, 4.0], Some(at), Button::Primary, false);
+    assert_eq!(acts(), [one]);
 
-    // Another image at each step: the later steps still come, and each image goes to the card once.
+    // Another image at each step: the later steps still come, the first alone with the place
+    // pressed, and each image goes to the card once.
     let steps = [[4.0, 0.0], [2.0, 1.0], [-3.0, 5.0]];
     shared.lock().unwrap().lively = true;
     let images = bench.images(picture);
@@ -733,9 +741,19 @@ fn a_picture_in_the_window() {
     assert!(pressed.is_some());
     seen(&shared);
     bench.drag_by(picture, &steps, Button::Middle, true);
-    assert_eq!(acts(), steps.map(|step| drag(step, Button::Middle, true)));
+    let from = [Some(at), None, None];
+    let drags = [0, 1, 2].map(|n| drag(steps[n], from[n], Button::Middle, true));
+    assert_eq!(acts(), drags);
     assert_eq!(seen(&shared), steps.map(|_| pressed.clone()));
     assert_eq!(bench.images(picture), images + steps.len());
+    // The next press, begun elsewhere, has its own place.
+    shared.lock().unwrap().lively = false;
+    let share = [0.75, 0.25];
+    let elsewhere = bench.picture(SHEET, CANVAS).at(share);
+    bench.drag_by(elsewhere, &[[-5.0, 0.0]], Button::Primary, false);
+    let from = Some([wide * share[0], high * share[1]]);
+    let next = drag([-5.0, 0.0], from, Button::Primary, false);
+    assert_eq!(acts(), [next]);
     bench.settle();
     bench.run("sketch.size", json!({ "board": 1 }));
     assert_eq!(bench.images(picture), images + steps.len(), "the same one");
@@ -959,6 +977,130 @@ fn another_picture_in_a_panels_own_window() {
     assert_eq!(sized(&done(&shared, true), CANVAS).0, size);
 }
 
+/// The size the session has of the sheet's picture in the tab shown, and whether it is the own
+/// window's.
+fn told_size(bench: &Bench) -> Option<(bool, [f64; 2])> {
+    let size = bench.session().picture_size(bench.window(), SHEET, CANVAS);
+    size.map(|size| (size.own_window, size.size.map(f64::from)))
+}
+
+/// The pictures that told a size since the last question, each with whether in the own window: the
+/// section's and the own window's alike.
+fn told(shared: &Shared) -> Vec<(String, bool)> {
+    let acts = std::mem::take(&mut shared.lock().unwrap().acts);
+    let sizes = acts.into_iter();
+    let sizes = sizes.filter(|(_, _, act)| matches!(act, PictureDo::Size { .. }));
+    sizes.map(|(picture, own, _)| (picture, own)).collect()
+}
+
+/// A folder with two files that can be linked, each to be opened as a tab.
+fn two_files(name: &str) -> (Folder, [PathBuf; 2]) {
+    let folder = Folder::new(name);
+    let files = ["a.pdf", "b.pdf"].map(|file| folder.0.join(file));
+    for file in &files {
+        std::fs::write(file, inks_pdf()).expect("the PDF is written");
+    }
+    (folder, files)
+}
+
+/// the pictures of a panel's own window, the column's too, are told their sizes after a
+/// turn to another tab that lacks them or has older ones: a new tab, one left before the window was
+/// made larger, by X; a turn that changes no size tells none; the own window closed, each tab has
+/// the section's size again.
+#[test]
+fn a_turn_tells_the_picture_of_an_own_window_its_size() {
+    let (_folder, [a, b]) = two_files("turn-own");
+    let shared = Shared::default();
+    let mut bench = sketches(&shared, 1.0);
+    shared.lock().unwrap().parts = vec!["picture", "beside", "second"];
+    bench.open(&a);
+    let one = bench.window();
+    done(&shared, false);
+    let (_, section) = told_size(&bench).expect("the section's");
+    bench.run("sketch.window", json!({ "on": true }));
+    let acts = done(&shared, true);
+    let (own, column) = (sized(&acts, CANVAS).0, sized(&acts, "second").0);
+    let second = |bench: &Bench| {
+        let size = (bench.session()).picture_size(bench.window(), SHEET, "second");
+        size.map(|size| (size.own_window, size.size.map(f64::from)))
+    };
+
+    // A new file, opened as a tab.
+    bench.open_tab(&b);
+    let two = bench.window();
+    assert_ne!(two, one);
+    let acts = done(&shared, true);
+    assert_eq!(sized(&acts, CANVAS).0, own);
+    assert_eq!(sized(&acts, "second").0, column);
+    assert_eq!(told_size(&bench), Some((true, own)));
+    assert_eq!(second(&bench), Some((true, column)));
+
+    // Back and forth, both tabs have the sizes of the places.
+    for tab in [one, two] {
+        bench.run("window.tab.previous", json!({}));
+        assert_eq!(bench.window(), tab);
+        assert_eq!(told(&shared), []);
+    }
+
+    // The window made larger meanwhile, here by its column taken away.
+    shared.lock().unwrap().parts = vec!["picture"];
+    bench.settle();
+    let (larger, _) = sized(&done(&shared, true), CANVAS);
+    assert!(larger[0] > own[0], "{larger:?} of {own:?}");
+    bench.run("window.tab.previous", json!({}));
+    assert_eq!(bench.window(), one);
+    assert_eq!(sized(&done(&shared, true), CANVAS).0, larger);
+    assert_eq!(told_size(&bench), Some((true, larger)));
+
+    // X, which takes two linked files: the other has the older size until it is turned to.
+    bench.run("view.link", json!({ "window": two.0 }));
+    done(&shared, true);
+    bench.run("window.tab.swap", json!({}));
+    assert_eq!(bench.window(), two);
+    assert_eq!(told(&shared), []);
+    bench.run("window.tab.swap", json!({}));
+    assert_eq!(told(&shared), []);
+
+    bench.panel_window(SHEET).expect("it is open").close();
+    for tab in [one, two] {
+        assert_eq!(bench.window(), tab);
+        assert_eq!(told_size(&bench), Some((false, section)));
+        bench.run("window.tab.next", json!({}));
+    }
+}
+
+/// the picture of a drawer is told its size after a turn to another tab, once.
+#[test]
+fn a_turn_tells_the_picture_of_a_drawer_its_size() {
+    let (_folder, [a, b]) = two_files("turn-drawer");
+    let shared = Shared::default();
+    shared.lock().unwrap().drawer = true;
+    let mut bench = sketches(&shared, 1.0);
+    bench.run("window.drawer", json!({ "id": SHEET, "open": true }));
+    bench.open(&a);
+    let one = bench.window();
+    done(&shared, false);
+    let (_, narrow) = told_size(&bench).expect("the drawer's");
+
+    bench.open_tab(&b);
+    assert_ne!(bench.window(), one);
+    assert_eq!(sized(&done(&shared, false), CANVAS).0, narrow);
+    assert_eq!(told_size(&bench), Some((false, narrow)));
+
+    let wider = json!({ "place": "drawer", "width": narrow[0] + 100.0 });
+    bench.run("window.width", wider);
+    let (wide, _) = sized(&done(&shared, false), CANVAS);
+    assert!(wide[0] > narrow[0], "{wide:?} of {narrow:?}");
+    let two = bench.window();
+    bench.run("window.tab.previous", json!({}));
+    assert_eq!(bench.window(), one);
+    assert_eq!(sized(&done(&shared, false), CANVAS).0, wide);
+    assert_eq!(told_size(&bench), Some((false, wide)));
+    bench.run("window.tab.previous", json!({}));
+    assert_eq!(bench.window(), two);
+    assert_eq!(told(&shared), []);
+}
+
 /// two document windows. One file open in both is two documents, each with a zoom and
 /// an ink's color of its own; the module's attendant is told of both and of the front that changes.
 /// The window behind goes on: a panel's own window opened there is told its picture's place at once,
@@ -1179,7 +1321,7 @@ impl wire::Guest for Rolls {
             settings_tabs: vec![wire::SettingsTabDecl {
                 id: TAB.to_string(),
                 title: "stock-name".to_string(),
-                own_tab: false,
+                place: wire::SettingsPlace::Page,
             }],
             ..Default::default()
         }
@@ -1253,6 +1395,7 @@ impl wire::Guest for Rolls {
             }
             Request::Overlay { .. } => return Ok(Response::Marks(Vec::new())),
             Request::Popup { .. } => return Ok(Response::Popup(None)),
+            Request::Menu { .. } => return Ok(Response::Menu(None)),
             Request::Tags { .. } => return Ok(Response::Tags(Vec::new())),
             Request::Shape { .. } => return Ok(Response::Shape(wire::PointerShape::Cross)),
             Request::Options { .. } => vec![width(60, Some(stock.table)), size(40.0)],
@@ -1333,6 +1476,7 @@ fn asks(window: ifpdf_view_commands::WindowId) -> [WindowRequest; 3] {
             invocation: run("stock.load"),
             key: "path",
             extensions: &["csv"],
+            several: false,
         },
         WindowRequest::SaveFile {
             window,
@@ -2369,15 +2513,22 @@ fn late_rows_come_by_themselves() {
     assert_eq!(picks(&mut bench), [(0, 6)]);
 }
 
-/// Keys that run nothing and move no row under the pointer, then Enter: the row picked.
+/// Keys that light at most the row they bring the focus to and move no row under the pointer,
+/// then Enter: the row picked.
 #[track_caller]
 fn picked_by(bench: &mut Bench, keys: &[Key]) -> Vec<Of> {
     for key in keys {
         bench.key(*key);
     }
-    assert_eq!(way(bench), Vec::new(), "{keys:?} run nothing");
+    let lit = way(bench);
     bench.key(Key::Enter);
-    picks(bench)
+    let picked = picks(bench);
+    let own = |(run, of): &(String, Of)| run == "plan.enter" && picked.contains(of);
+    assert!(
+        lit.iter().all(own),
+        "{keys:?} run {lit:?}, {picked:?} picked"
+    );
+    picked
 }
 
 /// The focus on the row of a part: a click selects it, so that it is the list's stop, and Tab comes to it
@@ -2425,10 +2576,13 @@ fn the_keys_of_a_long_tree() {
         [(0, 4)]
     );
     bench.key(Key::Down);
-    assert_eq!(picked_by(&mut bench, &[Key::Tab]), [], "on no row");
+    bench.key(Key::Tab);
+    let out = ("plan.leave".to_string(), (0, 4));
+    assert_eq!(way(&mut bench), [out], "the light goes with the focus");
+    assert_eq!(picked_by(&mut bench, &[]), [], "on no row");
     bench.key(Key::Up);
-    let pans = [("view.pan".to_string(), (0, 0))];
-    assert_eq!(way(&mut bench), pans, "no row takes it");
+    // Tab went on to a control: an arrow it lets by moves no page.
+    assert_eq!(way(&mut bench), [], "no row takes it, nor the page");
 }
 
 

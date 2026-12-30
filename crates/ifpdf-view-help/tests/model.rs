@@ -418,6 +418,8 @@ fn generated() {
             .chain(registrar.tools().filter_map(|(_, t)| t.chord))
             // The system's Help menu has it on macOS.
             .filter(|c| platform != Platform::MacOs || *c != help_menu)
+            // Ctrl+Tab is declared as each system tells it, and listed once.
+            .filter(|c| c.key != Key::Tab || c.mods.control == (platform == Platform::MacOs))
             .map(|c| cx.keys.chord_text(c, platform))
             .collect();
         let blocks = help.page(KEYBOARD_SHORTCUTS, &cx).blocks;
@@ -837,6 +839,65 @@ fn joined() {
     assert_eq!(count_since(help.entries(), NUMBER), 0);
 }
 
+/// a program built on View shows its own name: no page writes View's, and a title, a
+/// link, the text and the search have the context's. Its own `installing` stands in View's place, at
+/// View's line of the contents; of the other pages none does.
+#[test]
+fn the_programs_name() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("help");
+    for language in ["en", "ru"] {
+        for file in std::fs::read_dir(folder.join(language)).unwrap() {
+            let file = file.unwrap().path();
+            let page = std::fs::read_to_string(&file).unwrap();
+            assert!(!page.contains("ifPDF View"), "{}", file.display());
+        }
+    }
+
+    let registrar = registrar();
+    for (language, title) in [
+        (Language::ENGLISH, "Installing Acme Proof"),
+        (Language::RUSSIAN, "Установка Acme Proof"),
+    ] {
+        let acme = Context {
+            app: "Acme Proof",
+            ..cx(&registrar, language, Platform::Linux)
+        };
+        let help = Help::builtin();
+        assert_eq!(help.page("installing", &acme).title, title);
+        let related = help.page("report-a-problem", &acme).related;
+        assert!(related.contains(&("installing".to_string(), title.to_string())));
+        let found = Index::new(help, &acme).find("Acme");
+        for page in ["installing", "settings", "start"] {
+            assert!(found.iter().any(|hit| hit.page == page), "{page}");
+        }
+        assert_eq!(found[0].title, title);
+    }
+
+    let own: Pages = &[
+        ("en/installing.md", b"# Getting {app:name}\n\nFrom Acme.\n"),
+        ("ru/installing.md", b"# Acme\n\nAcme.\n"),
+    ];
+    let help = Help::joined(&[with("works.plans", own, &[])]).expect("they join");
+    let cx = cx(&registrar, Language::ENGLISH, Platform::Linux);
+    assert_eq!(help.page("installing", &cx).title, "Getting ifPDF View");
+    assert_eq!(help.contents(), Help::builtin().contents());
+    assert_eq!(help.check(&registrar, &[]), [""; 0]);
+    let twice = [
+        with("works.plans", own, &[]),
+        with("works.boards", own, &[]),
+    ];
+    let start = with("works.boards", &[("en/start.md", BOARDS)], &[]);
+    for (added, page, first) in [
+        (&twice[..], "installing", "works.plans"),
+        (&[start], "start", "view"),
+    ] {
+        let error = Help::joined(added).err().expect(page);
+        assert_eq!(error.code, "point.taken");
+        let told = ["name", "first"].map(|arg| error.get(arg));
+        assert_eq!(told, [Some(page), Some(first)]);
+    }
+}
+
 /// what a module's help may not have stops the start: a name another brings is told with both,
 /// anything else with the module and the reason.
 #[test]
@@ -974,7 +1035,7 @@ impl wire::Guest for Numbers {
             settings_tabs: vec![wire::SettingsTabDecl {
                 id: ACME.to_string(),
                 title: "acme-tab".to_string(),
-                own_tab: false,
+                place: wire::SettingsPlace::Page,
             }],
             ..Default::default()
         }

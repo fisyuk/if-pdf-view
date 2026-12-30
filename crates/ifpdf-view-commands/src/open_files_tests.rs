@@ -297,7 +297,8 @@ fn a_report_too_large_is_refused_first() {
     let job = (bench.session.report_job(Some(bench.window), true)).expect("the report");
     let nowhere = folder.0.join("nowhere").join("report.zip");
     let open = bench.session.open_files();
-    let answer = crate::timing::write_report(&job, &open, &nowhere, limit.len());
+    let stop = crate::jobs::JobStop::new();
+    let answer = crate::timing::write_report(&job, &open, &nowhere, limit.len(), &stop);
     let refused = crate::Error::new("report.write").arg("reason", "TooLarge");
     assert_eq!(answer, Err(refused));
 }
@@ -316,6 +317,7 @@ fn a_save_that_fails_midway_leaves_no_file() {
         &bench.session.open_files(),
         &folder.0.join("report.zip"),
         "report.write",
+        &crate::jobs::JobStop::new(),
         |out| {
             let mut zip = Zip::over(out, 200, std::time::UNIX_EPOCH);
             let added = zip.add_stored("document.pdf", &mut &[7; 4096][..], |_| {});
@@ -325,6 +327,157 @@ fn a_save_that_fails_midway_leaves_no_file() {
     );
     assert_eq!(answer, Err(failed));
     assert_eq!(listed(&folder.0), before);
+}
+
+/// a save stopped between two pieces, and one stopped once all is written, leave the file
+/// that was there and nothing beside it. Catches a stop not looked at, and a half file renamed.
+#[test]
+fn a_stopped_save_leaves_the_old_file() {
+    use std::io::Write as _;
+    let folder = Folder::new("save-stopped");
+    let bench = bench(&folder);
+    let target = folder.file("log.jsonl", b"the old one");
+    let before = listed(&folder.0);
+    for between in [true, false] {
+        let stop = crate::jobs::JobStop::new();
+        let answer = crate::session::open_files::write_streamed(
+            &bench.session.open_files(),
+            &target,
+            "log.write",
+            &stop,
+            |out| {
+                let long = vec![7; 3 << 20];
+                let first = out.write(&long).expect("the first piece");
+                assert!(first <= 1 << 20, "one piece at most");
+                stop.stop();
+                assert!(
+                    !between || out.write(&long).is_err(),
+                    "no piece after the stop"
+                );
+                Ok(())
+            },
+        );
+        assert_eq!(answer, Err(crate::Error::new("job.stopped")));
+        assert_eq!(listed(&folder.0), before);
+        assert_eq!(std::fs::read(&target).expect("the target"), b"the old one");
+    }
+}
+
+/// A save's answer, and the files of its folder after it, by name, with their bytes.
+type Saved = (Result<(), crate::Error>, Vec<(String, Vec<u8>)>);
+
+/// A step of a save that syncs its new file.
+type Sync = fn(&std::fs::File) -> std::io::Result<bool>;
+
+/// A save over `old` on a disk of the test's.
+fn saved_on(of: &str, sync: Sync, rename: fn(&Path, &Path) -> std::io::Result<()>) -> Saved {
+    use std::io::Write as _;
+    let folder = Folder::new(of);
+    let open = Bench::new().session.open_files();
+    let target = folder.file("log.jsonl", b"old");
+    let disk = crate::session::open_files::Disk { sync, rename };
+    let stop = crate::jobs::JobStop::new();
+    let write = |out: &mut crate::session::open_files::Pieces<'_>| {
+        out.write_all(b"new").expect("the bytes are written");
+        Ok(())
+    };
+    let answer =
+        crate::session::open_files::write_on(&disk, &open, &target, "log.write", &stop, write);
+    let left = listed(&folder.0).into_iter().map(|path| {
+        let name = path.file_name().expect("a name").to_string_lossy();
+        (name.into_owned(), std::fs::read(&path).expect("it reads"))
+    });
+    (answer, left.collect())
+}
+
+/// a sync that fails is the save's error, and the old file stays alone; one the file
+/// system does not know is none. Catches a rename of bytes that
+/// did not arrive, and a network folder nothing can be saved to.
+#[test]
+fn a_save_that_does_not_sync_leaves_the_old_file() {
+    use std::io::ErrorKind;
+    let rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+    let kept = |bytes: &[u8]| vec![("log.jsonl".to_string(), bytes.to_vec())];
+    let error = crate::Error::new("log.write").arg("reason", "StorageFull");
+    let lost = (Err(error), kept(b"old"));
+    let saved = (Ok(()), kept(b"new"));
+    let full: Sync = |_| Err(ErrorKind::StorageFull.into());
+    let unknown: Sync = |_| Ok(false);
+    for (case, sync, expected) in [("full", full, &lost), ("not known", unknown, &saved)] {
+        assert_eq!(&saved_on("save-sync", sync, rename), expected, "{case}");
+    }
+}
+
+/// a rename that fails with the old file there leaves it alone. Catches a new file kept
+/// beside a file that lost nothing.
+#[test]
+fn a_rename_refused_leaves_the_old_file() {
+    use std::io::ErrorKind;
+    let refused = |_: &Path, _: &Path| Err(ErrorKind::PermissionDenied.into());
+    let (answer, left) = saved_on("save-refused", |_| Ok(true), refused);
+    let error = crate::Error::new("log.write").arg("reason", "PermissionDenied");
+    assert_eq!(answer, Err(error));
+    assert_eq!(left, [("log.jsonl".to_string(), b"old".to_vec())]);
+}
+
+/// a rename that took the old file away and then failed leaves the new one whole, and the
+/// message names it in both languages. Catches the person's only copy removed.
+#[test]
+fn a_rename_that_lost_the_old_file_keeps_the_new_one() {
+    use std::io::ErrorKind;
+    let halfway = |_: &Path, to: &Path| {
+        std::fs::remove_file(to)?;
+        Err(ErrorKind::TimedOut.into())
+    };
+    let (answer, left) = saved_on("save-halfway", |_| Ok(true), halfway);
+    let [(file, bytes)] = &left[..] else {
+        panic!("one file: {left:?}");
+    };
+    assert_eq!(bytes, b"new");
+    let error = answer.expect_err("the save failed");
+    let tables = [
+        (crate::Language::ENGLISH, crate::ENGLISH_TEXTS),
+        (crate::Language::RUSSIAN, crate::RUSSIAN_TEXTS),
+    ];
+    for (language, table) in tables {
+        let mut texts = crate::Texts::new();
+        texts.add("view", &language, table).expect("the texts");
+        for code in ["log.write", "keys.write", "report.write"] {
+            let error = crate::Error {
+                code,
+                ..error.clone()
+            };
+            let told = texts.error(&language, &error);
+            assert!(told.contains(file.as_str()), "{told}");
+            assert!(told.contains("log.jsonl"), "{told}");
+        }
+    }
+}
+
+/// at the program's end a save that ends in time is not told to stop; one that ends only
+/// when told is told and waited for. Catches an end that stops the saves at once: a log-out right
+/// after Save Zip… would lose the zip.
+#[test]
+fn the_end_waits_then_stops_the_saves() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    let jobs = crate::jobs::Jobs::new(2, None);
+    let (told, hears) = mpsc::channel();
+    let saves = [Some(Duration::from_millis(50)), None].map(|ends| {
+        let told = told.clone();
+        jobs.spawn(crate::jobs::Job::new(move |stop| {
+            let start = Instant::now();
+            while !stop.is_stopped() && ends.is_none_or(|ends| start.elapsed() < ends) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = told.send((ends.is_some(), stop.is_stopped()));
+            Ok(Box::new(()))
+        }))
+    });
+    let deadline = Instant::now() + Duration::from_millis(700);
+    crate::jobs::finish(saves.into(), deadline);
+    let ends: Vec<(bool, bool)> = hears.try_iter().collect();
+    assert_eq!(ends, [(true, false), (false, true)]);
 }
 
 /// with every built-in extension off each page of a file shows

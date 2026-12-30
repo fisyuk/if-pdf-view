@@ -1,13 +1,15 @@
-//! The checked package of an update handed to the system,
-//! on the thread of the job that checked it. The program ends after it, so each way returns only
-//! once the system has the file. No test calls it: it would open a package on the machine.
+//! A file of the program's own handed to the system: the checked package of an update,
+//! on the thread of the job that checked it, and the list of
+//! licenses ([`crate::licenses`]), on one of its own. The program ends after a package, so each way
+//! returns only once the system has the file. No test calls it: it would open a program on the
+//! machine.
 
 use std::fs::File;
 use std::path::Path;
 
 use ifpdf_view_commands::updates::Handed;
 
-/// macOS: `NSWorkspace`'s `openURL:` with the disk image, as `browse` opens an address.
+/// macOS: `NSWorkspace`'s `openURL:` with the file, as `browse` opens an address.
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 pub(crate) fn open(package: &Path, _held: File) -> Handed {
@@ -31,8 +33,8 @@ pub(crate) fn open(package: &Path, _held: File) -> Handed {
     }
 }
 
-/// Windows: `ShellExecuteExW` with "open" on the setup, which returns once the setup's process
-/// is made: until then the file is held against writing.
+/// Windows: `ShellExecuteExW` with "open", which returns once the process that opens the file is
+/// made, a setup its own: until then the file is held against writing.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub(crate) fn open(package: &Path, held: File) -> Handed {
@@ -81,11 +83,11 @@ pub(crate) fn open(package: &Path, held: File) -> Handed {
     }
 }
 
-/// Linux: `OpenFile` of the desktop portal's OpenURI with the checked file's descriptor, its
+/// Linux: `OpenFile` of the desktop portal's OpenURI with the file's descriptor, its
 /// answer waited for on the request's own object. Where
-/// nothing opens the package, GNOME says so in a dialog of its own, whose only way out is Cancel:
+/// nothing opens the file, GNOME says so in a dialog of its own, whose only way out is Cancel:
 /// the answer is then the one of a person who canceled,
-/// so each answer but "opened" leads to the command for the terminal.
+/// so each answer but "opened" is the same to the caller.
 #[cfg(target_os = "linux")]
 pub(crate) fn open(_package: &Path, held: File) -> Handed {
     use std::collections::HashMap;
@@ -128,12 +130,12 @@ pub(crate) fn open(_package: &Path, held: File) -> Handed {
             tracing::info!(code, "the desktop portal opened nothing");
             Handed::NoProgram
         }
-        // No portal here, one without OpenURI, or one that refuses: nothing opens the package.
+        // No portal here, one without OpenURI, or one that refuses: nothing opens the file.
         Err(zbus::Error::MethodError(name, words, _)) => {
             tracing::info!(
                 name = name.as_str(),
                 ?words,
-                "no desktop portal opens the package"
+                "no desktop portal opens the file"
             );
             Handed::NoProgram
         }

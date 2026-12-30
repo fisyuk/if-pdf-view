@@ -40,6 +40,14 @@ pub(crate) enum Stands {
     Mark,
 }
 
+/// The box of `wanted` the pointer is on as the boxes are laid out, or the one it has just left.
+///
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pointed {
+    On(usize),
+    Left(usize),
+}
+
 /// Where a thing stands in the order of the boxes: one opened by hand first, then those with a
 /// fault, then the others as they stand (a key of a stable sort).
 pub(crate) fn rank(first: bool, wrong: bool) -> (bool, bool) {
@@ -54,16 +62,18 @@ pub(crate) fn rank(first: bool, wrong: bool) -> (bool, bool) {
 /// most [`MOST`] boxes are placed. A thing with a fault and no place beside it, in sight, takes
 /// the free place on a grid of [`GRID`] nearest to its frame, at most [`JOINED`] such.
 pub(crate) fn places(wanted: &[Wanted], others: &[Rect], area: Rect) -> Vec<Stands> {
-    places_around(wanted, others, area, &[], 0)
+    places_around(wanted, others, area, &[], 0, None)
 }
 
-/// [`places`] around the boxes `held`, which stay where they are, `joined` of them joined.
+/// [`places`] around the boxes `held`, which stay where they are, `joined` of them joined; the box
+/// `shown` is joined too where it has no place beside its thing, with a fault or without.
 fn places_around(
     wanted: &[Wanted],
     others: &[Rect],
     area: Rect,
     held: &[Rect],
     mut joined: usize,
+    shown: Option<usize>,
 ) -> Vec<Stands> {
     let mut order: Vec<(usize, &Wanted)> = wanted.iter().enumerate().collect();
     order.sort_by_key(|(_, w)| rank(w.first, w.wrong));
@@ -107,7 +117,8 @@ fn places_around(
             break;
         }
         let a = wanted.around;
-        if !wanted.wrong || out.get(i) != Some(&Stands::Mark) || a.intersect(area).area() <= 0.0 {
+        let joins = wanted.wrong || shown == Some(i);
+        if !joins || out.get(i) != Some(&Stands::Mark) || a.intersect(area).area() <= 0.0 {
             continue;
         }
         let (w, h) = (wanted.size.width, wanted.size.height);
@@ -148,9 +159,53 @@ pub(crate) fn places_kept(
     others: &[Rect],
     area: Rect,
 ) -> Vec<Stands> {
+    places_held(wanted, stood, others, area, None)
+}
+
+/// [`places_kept`] with the pointer on one of the boxes, or just off it. One opened by
+/// hand under the pointer goes before the others and keeps its upper left corner wherever it then
+/// is in `area`, even over its own thing; else its lower edge; else it is placed as any other, and
+/// with no place so it is brought into `area` by as little as that takes. A box it would cover is
+/// placed anew. One that lay over its thing keeps that corner as it gets smaller too. As the
+/// pointer leaves a box it is placed anew, and joined to its thing where there is no place beside
+/// it.
+pub(crate) fn places_pointed(
+    wanted: &[Wanted],
+    stood: &[Option<(Rect, Size, bool)>],
+    others: &[Rect],
+    area: Rect,
+    pointed: Pointed,
+) -> Vec<Stands> {
+    places_held(wanted, stood, others, area, Some(pointed))
+}
+
+/// [`places_kept`], and [`places_pointed`] where the pointer is on a box or has left one.
+fn places_held(
+    wanted: &[Wanted],
+    stood: &[Option<(Rect, Size, bool)>],
+    others: &[Rect],
+    area: Rect,
+    pointed: Option<Pointed>,
+) -> Vec<Stands> {
     let mut held: Vec<Option<(Rect, bool)>> = (stood.iter())
         .map(|stood| stood.map(|(place, _, joined)| (place, joined)))
         .collect();
+    let mut settled = None;
+    if let Some(Pointed::On(at)) = pointed
+        && let Some((place, joined)) = under_pointer(wanted, stood, others, area, at)
+    {
+        settled = Some(at);
+        let size = |i: usize| Some((stood.get(i)?.as_ref()?.1, wanted.get(i)?.size));
+        for (i, slot) in held.iter_mut().enumerate() {
+            // One of another size now is judged by it below.
+            let stays = size(i).is_some_and(|(was, now)| was == now);
+            if i == at {
+                *slot = Some((place, joined));
+            } else if stays && slot.is_some_and(|(r, _)| !clear(&inner(r), &[place], &[])) {
+                *slot = None;
+            }
+        }
+    }
     let mut order: Vec<usize> = (0..wanted.len()).collect();
     order.sort_by_key(|i| wanted.get(*i).map(|w| rank(w.first, w.wrong)));
     for i in order {
@@ -162,7 +217,7 @@ pub(crate) fn places_kept(
         let Some((_, was, _)) = stood.get(i).copied().flatten() else {
             continue;
         };
-        if was == wanted.size {
+        if was == wanted.size || settled == Some(i) {
             continue;
         }
         let thing = wanted.around;
@@ -189,7 +244,7 @@ pub(crate) fn places_kept(
             Rect::from_origin_size((x[1], y[1]), wanted.size),
         ];
         let free = |r: &Rect| {
-            let r = r.inflate(-SLACK, -SLACK);
+            let r = inner(*r);
             (!seen || area.contains_rect(r)) && clear(&r, &kept, &room)
         };
         let place = tries.into_iter().find(|r| free(r));
@@ -209,7 +264,11 @@ pub(crate) fn places_kept(
         .chain(others.iter().copied())
         .collect();
     let joined = held.iter().flatten().filter(|(_, joined)| *joined).count();
-    let found = places_around(&anew, &others, area, &kept, joined);
+    let shown = match pointed {
+        Some(Pointed::Left(at)) => new.iter().position(|i| *i == at),
+        _ => None,
+    };
+    let found = places_around(&anew, &others, area, &kept, joined, shown);
     let mut out: Vec<Stands> = (held.iter())
         .map(|held| match held {
             Some((r, true)) => Stands::Joined(*r),
@@ -223,6 +282,63 @@ pub(crate) fn places_kept(
         }
     }
     out
+}
+
+/// Where the box `at` stands with the pointer on it, and whether it is joined to its thing, where
+/// that is not as any other's ([`places_pointed`]).
+fn under_pointer(
+    wanted: &[Wanted],
+    stood: &[Option<(Rect, Size, bool)>],
+    others: &[Rect],
+    area: Rect,
+    at: usize,
+) -> Option<(Rect, bool)> {
+    let own = wanted.get(at)?;
+    let (old, was, joined) = stood.get(at).copied().flatten()?;
+    let (thing, size) = (own.around, own.size);
+    let seen = thing.intersect(area).area() > 0.0;
+    let fits = |r: &Rect| !seen || area.contains_rect(inner(*r));
+    let corner = Rect::from_origin_size(old.origin(), size);
+    if size.width <= was.width && size.height <= was.height {
+        let back = covers(old, thing) && fits(&corner);
+        return back.then_some((corner, joined));
+    }
+    if !own.first {
+        return None;
+    }
+    let up = Rect::from_origin_size((old.x0, old.y1 - size.height), size);
+    if let Some(place) = [corner, up].into_iter().find(fits) {
+        return Some((place, joined));
+    }
+    let rest = || {
+        let rest = stood.iter().zip(wanted).enumerate();
+        rest.filter(move |(i, _)| *i != at)
+    };
+    let kept: Vec<Rect> = rest()
+        .filter_map(|(_, (stood, _))| stood.map(|(r, ..)| r))
+        .collect();
+    let rooms = rest().map(|(_, (_, w))| w.around);
+    let rooms: Vec<Rect> = rooms.chain(others.iter().copied()).collect();
+    match places_around(&[*own], &rooms, area, &kept, 0, None).first() {
+        Some(Stands::Beside(place)) => Some((*place, false)),
+        Some(Stands::Joined(place)) => Some((*place, true)),
+        _ if size.width <= area.width() && size.height <= area.height() => {
+            let x = corner.x0.min(area.x1 - size.width).max(area.x0);
+            let y = corner.y0.min(area.y1 - size.height).max(area.y0);
+            Some((Rect::from_origin_size((x, y), size), joined))
+        }
+        _ => None,
+    }
+}
+
+/// Whether a box lies over its thing or the room of its mark.
+pub(crate) fn covers(place: Rect, thing: Rect) -> bool {
+    !clear(&inner(place), &[], &[thing.inflate(ROOM, ROOM)])
+}
+
+/// `r` without a float's error at its edges.
+fn inner(r: Rect) -> Rect {
+    r.inflate(-SLACK, -SLACK)
 }
 
 /// Where a box that stood on `old` along an axis beside its `thing`, and measured `was` along it,
@@ -469,5 +585,82 @@ mod tests {
         }
         let edge = Rect::from_origin_size((-1e-12, 262.0), BOX);
         assert_eq!(kept(code(0.0, 200.0), edge).origin(), edge.origin());
+    }
+
+    /// the box opened under the pointer keeps its upper left corner, over its own thing
+    /// too; else its lower edge; with room for neither it is open in view all the same. A box in
+    /// its way goes. As the pointer leaves it, it is off its thing, open still.
+    #[test]
+    fn a_box_opened_under_the_pointer_stays_there() {
+        let tall = Size::new(BOX.width, 90.0);
+        let open = |thing: Wanted| Wanted {
+            size: tall,
+            first: true,
+            ..thing
+        };
+        let stood = |place: Rect| Some((place, BOX, false));
+        let within = |r: Rect, area: Rect| area.contains_rect(r);
+        let laid = |thing: Wanted, old: Rect, area: Rect, pointed: Pointed| {
+            let before = [stood(old).filter(|_| matches!(pointed, Pointed::On(_)))];
+            places_pointed(&[open(thing)], &before, &[], area, pointed)[0]
+        };
+        // Above its thing at the top of the view: over it now.
+        let thing = code(300.0, 80.0);
+        let above = Rect::from_origin_size((300.0, 80.0 - GAP - BOX.height), BOX);
+        let r = beside(laid(thing, above, AREA, Pointed::On(0)));
+        assert_eq!(r, Rect::from_origin_size(above.origin(), tall));
+        assert!(covers(r, thing.around));
+        // Smaller again it is where it was.
+        let closed = [Some((r, tall, false))];
+        let stands = places_pointed(&[thing], &closed, &[], AREA, Pointed::On(0));
+        assert_eq!(beside(stands[0]), above);
+        // Smaller and over its thing still: the title stays under the pointer too.
+        let less = Wanted {
+            size: Size::new(BOX.width, 80.0),
+            ..open(thing)
+        };
+        let stands = places_pointed(&[less], &closed, &[], AREA, Pointed::On(0));
+        let r = beside(stands[0]);
+        assert_eq!(r, Rect::from_origin_size(above.origin(), less.size));
+        assert!(covers(r, thing.around));
+        // No room below: up from its lower edge.
+        let low = Rect::new(0.0, 0.0, 800.0, 100.0);
+        let bottom = Rect::from_origin_size((500.0, 35.0), BOX);
+        let r = beside(laid(thing, bottom, low, Pointed::On(0)));
+        assert_eq!((r.x0, r.y1), (bottom.x0, bottom.y1));
+        // For neither, and none beside its thing: in view, with the pointer on it still.
+        let lower = Rect::new(0.0, 0.0, 800.0, 91.0);
+        let middle = Rect::from_origin_size((300.0, 20.0), BOX);
+        let wide = Wanted {
+            around: Rect::new(10.0, 85.0, 790.0, 95.0),
+            ..thing
+        };
+        let r = beside(laid(wide, middle, lower, Pointed::On(0)));
+        assert!(within(r, lower) && r.contains(middle.center()), "{r:?}");
+
+        // Left with no place beside its thing, it is joined to it, clear of it.
+        let area = Rect::new(0.0, 0.0, 757.0, 200.0);
+        let all = Wanted {
+            around: Rect::new(5.0, 5.0, 567.0, 195.0),
+            ..thing
+        };
+        let Stands::Joined(r) = laid(all, above, area, Pointed::Left(0)) else {
+            panic!("open");
+        };
+        assert!(within(r, area) && !covers(r, all.around), "{r:?}");
+
+        // Over a box that stood where it grows, and one it does not reach.
+        let (near, far) = (code(300.0, 215.0), code(600.0, 400.0));
+        let boxes = [(300.0, 100.0), (600.0, 462.0)].map(|at| Rect::from_origin_size(at, BOX));
+        let thing = code(100.0, 20.0);
+        let own = Rect::from_origin_size((212.0, 20.0), BOX);
+        let before = [stood(own), stood(boxes[0]), stood(boxes[1])];
+        let wanted = [open(thing), near, far];
+        let stands = places_pointed(&wanted, &before, &[], AREA, Pointed::On(0));
+        let r = beside(stands[0]);
+        assert_eq!(r.origin(), own.origin());
+        assert_ne!(beside(stands[1]), boxes[0]);
+        assert_eq!(beside(stands[1]).intersect(r).area(), 0.0);
+        assert_eq!(beside(stands[2]), boxes[1]);
     }
 }

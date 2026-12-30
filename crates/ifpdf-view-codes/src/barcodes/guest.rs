@@ -556,10 +556,12 @@ impl wire::Guest for FrameGuest {
             Request::Page { window } => return self.frames.turned(reach, window),
             Request::Frame { .. }
             | Request::Linked { .. }
+            | Request::Tabs { .. }
             | Request::Read { .. }
             | Request::Shown { .. }
             | Request::Simulation { .. }
             | Request::SimulationRefused { .. }
+            | Request::SimulationOnOpenRefused { .. }
             | Request::SizeTaken { .. } => Response::Done,
             Request::Plan { window, frame, .. } => Response::Plan(match frame {
                 Some(home) => self.plan(reach, window, home)?,
@@ -592,6 +594,7 @@ impl wire::Guest for FrameGuest {
             Request::Overlay { window, .. } => Response::Marks(self.overlay(reach, window)?),
             Request::Tags { window, .. } => Response::Tags(self.tags(reach, window)?),
             Request::Popup { .. } => Response::Popup(None),
+            Request::Menu { .. } => Response::Menu(None),
             Request::Options { .. } => Response::Content(None),
             Request::Shape { .. } => Response::Shape(wire::PointerShape::Cross),
             Request::Aim { .. } => Response::Aim(wire::Aim::Away),

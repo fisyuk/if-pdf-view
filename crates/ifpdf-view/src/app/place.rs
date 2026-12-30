@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::reopen::WindowPlace;
 use ifpdf_view_drawing::ScreenTable;
+use masonry::kurbo::{Point, Rect};
 use masonry_winit::winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, Position};
 use masonry_winit::winit::window::Window;
 
@@ -273,6 +274,71 @@ fn stands_beside(
         &[OFFSET, 0.0],
     );
     ([width, height], (!fills).then_some([x, y]))
+}
+
+/// `at`, a point of the inside of `window` or past it, logical, in the system's space; none where no
+/// place is told (Wayland).
+pub(super) fn on_screen(window: &Window, at: Point) -> Option<[f64; 2]> {
+    let corner = window.inner_position().ok()?;
+    let scale = window.scale_factor();
+    let by = if POINTS { scale } else { 1.0 };
+    let along = |corner: i32, at: f64| (f64::from(corner) + at * scale) / by;
+    Some([along(corner.x, at.x), along(corner.y, at.y)])
+}
+
+/// Whether `at`, a point as for [`on_screen`], is on `window`, its frame with it where the system
+/// tells the frame.
+pub(super) fn holds(window: &Window, at: Point) -> bool {
+    let inner = window.inner_size().to_logical::<f64>(window.scale_factor());
+    let inside = Rect::new(0.0, 0.0, inner.width, inner.height).contains(at);
+    let framed = || {
+        let corner = window.outer_position().ok()?;
+        let size = window.outer_size();
+        let by = if POINTS { window.scale_factor() } else { 1.0 };
+        let [x, y] = on_screen(window, at)?.map(|v| v * by);
+        let on = |at: f64, from: i32, span: u32| {
+            (0.0..f64::from(span)).contains(&(at - f64::from(from)))
+        };
+        Some(on(x, corner.x, size.width) && on(y, corner.y, size.height))
+    };
+    inside || framed().unwrap_or(false)
+}
+
+/// How far from its corner a window made for a tab let go has the pointer: on its title bar, by which
+/// the hand then takes it.
+const HELD_AT: [f64; 2] = [100.0, 14.0];
+
+/// Where a window of an inner `size` is to stand for its title bar to be under `pointer`, a point of
+/// the system's space, moved in to be wholly in the work area of the display there; `like` is a
+/// window with the frame it will have. None where no display is told.
+pub(super) fn at_pointer(
+    like: &Window,
+    size: LogicalSize<f64>,
+    pointer: [f64; 2],
+) -> Option<Position> {
+    let outer = like.outer_size().to_logical::<f64>(like.scale_factor());
+    let inner = like.inner_size().to_logical::<f64>(like.scale_factor());
+    let rim = [outer.width - inner.width, outer.height - inner.height];
+    let screens = screens(like);
+    let [x, y] = pointer;
+    let on = |at: f64, start: f64, span: f64| (start..start + span).contains(&at);
+    let screen = screens.iter().find(|screen| {
+        let [[left, top], [width, height]] = screen.area(POINTS);
+        on(x, left, width) && on(y, top, height)
+    })?;
+    let unit = if POINTS { 1.0 } else { screen.scale };
+    let [[left, top], [room_x, room_y]] = screen.work(POINTS);
+    let along = |at: f64, held: f64, (start, span): (f64, f64), frame: f64| {
+        (at - held * unit)
+            .min(start + span - frame * unit)
+            .max(start)
+    };
+    let [held_x, held_y] = HELD_AT;
+    let [rim_x, rim_y] = rim;
+    Some(point([
+        along(x, held_x, (left, room_x), size.width + rim_x),
+        along(y, held_y, (top, room_y), size.height + rim_y),
+    ]))
 }
 
 /// Where a window of an inner `size`, logical, is to stand over the document window `under`: by its

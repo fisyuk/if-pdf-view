@@ -1,0 +1,2 @@
+alt en White over the same artwork at 30, 60, 90 and 100 percent: the artwork fades until nothing of it shows.
+alt ru Белая поверх одного рисунка при 30, 60, 90 и 100 процентах: рисунок бледнеет, пока не исчезнет совсем.

@@ -443,7 +443,7 @@ impl Session {
         if !layers.lays(drawn.options())
             || layers.in_flight
             || view.fresh.is_some()
-            || view.stands_still()
+            || view.asks_nothing()
             || view.in_flight.is_some()
             || view.ground.in_flight.is_some()
             || (now && (view.composing.is_some() || Self::image_due(view).is_some()))

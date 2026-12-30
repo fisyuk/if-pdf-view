@@ -25,6 +25,7 @@ use crate::units::Units;
 pub const TOOL_PICK: CommandId = CommandId::new("tool.pick");
 pub const PAGE_GO: CommandId = CommandId::new("view.page.go");
 pub const WINDOW_TOOLBAR: CommandId = CommandId::new("window.toolbar");
+pub const WINDOW_COMPARISON_BAR: CommandId = CommandId::new("window.comparison.bar");
 pub const WINDOW_SIDE: CommandId = CommandId::new("window.side");
 pub const WINDOW_DRAWER: CommandId = CommandId::new("window.drawer");
 pub const WINDOW_SECTION: CommandId = CommandId::new("window.section");
@@ -222,6 +223,20 @@ pub struct Arrangement {
         skip_serializing_if = "is_tile_memory_default"
     )]
     pub tile_memory_mib: u32,
+    /// How long each of two files that blink is shown, in milliseconds: within
+    /// [`BLINK_EVERY`]; absent or another value, 800. Stored only while it is not that.
+    #[serde(
+        default = "blink_every_default",
+        skip_serializing_if = "is_blink_every_default"
+    )]
+    pub blink_every: u32,
+    /// Whether the comparison bar is shown while the tab shown is linked with another of its window,
+    /// one for all windows; absent, on.
+    #[serde(
+        default = "comparison_bar_default",
+        skip_serializing_if = "is_comparison_bar_default"
+    )]
+    pub comparison_bar: bool,
     /// The disk store's bound in GiB: one of [`TILE_DISK_GIB`]; else 4.
     #[serde(
         default = "tile_disk_default",
@@ -632,16 +647,16 @@ pub struct Arrangement {
         skip_serializing_if = "is_wheel_primary_default"
     )]
     pub wheel_primary: String,
-    /// Where a file opened from outside View opens: `new-window` or `front-window`; absent or
-    /// another word, `new-window`. Stored only while not that; a string for the reason `units` is
+    /// Where a file opened from outside View opens: `new-tab`, `new-window` or `front-window`; absent
+    /// or another word, `new-tab`. Stored only while not that; a string for the reason `units` is
     /// one.
     #[serde(
         default = "files_in_default",
         skip_serializing_if = "is_files_in_default"
     )]
     pub files_in: String,
-    /// Where a file opened from View itself opens: `this-window` or `new-window`; absent or another
-    /// word, `this-window`. Stored only while not that.
+    /// Where a file opened from View itself opens: `new-tab`, `this-window` or `new-window`; absent or
+    /// another word, `new-tab`. Stored only while not that.
     #[serde(
         default = "files_inside_default",
         skip_serializing_if = "is_files_inside_default"
@@ -709,6 +724,12 @@ pub const LANGUAGES: [&str; 2] = ["en", "ru"];
 /// The Memory Cache values in MiB, Unlimited (0) last: half of
 /// the machine's memory. A machine offers a part of them (`settings::memory_offered`).
 pub const TILE_MEMORY_MIB: [u32; 7] = [512, 1024, 2048, 4096, 8192, 16384, 0];
+
+/// The bounds of [`Arrangement::blink_every`], milliseconds.
+pub const BLINK_EVERY: std::ops::RangeInclusive<u32> = 300..=2000;
+// Three pairs of turns at the least of them last a second or longer: three flashes in any one second
+// are the most.
+const _: () = assert!(3 * 2 * *BLINK_EVERY.start() >= 1000);
 /// No Memory Cache chosen: the machine's default (`settings::memory_choice`), so that a chosen
 /// 1 GB or Unlimited is told from none.
 pub const NO_TILE_MEMORY: u32 = u32::MAX;
@@ -737,6 +758,22 @@ fn is_smoothing_default(on: &bool) -> bool {
 
 fn is_smoothing_grid_default(grid: &u8) -> bool {
     *grid == smoothing_grid_default()
+}
+
+fn comparison_bar_default() -> bool {
+    true
+}
+
+fn is_comparison_bar_default(on: &bool) -> bool {
+    *on == comparison_bar_default()
+}
+
+fn blink_every_default() -> u32 {
+    800
+}
+
+fn is_blink_every_default(every: &u32) -> bool {
+    *every == blink_every_default()
 }
 
 fn is_tile_memory_default(mib: &u32) -> bool {
@@ -1258,6 +1295,8 @@ impl Arrangement {
             language: language_default(),
             checks: checks_default(),
             tile_memory_mib: tile_memory_default(),
+            blink_every: blink_every_default(),
+            comparison_bar: comparison_bar_default(),
             tile_disk_gib: tile_disk_default(),
             tile_disk_place: tile_disk_place_default(),
             free_on_close: free_on_close_default(),
@@ -1489,6 +1528,9 @@ impl Arrangement {
         if !TILE_MEMORY_MIB.contains(&self.tile_memory_mib) {
             self.tile_memory_mib = tile_memory_default();
         }
+        if !BLINK_EVERY.contains(&self.blink_every) {
+            self.blink_every = blink_every_default();
+        }
         if !TILE_DISK_GIB.contains(&self.tile_disk_gib) {
             self.tile_disk_gib = tile_disk_default();
         }
@@ -1505,6 +1547,14 @@ impl Arrangement {
     /// lengths, `overlay`, `process` and `checks`.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
+    /// Whether `text` was written by a newer program: by its `version` alone, for a newer form may
+    /// well not parse as this one.
+    pub fn is_newer(text: &str) -> bool {
+        let value = serde_json::from_str::<Value>(text).ok();
+        let version = value.and_then(|value| value.get("version")?.as_u64());
+        version.is_some_and(|version| version > u64::from(VERSION))
     }
 
     /// Reads the stored form; refuses text that does not parse and any version but 1
@@ -1760,7 +1810,8 @@ impl Session {
 
 /// Registers the twelve commands of the frame.
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
-    let window = |group, order| MenuPlace::new(MenuId::Window, group, order);
+    // Group 1 is of the tabs.
+    let window = |group: u16, order| MenuPlace::new(MenuId::Window, group + 1, order);
     r.command(OnWindow::<IdSettings> {
         spec: Spec::new(TOOL_PICK),
         act: |s, w, settings| s.pick_tool(w, &settings.id),
@@ -1784,7 +1835,16 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         },
     })?;
     r.command(OnWindow::<ShownSettings> {
-        spec: Spec::new(WINDOW_SIDE).menu(window(1, 1)),
+        spec: Spec::new(WINDOW_COMPARISON_BAR).menu(window(1, 1)),
+        act: |s, _, settings| {
+            let mut shown = s.comparison_bar();
+            flip(&mut shown, settings.shown);
+            s.set_application(|a| a.comparison_bar = shown);
+            Ok(())
+        },
+    })?;
+    r.command(OnWindow::<ShownSettings> {
+        spec: Spec::new(WINDOW_SIDE).menu(window(1, 2)),
         act: |s, w, settings| {
             s.arrange(w, |a, _| {
                 flip(&mut a.side, settings.shown);
@@ -1932,6 +1992,8 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
                     language: std::mem::take(&mut a.language),
                     checks: std::mem::take(&mut a.checks),
                     tile_memory_mib: a.tile_memory_mib,
+                    blink_every: a.blink_every,
+                    comparison_bar: a.comparison_bar,
                     tile_disk_gib: a.tile_disk_gib,
                     tile_disk_place: std::mem::take(&mut a.tile_disk_place),
                     free_on_close: a.free_on_close,
@@ -2084,6 +2146,7 @@ mod tests {
             "keep_logs",
             "debug_panel",
             "tile_memory_mib",
+            "blink_every",
             "tile_disk_gib",
             "coverage_limit",
             "wheel",
@@ -2180,8 +2243,8 @@ mod tests {
         let zoomed = Arrangement::from_json(&zoomed.to_string()).unwrap();
         assert_eq!(wheel(&zoomed), first_wheel);
         assert!(!zoomed.to_json().contains("\"wheel\""), "not written");
-        assert_eq!(older.files_in, "new-window", "the word absent");
-        assert_eq!(older.files_inside, "this-window", "the word absent");
+        assert_eq!(older.files_in, "new-tab", "the word absent");
+        assert_eq!(older.files_inside, "new-tab", "the word absent");
         assert_eq!(older.file_changed, "notify", "the word absent");
         assert_eq!(overlap(&older), ("red", 75, true, json!([])));
         // The color a user chose before the rows is that of "Any".
@@ -2233,6 +2296,7 @@ mod tests {
         object.insert("line_weight".into(), json!(5));
         object.insert("language".into(), json!("de"));
         object.insert("tile_memory_mib".into(), json!(3000));
+        object.insert("blink_every".into(), json!(50));
         object.insert("tile_disk_gib".into(), json!(7));
         object.insert("coverage_limit".into(), json!(900));
         object.insert("smoothing_grid".into(), json!(3));
@@ -2287,6 +2351,7 @@ mod tests {
             .unwrap()
             .merge(&[]);
         assert_eq!(settings(&odd), defaults);
+        assert_eq!(odd.blink_every, 800);
         assert_eq!(odd.coverage_limit, 500);
         assert_eq!(odd.smoothing_grid, 2, "a grid that is neither 2 nor 4");
         assert_eq!(breaks(&odd), (4, "red", 100));
@@ -2335,8 +2400,8 @@ mod tests {
         }
         assert_eq!(odd.units, "mm", "an unknown word");
         assert_eq!(wheel(&odd), first_wheel, "a word of a later build");
-        assert_eq!(odd.files_in, "new-window", "a word of a later build");
-        assert_eq!(odd.files_inside, "this-window", "a word of a later build");
+        assert_eq!(odd.files_in, "new-tab", "a word of a later build");
+        assert_eq!(odd.files_inside, "new-tab", "a word of a later build");
         assert_eq!(odd.file_changed, "notify", "a word of a later build");
         assert_eq!(
             gauge(&odd),

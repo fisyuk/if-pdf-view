@@ -11,18 +11,24 @@ use ifpdf_view_commands::Icon;
 use masonry::accesskit::{Action, Node, Role};
 use masonry::core::keyboard::{Key, KeyboardEvent, NamedKey};
 use masonry::core::{
-    AccessCtx, AccessEvent, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, PaintCtx, PointerButton,
-    PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, TextEvent, Update, UpdateCtx, Widget,
-    WidgetId, WidgetMut,
+    AccessCtx, AccessEvent, ChildrenIds, EventCtx, LayoutCtx, MeasureCtx, NewWidget, PaintCtx,
+    PointerButton, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, TextEvent, Update,
+    UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{Affine, Axis, BezPath, Rect, RoundedRect, Size, Stroke};
-use masonry::layout::{AsUnit, LenReq, Length};
+use masonry::kurbo::{Affine, Axis, BezPath, Point, Rect, RoundedRect, Size, Stroke};
+use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::peniko::{Color, Fill};
+use masonry::theme;
 use tracing::{Span, trace_span};
 
+use super::elided::Elided;
 use super::ring;
 use super::tip::{self, Side};
+
+/// The height of a button of words, and the room at each side of them.
+const WORDS: f64 = 24.0;
+const BESIDE: f64 = 8.0;
 
 /// The text color of the frame's icons.
 pub(crate) const INK: Color = Color::from_rgb8(0xe6, 0xe6, 0xe6);
@@ -78,7 +84,7 @@ pub(crate) struct Pressed {
     pub twice: bool,
 }
 
-/// A square icon button.
+/// A square icon button, or one of words as wide as they are ([`IconButton::words`]).
 pub(crate) struct IconButton {
     path: Option<BezPath>,
     /// An eye's button, the eye `path` or, of a hidden thing, none: no icon is stroked.
@@ -93,7 +99,8 @@ pub(crate) struct IconButton {
     /// A button of a palette: [`TILE`] at rest; its group's name, which a screen reader
     /// reads after its own.
     palette: Option<String>,
-    /// Under the title in its tooltip, and after the group's name for a screen reader.
+    /// Under the title in its tooltip, and for a screen reader the description, after the group's
+    /// name where there is one.
     note: Option<String>,
     /// The side its tooltip stands on, and what it stands clear of, in the button's coordinates;
     /// none: the button alone.
@@ -102,6 +109,10 @@ pub(crate) struct IconButton {
     keys: Keys,
     /// One choice of several, for a screen reader.
     one_of_several: bool,
+    /// The words of a button that has no icon; they are its title.
+    words: Option<WidgetPod<Elided>>,
+    /// A button that is on or off, for a screen reader.
+    switch: bool,
 }
 
 /// The path of an icon; `None`, logged, when it does not parse.
@@ -137,7 +148,25 @@ impl IconButton {
             group: Cell::new(None),
             keys: Keys::None,
             one_of_several: false,
+            words: None,
+            switch: false,
         }
+    }
+
+    /// A button of words, 24 high as the row's icon buttons, under the border of the toolbar's
+    /// units: its words are all it says, so it has no tooltip.
+    pub(crate) fn words(words: &str) -> Self {
+        let label = NewWidget::new(Elided::new(words).open().heard(false));
+        let mut button = IconButton::new(Icon(""), words, false, WORDS, WORDS);
+        button.path = None;
+        button.words = Some(label.to_pod());
+        button
+    }
+
+    /// The button as one that is on or off: told as a switch, drawn pressed while on.
+    pub(crate) fn switch(mut self) -> Self {
+        self.switch = true;
+        self
     }
 
     /// The eye of a row, 24 × 24: its frame, and the eye in it while the thing is `shown`.
@@ -181,6 +210,13 @@ impl IconButton {
         self
     }
 
+    /// Whether it is drawn pressed, in place.
+    pub(crate) fn set_current(this: &mut WidgetMut<'_, IconButton>, current: bool) {
+        this.widget.current = current;
+        this.ctx.request_render();
+        this.ctx.request_accessibility_update();
+    }
+
     /// What a press submits.
     fn pressed(ctx: &mut EventCtx<'_>, twice: bool) {
         ctx.submit_action::<Pressed>(Pressed { twice });
@@ -196,6 +232,12 @@ impl IconButton {
     /// takes the focus, when it is added, so a `focusable` button that will be enabled at any time
     /// is made enabled.
     pub(crate) fn set(this: &mut WidgetMut<'_, IconButton>, title: String, enabled: bool) {
+        if let Some(words) = &mut this.widget.words
+            && this.widget.title != title
+        {
+            Elided::set_text(&mut this.ctx.get_mut(words), title.clone());
+            this.ctx.request_layout();
+        }
         this.widget.title = title;
         this.widget.enabled = enabled;
         this.ctx.set_disabled(!enabled);
@@ -297,23 +339,47 @@ impl Widget for IconButton {
     }
 
     fn accepts_tooltips(&self) -> bool {
-        true
+        self.words.is_none()
     }
 
-    fn register_children(&mut self, _ctx: &mut RegisterCtx<'_>) {}
+    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
+        if let Some(words) = &mut self.words {
+            ctx.register_child(words);
+        }
+    }
 
     fn measure(
         &mut self,
-        _ctx: &mut MeasureCtx<'_>,
+        ctx: &mut MeasureCtx<'_>,
         _props: &PropertiesRef<'_>,
-        _axis: Axis,
+        axis: Axis,
         _len_req: LenReq,
-        _cross_length: Option<Length>,
+        cross_length: Option<Length>,
     ) -> Length {
-        self.side.px()
+        match (&mut self.words, axis) {
+            (Some(words), Axis::Horizontal) => {
+                let (auto, context) = (
+                    LenDef::MaxContent,
+                    LayoutSize::maybe(axis.cross(), cross_length),
+                );
+                let text = ctx.compute_length(words, auto, context, axis, cross_length);
+                (text.get().ceil() + 2.0 * BESIDE).px()
+            }
+            _ => self.side.px(),
+        }
     }
 
-    fn layout(&mut self, _ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, _size: Size) {}
+    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        if let Some(words) = &mut self.words {
+            let text = ctx.compute_size(words, SizeDef::MAX, size.into());
+            ctx.run_layout(words, text);
+            let at = Point::new(
+                (size.width - text.width) / 2.0,
+                ((size.height - text.height) / 2.0).max(0.0),
+            );
+            ctx.place_child(words, at);
+        }
+    }
 
     fn paint(
         &mut self,
@@ -332,6 +398,16 @@ impl Widget for IconButton {
         }
         let strength = if self.enabled { 1.0 } else { 0.5 };
         let ink = INK.with_alpha(strength);
+        if self.words.is_some() {
+            let line = RoundedRect::from_rect(area.inset(-0.5), 4.0);
+            painter
+                .stroke(line, &Stroke::new(1.0), theme::ZYNC_700)
+                .draw();
+            if ctx.is_focus_target() {
+                ring::draw(painter, area);
+            }
+            return;
+        }
         let inset = (area.width().min(area.height()) - self.icon) / 2.0;
         let box_ = Rect::new(inset, inset, inset + self.icon, inset + self.icon);
         match &self.path {
@@ -359,6 +435,8 @@ impl Widget for IconButton {
     fn accessibility_role(&self) -> Role {
         if self.one_of_several {
             Role::RadioButton
+        } else if self.switch {
+            Role::Switch
         } else {
             Role::Button
         }
@@ -374,7 +452,8 @@ impl Widget for IconButton {
         match (&self.palette, &self.note) {
             (Some(group), Some(note)) => node.set_description(format!("{group}. {note}")),
             (Some(group), None) => node.set_description(group.clone()),
-            (None, _) => {}
+            (None, Some(note)) => node.set_description(note.clone()),
+            (None, None) => {}
         }
         if self.enabled {
             node.add_action(Action::Click);
@@ -385,7 +464,7 @@ impl Widget for IconButton {
         if self.keys == Keys::Arrows {
             node.add_action(Action::Focus);
         }
-        if self.one_of_several {
+        if self.one_of_several || self.switch {
             node.set_toggled(self.current.into());
         } else if self.current {
             node.set_selected(true);
@@ -393,7 +472,10 @@ impl Widget for IconButton {
     }
 
     fn children_ids(&self) -> ChildrenIds {
-        ChildrenIds::new()
+        match &self.words {
+            Some(words) => ChildrenIds::from_slice(&[words.id()]),
+            None => ChildrenIds::new(),
+        }
     }
 
     fn make_trace_span(&self, id: WidgetId) -> Span {

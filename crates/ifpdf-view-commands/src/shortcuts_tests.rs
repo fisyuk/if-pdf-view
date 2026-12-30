@@ -346,9 +346,9 @@ fn what_cannot_be_given() {
         assert_eq!(
             fixed,
             if mac {
-                vec![Stop, Minimize]
+                vec![Stop, Minimize, Windows, Windows]
             } else {
-                vec![Stop]
+                vec![Stop, Windows, Windows]
             }
         );
     }

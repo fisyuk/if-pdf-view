@@ -13,7 +13,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use ifpdf_view_commands::{Arrangement, Recent, RecentChange};
 
@@ -27,6 +27,47 @@ const BUILD_FILE: &str = "opened-build.txt";
 const RECENT_FILE: &str = "recent.json";
 /// The file whose lock guards `recent.json`'s read, change and write, beside it.
 const RECENT_LOCK: &str = "recent.lock";
+
+/// How often a settings file the system does not open is tried again at the start, and how long
+/// apart: a scanner or a backup holds it for a moment.
+const TRIES: usize = 3;
+const APART: Duration = Duration::from_millis(50);
+
+/// What a look at the settings file finds.
+#[derive(Debug, PartialEq)]
+enum Read {
+    /// No such file: the first start.
+    Nothing,
+    Kept(Box<Arrangement>),
+    /// Of a newer View ([`Arrangement::is_newer`]).
+    Newer,
+    /// Read, and no settings: not UTF-8, or not of the form.
+    Damaged,
+    /// The system did not give it: it says nothing of what is in the file.
+    NotOpened,
+}
+
+/// The settings file the start did not take, of which the person is told once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Unread {
+    /// It is of a newer View; else it could not be read.
+    pub(crate) newer: bool,
+    /// It was renamed and this run keeps its settings; else nothing of this run is kept, so that
+    /// the file stays as it is.
+    pub(crate) aside: bool,
+    /// Where the file is now.
+    pub(crate) path: PathBuf,
+}
+
+/// What a start has of the store.
+#[derive(Default)]
+pub(crate) struct Start {
+    /// The stored arrangement; none: as at the first start.
+    pub(crate) arrangement: Option<Arrangement>,
+    /// Keeps this run's changes; none where the file found must not be written over.
+    pub(crate) writer: Option<Writer>,
+    pub(crate) unread: Option<Unread>,
+}
 
 /// Where the arrangement is kept.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,24 +122,92 @@ impl Store {
         self.folder.join(FILE)
     }
 
-    /// The stored arrangement: `None` silently when there is no file, `None` with a warning
-    /// when it cannot be read or parsed; never a panic (principle 8).
-    pub(crate) fn read(&self) -> Option<Arrangement> {
+    /// The settings file as it is, with a warning when it gives no arrangement; never a panic
+    /// (principle 8).
+    fn read(&self) -> Read {
         let path = self.path();
         let text = match std::fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Read::Nothing,
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "the arrangement is not read");
-                return None;
+                return match error.kind() {
+                    std::io::ErrorKind::InvalidData => Read::Damaged,
+                    _ => Read::NotOpened,
+                };
             }
         };
         match Arrangement::from_json(&text) {
-            Ok(arrangement) => Some(arrangement),
+            Ok(arrangement) => Read::Kept(Box::new(arrangement)),
             Err(error) => {
                 tracing::warn!(path = %path.display(), %error, "the arrangement is not read");
-                None
+                match Arrangement::is_newer(&text) {
+                    true => Read::Newer,
+                    false => Read::Damaged,
+                }
             }
+        }
+    }
+
+    /// The start of a run: the stored arrangement and the writer of the next ones. A file that is
+    /// damaged or of a newer View goes aside before anything is written; one that cannot be opened
+    /// or renamed stays, and this run writes nothing.
+    pub(crate) fn start(self) -> Start {
+        self.start_by(|from, to| std::fs::rename(from, to))
+    }
+
+    fn start_by(self, rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Start {
+        let mut read = self.read();
+        for _ in 0..TRIES {
+            if read != Read::NotOpened {
+                break;
+            }
+            std::thread::sleep(APART);
+            read = self.read();
+        }
+        let path = self.path();
+        let newer = read == Read::Newer;
+        let stuck = |path| Start {
+            unread: Some(Unread {
+                newer,
+                aside: false,
+                path,
+            }),
+            ..Start::default()
+        };
+        let (arrangement, unread) = match read {
+            Read::Nothing => (None, None),
+            Read::Kept(arrangement) => (Some(*arrangement), None),
+            // Never moved: a momentary error would cost the settings for good.
+            Read::NotOpened => return stuck(path),
+            Read::Newer | Read::Damaged => {
+                // The process id as in the temporary files, so that the name is free.
+                let stamp = ifpdf_view_commands::timing::stamp(SystemTime::now());
+                let name = format!("arrangement-{stamp}-{}.json", std::process::id());
+                let aside = self.folder.join(name);
+                match rename(&path, &aside) {
+                    Ok(()) => {
+                        tracing::warn!(path = %aside.display(), "the old settings file is kept");
+                        let unread = Unread {
+                            newer,
+                            aside: true,
+                            path: aside,
+                        };
+                        (None, Some(unread))
+                    }
+                    // Another copy of View was first.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => (None, None),
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), %error, "the old settings file stays");
+                        return stuck(path);
+                    }
+                }
+            }
+        };
+        Start {
+            arrangement,
+            writer: Some(Writer::of(self)),
+            unread,
         }
     }
 
@@ -383,7 +492,7 @@ mod tests {
     use ifpdf_view_commands::{Registrar, ViewExtension};
     use ifpdf_view_drawing::EngineRender;
 
-    use super::{Store, cache_folder, log_folder, merge_recent};
+    use super::{Read, Store, cache_folder, log_folder, merge_recent};
     use crate::menu::Platform;
     use crate::shell::Shell;
 
@@ -594,11 +703,86 @@ mod tests {
         changed.toolbar = false;
         changed.side_width = 333.0;
         store.write(&changed).expect("the arrangement is written");
-        assert_eq!(store.read(), Some(changed));
+        assert_eq!(store.read(), Read::Kept(Box::new(changed)));
         let text = std::fs::read_to_string(store.path()).expect("the file is read");
         let half = text.get(..text.len() / 2).expect("ASCII text");
         std::fs::write(store.path(), half).expect("the file is truncated");
         assert_eq!(shell(&store).session().start_arrangement(), &defaults);
+        std::fs::remove_dir_all(&folder).expect("the folder is removed");
+    }
+
+    /// a settings file the start does not take is there after the run's own is written.
+    /// Defects: the old settings written over; "damaged" said of a newer View's; a healthy file
+    /// moved aside for an error of the moment.
+    #[test]
+    fn a_settings_file_not_taken_is_kept() {
+        let folder =
+            std::env::temp_dir().join(format!("ifpdf-view-settings-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("the folder is made");
+        let store = Store::at(&folder);
+        let next = ifpdf_view_commands::Arrangement::defaults(&[]);
+        let whole = next.to_json();
+        let half = whole.get(..whole.len() / 2).expect("ASCII text");
+        let far = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let rows: [(&str, &[u8], bool); 5] = [
+            ("damaged", b"{\"version\": 1, \"toolbar\": 7}", false),
+            ("cut", half.as_bytes(), false),
+            (
+                "not UTF-8",
+                b"{\"version\": 1, \"language\": \"\xff\"}",
+                false,
+            ),
+            ("no version", b"{}", false),
+            (
+                "newer",
+                b"{\"version\": 2, \"toolbar\": {\"rows\": 2}}",
+                true,
+            ),
+        ];
+        for (row, bytes, newer) in rows {
+            std::fs::write(store.path(), bytes).expect("the file is written");
+            // The rename that fails: nothing of the run is kept.
+            let refused = |_: &std::path::Path, _: &std::path::Path| {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            };
+            let start = store.clone().start_by(refused);
+            assert!(
+                start.arrangement.is_none() && start.writer.is_none(),
+                "{row}"
+            );
+            let unread = start.unread.expect("told");
+            assert_eq!(
+                (unread.newer, unread.aside, &unread.path),
+                (newer, false, &store.path()),
+                "{row}"
+            );
+            assert_eq!(std::fs::read(store.path()).expect("it stays"), bytes);
+
+            let start = store.clone().start();
+            assert!(start.arrangement.is_none(), "{row}");
+            let writer = start.writer.expect("this run is kept");
+            writer.write(next.clone());
+            assert!(writer.finish(far), "{row}");
+            let unread = start.unread.expect("told");
+            assert_eq!((unread.newer, unread.aside), (newer, true), "{row}");
+            assert_eq!(
+                std::fs::read(&unread.path).expect("kept"),
+                bytes,
+                "{row}: the old bytes"
+            );
+            assert_eq!(store.read(), Read::Kept(Box::new(next.clone())), "{row}");
+            std::fs::remove_file(&unread.path).expect("it is removed");
+        }
+
+        // What the system does not give is never moved.
+        std::fs::remove_file(store.path()).expect("it is removed");
+        std::fs::create_dir(store.path()).expect("a folder of the file's name");
+        let start = store.clone().start();
+        assert!(start.arrangement.is_none() && start.writer.is_none());
+        let unread = start.unread.expect("told");
+        assert_eq!((unread.newer, unread.aside), (false, false));
+        assert!(store.path().is_dir());
         std::fs::remove_dir_all(&folder).expect("the folder is removed");
     }
 }

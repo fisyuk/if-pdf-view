@@ -13,7 +13,6 @@ use masonry::core::{
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Size};
 use masonry::layout::{LayoutSize, LenReq, Length};
-use masonry::widgets::Flex;
 use tracing::{Span, trace_span};
 
 use super::icon::Keys;
@@ -77,7 +76,7 @@ pub(crate) fn arrow(event: &TextEvent, axis: Axis) -> Option<bool> {
 
 /// A line of the toolkit's with a strip's buttons in it.
 pub(crate) struct Strip {
-    line: WidgetPod<Flex>,
+    line: WidgetPod<dyn Widget>,
     axis: Axis,
     /// The enabled buttons, in their order.
     stops: Vec<WidgetId>,
@@ -97,13 +96,13 @@ pub(crate) fn tell(node: &mut Node, name: &str, axis: Axis) {
 
 impl Strip {
     pub(crate) fn new(
-        line: NewWidget<Flex>,
+        line: NewWidget<impl Widget + ?Sized>,
         axis: Axis,
         stops: Vec<WidgetId>,
         name: String,
     ) -> Strip {
         Strip {
-            line: line.to_pod(),
+            line: line.erased().to_pod(),
             axis,
             stops,
             name,

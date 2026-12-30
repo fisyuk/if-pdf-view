@@ -32,7 +32,7 @@ modules:
       - install -Dm644 app.ifpdf.view.desktop /app/share/applications/app.ifpdf.view.desktop
       - install -Dm644 app.ifpdf.view.metainfo.xml /app/share/metainfo/app.ifpdf.view.metainfo.xml
       - for n in 16 24 32 48 64 128 256 512; do install -Dm644 icons/ifpdf-view-$n.png /app/share/icons/hicolor/${n}x$n/apps/app.ifpdf.view.png || exit 1; done
-      - install -Dm644 -t /app/share/licenses/app.ifpdf.view LICENSE NOTICE
+      - install -Dm644 -t /app/share/licenses/app.ifpdf.view LICENSE NOTICE THIRD-PARTY-LICENSES.txt RUST-STD-COPYRIGHT.html
       # The repository this copy's updates come from; a build that looks for none has no such file.
       - if [ -f updates/repository ]; then install -Dm644 updates/repository /app/share/updates/repository; fi
     sources:

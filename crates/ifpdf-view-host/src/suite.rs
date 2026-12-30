@@ -39,7 +39,8 @@ impl fmt::Display for Failure {
 /// its tag as `describe` gives it, a tag never given is not described, a digest given is
 /// [`Digest::of`] the version's bytes before and after the append, the append's description and
 /// a describe after it name the base, and the old version is described after the append as it
-/// was (the same tag, length and base) or refused with [`HostError::Changed`].
+/// was (the same tag, length and base) or refused with [`HostError::Changed`]. An append whose
+/// [`Stop`] is set before it begins writes nothing.
 pub fn check(docs: &dyn Documents, doc: &Handle, bytes: &[u8]) -> Vec<Failure> {
     let mut out = Vec::new();
     let mut fail = |rule: &'static str, what: String| out.push(Failure { rule, what });
@@ -135,11 +136,26 @@ pub fn check(docs: &dyn Documents, doc: &Handle, bytes: &[u8]) -> Vec<Failure> {
         );
     }
 
+    // C2: an append stopped before it begins is `Stopped`, and nothing is written.
+    let stopped = Stop::new();
+    stopped.stop();
+    match docs.append(doc, &base, ADDITION, &stopped) {
+        Err(HostError::Stopped) => {}
+        other => fail(
+            "C2",
+            format!("a stopped append is not `Stopped`: {other:?}"),
+        ),
+    }
+    match docs.read(doc, &base, 0..length, &stop) {
+        Ok(got) if got == bytes => {}
+        _ => fail("C2", "a stopped append changes the document".into()),
+    }
+
     // C2: an append on the current version is the base followed by the addition.
     let mut whole = bytes.to_vec();
     whole.extend_from_slice(ADDITION);
-    let new = match docs.append(doc, &base, ADDITION) {
-        Ok(new) => new,
+    let new = match docs.append(doc, &base, ADDITION, &stop) {
+        Ok(new) => new.info,
         Err(error) => {
             fail(
                 "C2",
@@ -204,7 +220,7 @@ pub fn check(docs: &dyn Documents, doc: &Handle, bytes: &[u8]) -> Vec<Failure> {
         ),
     }
     // C2: an append on a version that is no longer current is `Changed`, and nothing is written.
-    match docs.append(doc, &base, ADDITION) {
+    match docs.append(doc, &base, ADDITION, &stop) {
         Err(HostError::Changed) => {}
         Ok(_) => fail("C2", "an append on a stale base is accepted".into()),
         Err(error) => fail(

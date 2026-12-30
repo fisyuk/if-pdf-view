@@ -4,6 +4,7 @@
 //! Window is carried out once the poll is over.
 
 use std::collections::{BTreeSet, HashSet};
+use std::fmt;
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::{Path, PathBuf};
@@ -19,8 +20,10 @@ use super::timing::{CallLog, JobLog};
 use super::{Kind, Pressure, RunContext, Session, WindowId, WindowRequest};
 use crate::guest::Border;
 use crate::jobs::{Job, JobError, JobHandle, JobResult, Jobs, Wake, panic_message};
+use crate::tabs::RowId;
 use crate::view::DocumentId;
-use crate::{Error, Invocation, Registry};
+use crate::view::View;
+use crate::{Error, Invocation, Registry, Text};
 
 /// The soonest next turn of an attendant whose `wake_at` has passed: one that forgets to move it
 /// costs a hundred turns a second and no busy loop.
@@ -42,15 +45,65 @@ const SOONEST: Duration = Duration::from_millis(10);
 /// command it asks for ([`WindowRequest::Run`]), run once the poll is over.
 ///
 /// A panic in a call stops the extension for the session, or the attendant of the program alone.
+///
+/// **A save into the open file.** View itself writes no document; an extension that does goes this way
+/// (`examples/writer.rs` of the program is one):
+///
+/// 2. [`Session::base`] gives the version shown, [`Session::disk`] the host.
+/// 3. [`Attending::start`] a job of the window ([`JobOf::Window`]: one of the document ends as the new
+///    version is shown), which calls `ifpdf_view_host::append_rebuilt` with the base.
+/// 4. The job puts the outcome into the extension's own shared state and wakes the loop
+///    ([`Attending::waker`]). [`JobError::Stopped`] in [`Attendant::ended`] means "look there", never
+///    "nothing written": a stop of the drawing ends the job, not an append that writes, and a save
+///    repeated on that word writes the work twice. No outcome there yet: the append still writes.
+/// 5. [`Attending::save_ended`] tells the person.
+/// 6. Where the append failed: a copy written whole, then [`Attending::go_over`]. The copy holds the
+///    additions already written too, those the window does not show yet
+///    (`ifpdf_view_host::disk::DiskHost::grown`).
+///
+/// Asked to save before the document goes ([`Answer::Save`]) it goes the same way; where no save takes
+/// place, a dialog for the file closed without a name, it says [`Attending::stay`].
+///
+/// The new version comes by itself, in every window with the file, without a word to the person:
+/// [`News::Opened`] with `again`, where places on a page hold and what was read from the content of a
+/// page is read again. That last is all there is to do for an extension that writes nothing.
 pub trait Attendant: Send {
     /// What happened since its last call, one at a time: [`News::On`] first, then the documents and
     /// windows gone, then what is new window by window, then what was noted as it came.
     fn news(&mut self, _cx: &mut Attending<'_>, _news: News) {}
 
+    /// The program was started with parameters of its own: this very start, or one that gave what it
+    /// had to this running copy. Once for each start, before the [`News::Opened`] of its files: what
+    /// asks the person for a file over a document of the start asks at that news, for here the window
+    /// may still show another document, and the answer would be refused.
+    fn started(&mut self, _cx: &mut Attending<'_>, _start: &Start) {}
+
     /// The end of a job it started: each comes once, in the order they were started, before the
     /// news that its document or window is gone. One stopped, by whatever way, ends
     /// [`JobError::Stopped`], though its value had come.
     fn ended(&mut self, _cx: &mut Attending<'_>, _job: JobId, _result: JobResult) {}
+
+    /// What of its work on `document` in `window` is not in a file yet, in a few words that end a
+    /// sentence ("1 note"); none with nothing. Work that is being written is unsaved until the append
+    /// has answered.
+    ///
+    /// Before the document goes the person is asked: at the close of its window, at the end of the
+    /// program, before another file in the window and before a reload asked for by hand. The answer comes
+    /// as [`News::Unsaved`]. The update's window lists the work among what does not come back, and a file
+    /// that changed is not reloaded over it by itself.
+    ///
+    /// Work shown in several windows is named in exactly one of them at any time, as in the one opened
+    /// last, and never in none: at the program's end each window is asked while all of them are open.
+    /// When that window goes, another one names it. The close of the naming window then asks though the
+    /// work stands in another, and nothing is lost.
+    ///
+    /// Asked often, so it answers from what is known. An extension that is off is not asked. One that
+    /// panics has nothing unsaved. Called from [`Session`], so the rule of the shared state holds: no
+    /// lock of it while the session is asked. Nothing to do for an extension that keeps no work of its
+    /// own.
+    fn unsaved(&self, _window: WindowId, _document: DocumentId) -> Option<Text> {
+        None
+    }
 
     /// What the person did with a picture of its extension ([`crate::Content::Picture`]), at once,
     /// between two polls. The command answered runs in that window as a pressed button's does.
@@ -84,15 +137,18 @@ pub enum News {
     /// It is asked from now on: the first call it ever gets, and the first after an [`News::Off`].
     On,
     /// Its extension was switched off or cannot be used: the last call until [`News::On`]. Never
-    /// told to an attendant of the program.
+    /// told to an attendant of the program, nor to that of an extension stopped for the session, which
+    /// is called no more: the others ask [`Session::extension_stopped`].
     Off,
     /// A document is shown and readable, in place of `before` where the window had one. `again`:
     /// it is `before` made anew by its extension's other settings
     /// ([`Effect::Remake`](ifpdf_view_extension::Effect::Remake)), from the same file, with as many
     /// pages and the page shown of the same size; or it is the same file with the other area of its
-    /// pages shown, the whole media box or the crop box. What is held for `before` moves to `document`
-    /// then: the [`News::Closed`] of `before` comes right after. A document made anew twice since the
-    /// last news is told once, from the first to the last.
+    /// pages shown, the whole media box or the crop box; or it is a version of the file that this
+    /// program wrote itself, whose bytes differ, under the same condition: places on a page hold, and
+    /// what was read from the content of a page is read again. What is held for `before` moves to
+    /// `document` then: the [`News::Closed`] of `before` comes right after. A document made anew twice
+    /// since the last news is told once, from the first to the last.
     Opened {
         window: WindowId,
         document: DocumentId,
@@ -122,7 +178,8 @@ pub enum News {
     },
     /// Another given profile stands for a document told before, or none any more
     /// ([`Effect::SimulationProfile`](ifpdf_view_extension::Effect::SimulationProfile)); one carried
-    /// over to the document that took its place is no news.
+    /// over to the document that took its place is no news, nor is one laid on as a file opens
+    /// ([`Effect::SimulationOnOpen`](ifpdf_view_extension::Effect::SimulationOnOpen)).
     Simulation {
         window: WindowId,
     },
@@ -136,6 +193,14 @@ pub enum News {
     Stopped {
         window: WindowId,
     },
+    /// What the person answered about its unsaved work on a document that is to go
+    /// ([`Attendant::unsaved`]). Told at once, between two polls too, and to the extensions with such
+    /// work alone.
+    Unsaved {
+        window: WindowId,
+        document: DocumentId,
+        answer: Answer,
+    },
     /// A panel of its extension opened its own window, or closed it, whoever asked: a close comes before
     /// the [`News::Closed`] of the same window and before [`News::Off`].
     PanelWindow {
@@ -145,13 +210,99 @@ pub enum News {
     },
     /// A tab of its extension is the one the Settings window shows, or is no more: another tab was
     /// picked, the window closed, or the extension went off, and then before [`News::Off`]. A tab
-    /// opened and left between two polls is no news.
+    /// opened and left between two polls is no news. A page it has on the Color tab
+    /// ([`ifpdf_view_extension::SettingsPlace::Color`]) is the one shown while that tab shows, also
+    /// while the extension gives no rows.
     SettingsTab {
         tab: &'static str,
         on: bool,
     },
     /// The system's memory pressure changed.
     Pressure(Pressure),
+}
+
+/// What becomes of unsaved work ([`News::Unsaved`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Save now, and tell the end by [`Attending::save_ended`], a failure too; or tell by
+    /// [`Attending::stay`] that no save takes place. The document waits for it. Work left after the
+    /// save is asked about again.
+    Save,
+    /// Not to be saved. Told last, when the document really goes, before its [`News::Closed`].
+    Drop,
+    /// The document stays after all, with its work: the person canceled, a save failed, or the other
+    /// file did not come. After a [`Answer::Save`], or where the person had said not to save.
+    Stay,
+}
+
+/// The values a start of the program gave for its parameters: names and foreign texts. Its `Debug`
+/// tells the names and how long each value is, so that no log can have one.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Values(Vec<(String, String)>);
+
+impl Values {
+    pub fn new(values: Vec<(String, String)>) -> Values {
+        Values(values)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Each name with its value, in the order they were given.
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&str, &str)> {
+        (self.0.iter()).map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    /// The value given for `name`.
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.iter()
+            .find(|(own, _)| *own == name)
+            .map(|(_, value)| value)
+    }
+}
+
+impl fmt::Debug for Values {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let lengths = self.iter().map(|(name, value)| (name, value.len()));
+        f.debug_map().entries(lengths).finish()
+    }
+}
+
+/// A start of the program with parameters of its own ([`Attendant::started`]).
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct Start {
+    values: Values,
+    files: Vec<PathBuf>,
+    window: Option<WindowId>,
+}
+
+impl Start {
+    /// The application's: what a start gave, and the window that took it.
+    pub fn new(values: Values, files: Vec<PathBuf>, window: Option<WindowId>) -> Start {
+        Start {
+            values,
+            files,
+            window,
+        }
+    }
+
+    /// The value given for the parameter `name`: foreign text, at most 4096 bytes.
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.values.get(name)
+    }
+
+    /// The files of the same start, absolute, in its order; some may not open.
+    pub fn files(&self) -> &[PathBuf] {
+        &self.files
+    }
+
+    /// The document window that took it: its first file's, or with no file the one shown for it.
+    /// None where it could not be made, or a question about many files stands first.
+    pub fn window(&self) -> Option<WindowId> {
+        self.window
+    }
 }
 
 impl News {
@@ -166,6 +317,7 @@ impl News {
             | News::Zoom { window }
             | News::Inks { window }
             | News::Simulation { window }
+            | News::Unsaved { window, .. }
             | News::PanelWindow { window, .. }
             | News::Focused { window }
             | News::Stopped { window } => Some(*window),
@@ -214,6 +366,7 @@ pub struct Attending<'a> {
     asked: Vec<WindowRequest>,
     said: Vec<(WindowId, Said)>,
     held: Vec<(DocumentId, Vec<PathBuf>)>,
+    over: Vec<(WindowId, DocumentId, PathBuf)>,
 }
 
 /// What an attendant does with a window's message, in the order it does.
@@ -223,6 +376,8 @@ enum Said {
     Saved(Result<String, Error>),
     /// Its own of this code.
     TakeBack(String),
+    /// The save it was asked for does not take place.
+    Stay,
 }
 
 impl Attending<'_> {
@@ -251,6 +406,13 @@ impl Attending<'_> {
         self.said.push((window, Said::Saved(end)));
     }
 
+    /// The save it was asked for ([`Answer::Save`]) does not take place, as where the person closed the
+    /// dialog for its file: the document stays, and so does all that was to go with it. Nothing for a
+    /// window that no save was asked for in.
+    pub fn stay(&mut self, window: WindowId) {
+        self.said.push((window, Said::Stay));
+    }
+
     /// Takes back what it told by [`Attending::refuse`] or [`Attending::save_ended`] with the error's `code`, while that still is
     /// the window's message; another's message and a later one stay, and so does the timing log's
     /// line, for the failure was.
@@ -265,6 +427,16 @@ impl Attending<'_> {
     /// a document told before. Done as the call returns; it may be called while the state is locked.
     pub fn hold_files(&mut self, document: DocumentId, files: Vec<PathBuf>) {
         self.held.push((document, files));
+    }
+
+    /// `window` goes over from `document` to the file at `path`, which holds it written anew: a copy the
+    /// extension saved where the file itself could not be written. It is shown as a version this
+    /// program wrote ([`News::Opened`]), with no word to the person, and is the window's file from then
+    /// on, in Open Recent too. Nothing where the window shows another document by then, or opens one. A
+    /// file that does not open leaves the old one, with the message of an opening that failed. Give it
+    /// once the copy is written whole.
+    pub fn go_over(&mut self, window: WindowId, document: DocumentId, path: PathBuf) {
+        self.over.push((window, document, path));
     }
 
     /// Gives a job to View; it runs when `when` allows it, and its end comes to
@@ -413,6 +585,8 @@ pub(crate) struct Entry {
     told: Told,
     /// What has no state to compare, noted where it happens.
     noted: Vec<News>,
+    /// The starts of the program it was not told of yet.
+    starts: Vec<Arc<Start>>,
     /// What its last turn answered.
     turn: Turn,
 }
@@ -423,7 +597,7 @@ struct Told {
     on: bool,
     windows: Vec<(WindowId, Option<Seen>)>,
     /// Its panels in their own windows.
-    panels: super::panel_window::Open,
+    panels: Vec<(WindowId, &'static str)>,
     /// Its tab the Settings window shows.
     tab: Option<&'static str>,
 }
@@ -457,6 +631,7 @@ impl Entry {
             jobs: Vec::new(),
             told: Told::default(),
             noted: Vec::new(),
+            starts: Vec::new(),
             turn: Turn::default(),
         }
     }
@@ -487,6 +662,34 @@ pub(super) struct Attendance {
     rest: Option<Instant>,
     /// What wakes the loop, as the last poll gave it: an act comes between two.
     waker: Option<Wake>,
+    /// What was answered about unsaved work, until the document goes or stays.
+    answers: Vec<Answered>,
+    /// An extension said [`Attending::stay`] since [`Session::take_stay`].
+    stays: Vec<WindowId>,
+}
+
+/// What the person answered about the unsaved work on the document of a window, one for a window.
+struct Answered {
+    window: WindowId,
+    document: DocumentId,
+    /// Whose work it is: these hear that the document stays.
+    whose: Vec<&'static str>,
+    /// Those of them whose save has not ended.
+    saves: Vec<&'static str>,
+    /// Not to be saved: it is asked about no more.
+    given_up: bool,
+    /// What takes the document's place is on its way ([`Session::goes_after`]).
+    goes: bool,
+}
+
+/// A document with unsaved work ([`Session::unsaved`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unsaved {
+    pub window: WindowId,
+    /// The document's name.
+    pub name: String,
+    /// The words of each extension that has some.
+    pub what: Vec<Text>,
 }
 
 impl Attendance {
@@ -616,15 +819,260 @@ impl Session {
         self.attendance.entries = entries;
     }
 
+    /// The program was started with parameters of its own: told to the attendants that are on now, at
+    /// their next poll.
+    pub fn started(&mut self, start: Start) {
+        let start = Arc::new(start);
+        let mut entries = std::mem::take(&mut self.attendance.entries);
+        for entry in &mut entries {
+            if self.attends(entry) {
+                entry.starts.push(Arc::clone(&start));
+            }
+        }
+        self.attendance.entries = entries;
+    }
+
     /// The attendant is on and not stopped.
     fn attends(&self, entry: &Entry) -> bool {
         !entry.border.stop.is()
             && (entry.whose == Whose::Program || self.extension_on(entry.border.id))
     }
 
+    /// The unsaved work on what `window` shows, by each extension that has some
+    /// ([`Attendant::unsaved`]); none where the person has given it up.
+    pub(crate) fn unsaved_work(&self, window: WindowId) -> Vec<Text> {
+        if self.answered(window).is_some_and(|answer| answer.given_up) {
+            return Vec::new();
+        }
+        let work = self.work_of(window).into_iter();
+        work.map(|(_, what)| what).collect()
+    }
+
+    /// The unsaved work on what `window` shows, given up or not, with the ids of the attendants.
+    fn work_of(&self, window: WindowId) -> Vec<(&'static str, Text)> {
+        let Some(document) = self.shown_document(window) else {
+            return Vec::new();
+        };
+        let entries = self.attendance.entries.iter();
+        (entries.filter(|entry| self.attends(entry)))
+            .filter_map(|entry| {
+                let attendant = entry.attendant.as_ref()?;
+                let asked = || attendant.unsaved(window, document);
+                let what = (entry.border).call("attendant.unsaved", asked).ok()??;
+                Some((entry.border.id, what))
+            })
+            .collect()
+    }
+
+    /// What was answered about the document `window` shows.
+    fn answered(&self, window: WindowId) -> Option<&Answered> {
+        let shown = self.shown_document(window)?;
+        let of = |answer: &&Answered| {
+            answer.window == window
+                && (answer.document == shown || self.anew_of(shown).contains(&answer.document))
+        };
+        self.attendance.answers.iter().find(of)
+    }
+
+    /// The documents with unsaved work that is not given up: of `window`, or of every one, the front
+    /// one first.
+    pub fn unsaved(&self, window: Option<WindowId>) -> Vec<Unsaved> {
+        let windows = window.map_or_else(|| self.windows_by_front(), |window| vec![window]);
+        let of = |window: WindowId| {
+            let what = self.unsaved_work(window);
+            let name = self.view(window)?.document_name()?.to_string();
+            (!what.is_empty()).then_some(Unsaved { window, name, what })
+        };
+        windows.into_iter().rev().filter_map(of).collect()
+    }
+
+    /// The person's answer about the unsaved work of `window`, or of every one: it is saved
+    /// ([`Answer::Save`]), or given up, which its extensions hear only as the document goes.
+    pub fn answer_unsaved(&mut self, window: Option<WindowId>, save: bool) {
+        for unsaved in self.unsaved(window) {
+            let window = unsaved.window;
+            let Some(document) = self.shown_document(window) else {
+                continue;
+            };
+            let whose: Vec<_> = (self.work_of(window).iter()).map(|(id, _)| *id).collect();
+            let answers = &mut self.attendance.answers;
+            answers.retain(|answer| answer.window != window);
+            answers.push(Answered {
+                window,
+                document,
+                saves: if save { whose.clone() } else { Vec::new() },
+                whose: whose.clone(),
+                given_up: !save,
+                goes: false,
+            });
+            if save {
+                self.tell_unsaved(window, document, Answer::Save, &whose);
+            }
+        }
+    }
+
+    /// Whether a save the person asked for in `window`, or in any, has not ended: by
+    /// [`Attending::save_ended`], or once its extension has nothing unsaved.
+    pub fn saves_unsaved(&self, window: Option<WindowId>) -> bool {
+        let of = |answer: &&Answered| window.is_none_or(|window| window == answer.window);
+        let runs = |answer: &Answered| {
+            let work = self.work_of(answer.window);
+            work.iter().any(|(id, _)| answer.saves.contains(id))
+        };
+        (self.attendance.answers.iter().filter(of))
+            .filter(|answer| !answer.saves.is_empty())
+            .any(runs)
+    }
+
+    /// Whether an append of this program writes the file `window` shows, or any file: it hears no
+    /// stop.
+    pub fn append_writes(&self, window: Option<WindowId>) -> bool {
+        match window {
+            Some(window) => self.own_writes(window),
+            None => self.disk().appends(None),
+        }
+    }
+
+    /// The person waits no longer for the saves asked for in `window`, or in any: their jobs are
+    /// stopped, and the work is given up.
+    pub fn give_up_saves(&mut self, window: Option<WindowId>) {
+        let mut stopped = Vec::new();
+        for answer in &mut self.attendance.answers {
+            let of = window.is_none_or(|window| window == answer.window);
+            if of && !answer.saves.is_empty() {
+                answer.given_up = true;
+                let of = [
+                    JobOf::Window(answer.window),
+                    JobOf::Document(answer.document),
+                ];
+                stopped.push((std::mem::take(&mut answer.saves), of));
+            }
+        }
+        for (saves, jobs) in stopped {
+            self.stop_attended(|id, of| saves.contains(&id) && jobs.contains(&of));
+        }
+    }
+
+    /// Nothing is left after all: each document answered about stays, and its extensions hear so. Not
+    /// one whose place another file is taking already.
+    pub fn called_off(&mut self) {
+        self.attendance.stays.clear();
+        self.end_answers(|_, answer| !answer.goes);
+    }
+
+    /// Another file, or another version, is on its way into `window`, whose document was answered
+    /// about: that stays only if none comes.
+    pub fn goes_after(&mut self, window: WindowId) {
+        let of = |answer: &&mut Answered| answer.window == window;
+        if let Some(answer) = self.attendance.answers.iter_mut().find(of) {
+            answer.goes = true;
+        }
+    }
+
+    /// Whether an extension said since the last call that its save in `window`, or in any, does not
+    /// take place ([`Attending::stay`]).
+    pub fn take_stay(&mut self, window: Option<WindowId>) -> bool {
+        let of = |said: &mut WindowId| window.is_none_or(|window| window == *said);
+        self.attendance.stays.extract_if(.., of).count() > 0
+    }
+
+    /// The documents that were to go and whose place nothing takes any more stay.
+    pub(super) fn end_goings(&mut self) {
+        self.end_answers(|session, answer| {
+            let comes = session.view(answer.window).is_some_and(View::comes);
+            answer.goes && !comes && !session.reload_comes(answer.window)
+        });
+    }
+
+    /// The answers that `which` picks end, and their documents stay.
+    fn end_answers(&mut self, which: impl Fn(&Session, &Answered) -> bool) {
+        let answers = std::mem::take(&mut self.attendance.answers);
+        let (ended, kept) = (answers.into_iter()).partition(|answer| which(self, answer));
+        self.attendance.answers = kept;
+        for answer in ended {
+            // By the number its extensions know it by.
+            let shown = self.shown_document(answer.window);
+            let document = shown.unwrap_or(answer.document);
+            self.tell_unsaved(answer.window, document, Answer::Stay, &answer.whose);
+        }
+    }
+
+    /// The document of `window` goes: work that was given up goes with it, and its extensions hear so
+    /// while it is still there.
+    pub(super) fn work_goes(&mut self, window: WindowId) {
+        let given_up = self.answered(window).is_some_and(|answer| answer.given_up);
+        if given_up && let Some(document) = self.shown_document(window) {
+            let whose: Vec<_> = (self.work_of(window).iter()).map(|(id, _)| *id).collect();
+            self.tell_unsaved(window, document, Answer::Drop, &whose);
+        }
+        (self.attendance.answers).retain(|answer| answer.window != window);
+    }
+
+    /// What was answered about the document of `window` is of `document` from now on, the same one
+    /// written anew.
+    pub(super) fn work_moves(&mut self, window: WindowId, document: DocumentId) {
+        let of = |answer: &&mut Answered| answer.window == window;
+        if let Some(answer) = self.attendance.answers.iter_mut().find(of) {
+            answer.document = document;
+        }
+    }
+
+    /// The save asked of the attendant `id` in `window` has ended.
+    fn save_over(&mut self, window: WindowId, id: &str) {
+        let of = |answer: &&mut Answered| answer.window == window;
+        if let Some(answer) = self.attendance.answers.iter_mut().find(of) {
+            answer.saves.retain(|save| *save != id);
+        }
+    }
+
+    /// Tells `answer` to the attendants `whose`, at once.
+    fn tell_unsaved(
+        &mut self,
+        window: WindowId,
+        document: DocumentId,
+        answer: Answer,
+        whose: &[&'static str],
+    ) {
+        let Some(waker) = self.attendance.waker.clone() else {
+            return;
+        };
+        let news = News::Unsaved {
+            window,
+            document,
+            answer,
+        };
+        // Out of the session while they read it.
+        let mut entries = std::mem::take(&mut self.attendance.entries);
+        for entry in &mut entries {
+            if whose.contains(&entry.border.id) && entry.told.on && self.attends(entry) {
+                let call = |attendant: &mut dyn Attendant, cx: &mut Attending<'_>| {
+                    attendant.news(cx, news);
+                };
+                self.attendant_call(entry, "attendant.news", &waker, &mut Did::default(), call);
+            }
+        }
+        self.attendance.entries = entries;
+        waker();
+    }
+
+    /// The documents shown with unsaved work.
+    pub(crate) fn unsaved_documents(&self) -> Vec<DocumentId> {
+        (self.windows().iter())
+            .filter(|window| !self.unsaved_work(**window).is_empty())
+            .filter_map(|window| self.view(*window)?.document())
+            .collect()
+    }
+
     /// The attendant is called at the next step: it is on, or was when last told.
     fn is_called(&self, entry: &Entry) -> bool {
         !entry.border.stop.is() && (entry.told.on || self.attends(entry))
+    }
+
+    /// An extension's attendant is on and was not told [`News::On`] yet: it may give a profile for
+    /// the files opened in answer to it.
+    pub(super) fn on_to_be_told(&self) -> bool {
+        (self.attendance.entries.iter())
+            .any(|entry| entry.whose == Whose::Extension && !entry.told.on && self.attends(entry))
     }
 
     /// What every window shows now.
@@ -647,10 +1095,13 @@ impl Session {
     }
 
     /// The panels of an attendant's extension that are open in their own windows.
-    fn own_windows(&self, entry: &Entry) -> super::panel_window::Open {
+    fn own_windows(&self, entry: &Entry) -> Vec<(WindowId, &'static str)> {
         let own =
-            |open: &&(WindowId, &'static str)| self.panel_source(open.1) == Some(entry.border.id);
-        self.panel_windows.iter().filter(own).copied().collect()
+            |(_, panel): &&(RowId, &'static str)| self.panel_source(panel) == Some(entry.border.id);
+        let of = |(row, panel): &(RowId, &'static str)| Some((self.row_shown(*row)?, *panel));
+        (self.panel_windows.iter().filter(own))
+            .filter_map(of)
+            .collect()
     }
 
     /// The tab of an attendant's extension, which is on, that the Settings window shows; never one
@@ -678,6 +1129,7 @@ impl Session {
             entry.told.on != self.attends(entry)
                 || entry.jobs.iter().any(|task| task.end.is_some())
                 || !entry.noted.is_empty()
+                || !entry.starts.is_empty()
                 || entry.told.panels != self.own_windows(entry)
                 || entry.told.tab != self.own_tab(entry)
                 || !differences(&entry.told.windows, &now).is_empty()
@@ -902,6 +1354,7 @@ impl Session {
             }
         }
         self.take_results(entry);
+        let starts = std::mem::take(&mut entry.starts);
         if !self.is_called(entry) {
             if entry.border.stop.is() {
                 // Its ends are told no more.
@@ -943,6 +1396,15 @@ impl Session {
             }
         }
         (entry.jobs).retain(|task| !task.told || task.runs.is_some());
+        // One that was turned off meanwhile is not told, and not later either.
+        for start in starts.iter().filter(|_| on) {
+            let call = |attendant: &mut dyn Attendant, cx: &mut Attending<'_>| {
+                attendant.started(cx, start);
+            };
+            if (self.attendant_call(entry, "attendant.started", waker, &mut did, call)).is_none() {
+                return did;
+            }
+        }
         let panels = self.own_windows(entry);
         let change = |(window, panel): &(WindowId, &'static str), on| {
             let (window, panel) = (*window, *panel);
@@ -1046,10 +1508,15 @@ impl Session {
             asked: Vec::new(),
             said: Vec::new(),
             held: Vec::new(),
+            over: Vec::new(),
         };
         let answer = (entry.border).call(name, || call(attendant.as_mut(), &mut cx));
         let Attending {
-            asked, said, held, ..
+            asked,
+            said,
+            held,
+            over,
+            ..
         } = cx;
         let answer = answer.ok()?;
         for (document, files) in held {
@@ -1072,15 +1539,33 @@ impl Session {
                         self.refusal_line(window, error);
                     }
                     self.end_save(window, end);
+                    self.save_over(window, entry.border.id);
                     if let Some(error) = error {
+                        // One the person gave up fails by that.
+                        if self.answered(window).is_none_or(|answer| !answer.given_up) {
+                            self.save_failed(window);
+                        }
                         self.told_by.insert(window, (entry.border.id, error));
                     }
                     true
                 }
                 Said::TakeBack(code) => self.take_back(window, entry.border.id, &code),
+                Said::Stay => {
+                    let asked = |answer: &Answered| {
+                        answer.window == window && answer.whose.contains(&entry.border.id)
+                    };
+                    if self.attendance.answers.iter().any(asked) {
+                        self.attendance.stays.push(window);
+                    }
+                    false
+                }
             };
         }
         self.ask_window(asked);
+        for (window, document, path) in over {
+            self.go_over(window, document, path);
+            waker();
+        }
         Some(answer)
     }
 }

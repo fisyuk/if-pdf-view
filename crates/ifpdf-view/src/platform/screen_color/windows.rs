@@ -497,6 +497,8 @@ mod system {
                 if let Some(reader) = READER.get() {
                     reader.look();
                 }
+                // A driver that starts again changes them too.
+                crate::renderer::ask_for_probe();
             }
             // SAFETY: the window's last message, on its own thread.
             WM_NCDESTROY => unsafe {

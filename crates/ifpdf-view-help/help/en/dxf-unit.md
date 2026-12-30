@@ -31,7 +31,7 @@ For a DXF drawing that names no unit, View asks which unit and scale its sizes a
 - After **OK** that warning is a note, without the warning triangle, and names the unit and the scale. Click it to change them.
 - The window does not block the drawing. To find the factor, leave the drawing in millimeters at scale 1, measure a line of known length with {tool:view.tape}, divide the true length by the measured one, and enter the result with **Millimeters** chosen.
 - The size beside a unit is the width and height of the drawing's lines, without the page's margin, in the units of lengths chosen by {cmd:view.units}.
-- Several drawings opened together ask one at a time: each asks when you go to its window. The question also waits while you hold a mouse button, have a menu open or have a value half typed.
+- Several drawings opened together ask one at a time: each asks when you go to its tab or window. The question also waits while you hold a mouse button, have a menu open or have a value half typed.
 - Where a unit and scale make the drawing larger than 70 m, or too far from its origin, a line under **Scale** says so, and **OK** does nothing.
 - A drawing that is already too large in millimeters does not open, so nothing is asked.
 - A drawing that names its unit is not asked about.

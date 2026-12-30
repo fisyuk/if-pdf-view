@@ -53,8 +53,10 @@ fn busy(kind: Kind) -> bool {
         | Kind::Geometry
         | Kind::Widths
         | Kind::Letters
-        | Kind::Objects => true,
-        // The makings run apart from the workers that draw, up to a minute each; the catch takes no
+        | Kind::Objects
+        | Kind::Memberships => true,
+        // The makings and the readings that take long run apart from the workers that draw, up to a
+        // minute each; the catch takes no
         // worker; a reload's gathering holds nothing back, as an opening's does not.
         Kind::Host | Kind::Codes | Kind::Making | Kind::Catch | Kind::Reload => false,
     }
@@ -154,8 +156,9 @@ impl Session {
     /// Whether a window's search has something to do that waits for the rest alone: of either
     /// finder.
     pub(crate) fn search_due(&self, window: WindowId) -> bool {
-        (self.finders.iter())
-            .any(|entry| self.extension_on(entry.source) && entry.find.due(self, window))
+        !self.hidden(window)
+            && (self.finders.iter())
+                .any(|entry| self.extension_on(entry.source) && entry.find.due(self, window))
     }
 
     /// What a window's searches and its frame could not read while the extension that reads its

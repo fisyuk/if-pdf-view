@@ -193,7 +193,11 @@ impl Widget for Link {
         match (axis, len_req) {
             (Axis::Vertical, _) => whole.height,
             (_, LenReq::FitContent(space)) => whole.width.min(space.get()),
-            _ => whole.width,
+            (_, LenReq::MinContent) => {
+                let least = self.lay(font, layout, ELLIPSIS).width();
+                whole.width.min(f64::from(least) + ARROW_GAP + ARROW)
+            }
+            (_, LenReq::MaxContent) => whole.width,
         }
         .px()
     }

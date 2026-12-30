@@ -38,9 +38,23 @@ pub struct Repeat {
     pub repeats: [bool; 2],
     pub cut: Option<Arc<Cut>>,
     pub faults: Option<[u8; 3]>,
+    /// The page stands on the raster's bottom row, as the engine draws it; a page of a format's file
+    /// stands on the top one.
+    pub bottom: bool,
 }
 
 impl Repeat {
+    /// How far the page's top stands below the raster's top, pixels: `rows` the raster's, `height`
+    /// the page's in points, `per` pixels a point. The raster's height is rounded at every ppi, so a
+    /// page on its bottom row stands off its top by up to half a row, up or down.
+    pub fn down(&self, rows: u32, height: f64, per: f64) -> f64 {
+        if self.bottom {
+            f64::from(rows) - height * per
+        } else {
+            0.0
+        }
+    }
+
     /// The copy a point of the view lies in on each axis: ⌊(v − low) / step⌋; 0 across an axis that
     /// does not repeat.
     pub fn copy_of(&self, at: [f64; 2]) -> [i64; 2] {
@@ -210,15 +224,15 @@ impl Field {
     }
 
     /// The frame and a step past each edge, or the frame once across an axis that does not repeat.
-    /// `page`: its sides; `repeat`: in the view's points. The engine stands the page on the
-    /// raster's bottom row and rounds the raster's height at every ppi, so the rows count from the
-    /// bottom. An edge within 1e-6 px of a whole pixel is taken as on it, the step's ends too, and a
-    /// step within it of the side is the side. A copy reaches past its step cell's high edge by the
-    /// side less the step; with a cut, past each edge as far as the cut's box does, at most a step.
-    /// `None`: a side or a step that is not finite or not over 0.
+    /// `page`: its sides; `repeat`: in the view's points. The rows count from where the page's top
+    /// stands on the raster ([`Repeat::down`]). An edge within 1e-6 px of a whole pixel is taken as
+    /// on it, the step's ends too, and a step within it of the side is the side. A copy reaches past
+    /// its step cell's high edge by the side less the step; with a cut, past each edge as far as the
+    /// cut's box does, at most a step. `None`: a side or a step that is not finite or not over 0.
     pub fn repeat(sheet: (u32, u32), page: [f64; 2], repeat: &Repeat, ppi: u32) -> Option<Field> {
         let per = f64::from(ppi) / 72.0;
-        let row = |y: f64| f64::from(sheet.1) - (page[1] - y) * per;
+        let page_top = repeat.down(sheet.1, page[1], per);
+        let row = |y: f64| y * per + page_top;
         let whole = |at: f64| {
             let near = at.round();
             if (at - near).abs() <= WHOLE { near } else { at }
@@ -266,7 +280,7 @@ impl Field {
         if let Some(die) = &repeat.cut {
             let place = CutPlace {
                 per,
-                down: f64::from(sheet.1) - page[1] * per,
+                down: page_top,
             };
             let [l, t, r, b] = die.bounds();
             let ([l, r], [t, b]) = ([l * per, r * per], [t, b].map(|v| v * per + place.down));
@@ -691,6 +705,7 @@ mod tests {
                 step: [right - left, bottom - top],
                 repeats: [true; 2],
                 faults: None,
+                bottom: true,
             }
         }
 
@@ -837,7 +852,8 @@ mod tests {
     }
 
     /// the engine stands the page on the raster's bottom row, so on a sheet one row taller
-    /// every row read is one further down.
+    /// every row read is one further down. A page of a format's file stands on the top one:
+    /// there every row stays, and a cut stands right on the page's points.
     #[test]
     fn the_rows_count_from_the_bottom() {
         for case in cases(40, [20.0, 300.0], [20.0, 300.0], false) {
@@ -849,6 +865,28 @@ mod tests {
                 .map(|row| row + 1)
                 .collect();
             assert_eq!(shown(&taller, 1, 0, side(&field, 1)), down);
+            let [left, top, right, bottom] = case.frame;
+            let outline = vec![[left, top], [right, top], [right, bottom], [left, bottom]];
+            let face = crate::cut::CutFace {
+                outline,
+                holes: Vec::new(),
+            };
+            let cut = Cut::new(&[face], &ifpdf_host::Cancel::new()).unwrap();
+            let on_top = |rows: u32, cut: Option<Cut>| {
+                let repeat = Repeat {
+                    bottom: false,
+                    cut: cut.map(Arc::new),
+                    ..case.repeat()
+                };
+                Field::repeat((case.sheet.0, rows), case.page, &repeat, case.ppi).unwrap()
+            };
+            // Both with a row to spare under the page.
+            let [one, two] = [1, 2].map(|more| on_top(case.sheet.1 + more, None));
+            assert_eq!(two.corner, one.corner);
+            let rows = |field: &Field| shown(field, 1, 0, side(field, 1));
+            assert_eq!(rows(&two), rows(&one));
+            let (_, place) = on_top(case.sheet.1, cut).cut().expect("the cut");
+            assert_eq!(place.down, 0.0);
         }
     }
 
@@ -1052,6 +1090,7 @@ mod tests {
             step: [39.4, 39.7],
             repeats: [true; 2],
             faults: None,
+            bottom: true,
         };
         let field = Field::repeat((100, 100), [100.0, 100.0], &repeat, 72).unwrap();
         let at = 59 - field.corner[0];
@@ -1111,6 +1150,7 @@ mod tests {
                 step: [0, 1].map(|axis| frame[axis + 2] - frame[axis] - overlap[axis] / per),
                 repeats: [true; 2],
                 faults: None,
+                bottom: true,
             };
             let sheet = (sheet[0] as u32, sheet[1] as u32);
             let field = Field::repeat(sheet, page, &repeat, ppi).expect("a frame");
@@ -1176,6 +1216,7 @@ mod tests {
                     step: step.map(|step| step / per),
                     repeats: [true; 2],
                     faults: None,
+                    bottom: true,
                 };
                 Field::repeat(case.sheet, case.page, &repeat, case.ppi).unwrap()
             };

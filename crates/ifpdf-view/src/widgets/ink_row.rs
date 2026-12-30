@@ -20,7 +20,7 @@ use masonry::core::{
     WidgetPod,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{Axis, Line, Point, Size, Stroke};
+use masonry::kurbo::{Axis, Line, Point, Rect, Size, Stroke};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
 use masonry::peniko::Color;
 use masonry::properties::ContentColor;
@@ -28,7 +28,9 @@ use masonry::theme;
 use masonry::widgets::{Label, SizedBox};
 use tracing::{Span, trace_span};
 
+use super::elided::Elided;
 use super::icon::{CURRENT, presses};
+use super::line::given;
 use super::strip;
 use crate::keys::mods;
 use crate::widgets::ring;
@@ -40,7 +42,7 @@ const DIM: Color = Color::from_rgba8(0x29, 0x29, 0x29, 0x80);
 const HAIRLINE: Color = Color::from_rgb8(0x4a, 0x4a, 0x4a);
 
 /// What a row tells.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum RowAct {
     Click(RowClick),
     /// A row that tells its hover: `true` as the pointer comes onto it,
@@ -48,8 +50,12 @@ pub(crate) enum RowAct {
     Hover(bool),
     /// It took the focus.
     Focused,
+    /// A row that tells its hover lost the focus.
+    Left,
     /// An arrow at a row of a tree, up or down at one of a flat list.
     Step(Step),
+    /// The menu key: the row's box in the window, and whether the row is selected.
+    Menu(Rect, bool),
 }
 
 /// What an arrow asks in a tree or a list.
@@ -73,6 +79,8 @@ pub(crate) struct RowClick {
     pub even: bool,
     /// By Enter, Space or a screen reader's press.
     pub key: bool,
+    /// On the row's free area or its words, not on a control in it, off or not.
+    pub title: bool,
 }
 
 impl RowClick {
@@ -97,13 +105,15 @@ impl RowClick {
             again: !secondary && e.state.count > 1,
             even: !secondary && e.state.count.is_multiple_of(2),
             key: false,
+            title: false,
         })
     }
 }
 
 /// The second press of a double click on a row whose command showed a place, taken by the root of a
 /// window with rows before a widget sees it: the first press may have made the list anew, so
-/// that another row or a button stands under the pointer now. Shared by the root and what the window
+/// that another row or a button stands under the pointer now. And the presses of a series whose first
+/// took its control from under the pointer: they run nothing. Shared by the root and what the window
 /// keeps beside its widgets.
 #[derive(Default)]
 pub(crate) struct SecondPress {
@@ -113,7 +123,16 @@ pub(crate) struct SecondPress {
     leads: Cell<bool>,
     /// The press now under way is one: the root lets no widget be found under it.
     taken: Cell<bool>,
+    /// The control of a panel that acted last in this series of presses, and the title of a pop-up over
+    /// the page, by its thing's page and corners.
+    control: Cell<Option<WidgetId>>,
+    title: Cell<Option<Title>>,
+    /// It is no longer under the pointer: the presses of its series run nothing.
+    misses: Cell<bool>,
 }
+
+/// A thing over the page whose pop-up's title was pressed: its page and its corners.
+pub(crate) type Title = (usize, [[f64; 2]; 4]);
 
 /// Such a press, of the row that runs this.
 #[derive(Debug)]
@@ -123,6 +142,39 @@ impl SecondPress {
     /// A row that runs `run` was clicked.
     pub(crate) fn clicked(&self, run: Option<&Invocation>) {
         self.row.replace(run.cloned());
+    }
+
+    /// The control `widget` acted.
+    pub(crate) fn acted(&self, widget: WidgetId) {
+        self.control.set(Some(widget));
+    }
+
+    /// The title of a pop-up over the page was pressed.
+    pub(crate) fn titled(&self, title: Title) {
+        self.title.set(Some(title));
+    }
+
+    /// The control that acted, to be looked for after a refresh.
+    pub(crate) fn control(&self) -> Option<WidgetId> {
+        self.control.get()
+    }
+
+    pub(crate) fn title(&self) -> Option<Title> {
+        self.title.get()
+    }
+
+    /// After a refresh: the control that acted is `now`, or not under the pointer any more.
+    pub(crate) fn stands(&self, now: Option<WidgetId>) {
+        self.control.set(now);
+        if now.is_none() {
+            self.misses.set(true);
+        }
+    }
+
+    /// The title pressed is not under the pointer any more.
+    pub(crate) fn untitled(&self) {
+        self.title.set(None);
+        self.misses.set(true);
     }
 
     /// A refresh: `by` showed the place the window was brought to last.
@@ -145,6 +197,13 @@ impl SecondPress {
         }
         self.row.take();
         self.leads.set(false);
+        if down.state.count > 1 {
+            self.taken.set(self.misses.get());
+        } else {
+            self.misses.set(false);
+            self.control.set(None);
+            self.title.set(None);
+        }
         None
     }
 
@@ -204,6 +263,8 @@ pub(crate) struct InkRow {
     /// The widgets whose words are its name for a screen reader, each there as long as the row: a name
     /// written down here would go stale, for a value is set in place.
     named: Vec<WidgetId>,
+    /// What in it is no control: a press there is one on the row itself.
+    title: Vec<WidgetId>,
 }
 
 /// Over and under a row's wrapped text: one line of it stands as in a row of [`ROW`].
@@ -234,6 +295,7 @@ impl InkRow {
             index: None,
             late: false,
             named: Vec::new(),
+            title: Vec::new(),
         }
     }
 
@@ -261,9 +323,30 @@ impl InkRow {
         }
     }
 
+    /// The menu key found the focus here: asks for the row's menu, at the row where it stands now.
+    pub(crate) fn ask_menu(this: &mut WidgetMut<'_, Self>) {
+        let row = this.ctx.border_box();
+        let row = this.ctx.window_transform().transform_rect_bbox(row);
+        let selected = this.widget.selected;
+        this.ctx
+            .submit_action::<RowAct>(RowAct::Menu(row, selected));
+    }
+
+    /// The widgets whose words name the row.
+    pub(crate) fn words(&self) -> &[WidgetId] {
+        &self.named
+    }
+
     /// The row is named by the words of these widgets for a screen reader.
     pub(crate) fn named(mut self, by: Vec<WidgetId>) -> Self {
         self.named = by;
+        self
+    }
+
+    /// A press on one of these is one on the row itself, as on its free area: its words and what holds
+    /// them. A control lets its press go on to the row too, a disabled one with nothing done.
+    pub(crate) fn title(mut self, title: Vec<WidgetId>) -> Self {
+        self.title = title;
         self
     }
 
@@ -321,8 +404,11 @@ impl Widget for InkRow {
         event: &PointerEvent,
     ) {
         if let PointerEvent::Down(e) = event
-            && let Some(click) = RowClick::of(e)
+            && let Some(mut click) = RowClick::of(e)
         {
+            let target = ctx.target();
+            click.title = [ctx.widget_id(), self.child.id()].contains(&target)
+                || self.title.contains(&target);
             // The keys stay with the document after a click, as after a button's in a column.
             if ctx.is_focus_target() {
                 ctx.resign_focus();
@@ -406,6 +492,8 @@ impl Widget for InkRow {
             ctx.request_render();
             if *on {
                 ctx.submit_action::<RowAct>(RowAct::Focused);
+            } else if self.hover {
+                ctx.submit_action::<RowAct>(RowAct::Left);
             }
         }
         // The toolkit tells `ChildHoveredChanged` before it keeps the new state: its value is
@@ -694,8 +782,8 @@ impl Widget for Rule {
 /// wide as its text needs, so the name is cut before them. A new reading sets its texts in place.
 ///
 pub(crate) struct Meter {
-    area: WidgetPod<Label>,
-    text: WidgetPod<Label>,
+    area: WidgetPod<Elided>,
+    text: WidgetPod<Elided>,
     shown: (String, Option<String>),
 }
 
@@ -711,8 +799,8 @@ const INSET: f64 = 12.0;
 impl Meter {
     pub(crate) fn new(text: String, area: Option<String>) -> Self {
         Meter {
-            area: NewWidget::new(Label::new(area.clone().unwrap_or_default())).to_pod(),
-            text: NewWidget::new(Label::new(text.clone())).to_pod(),
+            area: NewWidget::new(Elided::told(area.clone().unwrap_or_default()).open()).to_pod(),
+            text: NewWidget::new(Elided::told(text.clone()).open()).to_pod(),
             shown: (text, area),
         }
     }
@@ -732,11 +820,11 @@ impl Meter {
             return;
         }
         if this.widget.shown.0 != text {
-            Label::set_text(&mut this.ctx.get_mut(&mut this.widget.text), text.clone());
+            Elided::set_text(&mut this.ctx.get_mut(&mut this.widget.text), text.clone());
         }
         if this.widget.shown.1 != area {
             let shown = area.clone().unwrap_or_default();
-            Label::set_text(&mut this.ctx.get_mut(&mut this.widget.area), shown);
+            Elided::set_text(&mut this.ctx.get_mut(&mut this.widget.area), shown);
         }
         this.widget.shown = (text, area);
         // The slots follow the texts' widths.
@@ -777,14 +865,30 @@ impl Widget for Meter {
         ctx: &mut MeasureCtx<'_>,
         _props: &PropertiesRef<'_>,
         axis: Axis,
-        _len_req: LenReq,
+        len_req: LenReq,
         _cross_length: Option<Length>,
     ) -> Length {
         match axis {
+            // In a narrow place the slots go to their texts, then the area is cut.
+            Axis::Horizontal if len_req == LenReq::MinContent => {
+                let (least, none) = (LenDef::MinContent, LayoutSize::NONE);
+                let area = match &self.shown.1 {
+                    Some(_) => {
+                        let area = ctx.compute_length(&mut self.area, least, none, axis, None);
+                        area.get() + GAP
+                    }
+                    None => 0.0,
+                };
+                (area + natural!(ctx, &mut self.text) + INSET).px()
+            }
             Axis::Horizontal => {
                 let area = natural!(ctx, &mut self.area);
                 let text = natural!(ctx, &mut self.text);
-                self.width(area, text).px()
+                let whole = self.width(area, text).px();
+                match len_req {
+                    LenReq::FitContent(space) => whole.min(space),
+                    _ => whole,
+                }
             }
             Axis::Vertical => ROW.px(),
         }
@@ -792,9 +896,13 @@ impl Widget for Meter {
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
         let right = size.width - INSET;
-        let slot = percent_slot(natural!(ctx, &mut self.text));
-        let place = |ctx: &mut LayoutCtx<'_>, pod: &mut WidgetPod<Label>, right: f64| {
-            let width = natural!(ctx, pod);
+        let [area, text] = [&mut self.area, &mut self.text].map(|pod| natural!(ctx, pod));
+        let slot = match self.width(area, text) <= size.width + 0.01 {
+            true => percent_slot(text),
+            false => text,
+        };
+        let place = |ctx: &mut LayoutCtx<'_>, pod: &mut WidgetPod<Elided>, right: f64| {
+            let width = natural!(ctx, pod).min(right.max(0.0));
             let height = ctx
                 .compute_length(
                     pod,
@@ -1127,7 +1235,11 @@ impl Facts {
         if aligned + whole[1] + FACT_GAP + whole[2] <= width {
             needs = whole;
         }
-        let [need0, need1, need2] = needs;
+        // Wider together than the block, the widest of them wrap inside a word.
+        let needs = given(&needs, &[0.0; 3], (width - 2.0 * FACT_GAP).max(0.0));
+        let [need0, need1, need2] = needs[..] else {
+            unreachable!("three columns");
+        };
         let second = if aligned + need1 + FACT_GAP + need2 <= width {
             aligned
         } else {

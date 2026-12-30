@@ -43,7 +43,7 @@ dispatch2 = { workspace = true }
 objc2 = { workspace = true }
 objc2-app-kit = { workspace = true, features = ["NSGraphics", "NSPasteboard", "NSPasteboardItem", "NSTextInputContext", "NSView", "NSWindow"] }
 objc2-foundation = { workspace = true, features = ["NSData", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "block2"] }
-rustix = { workspace = true, features = ["fs", "process"] }
+rustix = { workspace = true, features = ["fs", "process", "time"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 muda = { workspace = true }
@@ -79,5 +79,9 @@ ifpdf-view = { path = ".", features = ["testing"] }
 ifpdf-view-drawing = { path = "../ifpdf-view-drawing", features = ["testing"] }
 ifpdf-view-document = { path = "../ifpdf-view-document", features = ["testing"] }
 ifpdf-view-gauge = { path = "../ifpdf-view-gauge", features = ["testing"] }
+ifpdf-view-host = { path = "../ifpdf-view-host", features = ["testing"] }
 ifpdf-view-qc = { path = "../ifpdf-view-qc" }
 masonry_testing = { workspace = true }
+# The settings of a command of a test's own.
+schemars = { workspace = true }
+serde = { workspace = true }

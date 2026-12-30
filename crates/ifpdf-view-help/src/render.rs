@@ -118,6 +118,7 @@ fn reference(
             Span::plain(named(cx, TextKey::check_title(id), "a check", problems))
         }
         Reference::Key(key) => Span::key(cx.keys.key_text(*key, cx.platform)),
+        Reference::App => Span::plain(cx.app.to_string()),
         Reference::Page(id) => {
             if !help.has_page(id) {
                 return unknown("page", problems, "page", id);

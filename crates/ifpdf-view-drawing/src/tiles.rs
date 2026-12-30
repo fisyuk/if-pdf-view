@@ -55,6 +55,28 @@ impl LayerChoice {
         }
     }
 
+    /// Whether content under each of `ids`, optional content's dictionaries of `document`, is shown
+    /// with these layers, as the engine draws it. One the engine refuses is left out, each where it
+    /// refuses the choice, and those not asked by the time `cancel` is set.
+    pub fn shows(
+        &self,
+        document: &ifpdf_model::Document,
+        ids: &[[u32; 2]],
+        cancel: &Cancel,
+    ) -> BTreeMap<[u32; 2], bool> {
+        let Ok((layers, _)) = document.chosen_layers(&self.engine()) else {
+            return BTreeMap::new();
+        };
+        let asked = ids.iter().take_while(|_| !crate::canceled(cancel));
+        let read = asked.filter_map(|&[num, generation]| {
+            let r#gen = u16::try_from(generation).ok()?;
+            let object = ifpdf_model::Object::Ref(ifpdf_model::ObjId { num, r#gen });
+            let shown = layers.visible(&object).ok()?;
+            Some(([num, generation], shown.value))
+        });
+        read.collect()
+    }
+
     /// The value of [`TileKey::options`] for this choice: `Document` keeps [`PREVIEW_OPTIONS`];
     /// any other the first 8 bytes, big-endian, of SHA-256 over `PREVIEW_OPTIONS` as 8 bytes
     /// big-endian, then `A`, or `S` and per pair, sorted by id, the number and generation as 4
@@ -105,28 +127,62 @@ pub enum ObjectProfiles {
     Ignored,
 }
 
-/// How thick the lines of a page of lines are, whole device pixels, 1 to 8.
-///
+/// How thick the lines of a page of lines are: whole device pixels, 1 to 8,
+/// and how many times finer than the window's pixels the
+/// picture is that they are drawn in, in 16ths, so that a
+/// step of zoom there and back finds its tiles and a pinch has few weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct LineWeight(u8);
+pub struct LineWeight {
+    pixels: u8,
+    finer: u8,
+}
+
+/// The part [`LineWeight`] holds how much finer a picture is in.
+const FINER_PARTS: u8 = 16;
 
 impl LineWeight {
     /// The weight of so many pixels; a greater or a smaller number is brought to the nearest.
     pub fn new(pixels: u32) -> LineWeight {
-        LineWeight(pixels.clamp(1, 8) as u8)
+        LineWeight {
+            pixels: pixels.clamp(1, 8) as u8,
+            finer: FINER_PARTS,
+        }
     }
 
+    /// The weight of as many pixels of the window in a picture `ratio` times finer than it; one that
+    /// is not finer has the weight of [`LineWeight::new`].
+    #[must_use]
+    pub fn finer(self, ratio: f64) -> LineWeight {
+        let least = f64::from(FINER_PARTS);
+        LineWeight {
+            finer: (ratio * least).round().clamp(least, 255.0) as u8,
+            ..self
+        }
+    }
+
+    /// The pixels of the window: the setting's number.
     pub fn pixels(self) -> u32 {
-        u32::from(self.0)
+        u32::from(self.pixels)
     }
 
-    /// The width a line is drawn with, device pixels: 1.25 for 1, since a true 1 is uneven on a slant,
-    /// any other as it is called.
+    /// How many times finer than the window's pixels the picture is, 1 where it is not.
+    pub fn ratio(self) -> f64 {
+        f64::from(self.finer) / f64::from(FINER_PARTS)
+    }
+
+    /// Whether the picture is finer than the window's pixels, and its lines as much thicker.
+    pub fn scaled(self) -> bool {
+        self.finer > FINER_PARTS
+    }
+
+    /// The width a line is drawn with, pixels of the picture: 1.25 for 1, since a true 1 is uneven on
+    /// a slant, any other as it is called, times the ratio.
     pub(crate) fn width(self) -> f64 {
-        match self.0 {
+        let width = match self.pixels {
             1 => 1.25,
             pixels => f64::from(pixels),
-        }
+        };
+        width * self.ratio()
     }
 }
 
@@ -166,17 +222,31 @@ impl Drawn {
     /// [`ImageFilter::Off`], [`ObjectProfiles::Ignored`], `opaque` and `comments`, in this order,
     /// makes of it the first 8 bytes, big-endian, of SHA-256 over that value as 8 bytes big-endian,
     /// then its letter: `I`, `P`, `O`, `C`. Then a weight of lines that is not the default adds `W` and its
-    /// number as a byte in the same way, an `output` adds `G` and its 32 bytes, and last `media` adds `M`.
+    /// number as a byte in the same way, a scaled one its ratio in 16ths as a byte after it, an `output`
+    /// adds `G` and its 32 bytes, and last `media` adds `M`.
     /// Stable across processes.
     pub fn options(&self) -> u64 {
-        let weight = [b'W', self.lines.0];
+        self.options_by(self.lines)
+    }
+
+    /// The options the notes of a page are kept and asked under, whatever its lines' weight: what a page
+    /// leaves out does not depend on it, and a picture finer than the window's pixels has a weight of
+    /// its own at each zoom.
+    fn noted(&self) -> u64 {
+        self.options_by(LineWeight::default())
+    }
+
+    /// [`Drawn::options`] with its lines of the weight `lines`.
+    fn options_by(&self, lines: LineWeight) -> u64 {
+        let weight = [b'W', lines.pixels, lines.finer];
+        let weight = weight.get(..if lines.scaled() { 3 } else { 2 });
         let output = [b"G".as_slice(), &self.output.unwrap_or_default()].concat();
         let letters: [(bool, &[u8]); 7] = [
             (self.images == ImageFilter::Off, b"I"),
             (self.profiles == ObjectProfiles::Ignored, b"P"),
             (self.opaque, b"O"),
             (self.comments, b"C"),
-            (self.lines != LineWeight::default(), &weight),
+            (lines != LineWeight::default(), weight.unwrap_or_default()),
             (self.output.is_some(), &output),
             (self.media, b"M"),
         ];
@@ -773,16 +843,17 @@ impl TileCache {
         }
     }
 
-    /// The engine's notes of a page of a document under the options of `drawn`, known once a
-    /// tile of it was drawn or read from disk; `None` before.
+    /// The engine's notes of a page of a document under the options of `drawn` but the weight of its
+    /// lines ([`Drawn::noted`]), known once a tile of it was drawn or read from disk; `None` before.
+    ///
     pub fn notes(&self, document: &Document, page: usize, drawn: &Drawn) -> Option<Arc<PageNotes>> {
-        let key = (document.hash(), drawn.options(), page);
+        let key = (document.hash(), drawn.noted(), page);
         self.notes_lock().pages.get(&key).cloned()
     }
 
     /// The notes of every known page of a document under the options of `drawn`, by page.
     pub fn drawn_notes(&self, document: &Document, drawn: &Drawn) -> Vec<(usize, Arc<PageNotes>)> {
-        let (hash, options) = (document.hash(), drawn.options());
+        let (hash, options) = (document.hash(), drawn.noted());
         let mut pages: Vec<(usize, Arc<PageNotes>)> = (self.notes_lock().pages.iter())
             .filter(|((of, with, _), _)| (*of, *with) == (hash, options))
             .map(|((_, _, page), notes)| (*page, Arc::clone(notes)))
@@ -804,6 +875,11 @@ impl TileCache {
     /// The disk store behind the cache.
     pub fn store(&self) -> Option<&TileStore> {
         self.store.as_ref()
+    }
+
+    /// The disk store where it takes the tiles of the document `hash` now ([`TileStore::takes`]).
+    pub fn taking(&self, hash: &[u8; 32]) -> Option<&TileStore> {
+        self.store.as_ref().filter(|store| store.takes(hash))
     }
 
     /// The tile of `key`, now the most recently used.
@@ -1024,17 +1100,6 @@ impl TileCache {
         Some(self.keep_k(key, k))
     }
 
-    /// [`TileCache::ppi_k`] for the interface thread, which touches no file next to a PDF: a k that
-    /// only its folder has is not known.
-    fn near_k(&self, key: PpiKey) -> Option<u8> {
-        let (hash, options, page, ppi, ceiling) = key;
-        self.memory_k(key).or_else(|| {
-            let store = self.store.as_ref()?;
-            let k = store.system_ppi_k(&hash, options, page, ppi, ceiling)?;
-            Some(self.keep_k(key, k))
-        })
-    }
-
     /// The k of a ppi under a ceiling as memory knows it, with no disk read: 1
     /// under ceiling 1.
     fn memory_k(&self, key: PpiKey) -> Option<u8> {
@@ -1216,34 +1281,44 @@ pub fn ground_ppi(
     Ok(ppi)
 }
 
+/// Whether the `cell`'s square, its full side, meets the `visible` region.
+fn meets((column, row): (u32, u32), visible: Region) -> bool {
+    let side = i64::from(TILE_SIDE);
+    let (x, y) = (i64::from(column) * side, i64::from(row) * side);
+    x < i64::from(visible.x) + i64::from(visible.width)
+        && x + side > i64::from(visible.x)
+        && y < i64::from(visible.y) + i64::from(visible.height)
+        && y + side > i64::from(visible.y)
+}
+
+/// The squared distance from the center of the square of `side` pixels at `column` and `row` of
+/// its grid to the `visible` region's center, in doubled coordinates, which keep the centers whole.
+fn distance((column, row): (u32, u32), side: i64, visible: Region) -> i64 {
+    let off = |at: u32, start: u32, length: u32| {
+        2 * i64::from(at) * side + side - (2 * i64::from(start) + i64::from(length))
+    };
+    let dx = off(column, visible.x, visible.width);
+    let dy = off(row, visible.y, visible.height);
+    dx * dx + dy * dy
+}
+
 /// The cells `cells` center-out from `visible`: those meeting the visible region first, then
 /// the others; each group by the squared distance from the cell's center to the visible
 /// region's center (raster pixels, the cell's full side), ties by row, then column.
 pub fn center_out(cells: &[(u32, u32)], visible: Region) -> Vec<(u32, u32)> {
-    // Doubled coordinates keep the centers whole.
-    let center = (
-        2 * i64::from(visible.x) + i64::from(visible.width),
-        2 * i64::from(visible.y) + i64::from(visible.height),
-    );
-    let side = i64::from(TILE_SIDE);
-    let order = |&(column, row): &(u32, u32)| {
-        let (x, y) = (i64::from(column) * side, i64::from(row) * side);
-        let meets = x < i64::from(visible.x) + i64::from(visible.width)
-            && x + side > i64::from(visible.x)
-            && y < i64::from(visible.y) + i64::from(visible.height)
-            && y + side > i64::from(visible.y);
-        let (dx, dy) = (2 * x + side - center.0, 2 * y + side - center.1);
-        (!meets, dx * dx + dy * dy, row, column)
-    };
     let mut ordered = cells.to_vec();
-    ordered.sort_by_key(order);
+    ordered.sort_by_key(|&cell| {
+        let far = distance(cell, i64::from(TILE_SIDE), visible);
+        (!meets(cell, visible), far, cell.1, cell.0)
+    });
     ordered
 }
 
 /// The cells `cells` grouped by blocks of `side` pixels,
-/// the blocks center-out from `visible` as
-/// [`center_out`] orders cells (those meeting it first, then by distance), each block's cells
-/// center-out. A block of [`TILE_SIDE`] is one cell.
+/// the blocks center-out from `visible`: those with
+/// a cell of `cells` that meets it first (a block's square may meet it while only cells of the
+/// margin are asked of it), then by the block's distance as [`center_out`] orders cells; each
+/// block's cells center-out. A block of [`TILE_SIDE`] is one cell.
 pub fn blocks(cells: &[(u32, u32)], visible: Region, side: u32) -> Vec<Vec<(u32, u32)>> {
     let per = (side / TILE_SIDE).max(1);
     let mut grouped: HashMap<(u32, u32), Vec<(u32, u32)>> = HashMap::new();
@@ -1253,25 +1328,15 @@ pub fn blocks(cells: &[(u32, u32)], visible: Region, side: u32) -> Vec<Vec<(u32,
             .or_default()
             .push((column, row));
     }
-    let center = (
-        2 * i64::from(visible.x) + i64::from(visible.width),
-        2 * i64::from(visible.y) + i64::from(visible.height),
-    );
     let side = i64::from(per * TILE_SIDE);
-    let order = |&(column, row): &(u32, u32)| {
-        let (x, y) = (i64::from(column) * side, i64::from(row) * side);
-        let meets = x < i64::from(visible.x) + i64::from(visible.width)
-            && x + side > i64::from(visible.x)
-            && y < i64::from(visible.y) + i64::from(visible.height)
-            && y + side > i64::from(visible.y);
-        let (dx, dy) = (2 * x + side - center.0, 2 * y + side - center.1);
-        (!meets, dx * dx + dy * dy, row, column)
-    };
-    let mut keys: Vec<(u32, u32)> = grouped.keys().copied().collect();
-    keys.sort_by_key(order);
-    keys.into_iter()
-        .filter_map(|key| grouped.remove(&key))
-        .map(|group| center_out(&group, visible))
+    let mut ordered: Vec<_> = grouped.into_iter().collect();
+    ordered.sort_by_cached_key(|(block, group)| {
+        let shows = group.iter().any(|&cell| meets(cell, visible));
+        (!shows, distance(*block, side, visible), block.1, block.0)
+    });
+    ordered
+        .into_iter()
+        .map(|(_, group)| center_out(&group, visible))
         .collect()
 }
 
@@ -1359,7 +1424,7 @@ pub fn lookup(
             found.push(tile);
         } else if let Some((tile, notes)) = read.next().flatten() {
             // No picture without its notes: a tile from disk brings its page's.
-            cache.merge_notes((hash, key.options, key.page), &notes);
+            cache.merge_notes((hash, request.drawn.noted(), key.page), &notes);
             found.push(cache.put(tile));
         } else if let Some(tile) = request.rough.then(|| kept(&rough)).flatten() {
             found.push(tile);
@@ -1447,7 +1512,7 @@ fn take_over(
     let Some(k) = k.filter(|_| !taken.is_empty()) else {
         return Ok((found, missing));
     };
-    let options = request.drawn.options();
+    let (options, noted) = (request.drawn.options(), request.drawn.noted());
     let page = (hash, options, request.page);
     let mut inks = cache.notes_lock().inks.get(&page).cloned();
     let spots = |(tile, _): &(Tile, _)| tile.plates.iter().any(|plate| !crate::process(plate));
@@ -1477,7 +1542,7 @@ fn take_over(
         let Some(tile) = tile.taken_over(options, &inks) else {
             return true;
         };
-        cache.merge_notes(page, &notes);
+        cache.merge_notes((hash, noted, request.page), &notes);
         found.push(cache.put(tile));
         false
     });
@@ -1572,7 +1637,7 @@ pub fn render_missing(
     let started = Instant::now();
     let (rendered, notes) = render.plates_noted(document, &asked)?;
     let took = started.elapsed();
-    let page = (hash, request.drawn.options(), request.page);
+    let page = (hash, request.drawn.noted(), request.page);
     let notes = (!request.rough).then(|| cache.merge_notes(page, &notes));
     let wanted: HashSet<(u32, u32)> = cells.iter().copied().collect();
     let mut tiles = Vec::with_capacity(cells.len());
@@ -1640,7 +1705,8 @@ pub struct AroundCall {
 
 /// One ring call: the `cells` of a piece with
 /// no tile at the ppi's full k under the request's ceiling, nor at k 1, in memory
-/// ([`TileCache::contains`], no recency bump) or on disk, by [`render_k1`]. No store: no call.
+/// ([`TileCache::contains`], no recency bump) or on disk, by [`render_k1`]. No store that takes the
+/// document's tiles ([`TileStore::takes`]): no call.
 pub fn render_around(
     cache: &TileCache,
     render: &dyn Render,
@@ -1649,10 +1715,10 @@ pub fn render_around(
     cells: &[(u32, u32)],
     share: (usize, u64),
 ) -> Result<AroundCall, DrawError> {
-    let Some(store) = cache.store() else {
+    let hash = document.hash();
+    let Some(store) = cache.taking(&hash) else {
         return Ok(AroundCall::default());
     };
-    let hash = document.hash();
     let full = cache.ppi_k(request.ppi_key(hash));
     let options = request.drawn.options();
     let present = |(column, row): (u32, u32), k: u8| {
@@ -1677,7 +1743,8 @@ pub fn render_around(
 
 /// One level call: the `cells` of a block not held on disk
 /// at k 1, as the store's index in memory has them ([`TileStore::cells_k1`], no file checked),
-/// by [`render_k1`]; a cell held only at the full k is drawn again at k 1. No store: no call.
+/// by [`render_k1`]; a cell held only at the full k is drawn again at k 1. No store that takes them:
+/// no call.
 pub fn render_level(
     cache: &TileCache,
     render: &dyn Render,
@@ -1686,11 +1753,12 @@ pub fn render_level(
     cells: &[(u32, u32)],
     share: (usize, u64),
 ) -> Result<AroundCall, DrawError> {
-    let Some(store) = cache.store() else {
+    let hash = document.hash();
+    let Some(store) = cache.taking(&hash) else {
         return Ok(AroundCall::default());
     };
     let held = store.cells_k1(&StoredLevel {
-        hash: document.hash(),
+        hash,
         options: request.drawn.options(),
         page: request.page,
         ppi: request.ppi,
@@ -1708,7 +1776,7 @@ pub fn render_level(
 /// store's waiting write as smoothing Off writes it: no `cache.put`, no ppi's k. Before the
 /// call, the asked cells' tiles (each 256² bytes per plate, `plates` plates) must fit in `room`
 /// bytes, else no call (`capped`). Before it returns it waits until the store's unhandled
-/// messages are back to their count at its start. No store or no cell: no call.
+/// messages are back to their count at its start. No store that takes them or no cell: no call.
 pub fn render_k1(
     cache: &TileCache,
     render: &dyn Render,
@@ -1718,10 +1786,10 @@ pub fn render_k1(
     (plates, room): (usize, u64),
 ) -> Result<AroundCall, DrawError> {
     let mut done = AroundCall::default();
-    let Some(store) = cache.store() else {
+    let hash = document.hash();
+    let Some(store) = cache.taking(&hash) else {
         return Ok(done);
     };
-    let hash = document.hash();
     let level = store.pending(&hash);
     let raster = render.raster(document, request.page, request.ppi)?;
     let Some(region) = bounds(missing, raster) else {
@@ -1745,7 +1813,7 @@ pub fn render_k1(
     let started = Instant::now();
     let (rendered, notes) = render.plates_noted(document, &asked)?;
     done.engine = started.elapsed();
-    let notes = cache.merge_notes((hash, request.drawn.options(), request.page), &notes);
+    let notes = cache.merge_notes((hash, request.drawn.noted(), request.page), &notes);
     done.asked = missing.len();
     let wanted: HashSet<(u32, u32)> = missing.iter().copied().collect();
     let tiles: Vec<Arc<Tile>> = rendered
@@ -1775,27 +1843,30 @@ pub fn lacking(
     cells: &[(u32, u32)],
 ) -> Vec<(u32, u32)> {
     let k = cache.ppi_k(request.ppi_key(document.hash()));
-    lacking_at(cache, document, request, cells, k)
+    lacking_at(cache, document, request, cells, k, TileStore::has)
 }
 
-/// [`lacking`] for the interface thread: a k that only the folder next to the file knows is none, so
-/// every cell is lacking there.
+/// [`lacking`] for the interface thread, which asks memory alone, no disk: every cell is
+/// lacking while only a record on the disk knows the k, and the tiles there are those of the names
+/// ([`TileStore::known`]).
 pub fn lacking_near(
     cache: &TileCache,
     document: &Document,
     request: &PlatesRequest,
     cells: &[(u32, u32)],
 ) -> Vec<(u32, u32)> {
-    let k = cache.near_k(request.ppi_key(document.hash()));
-    lacking_at(cache, document, request, cells, k)
+    let k = cache.memory_k(request.ppi_key(document.hash()));
+    lacking_at(cache, document, request, cells, k, TileStore::known)
 }
 
+/// The `cells` whose tiles at `k` neither memory has nor `stored` finds.
 fn lacking_at(
     cache: &TileCache,
     document: &Document,
     request: &PlatesRequest,
     cells: &[(u32, u32)],
     k: Option<u8>,
+    stored: fn(&TileStore, &TileKey) -> bool,
 ) -> Vec<(u32, u32)> {
     let hash = document.hash();
     let Some(k) = k else {
@@ -1812,7 +1883,7 @@ fn lacking_at(
             column,
             row,
         };
-        cache.contains(&key) || cache.store().is_some_and(|store| store.has(&key))
+        cache.contains(&key) || cache.store().is_some_and(|store| stored(store, &key))
     };
     cells
         .iter()
@@ -1835,6 +1906,8 @@ pub struct MapCall {
     /// No call made: the asked cells' tiles would pass both the pins' bytes and the disk's
     /// bytes left.
     pub capped: bool,
+    /// The tiles had nowhere to go but the pins: no store takes them now ([`TileStore::takes`]).
+    pub nowhere: bool,
     /// The `Render::plates` call's time; zero with no call.
     pub engine: Duration,
     /// The tiles also put in the cache, the map's pins, in the order of the cells asked.
@@ -1861,8 +1934,8 @@ pub fn in_map_call() -> bool {
 /// plate, `plates` plates) fit in `room`, every tile, the pinned ones too, is handed to the
 /// store's waiting write at the request's ceiling, with the ppi's k record, and before it
 /// returns it waits until the store's unhandled messages are back to their count at its start;
-/// else none is written. Fitting neither `room` (or with no store) nor `pin`: no call
-/// (`capped`).
+/// else none is written. Fitting neither `room` (or with no store that takes them, `nowhere`) nor
+/// `pin`: no call (`capped`).
 pub fn render_map(
     cache: &TileCache,
     render: &dyn Render,
@@ -1871,9 +1944,12 @@ pub fn render_map(
     cells: &[(u32, u32)],
     (plates, pin, room): (usize, u64, u64),
 ) -> Result<MapCall, DrawError> {
-    let mut done = MapCall::default();
-    let store = cache.store();
     let hash = document.hash();
+    let store = cache.taking(&hash);
+    let mut done = MapCall {
+        nowhere: store.is_none(),
+        ..MapCall::default()
+    };
     let level = store.map(|store| store.pending(&hash));
     let raster = render.raster(document, request.page, request.ppi)?;
     let missing = lacking(cache, document, request, cells);
@@ -1903,7 +1979,7 @@ pub fn render_map(
     MAP_CALL.with(|call| call.set(false));
     let (rendered, notes) = noted?;
     done.engine = started.elapsed();
-    let notes = cache.merge_notes((hash, request.drawn.options(), request.page), &notes);
+    let notes = cache.merge_notes((hash, request.drawn.noted(), request.page), &notes);
     done.asked = missing.len();
     let mut made: HashMap<(u32, u32), Tile> = rendered
         .into_iter()
@@ -2333,6 +2409,55 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&folder).ok();
     }
 
+    /// the interface thread's question asks memory alone: a tile of k 4 whose folder went
+    /// behind the store is told still, and a k that only the disk knows is none, until a job asked
+    /// for it.
+    #[test]
+    fn the_near_question_asks_no_disk() {
+        let one = document(1);
+        let folder = std::env::temp_dir().join(format!("ifpdf-view-near-{}", std::process::id()));
+        std::fs::remove_dir_all(&folder).ok();
+        let tiles = folder.join("tiles");
+        // The cache holds no tile, only the k.
+        let open = || {
+            let store = TileStore::open(&tiles, u64::MAX).unwrap();
+            (TileCache::new(0, Some(store.clone())), store)
+        };
+        let (cache, store) = open();
+        let request = need(0, 0, 2, 1);
+        let drawn = fetch(&cache, &Counting::new(1), &one, &request).unwrap();
+        assert!(drawn.iter().all(|tile| tile.key.k == 4));
+        drop(drawn);
+        // The store's queue holds the tiles until they are written.
+        store.settle();
+        cache.set_bound(0);
+        assert_eq!(cache.stats().tiles, 0);
+
+        let cells = [(0, 0), (1, 0), (2, 0)];
+        let near = |cache: &TileCache| lacking_near(cache, &one, &request, &cells);
+        let asked = |cache: &TileCache| lacking(cache, &one, &request, &cells);
+        let root = std::fs::read_dir(&tiles).unwrap().next().unwrap().unwrap();
+        let away = folder.join("away");
+        std::fs::rename(root.path(), &away).unwrap();
+        assert_eq!(near(&cache), [(2, 0)], "by the names");
+        assert_eq!(asked(&cache), cells, "by the disk");
+        std::fs::rename(&away, root.path()).unwrap();
+        drop((cache, store));
+
+        let (cache, store) = open();
+        store.settle();
+        assert_eq!(near(&cache), cells, "the k is on the disk alone");
+        assert_eq!(asked(&cache), [(2, 0)]);
+        assert_eq!(
+            near(&cache),
+            [(2, 0)],
+            "the k is known, the names are the sweep's"
+        );
+        store.clear();
+        assert_eq!(near(&cache), cells, "a Clear is asked");
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
     /// `set_bound` below the bytes evicts the unheld tiles, the least
     /// recently used first, down to it at once; the held tiles stay.
     #[test]
@@ -2498,6 +2623,22 @@ pub(crate) mod tests {
         let other = LayerChoice::States(vec![([10, 0], false), ([5, 0], true)]);
         assert_eq!(one.options(), other.options());
         assert_ne!(LayerChoice::Absent.options(), PREVIEW_OPTIONS);
+        // a whole weight keeps the tiles on disk:
+        // `printf '\x00\x01\x52\x47\x42\x50\x00\x01W\x02' | shasum -a 256`, its first 8 bytes. A
+        // scaled one is of its number and its ratio, and none of the whole ones.
+        let weighed = |pixels, sixteenths| {
+            let drawn = Drawn {
+                lines: LineWeight::new(pixels).finer(f64::from(sixteenths) / 16.0),
+                ..Drawn::default()
+            };
+            drawn.options()
+        };
+        assert_eq!(weighed(2, 16), 0x0367_e821_53bf_5ce2);
+        let mut weights: Vec<u64> = (1..=8).map(|pixels| weighed(pixels, 16)).collect();
+        weights.extend([weighed(2, 24), weighed(2, 28), weighed(1, 32)]);
+        weights.sort_unstable();
+        weights.dedup();
+        assert_eq!(weights.len(), 11, "a key for each weight");
         // the filter of images in the key. The default keeps every tile on
         // disk; `Off` is a key of its own over the file's layers and over `Absent`.
         // so are the profiles ignored, and transparency off beside them.

@@ -264,8 +264,9 @@ fn center(code: &Code) -> [f64; 2] {
 pub struct Place {
     /// `[x0, y0, x1, y1]` in pixels.
     pub rect: [f64; 4],
-    /// The reading in doubt: its module under 3 pixels, or a failed check under 6. It is nobody's
-    /// fault yet.
+    /// The reading in doubt: its module under 3 pixels, or a failed check at a first look, under 6
+    /// pixels, or with the bars off their widths in one place, as damage leaves them. It is
+    /// nobody's fault yet.
     pub read: Option<Code>,
     /// The resolution of the second look, in ppi: 1200, or 600 for a matrix code, whose rows
     /// drawn with gaps fall apart above it.

@@ -118,9 +118,16 @@ pub(crate) trait Tree {
         None
     }
 
-    /// The widget a pointer press holds, which acts at the release.
-    fn pressed(&self) -> Option<WidgetId> {
+    /// The widget that has the pointer while it is pressed.
+    fn captured(&self) -> Option<WidgetId> {
         None
+    }
+
+    /// The control a pointer press holds, which acts at the release.
+    fn pressed(&self) -> Option<WidgetId> {
+        let id = self.captured()?;
+        let of = self.look(id, crate::content::button_of_bare).flatten();
+        Some(of.unwrap_or(id))
     }
 }
 
@@ -158,7 +165,7 @@ impl Tree for RenderRoot {
         self.focused_widget()
     }
 
-    fn pressed(&self) -> Option<WidgetId> {
+    fn captured(&self) -> Option<WidgetId> {
         self.pointer_capture_target()
     }
 
@@ -218,8 +225,9 @@ pub(crate) fn input_of(action: ErasedAction, open: bool) -> Option<Input> {
 
 /// A text event no widget took: Space holds the lent Hand;
 ///
-/// a key goes to the registry by its chord, else to the tool.
-pub(crate) fn text_event(shell: &mut Shell, window: WindowId, event: &TextEvent) {
+/// a key goes to the registry by its chord, else to the tool; an arrow nobody took moves the page, unless
+/// a control has the focus.
+pub(crate) fn text_event(shell: &mut Shell, window: WindowId, event: &TextEvent, focused: bool) {
     let TextEvent::Keyboard(key) = event else {
         return;
     };
@@ -238,7 +246,10 @@ pub(crate) fn text_event(shell: &mut Shell, window: WindowId, event: &TextEvent)
     if let Some((chord, pressed)) = crate::keys::of(key)
         && (!key.repeat || shell.repeats(chord))
     {
-        shell.key(window, chord, &pressed);
+        let taken = shell.key(window, chord, &pressed);
+        if !taken && !focused {
+            shell.scroll(window, chord);
+        }
     }
 }
 
@@ -444,7 +455,8 @@ pub(crate) mod tests {
             }
             while let Some(event) = harness.pop_root_text_event() {
                 acted = true;
-                text_event(shell, *window, &event);
+                let focused = harness.focused_widget_id().is_some();
+                text_event(shell, *window, &event, focused);
             }
             if !acted {
                 return;

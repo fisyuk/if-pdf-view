@@ -1,5 +1,6 @@
 //! Who draws a window's frame. On a graphics card the
-//! toolkit's Vello draws it by compute shaders. Where the system has no card, its software
+//! toolkit's Vello draws it by compute shaders, and a frame it leaves empty goes to the processor
+//! (`checked.rs`). Where the system has no card, its software
 //! adapter would run those shaders on the processor, many times slower than a rasterizer written
 //! for one: there `imaging_vello_cpu`, the rasterizer of the stored pictures, draws the same
 //! scene, and its pixels are written into the window's texture. The toolkit copies that texture
@@ -9,12 +10,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::timing::Graphics;
-use imaging_vello::VelloRenderer;
 use imaging_vello_cpu::VelloCpuRenderer;
 use imaging_wgpu::{
     TextureRenderer, TextureRendererError, TextureTargetError, TextureViewTarget, wgpu,
@@ -32,8 +33,10 @@ use masonry_winit::winit::event_loop::OwnedDisplayHandle;
 
 use crate::RunError;
 
+mod checked;
 mod screened;
 
+use checked::Checked;
 pub(crate) use screened::{Area, WHOLE, for_window, forget, screened, share, take_conversion};
 
 /// The variable that names the renderer for a test, or for an adapter that calls itself
@@ -84,7 +87,34 @@ pub(crate) fn chosen(info: &wgpu::AdapterInfo) -> DrawnBy {
         }
         Some(word)
     });
-    drawn_by(info.device_type, info.backend, WINDOWS, word.as_deref())
+    let by = match drawn_by(info.device_type, info.backend, WINDOWS, word.as_deref()) {
+        DrawnBy::Card if BY_PROCESSOR.load(Ordering::Relaxed) => DrawnBy::Processor,
+        by => by,
+    };
+    // `watch` has counted the device this is asked for.
+    match NEWEST.load(Ordering::Acquire) > 1 {
+        true => after_a_loss(by, past_the_toolkit()),
+        false => by,
+    }
+}
+
+/// What draws the windows on a device that follows another, where [`drawn_by`] chose `by`; `past`:
+/// whether they are drawn past the toolkit until now. If not, a swap chain was on them, which ends the
+/// system's call for good ([`past_the_toolkit`]), so the pixels go through the windows' textures.
+fn after_a_loss(by: DrawnBy, past: bool) -> DrawnBy {
+    match by {
+        DrawnBy::Window if !past => DrawnBy::Processor,
+        by => by,
+    }
+}
+
+/// Whether the processor draws whatever the adapter is.
+static BY_PROCESSOR: AtomicBool = AtomicBool::new(false);
+
+/// From the next device on the processor draws: the card is lost again and again, perhaps by our
+/// shaders.
+pub(crate) fn draw_by_processor() {
+    BY_PROCESSOR.store(true, Ordering::Relaxed);
 }
 
 /// Whether the windows are drawn past the toolkit ([`DrawnBy::Window`]).
@@ -97,7 +127,7 @@ pub(crate) fn past_the_toolkit() -> bool {
     PAST.load(Ordering::Relaxed)
 }
 
-/// Sets [`past_the_toolkit`]: by the choice, and to `false` by the fallback.
+/// Sets [`past_the_toolkit`]: by the choice for each device, and to `false` by the fallback.
 pub(crate) fn set_past_the_toolkit(past: bool) {
     PAST.store(past, Ordering::Relaxed);
 }
@@ -220,10 +250,156 @@ pub(crate) fn graphics(info: &wgpu::AdapterInfo) -> Graphics {
 /// names another number each time asks for no frame after them.
 const TOLD: usize = 16;
 
-/// Takes the errors of `device`, which would end the program: each text is logged once and asks for
-/// one more frame by `again`, perhaps from another thread. A lost device is only logged: the windows
-/// stand still then.
-pub(crate) fn watch(device: &wgpu::Device, again: impl Fn() + Send + Sync + 'static) {
+/// The number of the newest device [`watch`] took, from 1 on.
+static NEWEST: AtomicU64 = AtomicU64::new(0);
+/// The highest number of a device marked as lost ([`mark_lost`]).
+static LOST: AtomicU64 = AtomicU64::new(0);
+
+/// The newest device, for [`probe`].
+struct Watched {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    /// Turns the event loop.
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Never held over a call into wgpu, which may call back from inside.
+static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
+
+fn watched() -> MutexGuard<'static, Option<Watched>> {
+    WATCHED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether the newest device is lost: nothing is drawn until there is another. A late word
+/// of an older one says nothing of it.
+pub(crate) fn lost() -> bool {
+    let newest = NEWEST.load(Ordering::Acquire);
+    newest > 0 && LOST.load(Ordering::Acquire) == newest
+}
+
+/// What a frame that met the loss of its device unwinds with, to the call into the toolkit
+/// ([`WindowRenderer`]'s drawing).
+pub(crate) struct LostFrame;
+
+/// Marks the device of this number as lost, and tells the program's log once.
+pub(crate) fn mark_lost(number: u64, reason: &str, words: &str) {
+    if LOST.fetch_max(number, Ordering::AcqRel) < number {
+        tracing::error!(reason, words, "the graphics device is lost");
+    }
+}
+
+/// Whether the newest device is lost, asked of the driver by an empty submission: a program at rest
+/// draws no frame that would tell.
+pub(crate) fn probe() -> bool {
+    // Out of the lock before the call: the word of a loss comes inside it.
+    let queue = watched().as_ref().map(|watched| watched.queue.clone());
+    if let Some(queue) = queue {
+        queue.submit(std::iter::empty());
+    }
+    lost()
+}
+
+/// Whether the event loop is to [`probe`] at its next turn.
+static ASKED_PROBE: AtomicBool = AtomicBool::new(false);
+
+/// Asks for a [`probe`] at the event loop's next turn, which it brings: the displays changed, and the
+/// system's word of it may come in the middle of a call into wgpu.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn ask_for_probe() {
+    ASKED_PROBE.store(true, Ordering::Relaxed);
+    let wake = watched().as_ref().map(|watched| watched.wake.clone());
+    if let Some(wake) = wake {
+        wake();
+    }
+}
+
+/// Whether a probe was asked for, once.
+pub(crate) fn take_asked_probe() -> bool {
+    ASKED_PROBE.swap(false, Ordering::Relaxed)
+}
+
+/// Whether the next frame loses its device ([`lose`]).
+static LOSE_IN_FRAME: AtomicBool = AtomicBool::new(false);
+
+/// Loses the newest device on purpose (`app::again::Losing`): at once, between two frames, or once the
+/// next frame is drawn, with the swap chain's picture held.
+pub(crate) fn lose(in_frame: bool) {
+    if in_frame {
+        LOSE_IN_FRAME.store(true, Ordering::Relaxed);
+        return;
+    }
+    if let Some(device) = destroyed() {
+        // Its answer is of the device's end, no more than was asked.
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    }
+}
+
+/// Destroys the newest device and marks it as lost: of a destroyed one no word of a loss comes.
+fn destroyed() -> Option<wgpu::Device> {
+    let device = watched().as_ref().map(|watched| watched.device.clone())?;
+    device.destroy();
+    mark_lost(NEWEST.load(Ordering::Acquire), "on purpose", "");
+    Some(device)
+}
+
+/// The words of `WGPU_BACKEND` for an instance made after a loss on Windows: the backends `asked` for,
+/// without OpenGL. A driver of OpenGL loaded at the start ends the process when it is asked again once
+/// the system started it anew. Where OpenGL alone was asked
+/// for, the others draw: windows drawn another way are better than none.
+pub(crate) fn without_opengl(asked: Option<wgpu::Backends>) -> &'static str {
+    let asked = asked.unwrap_or(wgpu::Backends::all());
+    let of = |backend| asked.contains(backend);
+    match (of(wgpu::Backends::VULKAN), of(wgpu::Backends::DX12)) {
+        (true, false) => "vulkan",
+        (false, true) => "dx12",
+        _ => "vulkan,dx12",
+    }
+}
+
+/// Whether the system has a graphics card now that can draw, by the backends the toolkit asks: with an
+/// instance of its own, for one made before the card came does not know it.
+pub(crate) fn card_there() -> bool {
+    const DRAWING: wgpu::Backends = (wgpu::Backends::VULKAN)
+        .union(wgpu::Backends::METAL)
+        .union(wgpu::Backends::DX12);
+    let asked = wgpu::Backends::from_env();
+    let backends = if cfg!(target_os = "windows") {
+        wgpu::Backends::from_comma_list(without_opengl(asked))
+    } else {
+        asked.unwrap_or(DRAWING)
+    };
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends,
+        ..wgpu::InstanceDescriptor::new_without_display_handle()
+    });
+    let adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    (adapters.iter()).any(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
+}
+
+/// Lets go of the newest device: it is lost, and another is to be made.
+pub(crate) fn forget_device() {
+    let watched = watched().take();
+    drop(watched);
+}
+
+/// Watches the newest `device` and gives it its number. Its errors would end the program: each text
+/// is logged once and asks for one more frame by `again`, perhaps from another thread. Its loss is
+/// marked, and `wake` turns the event loop, where the windows get another device: the word
+/// comes inside the call that failed, on that call's thread.
+pub(crate) fn watch(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    again: impl Fn() + Send + Sync + 'static,
+    wake: impl Fn() + Send + Sync + 'static,
+) -> u64 {
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+    let number = NEWEST.fetch_add(1, Ordering::AcqRel) + 1;
+    let before = watched().replace(Watched {
+        device: device.clone(),
+        queue: queue.clone(),
+        wake: wake.clone(),
+    });
+    drop(before);
     let told = Mutex::new(HashSet::new());
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
         let error = error.to_string();
@@ -235,12 +411,14 @@ pub(crate) fn watch(device: &wgpu::Device, again: impl Fn() + Send + Sync + 'sta
             again();
         }
     }));
-    device.set_device_lost_callback(|reason, words| {
+    device.set_device_lost_callback(move |reason, words| {
         // The program's own end of it is no loss.
         if reason != wgpu::DeviceLostReason::Destroyed {
-            tracing::error!(?reason, words, "the graphics device is lost");
+            mark_lost(number, &format!("{reason:?}"), &words);
+            wake();
         }
     });
+    number
 }
 
 /// Why the toolkit got no graphics device, whose panic said `cause`: it tells a system without a
@@ -376,8 +554,31 @@ impl Processor {
 /// The renderer the toolkit draws every window with; with the processor no Vello is ever made,
 /// since the building of its shaders is most of a start without a card.
 pub(crate) enum WindowRenderer {
-    Card(Box<VelloRenderer>),
+    Card(Card),
     Processor(Box<Processor>, wgpu::Queue),
+}
+
+/// Vello, the largest thing a device holds, and what checks its frames: apart from the toolkit, whose
+/// first state is never dropped and gives no way to its renderer. `None` once it was let go.
+type Card = Rc<RefCell<Option<Box<Checked>>>>;
+
+thread_local! {
+    /// The newest one, in the windows' thread.
+    static CARD: RefCell<Weak<RefCell<Option<Box<Checked>>>>> =
+        const { RefCell::new(Weak::new()) };
+}
+
+/// Lets go of the newest Vello and of all that checks its frames: the device is lost, and the toolkit's
+/// state that has them draws no more.
+pub(crate) fn let_go_of_card() {
+    let card = CARD.with_borrow(Weak::upgrade);
+    let checked = card.and_then(|card| card.borrow_mut().take());
+    drop(checked);
+}
+
+/// The error of a drawing by a Vello that was let go.
+fn no_card() -> TextureTargetError {
+    TextureTargetError::InvalidTarget("the renderer's device is lost")
 }
 
 impl WindowRenderer {
@@ -389,7 +590,10 @@ impl WindowRenderer {
     ) -> Result<WindowRenderer, TextureRendererError> {
         Ok(match by {
             DrawnBy::Card => {
-                WindowRenderer::Card(Box::new(VelloRenderer::create(adapter, device, queue)?))
+                let checked = Box::new(Checked::new(adapter, device, queue)?);
+                let card = Rc::new(RefCell::new(Some(checked)));
+                CARD.set(Rc::downgrade(&card));
+                WindowRenderer::Card(card)
             }
             // Past the toolkit this one draws nothing until the fallback.
             DrawnBy::Processor | DrawnBy::Window => {
@@ -402,7 +606,8 @@ impl WindowRenderer {
 impl ImageRenderer for WindowRenderer {
     fn supported_image_formats(&self) -> Vec<ImageBufferFormat> {
         match self {
-            WindowRenderer::Card(card) => card.supported_image_formats(),
+            WindowRenderer::Card(card) => (card.borrow().as_ref())
+                .map_or_else(Vec::new, |card| card.vello.supported_image_formats()),
             WindowRenderer::Processor(processor, _) => processor.renderer.supported_image_formats(),
         }
     }
@@ -413,7 +618,10 @@ impl ImageRenderer for WindowRenderer {
         target: ImageBufferTarget<'_>,
     ) -> Result<(), ImageRendererError> {
         match self {
-            WindowRenderer::Card(card) => card.render_source_into(source, target),
+            WindowRenderer::Card(card) => match card.borrow_mut().as_mut() {
+                Some(card) => card.vello.render_source_into(source, target),
+                None => Err(ImageRendererError::backend(no_card())),
+            },
             WindowRenderer::Processor(processor, _) => {
                 processor.renderer.render_source_into(source, target)
             }
@@ -435,27 +643,32 @@ impl TextureRenderer for WindowRenderer {
 
     fn supported_texture_formats(&self) -> Vec<wgpu::TextureFormat> {
         match self {
-            WindowRenderer::Card(card) => card.supported_texture_formats(),
+            WindowRenderer::Card(card) => (card.borrow().as_ref())
+                .map_or_else(Vec::new, |card| card.vello.supported_texture_formats()),
             WindowRenderer::Processor(..) => vec![wgpu::TextureFormat::Rgba8Unorm],
         }
     }
 
+    /// Where the device is lost by the end of the drawing, this leaves by unwinding: the toolkit holds
+    /// the swap chain's picture, which wgpu gives back only so, and the drop of a swap chain that keeps
+    /// one panics on Vulkan. No panic hook is called; `app::again` catches it.
     fn render_source_into_texture(
         &mut self,
         source: &mut dyn RenderSource,
         target: TextureViewTarget,
     ) -> Result<(), TextureRendererError> {
-        match self {
-            WindowRenderer::Card(card) => kept(screened(source, |source| {
-                timed(|| card.render_source_into_texture(source, target))
-            })),
+        let drawn = match self {
+            WindowRenderer::Card(card) => match card.borrow_mut().as_mut() {
+                Some(card) => Ok(screened(source, |source| card.draw(source, target))),
+                None => Err(no_card()),
+            },
             // Only the accessibility step gets here; an error keeps the toolkit from presenting.
-            WindowRenderer::Processor(..) if past_the_toolkit() => Err(
-                TextureRendererError::Target(TextureTargetError::InvalidTarget(
+            WindowRenderer::Processor(..) if past_the_toolkit() => {
+                Err(TextureTargetError::InvalidTarget(
                     "the window is drawn past the toolkit: no fault, nothing to show here",
-                )),
-            ),
-            WindowRenderer::Processor(processor, queue) => kept(screened(source, |source| {
+                ))
+            }
+            WindowRenderer::Processor(processor, queue) => Ok(screened(source, |source| {
                 timed(|| {
                     processor
                         .draw(source, target.width, target.height)
@@ -463,7 +676,15 @@ impl TextureRenderer for WindowRenderer {
                     processor.put(queue, target.view.texture())
                 })
             })),
+        };
+        if LOSE_IN_FRAME.swap(false, Ordering::Relaxed) {
+            // No poll: it would give the picture back before the thread unwinds.
+            destroyed();
         }
+        if lost() {
+            std::panic::resume_unwind(Box::new(LostFrame));
+        }
+        kept(drawn.map_err(TextureRendererError::Target)?)
     }
 
     /// The toolkit never asks for a texture of the renderer's own; the processor makes none.
@@ -474,7 +695,10 @@ impl TextureRenderer for WindowRenderer {
         height: u32,
     ) -> Result<wgpu::Texture, TextureRendererError> {
         match self {
-            WindowRenderer::Card(card) => card.render_source_texture(source, width, height),
+            WindowRenderer::Card(card) => match card.borrow_mut().as_mut() {
+                Some(card) => card.vello.render_source_texture(source, width, height),
+                None => Err(TextureRendererError::Target(no_card())),
+            },
             WindowRenderer::Processor(..) => Err(TextureRendererError::Target(
                 TextureTargetError::InvalidTarget("the processor draws into a texture given to it"),
             )),
@@ -552,7 +776,7 @@ fn covered(at: u32, from: u32, to: u32) -> impl Iterator<Item = (usize, u64)> {
 /// Straight-alpha RGBA rows of `width × height` shrunk to `w × h`: each pixel the mean of the
 /// source pixels it covers, weighted by the covered area, and the colors by alpha too, so that a
 /// transparent pixel adds none. Exact integer sums; the rows are shared among the cores.
-fn shrunk(width: u32, height: u32, rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+pub(crate) fn shrunk(width: u32, height: u32, rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     let row = 4 * w as usize;
     let mut out = vec![0; row * h as usize];
     if out.is_empty() {
@@ -640,16 +864,17 @@ pub(crate) fn thumbnail(width: u32, height: u32, rgba: &[u8], side: u32) -> (u32
 /// A test's own graphics device, one at a time in the program: the software driver of Linux (Mesa
 /// 26.2.4, lavapipe) crashes now and then when two threads make and drop their devices together (20
 /// of 2845 runs of the two tests below; none of 3073 one after the other). Bind both parts: the
-/// guard goes after the device and all that is made of it.
+/// guard goes after the device and all that is made of it. It comes with no loss marked: the mark is
+/// the program's, and one left by a test before would unwind this one's frame.
 #[cfg(test)]
 pub(crate) fn one_device() -> (
     std::sync::MutexGuard<'static, ()>,
     imaging_wgpu::HeadlessDevice,
 ) {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let one = ONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    forget_device();
+    LOST.store(0, Ordering::Release);
     let headless = pollster::block_on(imaging_wgpu::request_headless_device())
         .expect("an adapter and its device");
     (one, headless)
@@ -669,15 +894,12 @@ mod tests {
     use masonry::peniko::Color;
 
     use super::{
-        DrawnBy, WindowRenderer, drawn_by, no_picture, one_device, set_past_the_toolkit,
-        take_refused, watch,
+        DrawnBy, LostFrame, WindowRenderer, after_a_loss, drawn_by, forget_device, lost, mark_lost,
+        no_picture, one_device, set_past_the_toolkit, take_refused, watch, without_opengl,
     };
 
-    /// a scene the library refuses is no error to the toolkit, its reason kept for the
-    /// log and taken once; past the toolkit the error stays, to keep it from presenting.
-    #[test]
-    fn a_refused_frame_is_kept() {
-        let (_one, headless) = one_device();
+    /// The renderer of the processor on a device, and a texture's view it draws into.
+    fn on_a_texture(headless: imaging_wgpu::HeadlessDevice) -> (WindowRenderer, wgpu::TextureView) {
         let texture = headless.device.create_texture(&wgpu::TextureDescriptor {
             label: None,
             size: wgpu::Extent3d {
@@ -693,13 +915,63 @@ mod tests {
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut renderer = WindowRenderer::of(
+        let renderer = WindowRenderer::of(
             DrawnBy::Processor,
             headless.adapter,
             headless.device,
             headless.queue,
-        )
-        .expect("the renderer");
+        );
+        (renderer.expect("the renderer"), view)
+    }
+
+    /// a frame whose device is lost leaves by unwinding, by which alone the swap chain gets
+    /// its picture back; one on a living device returns, a refused one too.
+    #[test]
+    fn a_frame_on_a_lost_device_unwinds() {
+        /// What the toolkit holds over the drawing, as wgpu's picture of the swap chain.
+        struct Picture<'a>(&'a std::cell::Cell<Option<bool>>);
+        impl Drop for Picture<'_> {
+            fn drop(&mut self) {
+                self.0.set(Some(std::thread::panicking()));
+            }
+        }
+        let (_one, headless) = one_device();
+        let number = watch(&headless.device, &headless.queue, || {}, || {});
+        let (mut renderer, view) = on_a_texture(headless);
+        let mut frame = |rect: Rect| {
+            let mut scene = Scene::new();
+            Painter::new(&mut scene).fill_rect(rect, Color::BLACK);
+            let unwound = std::cell::Cell::new(None);
+            let left = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _picture = Picture(&unwound);
+                let target = TextureViewTarget::new(&view, 16, 16);
+                renderer.render_source_into_texture(&mut scene, target)
+            }));
+            let of_the_loss = left.as_ref().is_err_and(|cause| cause.is::<LostFrame>());
+            (
+                left.is_ok_and(|drawn| drawn.is_ok()),
+                of_the_loss,
+                unwound.get(),
+            )
+        };
+        let good = Rect::new(4.0, 4.0, 8.0, 8.0);
+        let refused = Rect::new(8.0, 8.0, 4.0, 4.0);
+        assert_eq!(frame(good), (true, false, Some(false)));
+        assert_eq!(frame(refused), (true, false, Some(false)));
+        assert!(take_refused().is_some(), "kept for the logs");
+        mark_lost(number, "Unknown", "");
+        assert_eq!(frame(good), (false, true, Some(true)));
+        assert_eq!(frame(refused), (false, true, Some(true)));
+        assert_eq!(take_refused(), None, "a loss is no refusal");
+        forget_device();
+    }
+
+    /// a scene the library refuses is no error to the toolkit, its reason kept for the
+    /// log and taken once; past the toolkit the error stays, to keep it from presenting.
+    #[test]
+    fn a_refused_frame_is_kept() {
+        let (_one, headless) = one_device();
+        let (mut renderer, view) = on_a_texture(headless);
         let mut scene = Scene::new();
         Painter::new(&mut scene).fill_rect(Rect::new(8.0, 8.0, 4.0, 4.0), Color::BLACK);
         let mut frame = || {
@@ -728,9 +1000,10 @@ mod tests {
         let asked = |over: std::ops::RangeInclusive<u32>| {
             let frames = Arc::new(AtomicUsize::new(0));
             let count = frames.clone();
-            watch(&headless.device, move || {
+            let again = move || {
                 count.fetch_add(1, Ordering::Relaxed);
-            });
+            };
+            watch(&headless.device, &headless.queue, again, || {});
             for by in over {
                 for _ in 0..2 {
                     let _ = headless.device.create_texture(&wgpu::TextureDescriptor {
@@ -753,6 +1026,34 @@ mod tests {
         };
         assert_eq!(asked(1..=1), 1, "the same error twice");
         assert_eq!(asked(1..=17), 16);
+    }
+
+    /// the loss is the newest device's alone, and one dropped in peace is no loss.
+    #[test]
+    fn a_loss_is_the_newest_devices() {
+        let (_one, older) = one_device();
+        let another = || {
+            pollster::block_on(imaging_wgpu::request_headless_device())
+                .expect("an adapter and its device")
+        };
+        let watched =
+            |of: &imaging_wgpu::HeadlessDevice| watch(&of.device, &of.queue, || {}, || {});
+        let first = watched(&older);
+        assert!(!lost(), "no word came");
+        let newer = another();
+        let second = watched(&newer);
+        mark_lost(first, "Unknown", "a late word");
+        assert!(!lost(), "the older one's word");
+        mark_lost(second, "Unknown", "");
+        assert!(lost(), "the newer one's");
+
+        let peaceful = another();
+        watched(&peaceful);
+        assert!(!lost(), "another device is there");
+        peaceful.device.destroy();
+        let _ = peaceful.device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(!lost(), "dropped in peace");
+        forget_device();
     }
 
     /// the surface is set up again after a long frame with no picture, never past the
@@ -783,9 +1084,20 @@ mod tests {
     /// the software adapter alone goes to the processor, straight
     /// to the window only where it is Windows' own by DX12; a card built in or virtual stays the
     /// card's; the environment's word wins, an unknown one counts as none, as `window` does off
-    /// Windows.
+    /// Windows. after a loss, straight to the window only where it was so before.
     #[test]
     fn who_draws() {
+        let (card, processor, window) = (DrawnBy::Card, DrawnBy::Processor, DrawnBy::Window);
+        for (by, past, then) in [
+            (window, true, window),
+            (window, false, processor),
+            (processor, true, processor),
+            (processor, false, processor),
+            (card, true, card),
+            (card, false, card),
+        ] {
+            assert_eq!(after_a_loss(by, past), then, "{by:?}, past before: {past}");
+        }
         let systems = [
             (Backend::Dx12, true),
             (Backend::Vulkan, true),
@@ -1047,5 +1359,21 @@ mod tests {
             (aspect - 4_000.0 / 3_000.0).abs() < 2.0 / f64::from(height),
             "{width} × {height}"
         );
+    }
+
+    /// A person's own backends are kept after a loss on Windows, but never OpenGL.
+    #[test]
+    fn no_opengl_after_a_loss_on_windows() {
+        let table = [
+            (None, "vulkan,dx12"),
+            (Some("gl,vulkan,dx12"), "vulkan,dx12"),
+            (Some("vulkan,gl"), "vulkan"),
+            (Some("dx12"), "dx12"),
+            (Some("gl"), "vulkan,dx12"),
+        ];
+        for (asked, left) in table {
+            let backends = asked.map(wgpu::Backends::from_comma_list);
+            assert_eq!(without_opengl(backends), left, "{asked:?}");
+        }
     }
 }

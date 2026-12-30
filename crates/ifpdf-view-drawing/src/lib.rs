@@ -135,8 +135,8 @@ pub use screen::screen_testing;
 pub use screen::{DITHER, ScreenError, ScreenTable};
 pub use shift::{GAP, OVERLAP, Offsets, Part, faults, moved, part, printed, printed_cells};
 pub use store::{
-    DiskPlace, ENGINE_REV, Found as FoundBeside, LevelCells, Queued, StoredLevel, TILE_DISK_BYTES,
-    TILE_FORMAT, TileStore,
+    AccessLists, DiskPlace, ENGINE_REV, Found as FoundBeside, LevelCells, Own, Queued, StoredLevel,
+    TILE_DISK_BYTES, TILE_FORMAT, TileStore,
 };
 pub use tiles::{
     AroundCall, CacheStats, Drawn, Dropped, FREED_AT_ONCE, GROUND_PIXELS, GROUND_SIDE, ImageFilter,

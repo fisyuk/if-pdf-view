@@ -469,6 +469,8 @@ impl Deletion {
 
     /// Goes on with the lists for a slice, one name or file at least.
     pub fn slice(&mut self, shared: &Shared, index: &mut Index) {
+        #[cfg(test)]
+        shared.stall.pass();
         let started = Instant::now();
         while !self.is_empty() {
             shared.goes();

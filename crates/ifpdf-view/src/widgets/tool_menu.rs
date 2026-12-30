@@ -12,17 +12,18 @@
 //! The menu of a text field is one too, attached to the text: it takes no focus and sets the
 //! text's back at a press, gets its keys from the text ([`ToolMenu::lent_key`]) and tells it how it
 //! closed. That of the help page is attached to the page, which has no keys to lend: it takes
-//! the focus by [`Shown`] and gives it back to who had it.
+//! the focus by [`Shown`] and gives it back to who had it. That of a row in a window that keeps the
+//! menu itself takes it so too, and says [`Closed`] as a tool's.
 
 use ifpdf_view_commands::Invocation;
-use masonry::accesskit::{Node, Role};
+use masonry::accesskit::{Action, Node, Role};
 use masonry::core::{
-    AccessCtx, ChildrenIds, EventCtx, KeyboardEvent, LayoutCtx, MeasureCtx, NewWidget, PaintCtx,
-    PointerButton, PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx,
-    Subwindow, TextEvent, Update, UpdateCtx, Widget, WidgetId, WidgetMut,
+    AccessCtx, AccessEvent, ChildrenIds, EventCtx, KeyboardEvent, LayoutCtx, MeasureCtx, NewWidget,
+    PaintCtx, PointerButton, PointerButtonEvent, PointerEvent, PropertiesMut, PropertiesRef,
+    RegisterCtx, Subwindow, TextEvent, Update, UpdateCtx, Widget, WidgetId, WidgetMut,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{Axis, Point, Size};
+use masonry::kurbo::{Axis, Point, Rect, Size};
 use masonry::layout::{LenReq, Length};
 use tracing::{Span, trace_span};
 
@@ -40,39 +41,41 @@ const OVERLAP: f64 = 4.0;
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Closed(pub Option<Invocation>);
 
-/// The menu of the help page is in the window: it is to have the focus now, which no widget can take
+/// The menu of the help page, or of a row, is in the window: it is to have the focus now, which no widget can take
 /// for itself while it is added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Shown;
 
-/// The text a menu is of.
+/// What a menu is of, where it is no tool's.
 #[derive(Clone, Copy, Debug)]
 enum Of {
     /// A field, which keeps the focus.
     Field(WidgetId),
     /// The help page, and the widget with the focus before.
     Page(WidgetId, Option<WidgetId>),
+    /// A row of a window that keeps the menu itself.
+    Row,
 }
 
 /// Where the menu's column and its submenu's stand in a window of `window`'s size:
-/// the menu's top left at `at`; where it has no room below, above the point; moved to end
-/// [`MARGIN`] inside the window. `sub`: the submenu's size and its row's top in the menu; it
+/// under the box `of`, its left edge at the box's; where it has no room below, above the box; moved to
+/// end [`MARGIN`] inside the window. A click's box has no size. `sub`: the submenu's size and its row's top in the menu; it
 /// stands right of the menu, [`OVERLAP`] over it, its top [`OVERLAP`] above the row's; where it
 /// has no room there, left of the menu; moved up to end [`MARGIN`] inside the window.
 pub(crate) fn place(
     menu: Size,
     sub: Option<(Size, f64)>,
-    at: Point,
+    of: Rect,
     window: Size,
 ) -> (Point, Option<Point>) {
     let inside = |from: f64, length: f64, room: f64| from.min(room - MARGIN - length).max(MARGIN);
-    let y = if at.y + menu.height > window.height - MARGIN {
-        at.y - menu.height
+    let y = if of.y1 + menu.height > window.height - MARGIN {
+        of.y0 - menu.height
     } else {
-        at.y
+        of.y1
     };
     let menu_at = Point::new(
-        inside(at.x, menu.width, window.width),
+        inside(of.x0, menu.width, window.width),
         inside(y, menu.height, window.height),
     );
     let sub_at = sub.map(|(size, row)| {
@@ -92,8 +95,8 @@ pub(crate) fn place(
 pub(crate) struct ToolMenu {
     menus: Vec<BarMenu>,
     nav: Nav,
-    /// The point it opened at, in the window.
-    at: Point,
+    /// The box it opened at, in the window.
+    at: Rect,
     columns: Vec<Column>,
     /// The row of the menu whose submenu the second column shows.
     sub_of: Option<usize>,
@@ -106,7 +109,7 @@ pub(crate) struct ToolMenu {
 }
 
 impl ToolMenu {
-    pub(crate) fn new(rows: Vec<Row>, at: Point) -> ToolMenu {
+    pub(crate) fn new(rows: Vec<Row>, at: Rect) -> ToolMenu {
         let mut menu = ToolMenu {
             menus: vec![BarMenu {
                 title: String::new(),
@@ -128,10 +131,26 @@ impl ToolMenu {
         menu
     }
 
+    /// What it is of, for a screen reader.
+    pub(crate) fn named(mut self, name: String) -> ToolMenu {
+        if let Some(menu) = self.menus.first_mut() {
+            menu.title = name;
+        }
+        self
+    }
+
     /// The menu of the text field `text`.
     pub(crate) fn of_text(rows: Vec<Row>, at: Point, text: WidgetId) -> ToolMenu {
         ToolMenu {
             of: Some(Of::Field(text)),
+            ..ToolMenu::new(rows, Rect::from_origin_size(at, Size::ZERO))
+        }
+    }
+
+    /// The menu of a row with the box `at`, in a window that keeps the menu itself.
+    pub(crate) fn of_row(rows: Vec<Row>, at: Rect) -> ToolMenu {
+        ToolMenu {
+            of: Some(Of::Row),
             ..ToolMenu::new(rows, at)
         }
     }
@@ -145,7 +164,7 @@ impl ToolMenu {
     ) -> ToolMenu {
         ToolMenu {
             of: Some(Of::Page(page, back)),
-            ..ToolMenu::new(rows, at)
+            ..ToolMenu::new(rows, Rect::from_origin_size(at, Size::ZERO))
         }
     }
 
@@ -181,16 +200,18 @@ impl ToolMenu {
     /// The columns the mark asks for: the menu's, and its open submenu's.
     fn made(&mut self) -> Vec<Column> {
         let rows = self.menus.first().map_or(&[][..], |menu| &menu.rows[..]);
-        let mut columns = vec![Column::new(rows, self.nav.hot.first().copied())];
-        let mut sub_of = None;
-        if let Some(row) = self.nav.hot.first().copied()
-            && let Some(Row::Submenu { rows: sub, .. }) = rows.get(row)
-        {
-            columns.push(Column::new(sub, self.nav.hot.get(1).copied()));
-            sub_of = Some(row);
-        }
-        self.sub_of = sub_of;
-        columns
+        let hot = self.nav.hot.first().copied();
+        let sub = hot.and_then(|row| match rows.get(row) {
+            Some(Row::Submenu { rows, .. }) => {
+                let column = Column::menu(rows, self.nav.hot.get(1).copied(), None);
+                Some((row, column))
+            }
+            _ => None,
+        });
+        self.sub_of = sub.as_ref().map(|(row, _)| *row);
+        let told = sub.as_ref().map(|(row, sub)| (*row, sub.told().0));
+        let menu = Column::menu(rows, hot, told);
+        [menu].into_iter().chain(sub.map(|(_, sub)| sub)).collect()
     }
 
     /// Brings the columns to the mark: made again where the open submenu changes, else marked.
@@ -205,6 +226,7 @@ impl ToolMenu {
                 column.hot = menu.nav.hot.get(index).copied();
             }
             this.ctx.request_paint_only();
+            this.ctx.request_accessibility_update();
             return;
         }
         let columns = menu.made();
@@ -281,7 +303,7 @@ impl ToolMenu {
                         Sheet::menu_over(&mut page.downcast(), run);
                     });
                 }
-                None => ctx.submit_action::<Closed>(Closed(run)),
+                Some(Of::Row) | None => ctx.submit_action::<Closed>(Closed(run)),
             }
         }
     }
@@ -393,8 +415,30 @@ impl Widget for ToolMenu {
         }
     }
 
+    /// A screen reader's press of a row picks it, as the pointer's does.
+    fn on_access_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _: &mut PropertiesMut<'_>,
+        event: &AccessEvent,
+    ) {
+        let row = |column: usize| self.columns.get(column)?.row_of(ctx.target());
+        let path = match (row(0), row(1), self.sub_of) {
+            (Some(row), ..) => Some(vec![row]),
+            (None, Some(row), Some(of)) => Some(vec![of, row]),
+            _ => None,
+        };
+        if event.action == Action::Click
+            && let Some(path) = path
+        {
+            let step = self.nav.pick(&self.menus, &path);
+            self.step(ctx, step);
+            ctx.set_handled();
+        }
+    }
+
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _: &mut PropertiesMut<'_>, event: &Update) {
-        if matches!(event, Update::WidgetAdded) && self.page().is_some() {
+        if matches!(event, Update::WidgetAdded) && matches!(self.of, Some(Of::Page(..) | Of::Row)) {
             ctx.submit_untyped_action(Box::new(Shown));
         }
     }
@@ -463,7 +507,22 @@ impl Widget for ToolMenu {
         Role::Menu
     }
 
-    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _node: &mut Node) {}
+    /// Its rows, those of an open submenu under the row that opens it, and the marked one.
+    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
+        if let Some(menu) = self.menus.first() {
+            node.set_label(menu.title.clone());
+        }
+        if let Some(column) = self.columns.first() {
+            let (ids, rows) = column.told();
+            node.set_size_of_set(rows);
+            node.set_children(ids);
+        }
+        let last = self.nav.hot.len().checked_sub(1);
+        let hot = last.and_then(|at| self.columns.get(at)?.option(*self.nav.hot.get(at)?));
+        if let Some(hot) = hot {
+            node.set_active_descendant(hot.into());
+        }
+    }
 
     fn children_ids(&self) -> ChildrenIds {
         let mut ids = ChildrenIds::new();
@@ -494,8 +553,8 @@ impl Subwindow for ToolMenu {
 }
 
 /// A new menu's widget.
-pub(crate) fn new(rows: Vec<Row>, at: Point) -> NewWidget<ToolMenu> {
-    NewWidget::new(ToolMenu::new(rows, at))
+pub(crate) fn new(rows: Vec<Row>, at: Rect, name: String) -> NewWidget<ToolMenu> {
+    NewWidget::new(ToolMenu::new(rows, at).named(name))
 }
 
 #[cfg(test)]
@@ -509,7 +568,7 @@ mod tests {
         let window = Size::new(1200.0, 750.0);
         let (menu, sub) = (Size::new(200.0, 172.0), Size::new(120.0, 200.0));
         let row = 4.0 + 3.0 * 24.0;
-        let at = |x: f64, y: f64| place(menu, Some((sub, row)), Point::new(x, y), window);
+        let at = |x: f64, y: f64| place(menu, Some((sub, row)), Rect::new(x, y, x, y), window);
         // Room everywhere: the menu at the point, the submenu right of it, 72 below its top.
         let (m, s) = at(100.0, 100.0);
         let s = s.expect("a submenu");
@@ -526,5 +585,21 @@ mod tests {
         let s = s.expect("a submenu");
         assert_eq!(m.y, 528.0);
         assert_eq!(s.y + sub.height, 746.0);
+        // A thing with a height, 24: the menu under it, over it at the bottom, and by the top
+        // under it again; its submenu goes with it.
+        let of = |y: f64| {
+            place(
+                menu,
+                Some((sub, row)),
+                Rect::new(100.0, y, 300.0, y + 24.0),
+                window,
+            )
+        };
+        for (y, top) in [(100.0, 124.0), (700.0, 528.0), (0.0, 24.0), (550.0, 574.0)] {
+            let (m, s) = of(y);
+            assert_eq!(m, Point::new(100.0, top), "a thing at {y}");
+            assert_eq!(s.expect("a submenu").x, 300.0 - OVERLAP);
+        }
+        assert_eq!(of(551.0).0.y, 551.0 - menu.height, "no room under it");
     }
 }

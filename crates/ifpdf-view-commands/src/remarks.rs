@@ -129,8 +129,12 @@ fn in_crop(boxes: &PageBoxes, place: PageRect) -> bool {
     meter::cut(shown, ends).is_some()
 }
 
-/// `text` with each run of characters that disturb it a space ([`disturbs`]).
-fn undisturbed(text: &str) -> String {
+/// `text` with each run of characters that disturb it a space ([`disturbs`]); one with none of them
+/// is given back as it came.
+pub(crate) fn undisturbed(text: String) -> String {
+    if !text.contains(disturbs) {
+        return text;
+    }
     let mut out = String::with_capacity(text.len());
     let mut run = false;
     for c in text.chars() {
@@ -145,6 +149,20 @@ fn undisturbed(text: &str) -> String {
     out
 }
 
+/// [`undisturbed`] a line at a time: a line feed stays, a carriage return before it goes.
+pub(crate) fn undisturbed_lines(text: String) -> String {
+    if !text.contains(|c| c != '\n' && disturbs(c)) {
+        return text;
+    }
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    let last = lines.pop();
+    let lines = lines
+        .into_iter()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line));
+    let lines = lines.chain(last).map(|line| undisturbed(line.to_string()));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
 /// A remark's text with its arguments and plain texts [`undisturbed`]: they are names out of a file.
 /// The messages of the extension's own table stay as their author wrote them.
 pub(crate) fn clean(text: wire::Text) -> wire::Text {
@@ -153,10 +171,10 @@ pub(crate) fn clean(text: wire::Text) -> wire::Text {
         wire::Text::Message { key, args } => wire::Text::Message {
             key,
             args: (args.into_iter())
-                .map(|(name, value)| (name, undisturbed(&value)))
+                .map(|(name, value)| (name, undisturbed(value)))
                 .collect(),
         },
-        wire::Text::Plain(text) => wire::Text::Plain(undisturbed(&text)),
+        wire::Text::Plain(text) => wire::Text::Plain(undisturbed(text)),
         wire::Text::Join(texts) => wire::Text::Join(texts.into_iter().map(clean).collect()),
     }
 }
@@ -466,7 +484,7 @@ fn intent<'a>(intent: &'a IntentData, called: &mut Vec<(String, &'a IntentData)>
 /// A name out of the file for a sentence: [`undisturbed`] and of [`NAME_MAX`] characters at most;
 /// none of a blank one.
 pub(crate) fn named(name: &str) -> Option<String> {
-    let name = undisturbed(name);
+    let name = undisturbed(name.to_string());
     let name = name.trim();
     let mut cut: String = name.chars().take(NAME_MAX).collect();
     if cut.len() < name.len() {

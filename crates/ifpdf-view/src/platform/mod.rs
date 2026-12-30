@@ -1,5 +1,7 @@
 //! What a platform needs beyond the windowing layer.
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+pub(crate) mod access_list;
 pub(crate) mod alt_hold;
 pub(crate) mod browse;
 pub(crate) mod display;
@@ -16,6 +18,7 @@ pub(crate) mod over;
 pub(crate) mod package;
 #[cfg(target_os = "windows")]
 pub(crate) mod pipe;
+pub(crate) mod pointer;
 pub(crate) mod pressure;
 #[cfg(target_os = "windows")]
 pub(crate) mod priority;
@@ -24,6 +27,8 @@ pub(crate) mod reveal;
 pub(crate) mod screen_color;
 #[cfg(target_os = "linux")]
 pub(crate) mod session_bus;
+#[cfg(target_os = "macos")]
+pub(crate) mod socket;
 pub(crate) mod system;
 #[cfg(target_os = "linux")]
 pub(crate) mod wayland;

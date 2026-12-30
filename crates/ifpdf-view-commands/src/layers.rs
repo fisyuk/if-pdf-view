@@ -19,6 +19,7 @@ use crate::Error;
 use crate::extension::Registrar;
 use crate::info::InfoState;
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, Spec};
+use crate::session::objects::MembersShown;
 use crate::session::{RunContext, Session, WindowId};
 
 pub const LAYER_VISIBLE: CommandId = CommandId::new("layer.visible");
@@ -122,6 +123,41 @@ impl ViewLayers {
             folded,
             choice: LayerChoice::default(),
         }
+    }
+
+    /// This state in a version that adds to this one, by its information `new` and the `old` one: as
+    /// [`ViewLayers::crossed`], but a layer is found again by its object, which an addition does not
+    /// renumber (ISO 32000-2, 7.5.6), wherever it stands in the list now. What is gone falls away; the
+    /// one alone hides what is new, as it hides every other.
+    pub(crate) fn carried(&self, old: Option<&FileInfo>, new: Option<&FileInfo>) -> ViewLayers {
+        let crossed = self.crossed(old, new);
+        let was = old.and_then(|info| info.configuration(self.configuration).ok());
+        let now = new.and_then(|info| info.configuration(crossed.configuration).ok());
+        let (Some(was), Some(now), true) = (was, now, crossed.configuration == self.configuration)
+        else {
+            return crossed;
+        };
+        let to = |item: usize| {
+            let id = was.items.get(item)?.id;
+            now.items.iter().position(|layer| layer.id == id)
+        };
+        let mut carried = ViewLayers {
+            configuration: crossed.configuration,
+            folded: crossed.folded,
+            ..ViewLayers::default()
+        };
+        let beneath = (self.alone.as_ref()).map_or(&self.changes, |(_, replaced)| replaced);
+        for (item, on) in beneath {
+            if let Some(item) = to(*item) {
+                carried.put(now, item, *on);
+            }
+        }
+        if let Some(item) = self.alone().and_then(to) {
+            // Refused where the new version locks it: what stood beneath shows then.
+            let _ = carried.show_alone(now, item);
+        }
+        carried.all = self.all;
+        carried
     }
 
     /// Whether the node at `path` is folded.
@@ -367,15 +403,36 @@ fn configurations(info: &FileInfo) -> (Vec<Option<&str>>, usize) {
     (names, info.configurations_left())
 }
 
+/// The layers a window shows, for [`hidden`]: its choice, with what the engine shows of the
+/// membership dictionaries of its document under that choice where it is read. The session alone
+/// makes it ([`Session::shown_layers`]), so no caller leaves the answers out.
+pub(crate) struct ShownLayers<'a> {
+    choice: &'a LayerChoice,
+    members: Option<&'a MembersShown>,
+}
+
+impl<'a> ShownLayers<'a> {
+    #[cfg(test)]
+    pub(crate) fn of(choice: &'a LayerChoice, members: Option<&'a MembersShown>) -> Self {
+        ShownLayers { choice, members }
+    }
+}
+
 /// Whether the layers a window shows, `shown`, hide a form placed under the optional content `oc`,
 /// whose layers are indexes into `listed`: one hidden
 /// entry hides it. An entry with no layer switched from print is as it prints; a switched group, whose
-/// given state is not the one `/D` prints, is the other way round. Nothing is claimed where the answer
-/// is not known: an entry the engine could not read, and a membership dictionary with a layer given,
-/// whose `printed` does not turn over with it and may turn over though its layer is given as it
-/// prints: the engine reads `/P` without `/AS` then.
-pub(crate) fn hidden(oc: &[info::FormOc], listed: &[info::LayerData], shown: &LayerChoice) -> bool {
-    let states = match shown {
+/// given state is not the one `/D` prints, is the other way round; a membership dictionary with a layer
+/// given is as the engine shows it under the choice: its `printed`
+/// does not turn over with the layer and may turn over though the layer is given as it prints, as the
+/// engine reads `/P` without `/AS` then. Nothing is claimed where the answer is not known:
+/// an entry the engine could not read, such a dictionary not read yet, and a direct one, which has no
+/// object to ask by.
+pub(crate) fn hidden(
+    oc: &[info::FormOc],
+    listed: &[info::LayerData],
+    shown: &ShownLayers<'_>,
+) -> bool {
+    let states = match shown.choice {
         LayerChoice::Absent => return false,
         LayerChoice::Document => &[][..],
         LayerChoice::States(states) => states.as_slice(),
@@ -392,7 +449,11 @@ pub(crate) fn hidden(oc: &[info::FormOc], listed: &[info::LayerData], shown: &La
         };
         let mut given = entry.layers.iter().filter_map(given);
         if entry.membership {
-            given.next().is_none() && !printed
+            if given.next().is_none() {
+                return !printed;
+            }
+            let answers = entry.object.zip(shown.members);
+            answers.and_then(|(object, members)| members.get(&object)) == Some(&false)
         } else {
             given.any(|switched| switched) == printed
         }
@@ -518,6 +579,14 @@ impl Session {
             InfoState::Ready(info) => Some(Arc::clone(info)),
             _ => None,
         }
+    }
+
+    /// The layers a window shows, for [`hidden`]; none for a window without a document.
+    pub(crate) fn shown_layers(&self, window: WindowId) -> Option<ShownLayers<'_>> {
+        let view = self.view(window)?;
+        let choice = view.layers().choice();
+        let members = self.members_shown(window, view.document?, choice);
+        Some(ShownLayers { choice, members })
     }
 
     /// The status line's layers parts of a window.

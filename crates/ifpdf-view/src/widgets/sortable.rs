@@ -2,12 +2,14 @@
 //! 24, each named by its key. A primary press on a row (a Control-press goes on: on macOS it is a
 //! right click) moved more than 4 px vertically drags it: the row follows the pointer at half
 //! opacity, a 2-px line marks the gap nearest the pointer, above the first row the first gap,
-//! below the last the last. The release says [`Dropped`], the place the row takes after its
+//! below the last the last. The release says [`Sorted::Dropped`], the place the row takes after its
 //! removal, and where it was let go; the section's [`DropArea`] lets it go on only when let go
 //! inside the section, and the frame only inside the side panel. The same place says nothing.
 //! While the pointer is within a row of an edge of the scroll around the list, or past it, and has
 //! moved toward that edge since the press, the list scrolls under it as far as its own end.
 //!
+//! With the focus on a row the system's own keys for a list ([`moves_item`]) move it a place up or
+//! down, a held key on and on, and say [`Sorted::Moved`]; at the list's end they say nothing.
 //! Escape cancels a drag and goes no further; a drag's end gives the focus back. A press on a
 //! swatch leaves it the pointer it captured, so its click still opens the picker; its moves and
 //! a dragged release come here as they bubble.
@@ -30,6 +32,9 @@ use tracing::{Span, trace_span};
 
 use super::icon::CURRENT;
 use super::ink_row::ROW;
+use crate::keys::moves_item;
+use crate::menu::Platform;
+
 use super::scroll::{PULL, PULL_MORE, PULL_STEP, Scroll};
 
 /// The vertical move that makes a press a drag, logical pixels.
@@ -37,13 +42,13 @@ pub(crate) const THRESHOLD: f64 = 4.0;
 /// The side panel's background at half opacity: laid over the dragged row.
 const HALF: Color = Color::from_rgba8(0x29, 0x29, 0x29, 0x80);
 
-/// A row let go at a new place: its key, its place after its removal (1-based), the release
-/// point in the window.
+/// A row took a new place: its key and its place after its removal, 1-based.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Dropped {
-    pub key: String,
-    pub to: usize,
-    pub at: Point,
+pub(crate) enum Sorted {
+    /// Let go there by the pointer, at this point in the window.
+    Dropped { key: String, to: usize, at: Point },
+    /// Moved there by a key.
+    Moved { key: String, to: usize },
 }
 
 /// A press on a row: the row, the pointer's local y at the press, its distance from the row's top
@@ -72,8 +77,11 @@ pub(crate) struct Sortable {
     seen: Option<(Rect, f64)>,
     /// An Escape canceled a drag: its release is taken too.
     escaped: bool,
-    /// What it is called for a screen reader.
+    /// Whose keys move a row.
+    platform: Platform,
+    /// What it is called for a screen reader, and what it says of its keys.
     name: String,
+    about: String,
 }
 
 /// The place (1-based) a row taken from `from` (0-based) takes when let go at local `y` among
@@ -88,7 +96,8 @@ impl Sortable {
         rows: Vec<NewWidget<dyn Widget>>,
         keys: Vec<String>,
         capturing: Vec<WidgetId>,
-        name: String,
+        platform: Platform,
+        [name, about]: [String; 2],
     ) -> Self {
         Sortable {
             rows: rows.into_iter().map(NewWidget::to_pod).collect(),
@@ -100,7 +109,9 @@ impl Sortable {
             scroll: None,
             seen: None,
             escaped: false,
+            platform,
             name,
+            about,
         }
     }
 
@@ -125,6 +136,21 @@ impl Sortable {
     fn end(&mut self, ctx: &mut EventCtx<'_>) {
         if self.stop(ctx) && ctx.has_focus_target() {
             ctx.resign_focus();
+        }
+    }
+
+    /// A key that moves the row with the focus, down or up: said, and taken at the list's end too.
+    fn step(&mut self, ctx: &mut EventCtx<'_>, down: bool) {
+        let row = (self.rows.iter()).position(|row| row.id() == ctx.target());
+        let Some((from, key)) = row.and_then(|row| Some((row, self.keys.get(row)?))) else {
+            return;
+        };
+        ctx.set_handled();
+        // The places are counted from 1.
+        let to = if down { from + 2 } else { from };
+        if (1..=self.rows.len()).contains(&to) {
+            let key = key.clone();
+            ctx.submit_action::<Sorted>(Sorted::Moved { key, to });
         }
     }
 
@@ -169,7 +195,7 @@ impl Sortable {
 }
 
 impl Widget for Sortable {
-    type Action = Dropped;
+    type Action = Sorted;
 
     fn on_pointer_event(
         &mut self,
@@ -237,7 +263,7 @@ impl Widget for Sortable {
                 if to != press.row + 1
                     && let Some(key) = self.keys.get(press.row)
                 {
-                    ctx.submit_action::<Dropped>(Dropped {
+                    ctx.submit_action::<Sorted>(Sorted::Dropped {
                         key: key.clone(),
                         to,
                         at: ctx.to_window(at),
@@ -260,6 +286,14 @@ impl Widget for Sortable {
         let TextEvent::Keyboard(key) = event else {
             return;
         };
+        if let Some(down) = moves_item(key, self.platform) {
+            match self.drag {
+                // Its own while a row is dragged too, and nothing then.
+                Some(_) => ctx.set_handled(),
+                None => self.step(ctx, down),
+            }
+            return;
+        }
         if key.key != Key::Named(NamedKey::Escape) {
             return;
         }
@@ -365,6 +399,7 @@ impl Widget for Sortable {
 
     fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
         node.set_label(self.name.clone());
+        node.set_description(self.about.clone());
         node.set_size_of_set(self.rows.len());
     }
 
@@ -380,7 +415,7 @@ impl Widget for Sortable {
 }
 
 /// The section around a sortable list: a
-/// [`Dropped`] let go outside it goes no further, so the drag is canceled with no command.
+/// [`Sorted::Dropped`] outside it goes no further, so the drag is canceled with no command.
 pub(crate) struct DropArea {
     child: WidgetPod<dyn Widget>,
 }
@@ -407,8 +442,8 @@ impl Widget for DropArea {
         action: &ErasedAction,
         _source: WidgetId,
     ) {
-        if let Some(dropped) = action.downcast_ref::<Dropped>()
-            && !ctx.border_box().contains(ctx.to_local(dropped.at))
+        if let Some(Sorted::Dropped { at, .. }) = action.downcast_ref::<Sorted>()
+            && !ctx.border_box().contains(ctx.to_local(*at))
         {
             ctx.set_handled();
         }
@@ -454,14 +489,17 @@ impl Widget for DropArea {
 
 #[cfg(test)]
 mod tests {
-    use masonry::core::keyboard::{Key, NamedKey};
-    use masonry::core::{ErasedAction, NewWidget, PointerButton, TextEvent, WidgetTag};
+    use masonry::core::keyboard::{Key, KeyState, NamedKey};
+    use masonry::core::{
+        ErasedAction, Handled, KeyboardEvent, Modifiers, NewWidget, PointerButton, TextEvent,
+        WidgetTag,
+    };
     use masonry::kurbo::{Point, Vec2};
     use masonry::layout::AsUnit;
-    use masonry::widgets::{Flex, Label, SizedBox};
-    use masonry_testing::{TestHarness, TestHarnessParams};
+    use masonry::widgets::{Flex, SizedBox};
+    use masonry_testing::{ModularWidget, TestHarness, TestHarnessParams};
 
-    use super::{Dropped, ROW, Sortable};
+    use super::{Platform, ROW, Sortable, Sorted};
     use crate::testing::default_property_set;
     use crate::widgets::scroll::Scroll;
 
@@ -475,13 +513,19 @@ mod tests {
 
     /// The rows in a scroll [`TALL`] high, with something under them.
     fn harness() -> Harness {
-        let row = |_| NewWidget::new(Label::new("ink")).erased();
+        harness_on(Platform::Linux)
+    }
+
+    /// The same with the keys of `platform`; each row can take the focus.
+    fn harness_on(platform: Platform) -> Harness {
+        let row = |_| NewWidget::new(ModularWidget::new(()).accepts_focus(true)).erased();
         let keys = (0..ROWS).map(|n| n.to_string()).collect();
         let list = Sortable::new(
             (0..ROWS).map(row).collect(),
             keys,
             Vec::new(),
-            String::new(),
+            platform,
+            [String::new(), String::new()],
         );
         let under = SizedBox::empty().height(UNDER.px());
         let column = Flex::column()
@@ -526,10 +570,100 @@ mod tests {
         assert!((row - (y - press.grab)).abs() < 1e-6, "the row at {row}");
     }
 
-    fn dropped(harness: &mut Harness) -> Option<Dropped> {
+    fn dropped(harness: &mut Harness) -> Option<(String, usize)> {
         harness.mouse_button_release(Some(PointerButton::Primary));
+        match said(harness)? {
+            Sorted::Dropped { key, to, .. } => Some((key, to)),
+            moved => panic!("{moved:?}"),
+        }
+    }
+
+    fn said(harness: &mut Harness) -> Option<Sorted> {
         let (action, _): (ErasedAction, _) = harness.pop_action_erased()?;
-        action.downcast_ref::<Dropped>().cloned()
+        action.downcast_ref::<Sorted>().cloned()
+    }
+
+
+
+
+    #[test]
+    fn an_ink_moves_by_the_keys() {
+        const SETS: [(Platform, Modifiers); 3] = [
+            (Platform::MacOs, Modifiers::CONTROL.union(Modifiers::META)),
+            (Platform::Windows, Modifiers::ALT.union(Modifiers::SHIFT)),
+            (Platform::Linux, Modifiers::ALT),
+        ];
+        let press = |harness: &mut Harness, arrow, modifiers, repeat| {
+            let mut told = [KeyState::Down, KeyState::Up].map(|state| {
+                let event = KeyboardEvent {
+                    state,
+                    key: Key::Named(arrow),
+                    modifiers,
+                    repeat: repeat && state == KeyState::Down,
+                    ..KeyboardEvent::default()
+                };
+                // The scroll around takes a plain arrow, whatever is held with it.
+                let before = offset(harness);
+                let handled = harness.process_text_event(TextEvent::Keyboard(event));
+                let own = handled == Handled::Yes && offset(harness) == before;
+                (own, said(harness))
+            });
+            assert_eq!(told[1], (false, None), "a release");
+            std::mem::take(&mut told[0])
+        };
+        let moved = |row: usize, to| {
+            let key = row.to_string();
+            (true, Some(Sorted::Moved { key, to }))
+        };
+        for (platform, keys) in SETS {
+            let mut harness = harness_on(platform);
+            let row = |harness: &Harness, at: usize| harness.get_widget(LIST).children()[at].id();
+            for at in [0, 7, ROWS - 1] {
+                let id = row(&harness, at);
+                assert!(harness.render_root().focus_on(Some(id)));
+                // By the place after its removal, counted from 1.
+                let up = match at {
+                    0 => (true, None),
+                    _ => moved(at, at),
+                };
+                let down = match at + 1 {
+                    ROWS => (true, None),
+                    _ => moved(at, at + 2),
+                };
+                for repeat in [false, true] {
+                    let told = press(&mut harness, NamedKey::ArrowUp, keys, repeat);
+                    assert_eq!(told, up, "{platform:?} {at}");
+                    let told = press(&mut harness, NamedKey::ArrowDown, keys, repeat);
+                    assert_eq!(told, down, "{platform:?} {at}");
+                }
+            }
+            let id = row(&harness, 7);
+            assert!(harness.render_root().focus_on(Some(id)));
+            let all = [
+                Modifiers::CONTROL,
+                Modifiers::ALT,
+                Modifiers::SHIFT,
+                Modifiers::META,
+            ];
+            for more in all.into_iter().filter(|more| !keys.contains(*more)) {
+                let told = press(&mut harness, NamedKey::ArrowDown, keys | more, false);
+                assert_eq!(told.1, None, "{platform:?} with {more:?}");
+            }
+            for (other, others) in SETS.into_iter().filter(|(other, _)| *other != platform) {
+                let told = press(&mut harness, NamedKey::ArrowDown, others, false);
+                assert_eq!(told.1, None, "{other:?}'s on {platform:?}");
+            }
+            scroll_to(&mut harness, 0.0);
+            drag(&mut harness, ROW * 2.5, ROW * 4.25);
+            for arrow in [NamedKey::ArrowUp, NamedKey::ArrowDown] {
+                assert_eq!(
+                    press(&mut harness, arrow, keys, false),
+                    (true, None),
+                    "a drag"
+                );
+            }
+            assert_eq!(dropped(&mut harness), Some(("2".into(), 4)), "{platform:?}");
+        }
     }
 
     /// a row held near an edge scrolls the panel as far as the list goes, and stays
@@ -551,7 +685,7 @@ mod tests {
         }
         let gap = ((near + before) / ROW).round() as usize;
         let place = dropped(&mut harness).expect("a row let go");
-        assert_eq!((place.key.as_str(), place.to), ("2", gap));
+        assert_eq!(place, ("2".to_string(), gap));
         step(&mut harness, 2);
         assert_eq!(offset(&harness), before, "let go");
 

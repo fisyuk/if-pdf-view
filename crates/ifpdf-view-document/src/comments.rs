@@ -4,6 +4,9 @@
 //! The reader walks `/Annots` itself: the engine's list of a page's annotations is for drawing and
 //! refuses the page for one bad item. A page's items are first read as links alone, a fixed size
 //! each; texts and names only of what is kept, a string decoded no further than its limit.
+//!
+//! the comments of an FDF or XFDF file beside the PDF ([`read_beside`]) go through the same
+//! walk, each form brought to the dictionaries it looks at.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -12,6 +15,16 @@ use ifpdf_host::Cancel;
 use ifpdf_model::{Chain, Dict, ObjId, Object, Page, Rect, Value, text};
 
 use crate::Document;
+
+mod beside;
+#[cfg(test)]
+mod beside_tests;
+mod fdf;
+mod xfdf;
+
+pub use beside::{
+    BESIDE_BYTES, Beside, BesideComment, BesideForm, Refusal, StatusGiven, VersionOf, read_beside,
+};
 
 /// The most comments read of a document.
 pub const COMMENTS: usize = 5_000;
@@ -67,7 +80,7 @@ pub struct Comment {
     /// `[left, bottom, right, top]` in the page's default user space, inside its shown box.
     pub place: [f64; 4],
     pub author: Option<String>,
-    pub date: Option<CommentDate>,
+    pub date: Option<Written>,
     /// As the file has it; empty without one.
     pub text: String,
     /// The name of the attached file, which is never opened.
@@ -87,7 +100,7 @@ pub struct Comment {
 pub struct Reply {
     pub kind: CommentKind,
     pub author: Option<String>,
-    pub date: Option<CommentDate>,
+    pub date: Option<Written>,
     pub text: String,
     /// The reply's own, never the comment's.
     pub status: Option<Status>,
@@ -96,7 +109,7 @@ pub struct Reply {
 }
 
 /// The markup annotations of ISO 32000-2, Table 171.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CommentKind {
     Note,
     Text,
@@ -145,7 +158,7 @@ impl CommentKind {
 }
 
 /// The states of the model `Review` (ISO 32000-1, 12.5.6.3) that say something.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum State {
     Accepted,
     Rejected,
@@ -154,7 +167,7 @@ pub enum State {
 }
 
 /// The last status given.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Status {
     pub state: State,
     /// Who gave it.
@@ -162,7 +175,7 @@ pub struct Status {
 }
 
 /// A date as its writer wrote it, in the writer's own time zone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CommentDate {
     pub year: u16,
     pub month: u8,
@@ -172,6 +185,15 @@ pub struct CommentDate {
     pub second: u8,
     /// Minutes east of UTC, where the file says it.
     pub offset: Option<i16>,
+}
+
+/// When a comment was made, as its file says it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Written {
+    Date(CommentDate),
+    /// No date of a PDF: the file's own words, on one line, at most 32 characters. A reader "shall
+    /// accept and display a string in any format" (ISO 32000-1, Table 164, `M`).
+    Words(String),
 }
 
 /// The comments of `document`; none of a file that is not a PDF. `cancel` is looked at for each
@@ -195,6 +217,7 @@ pub fn read(document: &Document, cancel: &Cancel) -> Result<Comments, Stopped> {
             pdf,
             media: document.shows_media(),
             cancel,
+            beside: false,
         };
         match reading.annots(&page) {
             Ok(Some(annots)) => {
@@ -264,7 +287,8 @@ struct Budget {
 /// A value that is there and cannot be read.
 struct Unread;
 
-/// An item of `/Annots` as a link of a thread, of a fixed size.
+/// An item of `/Annots` as a link of a thread, of a fixed size but for the name of a parent that is
+/// not there.
 struct Link {
     at: At,
     role: Role,
@@ -274,6 +298,16 @@ struct Link {
     group: bool,
     /// The index of the link it refers to; none where that is not on the page.
     parent: Option<usize>,
+    /// Of a file beside the PDF, the name of a parent that the file does not have on the page.
+    lost: Option<String>,
+}
+
+/// What an item refers to.
+enum Parent {
+    Object(ObjId),
+    /// Of a file beside the PDF: an item of the same page, by its index, or its `/NM`.
+    Index(usize),
+    Name(String),
 }
 
 /// Where an item is.
@@ -308,6 +342,8 @@ struct Threads {
     of: Vec<usize>,
     /// The first comment of the thread.
     head: Vec<usize>,
+    /// Of a state the first link along the way that is no state, or the last state.
+    owner: Vec<usize>,
     /// The last state given to a comment or a reply.
     status: Vec<Option<usize>>,
 }
@@ -317,6 +353,8 @@ struct Reading<'a> {
     /// The pages are shown by their media box ([`Document::by_media`]): a comment is cut by it.
     media: bool,
     cancel: &'a Cancel,
+    /// The items are those of a file beside the PDF: direct, a parent given by its name.
+    beside: bool,
 }
 
 /// A value past its references, a shared one without a copy.
@@ -383,6 +421,17 @@ impl Reading<'_> {
         };
         let links = self.links(annots, &mut comments.unread)?;
         let threads = self.threads(&links)?;
+        self.list(page, (annots, &links, &threads), comments, budget)
+    }
+
+    /// The comments of `links`, one for each of [`heads`] and in their order, added to `comments`.
+    fn list(
+        &self,
+        page: &Page<'_>,
+        (annots, links, threads): (&[Object], &[Link], &Threads),
+        comments: &mut Comments,
+        budget: &mut Budget,
+    ) -> Result<(), Stopped> {
         // The links of each thread in their order, one stretch a thread.
         let listed = |index: &usize| matches!(links.get(*index), Some(link) if matches!(link.role, Role::Comment(_)));
         let mut order: Vec<usize> = (0..links.len()).filter(listed).collect();
@@ -400,8 +449,8 @@ impl Reading<'_> {
             }
             let parts = Parts {
                 annots,
-                links: &links,
-                threads: &threads,
+                links,
+                threads,
                 thread,
             };
             let (comment, cut) =
@@ -418,10 +467,13 @@ impl Reading<'_> {
     /// The items of `annots` as links, each once; `unread` grows by those that cannot be read.
     fn links(&self, annots: &[Object], unread: &mut usize) -> Result<Vec<Link>, Stopped> {
         let mut links: Vec<Link> = Vec::new();
-        // The parents by object, till every item is known.
-        let mut parents: Vec<Option<ObjId>> = Vec::new();
+        // The parents as the items give them, till every item is known.
+        let mut parents: Vec<Option<Parent>> = Vec::new();
         // By the reference as written and by the end of its chain.
         let mut known: BTreeMap<ObjId, Option<usize>> = BTreeMap::new();
+        // Of a file beside the PDF: the link of each item, and the first one of each name.
+        let mut placed: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut named: BTreeMap<String, usize> = BTreeMap::new();
         for (index, item) in annots.iter().enumerate() {
             go_on(self.cancel)?;
             let at = match item {
@@ -440,14 +492,18 @@ impl Reading<'_> {
                 }
                 _ => At::Index(index),
             };
-            let Some((link, parent)) = self
-                .item(annots, at)
-                .ok()
-                .and_then(|found| self.link(found.dict()?, at).ok())
-            else {
+            let found = self.item(annots, at).ok();
+            let dict = found.as_ref().and_then(Found::dict);
+            let Some((link, parent)) = dict.and_then(|dict| self.link(dict, at).ok()) else {
                 *unread += 1;
                 continue;
             };
+            if self.beside {
+                placed.insert(index, links.len());
+                if let Some(name) = dict.and_then(|dict| self.own_name(dict)) {
+                    named.entry(name).or_insert(links.len());
+                }
+            }
             if let (Object::Ref(id), At::Object(end)) = (item, at) {
                 known.insert(*id, Some(links.len()));
                 known.insert(end, Some(links.len()));
@@ -457,13 +513,21 @@ impl Reading<'_> {
         }
         for (link, parent) in links.iter_mut().zip(parents) {
             go_on(self.cancel)?;
-            let Some(id) = parent else { continue };
-            link.parent = match known.get(&id) {
-                Some(&index) => index,
-                None => self
-                    .end(id)
-                    .ok()
-                    .and_then(|end| known.get(&end).copied().flatten()),
+            link.parent = match parent {
+                None => None,
+                Some(Parent::Object(id)) => match known.get(&id) {
+                    Some(&index) => index,
+                    None => self
+                        .end(id)
+                        .ok()
+                        .and_then(|end| known.get(&end).copied().flatten()),
+                },
+                Some(Parent::Index(index)) => placed.get(&index).copied(),
+                Some(Parent::Name(name)) => {
+                    let found = named.get(&name).copied();
+                    link.lost = found.is_none().then_some(name);
+                    found
+                }
             };
         }
         Ok(links)
@@ -477,8 +541,8 @@ impl Reading<'_> {
         found.ok_or(Unread)
     }
 
-    /// The link of the annotation `dict`, and the object it refers to.
-    fn link(&self, dict: &Dict, at: At) -> Result<(Link, Option<ObjId>), Unread> {
+    /// The link of the annotation `dict`, and what it refers to.
+    fn link(&self, dict: &Dict, at: At) -> Result<(Link, Option<Parent>), Unread> {
         let subtype = self.find(dict.get(b"Subtype"))?.ok_or(Unread)?;
         let subtype = subtype.object().and_then(Object::as_name).ok_or(Unread)?;
         let flags = self.whole(dict, b"F").unwrap_or(0);
@@ -503,8 +567,17 @@ impl Reading<'_> {
             prints,
             group,
             parent: None,
+            lost: None,
         };
-        Ok((link, dict.get(b"IRT").and_then(Object::as_ref_id)))
+        let parent = match dict.get(b"IRT") {
+            Some(Object::Ref(id)) => Some(Parent::Object(*id)),
+            Some(Object::Int(index)) if self.beside => {
+                usize::try_from(*index).ok().map(Parent::Index)
+            }
+            Some(Object::Str(_)) if self.beside => self.text_name(dict, b"IRT").map(Parent::Name),
+            _ => None,
+        };
+        Ok((link, parent))
     }
 
     fn said(&self, dict: &Dict) -> Said {
@@ -544,7 +617,12 @@ impl Reading<'_> {
 
     /// `/NM`: a longer one than [`NAME`] is left out, for a cut one may be another's too.
     fn own_name(&self, dict: &Dict) -> Option<String> {
-        let found = self.find(dict.get(b"NM")).ok()??;
+        self.text_name(dict, b"NM")
+    }
+
+    /// The name of an annotation under `key`, as [`Reading::own_name`].
+    fn text_name(&self, dict: &Dict, key: &[u8]) -> Option<String> {
+        let found = self.find(dict.get(key)).ok()??;
         let Some(Object::Str(bytes)) = found.object() else {
             return None;
         };
@@ -572,10 +650,21 @@ impl Reading<'_> {
         Ok(text)
     }
 
-    fn date(&self, dict: &Dict) -> Option<CommentDate> {
-        [&b"M"[..], b"CreationDate"]
-            .into_iter()
-            .find_map(|key| date(&self.name(dict, key, 32)?))
+    /// `/M`, as written where it is no date; `/CreationDate` where that is absent or empty, and only
+    /// as a date.
+    fn date(&self, dict: &Dict) -> Option<Written> {
+        if let Some(text) = self.name(dict, b"M", 32) {
+            if let Some(date) = date(&text) {
+                return Some(Written::Date(date));
+            }
+            let line = |c: char| if c.is_control() { ' ' } else { c };
+            let words: String = text.chars().map(line).collect();
+            let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !words.is_empty() {
+                return Some(Written::Words(words));
+            }
+        }
+        date(&self.name(dict, b"CreationDate", 32)?).map(Written::Date)
     }
 
     /// The name of an attached file (`/FS`), a string or a file specification; none of its bytes is
@@ -652,7 +741,12 @@ impl Reading<'_> {
                 *slot = Some(index);
             }
         }
-        Ok(Threads { of, head, status })
+        Ok(Threads {
+            of,
+            head,
+            owner,
+            status,
+        })
     }
 
     /// For each of `count` indices the last one along `next`; in a loop the least of the loop.
@@ -843,6 +937,16 @@ struct Parts<'a> {
     thread: &'a [usize],
 }
 
+/// The first link of each thread listed, ascending: the comments of a page in their order.
+fn heads(links: &[Link], threads: &Threads) -> Vec<usize> {
+    (links.iter().enumerate())
+        .filter(|(index, link)| {
+            matches!(link.role, Role::Comment(_)) && threads.head.get(*index) == Some(index)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
 /// How much of a text string is decoded: of the text it gives.
 #[derive(Clone, Copy)]
 enum Limit {
@@ -853,16 +957,7 @@ enum Limit {
 /// The text string `bytes`, of a long one a beginning not under `limit`, and whether it is all of
 /// it. The cut goes between characters.
 fn decoded(bytes: &[u8], limit: Limit) -> (String, bool) {
-    // What the text takes at most in UTF-16BE, UTF-8 and PDFDocEncoding, and a character more.
-    let [utf16, utf8, doc] = match limit {
-        Limit::Bytes(limit) => [2 * limit, limit, limit],
-        Limit::Characters(limit) => [4 * limit, 4 * limit, limit],
-    };
-    let limit = match bytes {
-        [0xFE, 0xFF, ..] => utf16 + 2 + 4,
-        [0xEF, 0xBB, 0xBF, ..] => utf8 + 3 + 4,
-        _ => doc + 1,
-    };
+    let limit = looked_at(bytes, limit);
     let Some(head) = bytes.get(..limit).filter(|_| limit < bytes.len()) else {
         return (text(bytes), true);
     };
@@ -883,11 +978,35 @@ fn decoded(bytes: &[u8], limit: Limit) -> (String, bool) {
     (text(head.unwrap_or_default()), false)
 }
 
-/// A date of ISO 32000-1, 7.9.4: `D:YYYYMMDDHHmmSSOHH'mm'`, the parts after the year at will.
+/// How many of `bytes` [`decoded`] looks at for `limit`, whether they are there or not.
+fn looked_at(bytes: &[u8], limit: Limit) -> usize {
+    // What the text takes at most in UTF-16BE, UTF-8 and PDFDocEncoding, and a character more.
+    let [utf16, utf8, doc] = match limit {
+        Limit::Bytes(limit) => [2 * limit, limit, limit],
+        Limit::Characters(limit) => [4 * limit, 4 * limit, limit],
+    };
+    match bytes {
+        [0xFE, 0xFF, ..] => utf16 + 2 + 4,
+        [0xEF, 0xBB, 0xBF, ..] => utf8 + 3 + 4,
+        _ => doc + 1,
+    }
+}
+
+/// A date of ISO 32000-1, 7.9.4: `D:YYYYMMDDHHmmSSOHH'mm'`, the parts after the year at will, and
+/// nothing beside it. `D:` and the last apostrophe may be missing.
 fn date(text: &str) -> Option<CommentDate> {
     let text = text.strip_prefix("D:").unwrap_or(text);
-    let digits = text.bytes().take_while(u8::is_ascii_digit).count().min(14);
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if !(4..=14).contains(&digits) || digits % 2 != 0 {
+        return None;
+    }
     let (written, zone) = text.split_at(digits);
+    let offset = match zone {
+        "" => None,
+        // Only behind a time.
+        _ if digits < 10 => return None,
+        _ => Some(offset(zone)?),
+    };
     let part = |range: Range<usize>, least: u8, most: u8, absent: u8| match written.get(range) {
         Some(part) => part
             .parse()
@@ -902,25 +1021,28 @@ fn date(text: &str) -> Option<CommentDate> {
         hour: part(8..10, 0, 23, 0)?,
         minute: part(10..12, 0, 59, 0)?,
         second: part(12..14, 0, 59, 0)?,
-        offset: offset(zone),
+        offset,
     })
 }
 
-/// `Z`, or a sign with the hours and the minutes.
+/// `Z`, or a sign, with the hours and the minutes: `HH`, `HH'mm`, an apostrophe behind each at will.
 fn offset(zone: &str) -> Option<i16> {
     let (sign, rest) = match zone.split_at_checked(1)? {
-        ("Z", _) => return Some(0),
+        ("Z", "") => return Some(0),
+        ("Z", rest) => (0, rest),
         ("+", rest) => (1, rest),
         ("-", rest) => (-1, rest),
         _ => return None,
     };
-    let digits: String = rest.chars().filter(char::is_ascii_digit).collect();
-    let hours: i16 = digits.get(..2)?.parse().ok().filter(|hours| *hours < 24)?;
-    let minutes = match digits.get(2..4) {
-        Some(minutes) => minutes.parse().ok().filter(|minutes| *minutes < 60)?,
-        None => 0,
+    let rest = rest.strip_suffix('\'').unwrap_or(rest);
+    let (hours, minutes) = rest.split_once('\'').unwrap_or((rest, "00"));
+    let part = |part: &str, under: i16| {
+        let two = part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit());
+        let value: i16 = part.parse().ok()?;
+        (two && value < under).then_some(value)
     };
-    Some(sign * (hours * 60 + minutes))
+    let minutes = part(hours, 24)? * 60 + part(minutes, 60)?;
+    (sign != 0 || minutes == 0).then_some(sign * minutes)
 }
 
 #[cfg(test)]
@@ -929,7 +1051,7 @@ mod tests {
 
     use super::{
         COMMENTS, CommentDate, CommentKind, Comments, NAME, OnPage, State, Status, Stopped, TEXT,
-        TEXTS, read,
+        TEXTS, Written, read,
     };
     use crate::Document;
     use crate::testing::{assemble, comments_pdf};
@@ -1087,14 +1209,14 @@ mod tests {
             second: 0,
             offset: Some(60),
         };
-        assert_eq!(note.date, Some(date));
+        assert_eq!(note.date, Some(Written::Date(date)));
         let created = CommentDate {
             hour: 10,
             minute: 15,
             offset: Some(0),
             ..date
         };
-        assert_eq!(note.replies[0].date, Some(created));
+        assert_eq!(note.replies[0].date, Some(Written::Date(created)));
         assert_eq!(comments.items[1].author.as_deref(), Some("Boris"));
         assert_eq!(comments.items[4].attachment.as_deref(), Some("fixes.docx"));
     }

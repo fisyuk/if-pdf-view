@@ -4,17 +4,18 @@
 //! `platform::session_bus`. No file is lost: where the running copy does not take the files in
 //! time, the start opens a window of its own.
 //!
-//! On macOS the system itself gives the running program its files (`platform::macos`); there this
-//! module is built for its tests alone.
-
-#![cfg_attr(target_os = "macos", allow(dead_code))]
+//! On macOS the system itself gives the running program its files (`platform::macos`); there only a
+//! program with parameters of its own has a channel, `platform::socket`, and only a start with a
+//! value gives by it.
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use crate::Identity;
+use ifpdf_view_commands::Values;
+
+use crate::{Identity, PARAMETERS, VALUE};
 
 /// How long a start tries to give its files away. After 5 s without an answer both systems call a
 /// program hung themselves
@@ -23,9 +24,9 @@ use crate::Identity;
 /// <https://github.com/GNOME/mutter/blob/main/data/org.gnome.mutter.gschema.xml.in>).
 pub(crate) const BOUND: Duration = Duration::from_secs(5);
 /// How much longer it waits for an answer already on its way.
-const GRACE: Duration = Duration::from_millis(500);
+pub(crate) const GRACE: Duration = Duration::from_millis(500);
 /// The pause before it asks again.
-const PAUSE: Duration = Duration::from_millis(20);
+pub(crate) const PAUSE: Duration = Duration::from_millis(20);
 /// The most paths of one request.
 pub(crate) const PATHS: usize = 4096;
 /// The most bytes they take together.
@@ -43,14 +44,34 @@ pub(crate) struct Request {
     pub(crate) paths: Vec<PathBuf>,
     /// The right to come to the front, on Linux.
     pub(crate) token: Option<String>,
+    /// What the start gives for the program's own parameters: foreign text. Its `Debug` hides it.
+    pub(crate) values: Values,
 }
 
 impl Request {
-    /// Whether it keeps the limits: absolute paths, no more and no longer than allowed. The start
-    /// asks nothing else, and the running copy takes nothing else.
+    /// Whether it keeps the limits: absolute paths and named values, no more and no longer than
+    /// allowed, a name once. The start asks nothing else, and the running copy takes nothing else.
     pub(crate) fn is_sound(&self) -> bool {
         let bytes = self.paths.iter().map(|path| path.as_os_str().len()).sum();
-        fits(self.paths.len(), bytes) && self.paths.iter().all(|path| path.is_absolute())
+        let of_a_value = |(at, (name, value)): (usize, (&str, &str))| {
+            crate::names_a_parameter(name)
+                && value.len() <= VALUE
+                && self
+                    .values
+                    .iter()
+                    .take(at)
+                    .all(|(before, _)| before != name)
+        };
+        fits(self.paths.len(), bytes)
+            && self.paths.iter().all(|path| path.is_absolute())
+            && self.values.iter().len() <= PARAMETERS
+            && self.values.iter().enumerate().all(of_a_value)
+    }
+
+    /// Whether it is one for a program whose parameters are `named`: sound, and without a value for
+    /// another.
+    pub(crate) fn is_for(&self, named: &[&str]) -> bool {
+        self.is_sound() && self.values.iter().all(|(name, _)| named.contains(&name))
     }
 
     /// Whether the start still waits for it. A time later than any start would name is none.
@@ -75,16 +96,11 @@ pub(crate) fn clock() -> u64 {
             windows_sys::Win32::System::SystemInformation::GetTickCount64()
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "windows"))]
     {
         let now = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
         let whole = u64::try_from(now.tv_sec).unwrap_or_default() * 1000;
         whole + u64::try_from(now.tv_nsec).unwrap_or_default() / 1_000_000
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-    {
-        static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-        millis(FIRST.get_or_init(std::time::Instant::now).elapsed())
     }
 }
 
@@ -130,6 +146,8 @@ pub(crate) enum Stands {
     Apart,
     /// An update is under way, or its failure is not told yet: it gives its files to nobody.
     Updating,
+    /// On macOS, without a value: the system brings the files itself. It gives nothing.
+    Silent,
     Free,
 }
 
@@ -146,7 +164,7 @@ pub(crate) fn rule<C: Send + 'static>(
 ) -> Start<C> {
     match stands {
         Stands::Apart => return Start::Stay(None),
-        Stands::Updating => return Start::Stay(queue()),
+        Stands::Updating | Stands::Silent => return Start::Stay(queue()),
         Stands::Free => {}
     }
     let until = clock().saturating_add(millis(bound));
@@ -182,14 +200,12 @@ pub(crate) fn rule<C: Send + 'static>(
 }
 
 /// What a program knows of its own update.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
 #[derive(Clone, Debug)]
 pub(crate) struct Updating {
     state: Option<PathBuf>,
     build: Option<ifpdf_view_updates::Build>,
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
 impl Updating {
     /// Of the program `identity` with the state folder `state`.
     pub(crate) fn of(identity: &Identity, state: Option<PathBuf>) -> Updating {
@@ -215,38 +231,45 @@ impl Updating {
 use crate::platform::pipe as channel;
 #[cfg(target_os = "linux")]
 use crate::platform::session_bus as channel;
+#[cfg(target_os = "macos")]
+use crate::platform::socket as channel;
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub(crate) use channel::Claim;
 
-/// The start of the program `identity` with the `files` of its command line and the activation
-/// `token` of its environment.
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+/// The start of the program `identity` with the `files` and the `values` of its command line and the
+/// activation `token` of its environment.
 pub(crate) fn start(
     identity: &Identity,
     updating: &Updating,
     files: &[PathBuf],
+    values: &Values,
     token: Option<&str>,
 ) -> Start<Claim> {
     let began = std::time::Instant::now();
     #[cfg(target_os = "windows")]
     let elevated = channel::is_elevated();
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "windows"))]
     let elevated = false;
     let stands = if elevated || is_own_copy(std::env::var_os(OWN_COPY).as_deref()) {
         Stands::Apart
     } else if updating.is_under_way() || updating.failure_is_untold() {
         Stands::Updating
+    } else if cfg!(target_os = "macos") && values.is_empty() {
+        Stands::Silent
     } else {
         Stands::Free
     };
-    let absolute = |path: &PathBuf| std::path::absolute(path).unwrap_or_else(|_| path.clone());
     let request = Request {
         until: 0,
         paths: files.iter().map(absolute).collect(),
         token: token.map(str::to_string),
+        values: values.clone(),
     };
-    let start = match channel::Channel::of(identity) {
+    #[cfg(target_os = "macos")]
+    let channel = channel::Channel::of(identity, updating.state.as_deref());
+    #[cfg(not(target_os = "macos"))]
+    let channel = channel::Channel::of(identity);
+    let start = match channel {
         Some(channel) => {
             let (claiming, giving) = (channel.clone(), channel.clone());
             rule(
@@ -278,12 +301,227 @@ pub(crate) fn start(
     start
 }
 
+/// The path as another process, or an extension, is given it.
+pub(crate) fn absolute(path: &PathBuf) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.clone())
+}
+
 fn is_own_copy(value: Option<&OsStr>) -> bool {
     value.is_some_and(|value| value == "1")
 }
 
+/// The bytes between two copies where the channel carries bytes alone: the pipe of Windows, the
+/// socket of macOS. A start writes one request and reads one byte.
+///
+/// Whatever its version, a request begins with that version and the length of the rest, four bytes
+/// each, the lowest first. The rest of version 1: `until` in eight bytes, the count of the paths in
+/// four, and of each path the count of its units in four and the units, UTF-16 on Windows and bytes
+/// elsewhere. Version 2, only for a start with values, since a copy of before refuses it: after
+/// that the count of the values in four, and of each its name and its value, UTF-8, each after its
+/// count of bytes in four.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) mod bytes {
+    use std::ffi::{OsStr, OsString};
+    use std::io::{self, Read, Write};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ifpdf_view_commands::Values;
+
+    use super::{BYTES, Given, PATHS, PAUSE, Request};
+    use crate::{NAME, PARAMETERS, VALUE};
+
+    /// The bytes of a unit of a path.
+    const UNIT: usize = if cfg!(windows) { 2 } else { 1 };
+    /// The longest rest of a request.
+    const REST: usize = 8 + 4 + 4 * PATHS + UNIT * BYTES + 4 + PARAMETERS * (4 + NAME + 4 + VALUE);
+    const NOT_NOW: u8 = 0;
+    const TAKEN: u8 = 1;
+    const REFUSED: u8 = 2;
+    /// The connections served at once.
+    const SERVED: usize = 32;
+
+    /// One of the connections served.
+    pub(crate) struct One(Arc<AtomicUsize>);
+
+    impl One {
+        /// Waits until there is room for one more.
+        pub(crate) fn wait(served: &Arc<AtomicUsize>) {
+            while served.load(Ordering::Acquire) >= SERVED {
+                std::thread::sleep(PAUSE);
+            }
+        }
+
+        pub(crate) fn of(served: &Arc<AtomicUsize>) -> One {
+            served.fetch_add(1, Ordering::AcqRel);
+            One(served.clone())
+        }
+    }
+
+    impl Drop for One {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Writes the `request` to the running copy and waits for its answer.
+    pub(crate) fn ask(mut stream: impl Read + Write, request: &[u8]) -> Given {
+        let mut answer = [0];
+        let asked = stream.write_all(request);
+        match asked.and_then(|()| stream.read_exact(&mut answer)) {
+            Ok(()) => match answer {
+                [TAKEN] => Given::Taken,
+                [NOT_NOW] => Given::NotNow,
+                _ => Given::Refused,
+            },
+            Err(_) => Given::Gone,
+        }
+    }
+
+    /// Reads one request and answers it: what is none for the parameters `named` is refused, any
+    /// other by what `take` says. An error: it was cut short.
+    pub(crate) fn answer(
+        mut stream: impl Read + Write,
+        named: &[&str],
+        take: &impl Fn(Request) -> bool,
+    ) -> io::Result<()> {
+        let mut head = [0; 8];
+        stream.read_exact(&mut head)?;
+        let mut head = &head[..];
+        let version = number(&mut head);
+        let length = number(&mut head).and_then(|length| usize::try_from(length).ok());
+        // Nothing is set aside for one that is too long.
+        let length = length.filter(|length| *length <= REST);
+        let request = match length {
+            Some(length) => {
+                let mut rest = vec![0; length];
+                // One of another version too: what asks writes to the end before it reads.
+                stream.read_exact(&mut rest)?;
+                version.and_then(|version| read(version, &rest))
+            }
+            None => None,
+        };
+        let answer = match request.filter(|request| request.is_for(named)) {
+            Some(request) => match take(request) {
+                true => TAKEN,
+                false => NOT_NOW,
+            },
+            None => {
+                tracing::info!(?version, "what another copy asked is no request");
+                REFUSED
+            }
+        };
+        stream.write_all(&[answer])
+    }
+
+    /// The bytes of a request.
+    pub(crate) fn written(request: &Request) -> Vec<u8> {
+        let four = |number: usize| u32::try_from(number).unwrap_or(u32::MAX).to_le_bytes();
+        let mut rest = request.until.to_le_bytes().to_vec();
+        rest.extend(four(request.paths.len()));
+        for path in &request.paths {
+            let units = units(path.as_os_str());
+            rest.extend(four(units.len() / UNIT));
+            rest.extend(units);
+        }
+        let mut version = 1_u32;
+        if !request.values.is_empty() {
+            version = 2;
+            rest.extend(four(request.values.iter().len()));
+            for text in (request.values.iter()).flat_map(|(name, value)| [name, value]) {
+                rest.extend(four(text.len()));
+                rest.extend(text.as_bytes());
+            }
+        }
+        [&version.to_le_bytes()[..], &four(rest.len()), &rest].concat()
+    }
+
+    /// The request in the rest of one of the `version`; none where a count does not fit it.
+    fn read(version: u32, rest: &[u8]) -> Option<Request> {
+        let rest = &mut &*rest;
+        let until = u64::from_le_bytes(cut(rest, 8)?.try_into().ok()?);
+        let count = usize::try_from(number(rest)?).ok()?;
+        if !(1..=2).contains(&version) || count > PATHS {
+            return None;
+        }
+        let mut paths = Vec::with_capacity(count);
+        for _ in 0..count {
+            let length = usize::try_from(number(rest)?).ok()?.checked_mul(UNIT)?;
+            paths.push(PathBuf::from(name(cut(rest, length)?)));
+        }
+        let mut values = Vec::new();
+        if version == 2 {
+            let count = usize::try_from(number(rest)?).ok()?;
+            if count > PARAMETERS {
+                return None;
+            }
+            let mut text = || {
+                let length = usize::try_from(number(rest)?).ok()?;
+                Some(std::str::from_utf8(cut(rest, length)?).ok()?.to_string())
+            };
+            for _ in 0..count {
+                values.push((text()?, text()?));
+            }
+        }
+        rest.is_empty().then_some(Request {
+            until,
+            paths,
+            token: None,
+            values: Values::new(values),
+        })
+    }
+
+    #[cfg(windows)]
+    fn units(name: &OsStr) -> Vec<u8> {
+        use std::os::windows::ffi::OsStrExt as _;
+        name.encode_wide().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[cfg(windows)]
+    fn name(units: &[u8]) -> OsString {
+        use std::os::windows::ffi::OsStringExt as _;
+        let units = units.as_chunks().0.iter();
+        let units: Vec<u16> = units.map(|unit| u16::from_le_bytes(*unit)).collect();
+        OsString::from_wide(&units)
+    }
+
+    #[cfg(not(windows))]
+    fn units(name: &OsStr) -> Vec<u8> {
+        std::os::unix::ffi::OsStrExt::as_bytes(name).to_vec()
+    }
+
+    #[cfg(not(windows))]
+    fn name(units: &[u8]) -> OsString {
+        std::os::unix::ffi::OsStringExt::from_vec(units.to_vec())
+    }
+
+    fn cut<'a>(rest: &mut &'a [u8], length: usize) -> Option<&'a [u8]> {
+        let (cut, left) = rest.split_at_checked(length)?;
+        *rest = left;
+        Some(cut)
+    }
+
+    fn number(rest: &mut &[u8]) -> Option<u32> {
+        Some(u32::from_le_bytes(cut(rest, 4)?.try_into().ok()?))
+    }
+}
+
+/// The files of the command line, then those the system gave in the launch, each once.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn joined(files: Vec<PathBuf>, came: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut joined: Vec<PathBuf> = Vec::new();
+    for file in files.into_iter().chain(came) {
+        let same = |other: &PathBuf| absolute(other) == absolute(&file);
+        if !joined.iter().any(same) {
+            joined.push(file);
+        }
+    }
+    joined
+}
+
 /// Which build of the program: a development build and a release build stand apart.
-fn build(identity: &Identity) -> &'static str {
+pub(crate) fn build(identity: &Identity) -> &'static str {
     match identity.build {
         Some(_) => "release",
         None => "dev",
@@ -319,7 +557,6 @@ pub(crate) fn bus_name(identity: &Identity, flatpak: bool, display: &str) -> Opt
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Arc;
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
@@ -328,7 +565,7 @@ pub(crate) mod tests {
 
     /// A bound that decides nothing: for what is not about how long a start waits. An answer lost
     /// for good costs it.
-    const LONG: Duration = Duration::from_secs(60);
+    pub(crate) const LONG: Duration = Duration::from_secs(60);
 
     /// A claim whose end is seen.
     #[derive(Debug)]
@@ -404,6 +641,19 @@ pub(crate) mod tests {
             || panic!("no queue"),
         );
         assert_eq!(none, Start::Stay(None), "no channel");
+    }
+
+    /// a file named on the command line and brought by the launch of macOS is one.
+    #[test]
+    fn the_files_of_a_launch() {
+        let files = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let here = absolute(&PathBuf::from("b.pdf"));
+        let mut came = files(&["/z.pdf", "/a.pdf"]);
+        came.insert(1, here);
+        assert_eq!(
+            joined(files(&["b.pdf", "/a.pdf", "/c.pdf"]), came),
+            files(&["b.pdf", "/a.pdf", "/c.pdf", "/z.pdf"])
+        );
     }
 
 
@@ -499,10 +749,12 @@ pub(crate) mod tests {
     }
 
 
-    #[cfg(any(target_os = "windows", target_os = "linux"))]
     pub(crate) mod shared {
         use super::*;
         use crate::copies::channel::Channel;
+
+        /// The parameters the running copy of a test names.
+        const NAMED: [&str; 2] = ["job", "note"];
 
         /// A path of the system's own form.
         fn path(name: &str) -> PathBuf {
@@ -514,7 +766,7 @@ pub(crate) mod tests {
         /// rule for a foreign request, and a start with [`LONG`] would ask on until 5 s are left.
         pub(crate) fn serve(claim: Claim, taken: &Arc<Mutex<Vec<PathBuf>>>) {
             let taken = taken.clone();
-            claim.serve(move |request| {
+            claim.serve(NAMED.to_vec(), move |request| {
                 let takes = clock() < request.until;
                 if takes {
                     let mut taken = taken.lock().expect("whole");
@@ -524,7 +776,41 @@ pub(crate) mod tests {
             });
         }
 
-        fn begin(channel: &Channel, bounds: (Duration, Duration), path: PathBuf) -> Start<Claim> {
+        /// The requests in bytes that are none, given to the running copy by `ask`.
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        pub(crate) fn wrong_bytes(ask: impl Fn(&[u8]) -> Given) {
+            use crate::copies::bytes::written;
+
+            // As the start's rule does: the pipe is busy until its next instance waits.
+            let ask = |request: &[u8]| loop {
+                match ask(request) {
+                    Given::NotNow => std::thread::sleep(PAUSE),
+                    given => return given,
+                }
+            };
+            // A length over the limit.
+            assert_eq!(ask(&[1, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF]), Given::Refused);
+            // Counts over what follows: of the paths, of the values.
+            let paths = [&[1, 0, 0, 0, 12, 0, 0, 0][..], &[0; 8], &[0xFF; 4]].concat();
+            assert_eq!(ask(&paths), Given::Refused);
+            let values = [&[2, 0, 0, 0, 16, 0, 0, 0][..], &[0; 12], &[9, 0, 0, 0]].concat();
+            assert_eq!(ask(&values), Given::Refused);
+            let relative = Request {
+                until: u64::MAX,
+                paths: vec![PathBuf::from("a.pdf")],
+                ..Request::default()
+            };
+            assert_eq!(ask(&written(&relative)), Given::Refused);
+            let mut later = written(&Request::default());
+            later[0] = 3;
+            assert_eq!(ask(&later), Given::Refused, "a later version");
+        }
+
+        pub(crate) fn begin(
+            channel: &Channel,
+            bounds: (Duration, Duration),
+            path: PathBuf,
+        ) -> Start<Claim> {
             let (claiming, giving) = (channel.clone(), channel.clone());
             let queue = channel.clone();
             rule(
@@ -535,7 +821,7 @@ pub(crate) mod tests {
                     giving.give(&Request {
                         until,
                         paths: vec![path.clone()],
-                        token: None,
+                        ..Request::default()
                     })
                 },
                 move || queue.queue(),
@@ -594,7 +880,7 @@ pub(crate) mod tests {
             let (tell, told) = mpsc::channel();
             let (wake, asleep) = mpsc::channel::<()>();
             let asleep = Mutex::new(asleep);
-            mine(channel).serve(move |request| {
+            mine(channel).serve(Vec::new(), move |request| {
                 asleep.lock().expect("whole").recv().ok();
                 let takes = request.is_in_time();
                 tell.send(takes).ok();
@@ -626,12 +912,61 @@ pub(crate) mod tests {
             assert!(matches!(start, Start::Stay(Some(_))), "{start:?}");
         }
 
+        /// A request with `values` that waits long.
+        fn with(values: &[(&str, &str)]) -> Request {
+            let owned = |(name, value): &(&str, &str)| (name.to_string(), value.to_string());
+            Request {
+                until: clock().saturating_add(millis(LONG)),
+                values: Values::new(values.iter().map(owned).collect()),
+                ..Request::default()
+            }
+        }
+
+        /// the values of a start arrive as they were given, with its files, and what
+        /// is written of the request for a log has none of them.
+        pub(crate) fn a_start_with_values(channel: &Channel) {
+            // Cyrillic letters take two bytes each.
+            let long = format!("{}\n1", "ж".repeat(VALUE / 2 - 1));
+            assert_eq!(long.len(), VALUE);
+            let request = Request {
+                paths: vec![path("a.pdf"), path("b.pdf")],
+                ..with(&[("note", &long), ("job", "")])
+            };
+            let (tell, told) = mpsc::channel();
+            let tell = Mutex::new(tell);
+            mine(channel).serve(NAMED.to_vec(), move |request| {
+                tell.lock().expect("whole").send(request).is_ok()
+            });
+            assert_eq!(channel.give(&request), Given::Taken);
+            let came = told.recv_timeout(crate::hang_tests::HANG).expect("it came");
+            assert_eq!(came, request);
+            let written = format!("{came:?}");
+            assert!(
+                written.contains("note") && !written.contains('ж'),
+                "{written}"
+            );
+        }
+
         /// The running copy goes on after what is no request (`wrong` gives it that), and takes a
         /// name that is not Unicode whole.
         pub(crate) fn after_no_request(channel: &Channel, name: PathBuf, wrong: impl FnOnce()) {
             let taken = Arc::default();
             serve(mine(channel), &taken);
             wrong();
+            for values in [
+                vec![("foreign", "17")],
+                vec![("job", "17"), ("job", "17")],
+                vec![("job", "7".repeat(VALUE + 1).leak())],
+            ] {
+                let request = with(&values);
+                let given = loop {
+                    match channel.give(&request) {
+                        Given::NotNow => std::thread::sleep(PAUSE),
+                        given => break given,
+                    }
+                };
+                assert_eq!(given, Given::Refused, "{request:?}");
+            }
             // Not the product's bound: past it a start stays, and its file is not given.
             let start = begin(channel, (LONG, GRACE), name.clone());
             assert!(matches!(start, Start::Given), "{start:?}");

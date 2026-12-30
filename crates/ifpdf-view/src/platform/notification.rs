@@ -1,5 +1,5 @@
-//! A notification of the desktop, by which a start that failed is told on Linux.
-//! Without a bus, or with nobody on it that shows
+//! A notification of the desktop, by which a start that failed is told on Linux,
+//! and an end for want of a graphics device. Without a bus, or with nobody on it that shows
 //! notifications, nothing is told but by standard error and the log.
 
 use std::collections::HashMap;

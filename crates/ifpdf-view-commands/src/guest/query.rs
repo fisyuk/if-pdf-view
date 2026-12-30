@@ -61,6 +61,7 @@ pub(super) fn look(
     Ok(match query {
         wire::Query::Shows { window } => wire::Answer::Shows(shows(session, window)),
         wire::Query::Linked { window } => wire::Answer::Linked(session.wire_link(of(window))),
+        wire::Query::Tabs { window } => wire::Answer::Tabs(session.wire_tabs(of(window))),
         wire::Query::Unit => wire::Answer::Unit(unit(session.units())),
         wire::Query::Tool { window } => {
             wire::Answer::Tool(session.tool(of(window)).map(str::to_string))

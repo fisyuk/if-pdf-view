@@ -9,13 +9,13 @@ use super::{
     Arc, By, Color, Dashed, DxfDrawing, DxfError, DxfLayer, DxfNote, DxfPath, DxfUnit, LineGroup,
     Passes, Shown, Spline, Step,
 };
+use crate::Stopped;
 use crate::aside::{Aside, BOUNDS, Bounds, Thing};
 use crate::hatches::{self, Definition, Hatch};
 use crate::line_types::{LineType, pattern};
 use crate::names::{self, Key, Page, Text, code_page, folded, key, readable};
 use crate::pairs::{Pair, Pairs};
 use crate::texts::{Fonts, Groups, Kind, Style, Text as Told};
-use ifpdf_view_extension::Stopped;
 use ifpdf_view_shapes::flatten::Budget;
 use ifpdf_view_shapes::model::{MAX_SEGMENTS, Point, ShapeError};
 

@@ -2,7 +2,55 @@
 
 Every update of this repository, the newest first; the time is UTC. По-русски: [CHANGELOG.ru.md](CHANGELOG.ru.md).
 
-## 2026-12-29 06:30 · the newest update
+## 2026-12-30 14:06 · the newest update
+
+**New: Custom Ink Opacity.** Set how much an ink covers the inks printed before it, from 1 to 99 %, to see what shows through a translucent white: click its swatch in the Inks panel, choose Semi-opaque and type the percent. In Settings › Printing Methods, add your own method or give a method's spot inks a kind or a percent. The PDF does not change.
+
+**New: Third-Party Licenses.** Help › Third-Party Licenses opens the list of the libraries, fonts and data View is built with, and their licenses, in your system's program for text. The list now comes with the program on macOS, Windows and Linux.
+
+**New: Tabs in One Window.** Files now open as tabs of one window, each keeping its page, zoom and inks. Drag a tab out to give it a window of its own, or choose Window › Merge All Windows. To open files the former way, set File › Open and Drop to This Window and Files from Other Programs to New Window in Settings.
+
+**New: Swap Files.** Link two tabs of a window with Window › Link With: a comparison bar appears under the tabs. Swap Files shows the other file at the same place; hold its key to see it only while held. Blink Files shows both by turns, the Every slider sets the speed. In the Window menu these are Swap Files, Blink Files and Blink Speed; Window › Comparison Bar hides the bar (macOS: View › Hide Comparison Bar).
+
+**Improved: Help.** Long help pages, such as What's New, now scroll as lightly as short ones, also at a large text size.
+
+**Improved: Quit.** View asks before it quits if a problem report you typed is neither sent nor saved, or if a report or a file is still on its way. A settings file that cannot be read is kept, and a window says where. When the open file is gone, the status line says “Not found on disk”. On Windows, uninstalling asks you to close View first if it is open.
+
+**Improved: Simulate Seamless Print.** While Barcode is in your hand, the codes read are now outlined in every copy that shows them. In Objects, most rows hidden by a rule over layers are now dimmed, also after you switch its layers or pick another layer configuration.
+
+**Improved: Menus, Inks and the Page from the Keyboard.** From the keyboard you can now open the menu of an ink, a layer or the Size Gauge band, change the print order of inks, use every control of the color picker, resize the drawers and side panel and move the page by the arrow keys with any tool. The Window menu of a linked window has Move Linked Window Alone, and a row of Objects reached by the keys outlines its object.
+
+**Improved: Comments.** The Comments drawer now also lists the comments of an FDF or XFDF file that lies beside the PDF under the same name. They follow the PDF's own under the file's name, numbered on; the page shows their numbers, not their shapes.
+
+**Improved: Opening a File.** While View reads a large file, you can go on working with the document still shown. A page you turn to shows its picture from Pages, if drawn there, until it turns sharp, while the window shows the file as it is. In documents of millions of pages, Show Whole Media Box, opening another file and closing the window no longer freeze View.
+
+**Improved: Linked Windows.** Linked windows show the same inks: hide an ink in one, or show it alone, and the others do the same, matching inks by name; Show one ink in black carries over too. A file without the ink shown alone has an empty page. Colors, ink kinds and layers stay each window's own.
+
+**Improved: Layers.** A click on the name of a group of layers now folds or unfolds it, as its arrow does. In a narrow panel, text no longer runs past the right edge: it wraps or ends in “…”, shown whole when the pointer rests on it, and a control with no room beside its name moves under it.
+
+**Improved: Messages.** Not Drawn now tells when a page's content breaks off and the rest is lost. Images are drawn by the PDF standard, so a thin rule saved as an image one pixel wide may show only at a closer zoom; DXF drawings with a solid hatch of thousands of loops draw much faster.
+
+**Fixed: Barcodes.** A frame of the Barcode tool now gives far fewer false results: a Pharmacode out of a longer row of strokes, an ITF-14 out of a longer ITF cut by the frame’s edge, a barcode in a fine screen. A code damaged in one spot is more often marked “Looks like a barcode, not read” than given a wrong check digit. An ITF that ends right at the page’s edge is marked the same way.
+
+**Fixed: Windows After a Graphics Card Failure.** When the graphics card stops working, for example when its driver is updated or reset, every window now draws again by itself, with the same document, place, zoom, tools and inks. If the card cannot be started again, a message says so and ifPDF View closes; the next start opens your files where they were.
+
+**Fixed: Very large windows and pages with very many marks.** A window with very many marks over the page, or a very large window with only a few long ones, no longer freezes as you drag or stays empty after a resize. On heavy pages, a diagonal drag now shows a sharp part sooner. With Edge Smoothing on and a Quality Control check's marks shown, the edge you drag into view is drawn with its marks while you are still dragging.
+
+**Fixed: Report a Problem.** The report's snapshot is of the document the report is about, even when another tab is shown: Retake, or ticking Snapshot of the window again, switches to that document first. If the snapshot cannot be taken, the old one stays and the window says so.
+
+**Fixed: Panels.** The button or page under the pointer stays put while a panel changes: press Next in Barcodes again, or click page after page in Pages, and you get what you see. A list leaves no blank between its rows, so a row you click below an open one may move up. A double click no longer hits a neighboring button, and choice buttons too wide for a narrow panel wrap to the next row.
+
+**Fixed: Disk Cache.** The cache that View writes next to a PDF now has the PDF’s own access rights, so a folder prepared by someone else no longer opens it to others. On a network share the server still decides who may read it. Two copies of View running at once no longer delete each other’s pieces in the system folder: one uses it, and the other takes it over when that one closes.
+
+**Fixed: Report a Problem.** When a report has arrived and only its PDF does not go through because of the network, the window gives the reason and no longer advises saving a zip. In Wireframe, when the outlines or the crosses of image frames cannot be shown, the message says which of them is missing.
+
+**Fixed: Software Update.** A new version's download no longer fails at once when the update server or a proxy puts it off for a moment (status 408 or 429): after a short wait it is tried again by itself.
+
+**Fixed: Layers.** After you switch to another tab, long lists in Layers and Objects show the rows of that tab's document at once: names from the previous document no longer stay in them until you scroll.
+
+**Fixed: DXF Drawings.** Zoomed far out, as with a large sheet shown whole, a drawing's lines are now equally thick in windows up to about 4K, and its numbers and arrowheads no longer look ragged there.
+
+## 2026-12-29 06:30 · [`e3a7fc832cd7`](https://github.com/fisyuk/if-pdf-view/commit/e3a7fc832cd7b6099853694868aa81b5e3aba052)
 
 **Improved: Help.** The help pages Highlight Overprints and Simulate Misregistration now show a trap beside a place where it is missing, Size Gauge its band on small text, and Barcodes a wrong check digit. The Comments drawer, the loupe of Deeper Zoom and Show Whole Media Box now have pictures too.
 
@@ -12,11 +60,11 @@ Every update of this repository, the newest first; the time is UTC. По-рус�
 
 ## 2026-12-29 05:23 · [`e61c12023162`](https://github.com/fisyuk/if-pdf-view/commit/e61c120231629dc4de35e6265d99d3d116953026)
 
+**Improved: Choices and Help Links from the Keyboard.** A choice made of adjoining buttons is one stop of Tab, and the arrow keys choose. After you open a link in Help from the keyboard, a screen reader says the title of the new page, and Back returns to the link. The screen reader also says that a color swatch opens the color picker, and can pick a ready color.
+
 **Improved: Faster black and white and gray scans.** Most black and white and gray scans are now drawn faster, also when you zoom and move around a page, and look the same as before. Some inline images that were missing from pages now appear, and invisible Type 3 text is no longer drawn.
 
 **Improved: DXF Drawings.** A drawing with a solid hatch of many separate loops, such as thousands of stripes, now draws faster as you zoom and move around it.
-
-**Improved: Choices and Help Links from the Keyboard.** A choice made of adjoining buttons is one stop of Tab, and the arrow keys choose. After you open a link in Help from the keyboard, a screen reader says the title of the new page, and Back returns to the link. The screen reader also says that a color swatch opens the color picker, and can pick a ready color.
 
 **Fixed: Save Report.** Help › Save Report without the File no longer saves a report about the wrong document. If the window shows another document, or none, by the time you choose where to save, nothing is saved and the window says so.
 
@@ -180,9 +228,9 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-28 06:28 · [`9c89501d8b84`](https://github.com/fisyuk/if-pdf-view/commit/9c89501d8b84b6b01ab47f2caa032ac03efd032f)
 
-**Improved: Messages.** In a file for CMYK print, Messages names the kinds of RGB and Lab objects, such as images or text, warns of CMYK or gray objects in an RGB transparency group, of CMYK objects in a gray one and of embedded profiles that could not be read, and gives all pages of a profile used only in groups or spot inks before you open them. Tape Measure snaps to the tip of a sharp corner of a wide line.
-
 **Improved: Memory Cache.** Pages where each area uses only some of the inks, as with many spot inks, now take much less memory, so Memory Cache keeps more pages and zoom levels ready to show at once. The Barcodes check in several open documents takes less memory too. The memory lines in the Timing Log window now also show how much the pictures take.
+
+**Improved: Messages.** In a file for CMYK print, Messages names the kinds of RGB and Lab objects, such as images or text, warns of CMYK or gray objects in an RGB transparency group, of CMYK objects in a gray one and of embedded profiles that could not be read, and gives all pages of a profile used only in groups or spot inks before you open them. Tape Measure snaps to the tip of a sharp corner of a wide line.
 
 ## 2026-12-28 06:15 · [`21f63b907957`](https://github.com/fisyuk/if-pdf-view/commit/21f63b907957c1d40025380825a276e4bcb357ee)
 
@@ -204,9 +252,9 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-28 05:05 · [`25e3d7b58244`](https://github.com/fisyuk/if-pdf-view/commit/25e3d7b58244479977348ff8be5f065020f38729)
 
-**Fixed: Drawn with repairs.** Some damaged JPEG images and some CCITT fax images that were left out are now drawn, and Messages lists a damaged JPEG under Repaired. Inks and the warning of RGB objects under About This File now count a printed link or form field that has no appearance of its own; the warning also counts an RGB JPEG 2000 image that names no color space.
-
 **Fixed: Inks.** A spot ink has the color and the tints that the file gives it, on the page and in Inks: a bright orange that CMYK cannot reach is no longer dulled. The ink's swatch in the list is the color of its solid on white paper.
+
+**Fixed: Drawn with repairs.** Some damaged JPEG images and some CCITT fax images that were left out are now drawn, and Messages lists a damaged JPEG under Repaired. Inks and the warning of RGB objects under About This File now count a printed link or form field that has no appearance of its own; the warning also counts an RGB JPEG 2000 image that names no color space.
 
 ## 2026-12-28 04:58 · [`2715103743fc`](https://github.com/fisyuk/if-pdf-view/commit/2715103743fc4c181d45cff25f4afa696fded142)
 
@@ -228,9 +276,9 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-28 01:23 · [`5943e0707557`](https://github.com/fisyuk/if-pdf-view/commit/5943e0707557443d54a0abe0ad45ef43b1d79079)
 
-**New: Disk Cache Location.** In Settings › Memory, Next to the File or Both keeps the cache beside each PDF, so that another computer opens the same file at once; on macOS, choose this there too. Changing a setting no longer makes the window wait for a slow drive.
-
 **New: Comments.** The new Comments drawer on the left lists the comments in a PDF with authors, dates, texts, statuses and replies, and numbers them on the page; click one to go to its place. It says how many are set to print, and the status line tells how many comments there are.
+
+**New: Disk Cache Location.** In Settings › Memory, Next to the File or Both keeps the cache beside each PDF, so that another computer opens the same file at once; on macOS, choose this there too. Changing a setting no longer makes the window wait for a slow drive.
 
 ## 2026-12-28 01:03 · [`d668839bd077`](https://github.com/fisyuk/if-pdf-view/commit/d668839bd07702456fe0733febc9b12b3b2e5fd2)
 
@@ -282,11 +330,11 @@ Under the hood only: nothing changes for the user.
 
 ## 2026-12-27 15:09 · [`076f5f104db9`](https://github.com/fisyuk/if-pdf-view/commit/076f5f104db9f0d000657d6d9df2a528d7163b4c)
 
-**Improved: Inkspector.** For points and areas, the box lists every ink above zero, not only the first 12. If the box is too tall for the window, a line "+ n more" stands in place of the last inks, and the totals stay whole.
-
 **Improved: Controls.** The Controls tab of the Settings window now has two parts, Keyboard and Mouse, with a switch at the top. Each has the whole tab to itself: the wheel rows no longer take height from the list of keyboard shortcuts.
 
 **Improved: Engine Notes.** In Messages, a click on an engine note about a color set by the wrong operator, or about a form XObject with an empty box, frames its objects, one after another; a note that stands for many cases leads to them too. More JPEG 2000 images are drawn, such as ones with transparency or very large ones, and some change in color.
+
+**Improved: Inkspector.** For points and areas, the box lists every ink above zero, not only the first 12. If the box is too tall for the window, a line "+ n more" stands in place of the last inks, and the totals stay whole.
 
 **Fixed: Report a Problem.** In Help › Report a Problem, a sent report's link that is too long for its line ends in “…”, and Copy Link stays in view. If the browser does not open, the message no longer shows the report's address: it asks you to copy the link and open it yourself.
 
@@ -334,21 +382,21 @@ Under the hood only: nothing changes for the user.
 
 **Improved: Barcodes.** A frame of the Barcode tool now finds turned codes far more often, with small and large modules. Two neighbors at the same angle are both read, and a turned code is far less often listed twice or with a wrong rotation. A damaged code, very thin or large, is more often marked “Looks like a barcode, not read”.
 
-**Fixed: Size Gauge.** The Size Gauge no longer gives the font and size of text wholly under a solid fill, such as a white box, or an opaque image. With a band on the page, Deeper Zoom shows where a click puts the line, and a size typed by hand is saved exactly, not rounded. Stop Drawing now also stops the search for edges and the reading of text until the view changes.
+**Fixed: Simulate Seamless Print.** Staggered cut and the Shape frame now cut right a label whose window holds a ring or is drawn twice. A new frame leaves no gray beside the copies, the Inkspector reads the pixel shown at a seam, deep zoom is faster with Overhang or a die line, and Timing Log shows the time of Ink shape read.
 
 **Fixed: Layers.** After Show Layer Alone, a click on an eye leaves the rest of the picture as it is; after Show All Layers, the others stay shown, except locked ones and layers of a set. A sublayer you show brings the layers above it. Point at a layer's name to read whether it prints. An ink of 70 % solidity that the file calls opaque is simulated at 70 %, and Objects dims the forms that layers hide.
 
-**Fixed: Simulate Seamless Print.** Staggered cut and the Shape frame now cut right a label whose window holds a ring or is drawn twice. A new frame leaves no gray beside the copies, the Inkspector reads the pixel shown at a seam, deep zoom is faster with Overhang or a die line, and Timing Log shows the time of Ink shape read.
+**Fixed: Size Gauge.** The Size Gauge no longer gives the font and size of text wholly under a solid fill, such as a white box, or an opaque image. With a band on the page, Deeper Zoom shows where a click puts the line, and a size typed by hand is saved exactly, not rounded. Stop Drawing now also stops the search for edges and the reading of text until the view changes.
 
 ## 2026-12-27 04:13 · [`8c961781f66d`](https://github.com/fisyuk/if-pdf-view/commit/8c961781f66d64f238e2e1b4d9257e426970151d)
 
-**Improved: Keys and Mouse.** Keys pressed while a menu is open no longer act on the page behind it, and a held hot key repeats only page, view, zoom and ink steps. Most hot keys with Cmd or Ctrl also work from text fields. On macOS, Control-click is a right click; mouse side buttons run Previous View and Next View; on Linux, Alt with a menu's first letter opens it; a Magnifier click that slips up to 10 pixels stays a click.
-
 **Improved: Report a Problem.** Before you send, Help › Report a Problem now states above its buttons what rights you give by sending a report, that your attached files stay yours and what not to send. These terms, Send and Save Zip stay in sight while the fields above them scroll.
 
-**Fixed: Edge Smoothing.** With View › Edge Smoothing at 2 × 2 or 4 × 4, straight horizontal and vertical lines of zero width, and other such lines where the PDF asks for them to be adjusted to the pixels, are drawn on whole pixels. Fit to Window no longer stretches the page's picture slightly: text and edges are sharper there, and no gray strip is left beside these lines.
+**Improved: Keys and Mouse.** Keys pressed while a menu is open no longer act on the page behind it, and a held hot key repeats only page, view, zoom and ink steps. Most hot keys with Cmd or Ctrl also work from text fields. On macOS, Control-click is a right click; mouse side buttons run Previous View and Next View; on Linux, Alt with a menu's first letter opens it; a Magnifier click that slips up to 10 pixels stays a click.
 
 **Fixed: Hand.** On a heavy page, moving the page after a zoom now shows a coarse picture, not white, until the sharp one arrives. "Drawing" leaves the status line once the window is sharp, and Stop Drawing keeps the sharp parts already drawn.
+
+**Fixed: Edge Smoothing.** With View › Edge Smoothing at 2 × 2 or 4 × 4, straight horizontal and vertical lines of zero width, and other such lines where the PDF asks for them to be adjusted to the pixels, are drawn on whole pixels. Fit to Window no longer stretches the page's picture slightly: text and edges are sharper there, and no gray strip is left beside these lines.
 
 ## 2026-12-27 01:05 · [`e5b1ea071f3a`](https://github.com/fisyuk/if-pdf-view/commit/e5b1ea071f3afd42110a0768605f177fb73c3314)
 

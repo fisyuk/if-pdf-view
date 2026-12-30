@@ -20,6 +20,8 @@ use super::elided::lay_text;
 
 /// Before the names: under the text of the row they tell of.
 const INDENT: f64 = 20.0;
+/// What a value keeps at the least where the line has twice that; else a half.
+const VALUE: f64 = 40.0;
 /// Between a name and its value.
 const GAP: f64 = 4.0;
 /// Over and under a line.
@@ -86,6 +88,8 @@ impl Lines {
         (names.fold(least, f64::max).min(MOST))
             .min(room - whole.fold(0.0, f64::max))
             .max(least)
+            // In a drawer at its least width the value keeps a part of the line.
+            .min((room - VALUE).max(room / 2.0).max(0.0))
     }
 }
 

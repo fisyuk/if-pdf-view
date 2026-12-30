@@ -214,9 +214,10 @@ pub(crate) fn nearest_cells(cells: &mut [(u32, u32)], toward: Option<(f64, f64)>
 pub(crate) struct MapState {
     /// Raised by every stop: a job of an older one is dropped.
     pub generation: u64,
-    /// The view's (page, ppi, layers, ceiling, visible region) and the map's ppi it was planned
-    /// at; `None` until planned, and after a stop (the next rest plans again).
-    pub key: Option<(MoveKey, u32)>,
+    /// The view's (page, ppi, layers, ceiling, visible region), the map's ppi it was planned at, and
+    /// whether the disk took its tiles then: one that comes later gets a plan of its own.
+    /// `None` until planned, and after a stop (the next rest plans again).
+    pub key: Option<(MoveKey, u32, bool)>,
     /// The pieces not yet asked, in order.
     pub pieces: Vec<Vec<(u32, u32)>>,
     /// A map job runs.

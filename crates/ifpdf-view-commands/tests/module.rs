@@ -1362,11 +1362,15 @@ fn a_command_that_says_so_is_refused_while_the_window_waits() {
 #[test]
 fn the_settings_open_at_a_tab_by_its_id() {
     let mut own = shop("shop");
-    own.settings_tabs = vec![wire::SettingsTabDecl {
-        id: "shop.settings".to_string(),
+    let page = |id: &str, place| wire::SettingsTabDecl {
+        id: id.to_string(),
         title: "shop-name".to_string(),
-        own_tab: false,
-    }];
+        place,
+    };
+    own.settings_tabs = vec![
+        page("shop.settings", wire::SettingsPlace::Page),
+        page("shop.colors", wire::SettingsPlace::Color),
+    ];
     let mut bench = bench(&[], &[own]);
     let till = Arc::new(Till::default());
     (bench.r.availability(till.clone())).expect("the first");
@@ -1380,6 +1384,7 @@ fn the_settings_open_at_a_tab_by_its_id() {
     let module = SettingsTab::Module("shop.settings");
     for (at, (settings, tab)) in [
         (json!({ "tab": "shop.settings" }), Some(module)),
+        (json!({ "tab": "shop.colors" }), Some(SettingsTab::Color)),
         (json!({ "tab": "memory" }), Some(SettingsTab::Memory)),
         (json!({ "tab": "controls" }), Some(SettingsTab::Controls)),
         // Its name while it held the keys alone.
@@ -1399,6 +1404,8 @@ fn the_settings_open_at_a_tab_by_its_id() {
     assert_eq!(unknown, refused("command.settings"));
     (bench.run("app.extension", json!({ "id": "shop", "on": false }))).expect("off");
     assert_eq!(ask(&mut bench, by_id.clone()), refused("extension.off"));
+    let colors = ask(&mut bench, json!({ "tab": "shop.colors" }));
+    assert_eq!(colors, refused("extension.off"));
     (bench.run("app.extension", json!({ "id": "shop", "on": true }))).expect("on");
     till.hold(&["shop"]);
     bench.session.poll(&bench.jobs);
@@ -1408,14 +1415,14 @@ fn the_settings_open_at_a_tab_by_its_id() {
 
 /// where an extension's pages of settings stand: one that asks for it in the row of tabs, the
 /// others behind the buttons of the extension's row in the list, one named "Settings…", more each by
-/// its title, and the tab `app.settings` gives for each. Off, the buttons are dimmed; stopped, they
-/// work; of one that cannot be used there are none.
+/// its title, and the tab `app.settings` gives for each; one on the Color tab has the button alone.
+/// Off, the buttons are dimmed; stopped, they work; of one that cannot be used there are none.
 #[test]
 fn an_extensions_pages_stand_behind_its_row() {
-    let page = |id: &str, title: &str, own_tab| wire::SettingsTabDecl {
+    let page = |id: &str, title: &str, place| wire::SettingsTabDecl {
         id: id.to_string(),
         title: title.to_string(),
-        own_tab,
+        place,
     };
     let table = |language: &str, ftl: &str| wire::TextTable {
         language: language.to_string(),
@@ -1433,21 +1440,31 @@ fn an_extensions_pages_stand_behind_its_row() {
         declaration.about.name = format!("{id}-name");
         declaration
     };
-    // `none` has no page; `both` one of each kind.
+    // `none` has no page; `both` a tab and a page, `color` a tab and rows on the Color tab.
     let shops = [
-        with("one", &[page("one.page", "shop-name", false)]),
+        with(
+            "one",
+            &[page("one.page", "shop-name", wire::SettingsPlace::Page)],
+        ),
         with(
             "two",
             &[
-                page("two.first", "shop-name", false),
-                page("two.second", "shop-about", false),
+                page("two.first", "shop-name", wire::SettingsPlace::Page),
+                page("two.second", "shop-about", wire::SettingsPlace::Page),
             ],
         ),
         with(
             "both",
             &[
-                page("both.tab", "shop-name", true),
-                page("both.page", "shop-about", false),
+                page("both.tab", "shop-name", wire::SettingsPlace::Tab),
+                page("both.page", "shop-about", wire::SettingsPlace::Page),
+            ],
+        ),
+        with(
+            "color",
+            &[
+                page("color.tab", "shop-name", wire::SettingsPlace::Tab),
+                page("color.rows", "shop-about", wire::SettingsPlace::Color),
             ],
         ),
         with("none", &[]),
@@ -1515,11 +1532,14 @@ fn an_extensions_pages_stand_behind_its_row() {
             .map_err(|error| error.code)
     };
 
-    assert_eq!(row(&bench), ["both.tab"]);
+    assert_eq!(row(&bench), ["both.tab", "color.tab"]);
     let settings = |tab, on| vec![button("Settings…", tab, on)];
     assert_eq!(buttons(&bench, "one"), settings("one.page", true));
     assert_eq!(buttons(&bench, "two"), two(true));
     assert_eq!(buttons(&bench, "both"), settings("both.page", true));
+    assert_eq!(buttons(&bench, "color"), settings("color.rows", true));
+    assert!(shown(&bench, "color").is_empty(), "no page with a head");
+    assert_eq!(ask(&mut bench, "color.rows"), Ok("color"));
     assert_eq!(buttons(&bench, "none"), []);
     for tab in [
         "one.page",
@@ -1531,7 +1551,7 @@ fn an_extensions_pages_stand_behind_its_row() {
         assert_eq!(ask(&mut bench, tab), Ok(tab));
     }
 
-    for id in ["two", "both"] {
+    for id in ["two", "both", "color"] {
         (bench.run("app.extension", json!({ "id": id, "on": false }))).expect("off");
     }
     assert_eq!(row(&bench), [""; 0], "its tab goes with it");
@@ -1555,6 +1575,171 @@ fn an_extensions_pages_stand_behind_its_row() {
     assert!(!format!("{tab:?}").contains("one.page"), "no button");
     assert_eq!(shown(&bench, "one"), [false]);
     assert_eq!(ask(&mut bench, "one.page"), Err("extension.unavailable"));
+}
+
+/// What a guest with rows on the Color tab answers next, in the test's hand.
+type Rows = Arc<Mutex<Result<Option<wire::Content>, wire::Failure>>>;
+
+/// A guest with a page on the Color tab.
+struct Colored(&'static str, Rows);
+
+impl wire::Guest for Colored {
+    fn declare(&self) -> wire::Declaration {
+        let id = self.0;
+        let mut own = shop(id);
+        // The first brings the shop's words, which are every extension's.
+        if id != "first" {
+            own.texts.clear();
+        }
+        own.commands = vec![command(&format!("{id}.set"))];
+        own.texts.push(wire::TextTable {
+            language: "en".to_string(),
+            ftl: format!("command-{id}-set = Set\n"),
+        });
+        own.settings_tabs = vec![wire::SettingsTabDecl {
+            id: format!("{id}.colors"),
+            title: "shop-name".to_string(),
+            place: wire::SettingsPlace::Color,
+        }];
+        own
+    }
+
+    fn handle(
+        &mut self,
+        _: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        match request {
+            wire::Request::SettingsTab { .. } => {
+                self.1.lock().unwrap().clone().map(wire::Response::Content)
+            }
+            _ => Ok(wire::Response::Done),
+        }
+    }
+}
+
+/// the rows two extensions give stand on the Color tab under View's own, in the order
+/// the extensions registered, and no field of them takes the focus by itself. One that answers none,
+/// an empty list or a failure, is off or answers another thing than settings leaves the tab as it is
+/// without it.
+#[test]
+fn an_extensions_rows_stand_on_the_color_tab() {
+    let color = |bench: &Bench| match (bench.session).settings_content(SettingsTab::Color, None) {
+        Content::List(rows) => rows,
+        other => panic!("{other:?}"),
+    };
+    let own = color(&bench(&[], &[]));
+    assert!(!own.is_empty());
+
+    let word = |id: &str| wire::Text::Key(id.to_string());
+    let row = |label: &str, control| wire::Content::Setting {
+        label: word(label),
+        control: Box::new(control),
+        note: None,
+    };
+    let two_rows = || {
+        vec![
+            row("shop-name", wire::Content::Label(word("shop-about"))),
+            row("shop-about", wire::Content::Label(word("shop-name"))),
+        ]
+    };
+    let field = wire::Content::Entry {
+        label: word("shop-name"),
+        list: word("shop-name"),
+        value: word("shop-about"),
+        takes: wire::Takes::Words,
+        rows: Vec::new(),
+        tabs: None,
+        run: wire::Invocation {
+            id: "second.set".to_string(),
+            settings: json!({}),
+        },
+        key: "name".to_string(),
+        wide: false,
+        entered: None,
+        focus: true,
+    };
+    let field = row("shop-name", wire::Content::List(vec![field]));
+    let list = |rows| Ok(Some(wire::Content::List(rows)));
+    let first: Rows = Arc::new(Mutex::new(list(two_rows())));
+    let second: Rows = Arc::new(Mutex::new(list(vec![field])));
+
+    let mut bench = bench(&[], &[]);
+    for (id, rows) in [("first", &first), ("second", &second)] {
+        let rows = Arc::clone(rows);
+        (bench.r)
+            .guest_module(Arc::new(move || Box::new(Colored(id, Arc::clone(&rows)))))
+            .expect("the module registers");
+    }
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+
+    let text = |id: &'static str| Text::Key(TextKey::message(id));
+    let row = |label, control| Content::Setting {
+        label: text(label),
+        control: Box::new(control),
+        note: None,
+    };
+    let of_first = [
+        row("shop-name", Content::Label(text("shop-about"))),
+        row("shop-about", Content::Label(text("shop-name"))),
+    ];
+    let field = Content::Entry {
+        label: text("shop-name"),
+        list: text("shop-name"),
+        value: text("shop-about"),
+        takes: ifpdf_view_commands::Takes::Words,
+        rows: Vec::new(),
+        tabs: None,
+        run: Invocation {
+            id: "second.set".to_string(),
+            settings: json!({}),
+        },
+        key: "name".to_string(),
+        wide: false,
+        entered: None,
+        focus: false,
+    };
+    let of_second = [row("shop-name", Content::List(vec![field]))];
+    let all = [&own[..], &of_first, &of_second].concat();
+    let without = [&own[..], &of_second].concat();
+    assert_eq!(color(&bench), all);
+
+    for (case, answer) in [
+        ("none", Ok(None)),
+        ("an empty list", list(Vec::new())),
+        (
+            "a failure",
+            Err(wire::Failure::new("shop.closed").arg("shelf", 3)),
+        ),
+    ] {
+        *first.lock().unwrap() = answer;
+        assert_eq!(color(&bench), without, "{case}");
+    }
+    *first.lock().unwrap() = list(two_rows());
+    assert_eq!(color(&bench), all, "it goes on");
+    let switch = |bench: &mut Bench, on: bool| {
+        (bench.run("app.extension", json!({ "id": "first", "on": on }))).expect("the switch");
+    };
+    switch(&mut bench, false);
+    assert_eq!(color(&bench), without, "off");
+    switch(&mut bench, true);
+    assert_eq!(color(&bench), all, "on again");
+
+    let mut strays = two_rows();
+    strays.push(wire::Content::Row {
+        items: two_rows(),
+        selected: false,
+        dimmed: false,
+        tooltip: None,
+        run: None,
+        context: None,
+        tree: None,
+        hover: None,
+    });
+    *first.lock().unwrap() = list(strays);
+    assert_eq!(color(&bench), without, "a row among them");
+    assert!(bench.stopped("first").is_some());
+    assert_eq!(bench.stopped("second"), None);
 }
 
 /// the choice of the language is the first row of View, where `app.settings` still leads by
@@ -1867,7 +2052,7 @@ fn tint(opens: bool, runs: &'static str, range: Option<[f64; 2]>) -> (GuestMaker
 fn an_extension_sets_an_inks_opacity() {
     const INK: &str = "Cyan";
     let open = |name: &str, made: Option<GuestMaker>| {
-        let mut bench = bench(&[], &[]);
+        let mut bench = bench(&["view.opacity"], &[]);
         if let Some(made) = made {
             bench.r.guest_module(made).expect("the module registers");
             (bench.r.give_points(&mut bench.session)).expect("the points hold");
@@ -1925,6 +2110,14 @@ fn an_extension_sets_an_inks_opacity() {
         (second.code, second.get("name"), second.get("first")),
         ("point.taken", Some("opacity"), Some("shop.tint"))
     );
+    // beside View's own tool, a module's of its id.
+    let mut whole = self::bench(&[], &[]);
+    let twin = whole.r.guest_module(maker(&shop("view.opacity")));
+    let twin = twin.expect_err("the id is View's");
+    assert_eq!(
+        (twin.code, twin.get("name")),
+        ("extension.taken", Some("view.opacity"))
+    );
 
     for (name, opens, percent) in [
         ("tint-0", true, 0),
@@ -1950,12 +2143,52 @@ fn an_extension_sets_an_inks_opacity() {
     }
 }
 
+/// View's own tool. What its field for a process ink runs sets the ink, its command sets
+/// a method, and each refuses 0 and 100 by itself. Defects: a field whose key its command does not
+/// know; a number let through, for which View stops the tool.
+#[test]
+fn views_own_tool_sets_an_ink_and_a_method() {
+    const INK: &str = "Cyan";
+    let mut bench = bench(&[], &[]);
+    bench.open("own-opacity");
+    bench.until("the inks listed", |bench| {
+        let view = bench.session.view(bench.window).unwrap();
+        view.inks().find(INK).is_some()
+    });
+    let field = bench.session.opacity_field(bench.window, INK);
+    let field = field.expect("a field for a process ink");
+    let mut settings = field.run.settings.clone();
+    settings[&field.key] = json!(60);
+    bench.run(&field.run.id, settings).expect("set");
+    let flexo = |percent: u8| json!({ "method": "flexo", "percent": percent });
+    bench.run("method.opacity", flexo(60)).expect("set");
+
+    let has = |bench: &Bench| {
+        let shown = bench.session.shown_inks(bench.window);
+        let ink = shown.inks.iter().find(|ink| ink.name == INK);
+        let methods = &bench.session.start_arrangement().methods;
+        let methods = serde_json::to_value(methods).expect("they are written");
+        (ink.expect("shown").opacity, methods)
+    };
+    let kept = json!([{ "name": "flexo", "kind": "not-set", "percent": 60 }]);
+    assert_eq!(has(&bench), (153, kept.clone()), "60 % of 255");
+    for percent in [0, 100] {
+        let ink = json!({ "ink": INK, "percent": percent });
+        for (id, settings) in [("ink.opacity", ink), ("method.opacity", flexo(percent))] {
+            let refused = bench.run(id, settings).expect_err("refused");
+            assert_eq!(refused.code, "command.settings", "{id} at {percent}");
+            assert_eq!(has(&bench), (153, kept.clone()), "{id} at {percent}");
+            assert_eq!(bench.stopped("view.opacity"), None, "{id} at {percent}");
+        }
+    }
+}
+
 /// the opacity a printing method brings, from the extension's side: what its effect
 /// keeps and what it is asked of the tab's rows, and what an answer or an effect out of place does.
 #[test]
 fn an_extension_sets_a_methods_opacity() {
     let with = |made: GuestMaker| {
-        let mut bench = bench(&[], &[]);
+        let mut bench = bench(&["view.opacity"], &[]);
         bench.r.guest_module(made).expect("the module registers");
         (bench.r.give_points(&mut bench.session)).expect("the points hold");
         bench

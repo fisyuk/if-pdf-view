@@ -6,16 +6,23 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+[features]
+default = ["guest"]
+# The extension itself, and what a finder of codes on the interface is built with.
+#
+#
+guest = ["dep:ifpdf-view-extension", "dep:serde_json"]
+
 # Barcodes (`view.barcodes`), a built-in extension on View's interface:
 # the interface and the reader of codes alone, no
 # crate of View with a session, no engine crate. What a guest of
 # Barcodes shares with View's own is public here.
 [dependencies]
 ifpdf-view-barcodes = { path = "../ifpdf-view-barcodes" }
-ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+ifpdf-view-extension = { path = "../ifpdf-view-extension", optional = true }
 schemars = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 ifpdf-view-barcodes = { path = "../ifpdf-view-barcodes", features = ["testing"] }

@@ -5,7 +5,7 @@ words: messages, not known, errors, warnings, problems, log, broken file, not dr
 ---
 # Messages
 
-The {panel:view.messages} drawer shows the window's last message: why a file did not open, why a page could not be drawn or why a command was refused.
+The {panel:view.messages} drawer says why a file did not open, why a page could not be drawn or why a command was refused.
 
 {scene:messages}
 
@@ -49,9 +49,10 @@ The {panel:view.messages} drawer shows the window's last message: why a file did
 - Warnings about the file also put a yellow triangle at the page's corner, red where the file has an error or something is not drawn. The status line gives the numbers of errors and warnings about the file; warnings of embedded profiles are not counted.
 - After a click the rows of **Not Drawn** and **Repaired** stay where they are until you move the page yourself; a dimmed row has nothing in the window.
 - A note under **About This File** says when the file information could not be read, or not whole: pages not read, for example, or an output intent. Such a note puts no triangle on the page and is not counted in the status line.
-- The message of a refused command stays until your next command in the window.
-- The message of a save that failed goes once a later save in the window succeeds; the status line then tells the name of the saved file.
+- The message of a refused command stays until your next command for the same document.
+- The message of a save that failed goes once a later save of the same document succeeds; the status line then tells the name of the saved file.
 - A page with an object the engine does not draw yet is drawn without it. Its row says the object is in the file and only the screen lacks it; it is not a fault of the file.
+- Where a page's content stream ends in the middle of an operator, a path or an inline image, a row under **Not Drawn** says so: what followed is lost.
 - **Not Drawn** lists only what the window shows, and always an object whose place is unknown. Zoom away from an object and its row goes; pan onto it and it returns.
 - **None** is said only of a part of the page that has been drawn. Where {cmd:view.draw.stop}, or a page that cannot be drawn, leaves some of what the window shows not drawn at this zoom, **Not known** stands in place of the number under **Not Drawn** and **Repaired**: objects may be missing there, and a number that does stand counts only those known. After a stop, move the page or change the zoom to draw it.
 - A plus after the number beside **Not Drawn** says that there may be more objects, whose places are unknown: the engine lists only the first 1,024 it leaves out at a time and counts the rest. A row **There may be more** stands for them. Where the window shows none of the listed objects, **Place unknown** stands instead of the number.

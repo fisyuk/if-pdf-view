@@ -8,26 +8,28 @@
 //! ([`Amount::take`]); Escape alone drops it. Each shows the value in effect again; Enter and Escape
 //! give the focus up. In a second form, the number of a row,
 //! the field comes first, its words are whatever was typed, and its unit is cut with "…" where the
-//! row has no room. A field of a form ([`Typed`], `Content::Field`) looks and edits the same way.
+//! row has no room. A field of a form ([`Typed`], `Content::Field`) looks and edits the same way, and
+//! one of several lines (`Content::Lines`) as the description in Report a Problem.
 
-use masonry::TextAlign;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
-    AccessCtx, ActionCtx, ChildrenIds, ErasedAction, LayoutCtx, MeasureCtx, NewWidget, PaintCtx,
-    PropertiesMut, PropertiesRef, RegisterCtx, Update, UpdateCtx, Widget, WidgetId, WidgetMut,
-    WidgetPod,
+    AccessCtx, ActionCtx, ChildrenIds, ErasedAction, EventCtx, LayoutCtx, MeasureCtx, NewWidget,
+    PaintCtx, PointerButton, PointerEvent, PropertiesMut, PropertiesRef, RegisterCtx, Update,
+    UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Size};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::properties::LineBreaking;
 use masonry::properties::Padding;
-use masonry::widgets::{Label, TextAction};
+use masonry::widgets::{InsertNewline, Label, TextAction};
+use masonry::{TextAlign, theme};
 use tracing::{Span, trace_span};
 
 use crate::content::{SECONDARY, language};
-use crate::widgets::elided::{Elided, TextCtx, widest};
-use crate::widgets::text_edit::{TextBox, TextEdit, in_view};
+use crate::widgets::elided::{Elided, TextCtx, high, widest};
+use crate::widgets::scroll::Scroll;
+use crate::widgets::text_edit::{self, TextBox, TextEdit, in_view};
 use crate::widgets::tip::{self, Tip};
 
 /// The line's height.
@@ -39,6 +41,10 @@ const AFTER: f64 = 6.0;
 const AROUND: f64 = 14.0;
 /// The least field of a row's number.
 const COUNT: f64 = 44.0;
+/// Between a label and the field under it.
+const UNDER: f64 = 4.0;
+/// The lines a field of several shows of an empty text, and the most of a long one.
+const LINES: [usize; 2] = [3, 8];
 /// Between the label and the note's mark.
 const TIP: f64 = 6.0;
 
@@ -138,6 +144,11 @@ pub(crate) enum AmountAct {
     Entered(String),
 }
 
+/// Whether `event` is a press of the left button, or of none named, as a touch.
+fn presses(event: &PointerEvent) -> bool {
+    matches!(event, PointerEvent::Down(e) if matches!(e.button, None | Some(PointerButton::Primary)))
+}
+
 /// A text area's action in a field that edits as [`Amount`] does: the edit kept; Enter said with
 /// its text and the focus given up; Escape the edit dropped and the focus given up.
 fn text_action(edit: &mut Option<String>, ctx: &mut ActionCtx<'_>, action: &ErasedAction) {
@@ -161,11 +172,11 @@ fn text_action(edit: &mut Option<String>, ctx: &mut ActionCtx<'_>, action: &Eras
 }
 
 /// The focus coming to the field's text area `area` or leaving it: taken, the edit starts anew and
-/// the text is selected; lost, the value in effect `given` is shown again and the edit, if any, said.
+/// the text is selected, but one of `many` lines, where a click goes to a place in it; lost, the value in effect `given` is shown again and the edit, if any, said.
 /// Either way the edit is forgotten: the area's text set back sends no change, so an edit kept
 /// would be said again by a Tab only passing through.
 fn focus_moved(
-    (edit, given): (&mut Option<String>, &str),
+    (edit, given, many): (&mut Option<String>, &str, bool),
     area: WidgetId,
     ctx: &mut UpdateCtx<'_>,
     event: &Update,
@@ -173,15 +184,17 @@ fn focus_moved(
     match event {
         Update::ChildFocusChanged(true) => {
             *edit = None;
-            ctx.mutate_later(area, |mut area| {
-                crate::view::select_all(area.downcast());
-            });
+            if !many {
+                ctx.mutate_later(area, |mut area| {
+                    crate::view::select_all(area.downcast());
+                });
+            }
             ctx.submit_action::<AmountAct>(AmountAct::Focused);
         }
         Update::ChildFocusChanged(false) => {
             // A field the window hides or disables takes nothing: the user did not leave it.
             let ended = ctx.is_stashed() || ctx.is_disabled();
-            let left = taken(edit, given).filter(|_| !ended);
+            let left = taken(edit, given, many).filter(|_| !ended);
             let given = given.to_string();
             ctx.mutate_later(area, move |mut area| {
                 TextEdit::reset_text(&mut area.downcast::<TextEdit>(), &given);
@@ -192,9 +205,17 @@ fn focus_moved(
     }
 }
 
-/// The edit, forgotten, unless it is the value in effect `given`.
-fn taken(edit: &mut Option<String>, given: &str) -> Option<String> {
-    edit.take().filter(|text| text.trim() != given)
+/// The edit, forgotten, unless it is the value in effect `given`: the blanks at the ends of a text of
+/// `many` lines count.
+fn taken(edit: &mut Option<String>, given: &str, many: bool) -> Option<String> {
+    let text = |text: &String| {
+        if many {
+            *text != given
+        } else {
+            text.trim() != given
+        }
+    };
+    edit.take().filter(text)
 }
 
 pub(crate) struct Amount {
@@ -208,6 +229,9 @@ pub(crate) struct Amount {
     unit: WidgetPod<dyn Widget>,
     /// The unit is cut where the line is narrow: a row's number's.
     cut: bool,
+    /// Its label, a checkbox's, goes on in more lines where the line is narrow: no widget of the
+    /// toolkit's cuts it.
+    wraps: bool,
     /// The value in effect, as shown, and the least width of its field.
     given: String,
     field: f64,
@@ -251,7 +275,7 @@ impl Amount {
     ) -> Amount {
         let given = shown(value, decimals);
         let (input, area) = input(&name, &given, TextAlign::End);
-        let label = Elided::new(name.clone());
+        let label = Elided::told(name.clone());
         let label = NewWidget::new(if enabled {
             label
         } else {
@@ -265,6 +289,7 @@ impl Amount {
             area,
             unit: unit.erased().to_pod(),
             cut: false,
+            wraps: false,
             given,
             field: field(decimals),
             longest: Vec::new(),
@@ -300,6 +325,7 @@ impl Amount {
             area,
             unit: NewWidget::new(Elided::new(unit)).erased().to_pod(),
             cut: true,
+            wraps: false,
             given,
             field: COUNT,
             longest: Vec::new(),
@@ -313,10 +339,12 @@ impl Amount {
     ///
     /// the checkbox's id, for what a click runs.
     pub(crate) fn checked(mut self, on: bool, enabled: bool) -> (Amount, WidgetId) {
-        let label = NewWidget::new(Label::new(self.name.clone())).with_props(LineBreaking::Clip);
+        let label = crate::content::wrapping(self.name.clone());
+        let label = NewWidget::new(label).with_props(LineBreaking::WordWrap);
         let check = crate::content::checkbox(on, label, enabled);
         let id = check.id();
         self.label = Some(check.erased().to_pod());
+        self.wraps = true;
         (self, id)
     }
 
@@ -358,7 +386,7 @@ impl Amount {
     /// The edit, for a chord taken from the field: the typed text unless it is the
     /// value in effect, which is shown again.
     pub(crate) fn take(this: &mut WidgetMut<'_, Self>) -> Option<String> {
-        let edit = taken(&mut this.widget.edit, &this.widget.given);
+        let edit = taken(&mut this.widget.edit, &this.widget.given, false);
         Self::restore(this);
         edit
     }
@@ -389,8 +417,47 @@ fn holds(ctx: &mut impl TextCtx, text: &str) -> f64 {
     (widest(ctx, [text]) + AROUND).ceil()
 }
 
+/// Of an amount with its label on `$width`, its unit `$unit` wide: the field's width, the label's room,
+/// and whether the field stands under the label: where that wraps and does not fit whole beside it.
+macro_rules! split {
+    ($amount:expr, $ctx:expr, $width:expr, $unit:expr) => {{
+        let typed = $amount.edit.as_ref().map_or(0.0, |edit| holds($ctx, edit));
+        let (wanted, least) = ($amount.wanted($ctx).max(typed), $amount.least($ctx));
+        let (axis, none) = (Axis::Horizontal, LayoutSize::NONE);
+        let cut = $amount.label.as_mut().map_or(0.0, |name| {
+            let auto = match $amount.wraps {
+                true => LenDef::MaxContent,
+                false => LenDef::MinContent,
+            };
+            $ctx.compute_length(name, auto, none, axis, None).get()
+        });
+        let left = ($width - $unit).max(0.0) - AFTER - BEFORE - $amount.tip_room();
+        let wide = wanted.min(left - cut).max(least);
+        let room = (left - wide).max(0.0);
+        if $amount.wraps && room + 0.01 < cut {
+            let field = wanted.min($width - $unit - AFTER).max(least);
+            (field, ($width - $amount.tip_room()).max(0.0), true)
+        } else {
+            (wide, room, false)
+        }
+    }};
+}
+
 impl Widget for Amount {
     type Action = AmountAct;
+
+    /// A press in the field ends there, in a disabled one too: a row it stands in would run its command
+    /// by it. One on the label or the unit is the row's.
+    fn on_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        if presses(event) && [self.input.id(), self.area].contains(&ctx.target()) {
+            ctx.set_handled();
+        }
+    }
 
     fn on_action(
         &mut self,
@@ -405,7 +472,7 @@ impl Widget for Amount {
     // However the focus left, Enter and Escape too: a typed text never stays where it is not the
     // value in effect.
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
-        focus_moved((&mut self.edit, &self.given), self.area, ctx, event);
+        focus_moved((&mut self.edit, &self.given, false), self.area, ctx, event);
     }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
@@ -429,10 +496,24 @@ impl Widget for Amount {
         _props: &PropertiesRef<'_>,
         axis: Axis,
         len_req: LenReq,
-        _cross_length: Option<Length>,
+        cross_length: Option<Length>,
     ) -> Length {
         if axis == Axis::Vertical {
-            return HEIGHT.px();
+            let Some(width) = cross_length.filter(|_| self.wraps) else {
+                return HEIGHT.px();
+            };
+            let (whole, none) = (LenDef::MaxContent, LayoutSize::NONE);
+            let unit = ctx.compute_length(&mut self.unit, whole, none, Axis::Horizontal, None);
+            let (_, room, under) = split!(self, ctx, width.get(), unit.get());
+            let label = self.label.as_mut().map_or(0.0, |label| {
+                let own = Some(room.px());
+                ctx.compute_length(label, whole, none, axis, own).get()
+            });
+            return match under {
+                true => label + UNDER + HEIGHT,
+                false => HEIGHT.max(label),
+            }
+            .px();
         }
         if let LenReq::FitContent(space) = len_req {
             return space;
@@ -449,6 +530,11 @@ impl Widget for Amount {
             axis,
             None,
         );
+        if self.wraps && len_req == LenReq::MinContent {
+            // The field under the label.
+            let field = self.least(ctx) + AFTER + unit.get();
+            return field.max(label - BEFORE + self.tip_room()).px();
+        }
         let field = match len_req {
             LenReq::MinContent => self.least(ctx),
             _ => self.wanted(ctx),
@@ -463,7 +549,7 @@ impl Widget for Amount {
         let (wanted, least) = (self.wanted(ctx).max(typed), self.least(ctx));
         let (axis, none) = (Axis::Horizontal, LayoutSize::NONE);
         let tip = self.tip_room();
-        let Some(name) = &mut self.label else {
+        if self.label.is_none() {
             let unit = if self.cut {
                 LenDef::MinContent
             } else {
@@ -485,25 +571,35 @@ impl Widget for Amount {
                 ctx.place_child(pod, Point::new(at + unit.width + TIP, middle(tip::SIDE)));
             }
             return;
-        };
+        }
         let unit = ctx.compute_size(&mut self.unit, SizeDef::fit(size), size.into());
         ctx.run_layout(&mut self.unit, unit);
-        let middle = |height: f64| ((size.height - height) / 2.0).max(0.0);
+        let (wide, room, under) = split!(self, ctx, size.width, unit.width);
+        // Each of the two stands at the middle of its own line, or both at that of one.
+        let lines = match under {
+            true => [
+                (0.0, size.height - UNDER - HEIGHT),
+                (size.height - HEIGHT, HEIGHT),
+            ],
+            false => [(0.0, size.height); 2],
+        };
+        let [named, valued] =
+            lines.map(|(top, high)| move |own: f64| top + ((high - own) / 2.0).max(0.0));
         let at = (size.width - unit.width).max(0.0);
-        ctx.place_child(&mut self.unit, Point::new(at, middle(unit.height)));
-        let cut = ctx.compute_length(name, LenDef::MinContent, none, axis, None);
-        let most = at - AFTER - BEFORE - tip - cut.get();
-        let wide = wanted.min(most).max(least);
+        ctx.place_child(&mut self.unit, Point::new(at, valued(unit.height)));
         let field = (at - AFTER - wide).max(0.0);
         ctx.run_layout(&mut self.input, Size::new(wide, HEIGHT));
-        ctx.place_child(&mut self.input, Point::new(field, middle(HEIGHT)));
-        let room = Size::new((field - BEFORE - tip).max(0.0), size.height);
+        ctx.place_child(&mut self.input, Point::new(field, valued(HEIGHT)));
+        let Some(name) = &mut self.label else {
+            return;
+        };
+        let room = Size::new(room, size.height);
         let label = ctx.compute_size(name, SizeDef::fit(room), room.into());
         ctx.run_layout(name, label);
-        ctx.place_child(name, Point::new(0.0, middle(label.height)));
+        ctx.place_child(name, Point::new(0.0, named(label.height)));
         if let Some(pod) = &mut self.tip {
             ctx.run_layout(pod, Size::new(tip::SIDE, tip::SIDE));
-            ctx.place_child(pod, Point::new(label.width + TIP, middle(tip::SIDE)));
+            ctx.place_child(pod, Point::new(label.width + TIP, named(tip::SIDE)));
         }
     }
 
@@ -531,9 +627,12 @@ impl Widget for Amount {
 
 /// A field of a form: framed and edited as an [`Amount`]'s is, at the left of
 /// its place, as wide as its text, no narrower than [`COUNT`] and no wider than the place;
-/// and the value in effect.
+/// and the value in effect. One of several lines is the scrolled text of
+/// Report a Problem, as wide as its place and as high as its text within [`LINES`].
 pub(crate) struct Typed {
-    input: WidgetPod<TextBox>,
+    /// The [`TextBox`], of several lines in a [`Scroll`].
+    input: WidgetPod<dyn Widget>,
+    many: bool,
     /// The input's text area.
     area: WidgetId,
     given: String,
@@ -545,8 +644,27 @@ impl Typed {
     pub(crate) fn new(name: &str, given: String) -> Typed {
         let (input, area) = input(name, &given, TextAlign::Start);
         Typed {
-            input: input.to_pod(),
+            input: input.erased().to_pod(),
+            many: false,
             area,
+            given,
+            edit: None,
+        }
+    }
+
+    /// The same of a text of several lines.
+    pub(crate) fn lines(name: &str, given: String) -> Typed {
+        let area = TextEdit::new(&given)
+            .named(name)
+            .with_insert_newline(InsertNewline::OnEnter)
+            .said_by_chord();
+        let area = NewWidget::new(area);
+        let id = area.id();
+        let input = Scroll::new(TextBox::new(area).boxed()).of_field();
+        Typed {
+            input: NewWidget::new(input).erased().to_pod(),
+            many: true,
+            area: id,
             given,
             edit: None,
         }
@@ -559,8 +677,10 @@ impl Typed {
 
     /// Shows `text`, no edit of the person's.
     fn show(this: &mut WidgetMut<'_, Self>, text: &str) {
-        let mut input = this.ctx.get_mut(&mut this.widget.input);
-        TextEdit::reset_text(&mut TextBox::text_mut(&mut input), text);
+        let text = text.to_string();
+        this.ctx.mutate_later(this.widget.area, move |mut area| {
+            TextEdit::reset_text(&mut area.downcast(), &text);
+        });
     }
 
     /// A text is being typed: changed since the focus came, and neither entered nor dropped.
@@ -569,8 +689,12 @@ impl Typed {
     }
 
     /// Replaces the given text and shows it; a text being typed stays, and the given one shows when
-    /// its edit ends.
+    /// its edit ends. The one it has already changes nothing: the caret stays where the person put it
+    /// while something beside the field changes.
     pub(crate) fn set_given(this: &mut WidgetMut<'_, Self>, given: &str) {
+        if this.widget.given == given {
+            return;
+        }
         this.widget.given = given.to_string();
         if this.widget.typing() {
             return;
@@ -581,7 +705,7 @@ impl Typed {
     /// The edit, as [`Amount::take`]: the typed text unless it is the given one, which is shown
     /// again.
     pub(crate) fn take(this: &mut WidgetMut<'_, Self>) -> Option<String> {
-        let edit = taken(&mut this.widget.edit, &this.widget.given);
+        let edit = taken(&mut this.widget.edit, &this.widget.given, this.widget.many);
         let given = this.widget.given.clone();
         Self::show(this, &given);
         edit
@@ -600,6 +724,18 @@ macro_rules! whole {
 impl Widget for Typed {
     type Action = AmountAct;
 
+    /// As an [`Amount`]'s: one beside the box, which may be narrower than its place, is the row's.
+    fn on_pointer_event(
+        &mut self,
+        ctx: &mut EventCtx<'_>,
+        _props: &mut PropertiesMut<'_>,
+        event: &PointerEvent,
+    ) {
+        if presses(event) && ctx.target() != ctx.widget_id() {
+            ctx.set_handled();
+        }
+    }
+
     fn on_action(
         &mut self,
         ctx: &mut ActionCtx<'_>,
@@ -613,7 +749,12 @@ impl Widget for Typed {
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
-        focus_moved((&mut self.edit, &self.given), self.area, ctx, event);
+        focus_moved(
+            (&mut self.edit, &self.given, self.many),
+            self.area,
+            ctx,
+            event,
+        );
     }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
@@ -626,9 +767,16 @@ impl Widget for Typed {
         _props: &PropertiesRef<'_>,
         axis: Axis,
         len_req: LenReq,
-        _cross_length: Option<Length>,
+        cross_length: Option<Length>,
     ) -> Length {
         match (axis, len_req) {
+            (Axis::Vertical, _) if self.many => {
+                let (whole, none) = (LenDef::MaxContent, LayoutSize::NONE);
+                let own = ctx.compute_length(&mut self.input, whole, none, axis, cross_length);
+                let around = 2.0 * (text_edit::AROUND.0 + theme::BORDER_WIDTH.get());
+                let [least, most] = LINES.map(|lines| high(ctx, lines) + around);
+                own.get().clamp(least, most).px()
+            }
             (Axis::Vertical, _) => HEIGHT.px(),
             // A long value widens no list the field stands in.
             (Axis::Horizontal, LenReq::MinContent) => COUNT.px(),
@@ -638,7 +786,10 @@ impl Widget for Typed {
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
-        let wide = whole!(self, ctx).min(size.width);
+        let wide = match self.many {
+            true => size.width,
+            false => whole!(self, ctx).min(size.width),
+        };
         ctx.run_layout(&mut self.input, Size::new(wide, size.height));
         ctx.place_child(&mut self.input, Point::ORIGIN);
         ctx.derive_baselines(&self.input);

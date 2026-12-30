@@ -32,12 +32,14 @@ Reads the barcodes you frame on the page, each printing ink by itself, and tells
 ## Good to know
 
 - Read at any angle: EAN, UPC, ITF, Code 128 with GS1-128 and its parts named, Code 39, Pharmacode, Data Matrix and QR Code. A Pharmacode has no start or stop characters, so both its readings are shown, each with the arrow of its direction.
+- A Pharmacode that stands upright or at a quarter turn is not reported where a row of further bars goes on less than 6 mm beside it, so that strokes in a row are not taken for a code. Three or more Pharmacodes that close in one row are not read either. Beside one other Pharmacode, or a barcode that is read, it is read.
 - Every printing ink is looked at by itself, hidden ones too, so a code in a spot ink is found. Not found: a code whose bars are a tint under 50 %.
 - A frame reads the page with the layers the window shows, so a code on a layer that is off is not found. Where a frame finds nothing and layers are off, its pop-up, or with **Pop-ups** off the list, says **Layers off in this window** with their number, counted over the whole file. Show the layer in {panel:view.layers}, and the frame is read again.
 - A code whose check digit or character does not match is wrong: a red outline, its row first with a warning mark, the count in the heading. With several codes in a frame the pop-ups are short: the type and the content, and under them only what is wrong. In the picture below, the check digit of the lower code is 4 and must be 9.
 
 {scene:barcodes-wrong}
 
+- Where the check fails and the code looks damaged in one spot, no wrong check digit is given: the place says **Looks like a barcode, not read**. Damage that turns one character into another still shows as a wrong check digit. In rare cases a damaged code is read as another one, even with a right check digit: compare the content with the job.
 - A place that looks like a code and could not be read says so.
 - Not every code is found: a damaged one, or a turned one with a module of about 0.8 mm or more or 0.2 mm or less, can be missed with no message. Small turned codes are missed most in a large frame: drag a smaller one around them. Check that each code you expect is in the list.
 - A click on a row, or on **Previous** or **Next**, never zooms in. A code already whole in the window stays where it is, however small; one past the window's edge goes to the middle at the same zoom, and one larger than the window is brought farther. The frame round a small code stays large enough to see.
@@ -45,7 +47,8 @@ Reads the barcodes you frame on the page, each printing ink by itself, and tells
 - The magnifier makes the code fill about half the window. Where it already does, or the zoom is at its limit, the button only brings the code to the middle.
 - **Back to the Zoom Before** stays through clicks on rows, **Previous** and **Next**, also to a code on another page, and through rotating the view or resizing the window. Any other change of zoom, a page you go to yourself or another file ends it, and the button zooms in again.
 - A code is read, not measured: its size, bar height, quiet zone widths and contrast are not checked. This is not a barcode verification, and no grade is given.
-- An ITF-14 or a UPC-E whose check digit is right is read even with a rule or a dark ground within 5 modules of it, and the details in its row and pop-up say **Quiet zone**: **not free**. Where no such line stands, that says nothing about the zone: the standards ask for wider margins, and other types are not looked at so.
+- An ITF-14 or a UPC-E whose check digit is right is read even with a rule, a dark ground or the edge of the page within 5 modules of it, and the details in its row and pop-up say **Quiet zone**: **not free**. Where the details do not say so, that says nothing about the zone: the standards ask for wider margins, and other types are not looked at so.
+- An ITF, which has no check digit, or an ITF-14 or a UPC-E with a wrong one, is not read where it ends within 5 modules of the edge of the page: the place says **Looks like a barcode, not read**.
 - A control character in a content is shown by its name, as ‹GS› for the group separator; **Copy** puts the character itself on the clipboard.
 - The status line counts the codes read; with **Pop-ups** off it also tells the state of the frame held, such as **Barcode: none found**, followed by **Layers off in this window** where layers are off.
 - With another tool picked, the section and its list stay, and the frame and outlines leave the page; **Frame**, or a click on a row, brings them back.

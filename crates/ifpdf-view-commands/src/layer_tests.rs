@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::info::FormOc;
-use ifpdf_view_document::testing::{configurations_pdf, layers_pdf, objects_pages_pdf};
+use ifpdf_view_document::testing::{
+    MEMBERSHIP, configurations_pdf, layers_pdf, membership_forms_pdf, objects_pages_pdf,
+};
 use ifpdf_view_document::{Document, FileInfo, Layers, Refused, info};
 use ifpdf_view_drawing::{
     Composite, DrawError, LayerChoice, OwnColor, PageBoxes, PlatesRequest, Render, ShownInks, Tile,
@@ -20,6 +22,8 @@ use super::{
     poll_but, prepare_sized, release_until,
 };
 use crate::info::InfoState;
+use crate::jobs::JobError;
+use crate::layers::ShownLayers;
 use crate::{Content, DrawState, Language, Text, TextKey};
 
 /// Renders by `Stub`, the file information edited by `edit`; `refuse`, a `plates` call of the
@@ -617,7 +621,8 @@ fn configurations_the_engine_leaves_out() {
 }
 
 /// whether the layers shown hide a form, by its optional content's entries: each line
-/// of the rule, a group and a membership dictionary over one switched layer apart.
+/// of the rule, a group and a membership dictionary over one switched layer apart. such a
+/// dictionary goes by the engine's answer, where there is one.
 #[test]
 fn a_form_under_layers() {
     let info = Document::open(layers_pdf()).unwrap().info(&Cancel::new());
@@ -636,7 +641,9 @@ fn a_form_under_layers() {
     };
     let group = |printed: bool| entry(false, &[die], Some(printed));
     let member = |printed: bool| entry(true, &[die], Some(printed));
-    let hidden = |shown: &LayerChoice, oc: &[FormOc]| crate::layers::hidden(oc, listed, shown);
+    let hidden = |shown: &LayerChoice, oc: &[FormOc]| {
+        crate::layers::hidden(oc, listed, &ShownLayers::of(shown, None))
+    };
 
     let all = LayerChoice::Absent;
     assert!(!hidden(&all, &[group(false), member(false)]));
@@ -673,6 +680,108 @@ fn a_form_under_layers() {
     }
     let artwork = entry(false, &[art], Some(true));
     assert!(hidden(&printed, &[artwork, group(false)]), "one hides it");
+
+    let object = Some([12, 0]);
+    for shows in [false, true] {
+        let answers = BTreeMap::from([([12, 0], shows)]);
+        let answered = |choice: &LayerChoice, of: FormOc| {
+            let shown = ShownLayers::of(choice, Some(&answers));
+            crate::layers::hidden(&[of], listed, &shown)
+        };
+        for printed in [false, true] {
+            let read = FormOc {
+                object,
+                ..member(printed)
+            };
+            assert_eq!(answered(&switched, read.clone()), !shows, "as answered");
+            assert_eq!(answered(&other, read), !printed, "as it prints");
+            let direct = answered(&switched, member(printed));
+            assert!(!direct, "a direct one: nothing claimed");
+            let group = FormOc {
+                object,
+                ..group(printed)
+            };
+            assert_eq!(answered(&switched, group), printed, "a group by its rule");
+        }
+    }
+}
+
+/// the row of a form under a membership dictionary goes by the engine's answer, read once
+/// for a document and its layers: not as the file prints, not at a poll or another page; a late
+/// answer is dropped, a reading that ends without the person's stop is read again, and one they
+/// stopped is not.
+#[test]
+fn a_form_under_a_membership_dictionary() {
+    let folder = Folder::new("objects-membership");
+    let stub = Stub::inks();
+    let mut bench = Bench::new(stub.clone(), 2);
+    bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+    bench.open(&folder.file("members.pdf", &membership_forms_pdf()));
+    let points = bench.registrar.give_points(&mut bench.session);
+    points.expect("View's points hold");
+    let objects = json!({ "id": crate::panels::OBJECTS, "open": true });
+    bench.run("window.drawer", objects);
+    bench.drain(&stub);
+    // The two rows, and the readings started so far.
+    let state = |bench: &Bench| {
+        let rows = rows(bench, crate::panels::OBJECTS).into_iter();
+        let hidden = rows.map(|(_, dimmed, tooltip)| {
+            let says = tooltip.unwrap().contains("Hidden by layers");
+            assert_eq!(dimmed, says, "the look and the word");
+            dimmed
+        });
+        let hidden: Vec<bool> = hidden.collect();
+        (hidden, bench.session.memberships_generation())
+    };
+    let (seen, first) = (vec![false, false], vec![true, false]);
+    let window = bench.window;
+    assert_eq!(state(&bench), (seen.clone(), 0), "as it prints");
+
+    visible(&mut bench, "A", false);
+    bench.drain(&stub);
+    assert_eq!(state(&bench), (first.clone(), 1), "A off");
+    visible(&mut bench, "A", true);
+    bench.drain(&stub);
+    assert_eq!(state(&bench), (seen.clone(), 1), "A on");
+    visible(&mut bench, "A", false);
+    bench.run("view.page.next", json!({}));
+    for _ in 0..10 {
+        bench.drain(&stub);
+    }
+    assert_eq!(state(&bench), (first.clone(), 1), "page 2");
+
+    visible(&mut bench, "A", true);
+    visible(&mut bench, "A", false);
+    visible(&mut bench, "B", false);
+    bench.drain(&stub);
+    assert_eq!(state(&bench), (first.clone(), 2), "both off");
+
+    // The end of the reading before, with another answer, while the next is in flight.
+    visible(&mut bench, "B", true);
+    bench.session.poll(&bench.jobs);
+    let late = Box::new(BTreeMap::from([(MEMBERSHIP, true)]));
+    assert!(!bench.session.apply_memberships(window, 2, Ok(late)));
+    bench.drain(&stub);
+    assert_eq!(state(&bench), (first.clone(), 3), "a late answer");
+
+    // The end of a reading stopped by something else than the person.
+    visible(&mut bench, "A", true);
+    visible(&mut bench, "B", false);
+    bench.session.poll(&bench.jobs);
+    let stopped = Err(JobError::Stopped);
+    bench.session.apply_memberships(window, 4, stopped);
+    bench.drain(&stub);
+    assert_eq!(state(&bench), (first, 5), "read again");
+
+    visible(&mut bench, "A", false);
+    bench.session.poll(&bench.jobs);
+    bench.run("view.draw.stop", json!({}));
+    let stopped = Err(JobError::Stopped);
+    bench.session.apply_memberships(window, 6, stopped);
+    for _ in 0..10 {
+        bench.drain(&stub);
+    }
+    assert_eq!(state(&bench), (seen, 6), "stopped by the person");
 }
 
 /// the row of a form in Objects is dimmed, and its tooltip says why, while the layers

@@ -1217,6 +1217,319 @@ pub fn comments_pdf() -> Vec<u8> {
     assemble(&objects, "")
 }
 
+/// The forms of [`review`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewForm {
+    Pdf,
+    Fdf,
+    Xfdf,
+}
+
+/// How an XFDF file holds the text of a [`ReviewRow`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReviewText {
+    #[default]
+    Contents,
+    /// `contents-richtext`, a paragraph a line.
+    Rich,
+    /// `contents-richtext` without an element in it.
+    Words,
+}
+
+/// An annotation of [`review`]; an empty text leaves its entry out.
+#[derive(Clone, Debug, Default)]
+pub struct ReviewRow {
+    /// 0 the first.
+    pub page: Option<i64>,
+    /// `/Subtype`.
+    pub kind: &'static str,
+    pub rect: [f64; 4],
+    /// `/F`.
+    pub flags: u16,
+    pub name: String,
+    pub author: String,
+    pub date: String,
+    pub text: String,
+    pub style: ReviewText,
+    pub subject: String,
+    pub file: String,
+    /// The name of the parent; `#3` is row 3 by its reference, which an XFDF file cannot say.
+    pub parent: String,
+    pub group: bool,
+    /// Of the model `Review`; empty for a comment.
+    pub state: &'static str,
+}
+
+impl ReviewRow {
+    /// A comment of the first page, printed.
+    pub fn new(kind: &'static str, name: &str, author: &str, text: &str) -> ReviewRow {
+        ReviewRow {
+            page: Some(0),
+            kind,
+            rect: [20.0, 240.0, 40.0, 260.0],
+            flags: 4,
+            name: name.to_owned(),
+            author: author.to_owned(),
+            text: text.to_owned(),
+            ..ReviewRow::default()
+        }
+    }
+
+    /// The same as an answer to `parent`.
+    pub fn to(self, parent: &str) -> ReviewRow {
+        ReviewRow {
+            parent: parent.to_owned(),
+            ..self
+        }
+    }
+
+    /// The status `state` that `author` gives to `parent`.
+    pub fn status(name: &str, author: &str, state: &'static str, parent: &str) -> ReviewRow {
+        ReviewRow {
+            flags: 30,
+            state,
+            ..ReviewRow::new("Text", name, author, "").to(parent)
+        }
+    }
+}
+
+/// The annotations `rows` as a PDF of three pages of 400 × 300 points, as an FDF or as an XFDF file
+/// beside it, so that the forms cannot drift apart. `ids`: the two parts of the PDF's `/ID` in
+/// hexadecimal digits. The FDF begins with an object that does not parse, has every other annotation
+/// direct and two streams between the rest: one with a true `/Length`, whose data ends a stream and
+/// takes the first row's number for a null, and one with a wrong `/Length`. The XFDF writes "あ" as a number, a text from its first "<" on as CDATA, and leaves
+/// `&nbsp;`, which nothing defines, as it is.
+pub fn review(form: ReviewForm, rows: &[ReviewRow], ids: Option<[&str; 2]>) -> Vec<u8> {
+    match form {
+        ReviewForm::Pdf => review_pdf(rows, ids),
+        ReviewForm::Fdf => review_fdf(rows, ids),
+        ReviewForm::Xfdf => review_xfdf(rows, ids).into_bytes(),
+    }
+}
+
+/// A text string: in PDFDocEncoding, else in UTF-16BE.
+fn review_string(text: &str) -> String {
+    if !text.is_ascii() {
+        let units: String = text
+            .encode_utf16()
+            .map(|unit| format!("{unit:04X}"))
+            .collect();
+        return format!("<FEFF{units}>");
+    }
+    let mut out = String::from("(");
+    for c in text.chars() {
+        match c {
+            '(' | ')' | '\\' => out.extend(['\\', c]),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out + ")"
+}
+
+fn review_dict(row: &ReviewRow, parent: Option<String>, page: bool) -> String {
+    let [left, bottom, right, top] = row.rect;
+    let mut out = format!(
+        "<< /Type /Annot /Subtype /{} /Rect [{left} {bottom} {right} {top}] /F {}",
+        row.kind, row.flags
+    );
+    if let Some(number) = row.page.filter(|_| page) {
+        out.push_str(&format!(" /Page {number}"));
+    }
+    for (key, text) in [
+        ("NM", &row.name),
+        ("T", &row.author),
+        ("M", &row.date),
+        ("Contents", &row.text),
+        ("Subj", &row.subject),
+        ("FS", &row.file),
+    ] {
+        if !text.is_empty() {
+            out.push_str(&format!(" /{key} {}", review_string(text)));
+        }
+    }
+    if let Some(parent) = parent {
+        out.push_str(&format!(" /IRT {parent}"));
+    }
+    if row.group {
+        out.push_str(" /RT /Group");
+    }
+    if !row.state.is_empty() {
+        out.push_str(&format!(" /StateModel (Review) /State ({})", row.state));
+    }
+    out + " >>"
+}
+
+fn review_pdf(rows: &[ReviewRow], ids: Option<[&str; 2]>) -> Vec<u8> {
+    const FIRST: usize = 7;
+    let mut objects = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_vec(),
+    ];
+    for page in 0..3 {
+        let own = rows.iter().enumerate();
+        let own = own.filter(|(_, row)| row.page == Some(page));
+        let annots: String = own
+            .map(|(index, _)| format!("{} 0 R ", FIRST + index))
+            .collect();
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> \
+                 /Contents 6 0 R /Annots [{annots}] >>"
+            )
+            .into_bytes(),
+        );
+    }
+    objects.push(stream("", b"1 0 0 0 k 60 60 120 80 re f"));
+    for row in rows {
+        let parent = match row.parent.strip_prefix('#') {
+            Some(index) => index.parse().ok(),
+            None => rows
+                .iter()
+                .position(|other| !row.parent.is_empty() && other.name == row.parent),
+        };
+        let parent = parent.map(|index: usize| format!("{} 0 R", FIRST + index));
+        objects.push(review_dict(row, parent, false).into_bytes());
+    }
+    let ids = ids.map_or_else(String::new, |[a, b]| format!(" /ID [<{a}> <{b}>]"));
+    assemble(&objects, &ids)
+}
+
+fn review_fdf(rows: &[ReviewRow], ids: Option<[&str; 2]>) -> Vec<u8> {
+    const FIRST: usize = 10;
+    let of = |parent: &str| parent.strip_prefix('#').map(str::to_owned);
+    // Those another one refers to are objects.
+    let named: Vec<String> = rows.iter().filter_map(|row| of(&row.parent)).collect();
+    let mut annots = String::new();
+    let mut objects = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        let parent = match of(&row.parent) {
+            Some(to) => Some(format!("{} 0 R", FIRST + to.parse::<usize>().unwrap_or(0))),
+            None => (!row.parent.is_empty()).then(|| review_string(&row.parent)),
+        };
+        let dict = review_dict(row, parent, true);
+        if index % 2 == 0 || named.contains(&index.to_string()) {
+            annots.push_str(&format!("{} 0 R\n", FIRST + index));
+            objects.push_str(&format!("{} 0 obj\n{dict}\nendobj\n", FIRST + index));
+        } else {
+            annots.push_str(&dict);
+            annots.push('\n');
+        }
+        let data = match index {
+            0 => format!("\nendstream\nendobj\n{FIRST} 0 obj null endobj\n"),
+            2 => "8 0 obj << /FDF << >> >> endobj (".to_owned(),
+            _ => continue,
+        };
+        let length = if index == 0 { data.len() } else { 3 };
+        objects.push_str(&format!(
+            "{} 0 obj\n<< /Length {length} >>\nstream\n{data}\nendstream\nendobj\n",
+            2 + index
+        ));
+    }
+    let ids = ids.map_or_else(String::new, |[a, b]| format!("/ID [<{a}> <{b}>] "));
+    format!(
+        "%FDF-1.2\n1 0 obj\n<< /Wrong ) >>\nendobj\n\
+         5 0 obj\n<< /FDF << {ids}/Annots [{annots}] >> >>\nendobj\n{objects}\
+         trailer\n<< /Root 5 0 R >>\n%%EOF\n"
+    )
+    .into_bytes()
+}
+
+/// Escaped for an attribute or a text of XML.
+fn review_escaped(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace("&amp;nbsp;", "&nbsp;")
+        .replace('<', "&lt;")
+        .replace('"', "&quot;")
+        .replace('あ', "&#x3042;")
+}
+
+fn review_xfdf(rows: &[ReviewRow], ids: Option<[&str; 2]>) -> String {
+    const FLAGS: [&str; 9] = [
+        "invisible",
+        "hidden",
+        "print",
+        "nozoom",
+        "norotate",
+        "noview",
+        "readonly",
+        "locked",
+        "togglenoview",
+    ];
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<xfdf xml:space=\"preserve\">\n<annots>\n",
+    );
+    for row in rows {
+        let element = row.kind.to_ascii_lowercase();
+        let [left, bottom, right, top] = row.rect;
+        let flags: Vec<&str> = (FLAGS.iter().enumerate())
+            .filter(|(bit, _)| row.flags & (1 << bit) != 0)
+            .map(|(_, flag)| *flag)
+            .collect();
+        out.push_str(&format!(
+            "<{element} rect=\"{left},{bottom},{right},{top}\" flags=\"{}\"",
+            flags.join(",")
+        ));
+        if let Some(page) = row.page {
+            out.push_str(&format!(" page=\"{page}\""));
+        }
+        let parent = if row.parent.starts_with('#') {
+            ""
+        } else {
+            &row.parent
+        };
+        let (group, model) = (
+            if row.group { "group" } else { "" },
+            if row.state.is_empty() { "" } else { "Review" },
+        );
+        for (name, value) in [
+            ("name", row.name.as_str()),
+            ("title", &row.author),
+            ("date", &row.date),
+            ("subject", &row.subject),
+            ("file", &row.file),
+            ("inreplyto", parent),
+            ("replyType", group),
+            ("state", row.state),
+            ("statemodel", model),
+        ] {
+            if !value.is_empty() {
+                out.push_str(&format!(" {name}=\"{}\"", review_escaped(value)));
+            }
+        }
+        out.push_str(">\n");
+        if !row.text.is_empty() {
+            out.push_str(&match row.style {
+                ReviewText::Contents => {
+                    let (plain, rest) = row
+                        .text
+                        .split_at(row.text.find('<').unwrap_or(row.text.len()));
+                    let rest = match rest {
+                        "" => String::new(),
+                        rest => format!("<![CDATA[{rest}]]>"),
+                    };
+                    format!("<contents>{}{rest}</contents>\n", review_escaped(plain))
+                }
+                ReviewText::Rich => {
+                    let line = |line| format!("<p><span>{}</span></p>\n", review_escaped(line));
+                    let lines: String = row.text.lines().map(line).collect();
+                    format!("<contents-richtext>\n<body>\n{lines}</body>\n</contents-richtext>\n")
+                }
+                ReviewText::Words => {
+                    let words = review_escaped(&row.text);
+                    format!("<contents-richtext>{words}</contents-richtext>\n")
+                }
+            });
+        }
+        out.push_str(&format!("<popup open=\"yes\"/>\n</{element}>\n"));
+    }
+    out.push_str("</annots>\n<f href=\"another.pdf\"/>\n");
+    if let Some([a, b]) = ids {
+        out.push_str(&format!("<ids original=\"{a}\" modified=\"{b}\"/>\n"));
+    }
+    out + "</xfdf>\n"
+}
+
 /// The crop box of [`commented_pdf`]'s pages, off the origin: left, bottom, right, top.
 pub const COMMENTED_CROP: [f32; 4] = [20.0, 30.0, 260.0, 210.0];
 
@@ -2809,6 +3122,32 @@ q 1 0 0 1 60 120 cm /F Do Q q 1 0 0 1 120 120 cm /F Do Q q 1 0 0 1 300 300 cm /F
         stream("", page_2),
     ];
     assemble(&objects, "")
+}
+
+/// The membership dictionary of [`membership_forms_pdf`] that is an object of its own.
+pub const MEMBERSHIP: [u32; 2] = [5, 0];
+
+/// Two pages, each with the same two forms, one after the other, under membership dictionaries (ISO
+/// 32000-2, 8.11.2.2) of the layers "A" and "B", both on: the first under [`MEMBERSHIP`], shown
+/// while both are on, the second under a direct one over "A" alone.
+pub fn membership_forms_pdf() -> Vec<u8> {
+    let objects = vec![
+        b"<< /Type /OCG /Name (A) >>".to_vec(),
+        b"<< /Type /OCG /Name (B) >>".to_vec(),
+        b"<< /Type /OCMD /OCGs [3 0 R 4 0 R] /P /AllOn >>".to_vec(),
+        form("/OC 5 0 R", "<< >>", "0 0 0 1 k 10 10 30 30 re f"),
+        form(
+            "/OC << /Type /OCMD /OCGs 3 0 R >>",
+            "<< >>",
+            "0 0 0 1 k 60 10 30 30 re f",
+        ),
+    ];
+    let page = ["", "<< /XObject << /F 6 0 R /G 7 0 R >> >>", "/F Do /G Do"].map(String::from);
+    objects_pages_pdf(
+        "/OCProperties << /OCGs [3 0 R 4 0 R] /D << >> >>",
+        objects,
+        &[page.clone(), page],
+    )
 }
 
 /// A page of 100 × 100 points with one black square, 10 to 90, under a membership dictionary whose

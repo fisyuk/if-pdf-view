@@ -411,6 +411,7 @@ impl Command for LoadCurve {
                     invocation: run(FLEXO_CURVE, json!({})),
                     key: "path",
                     extensions: &CURVE_EXTENSIONS,
+                    several: false,
                 });
             }
             return Ok(NoOutput {});

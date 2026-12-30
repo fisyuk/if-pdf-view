@@ -27,10 +27,10 @@ use serde::{Deserialize, Serialize};
 use crate::extension::{Content, Extension, Registrar, SettingNote, Text};
 use crate::jobs::{Job, JobError, JobHandle, Jobs};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
-use crate::reopen::Reopen;
+use crate::reopen::{Reopen, WRITING};
 use crate::session::{AppWindow, RunContext, Session, WindowRequest};
 use crate::texts::TextKey;
-use crate::{Error, Invocation};
+use crate::{DocumentId, Error, Invocation};
 
 /// `app.update.check`: shows the window of the updates, and checks anew unless something runs.
 pub const UPDATE_CHECK: CommandId = CommandId::new("app.update.check");
@@ -51,13 +51,13 @@ const DAY: u64 = 24 * 60 * 60;
 /// How long the source's line is waited for at the press of the installation.
 const LINE: Duration = Duration::from_secs(10);
 
-/// What the system did with the package.
+/// What the system did with the package of an update, or with another file of the program's own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Handed {
     Opened,
     /// The person said no to the system's own question.
     Canceled,
-    /// The system opened it in no program: none here opens such a package, or the person
+    /// The system opened it in no program: none here opens such a file, or the person
     /// canceled its choice (`platform::package`).
     NoProgram,
     /// The system's own words.
@@ -733,6 +733,11 @@ pub(crate) struct Updates {
     prepared: Option<(Box<dyn Prepared>, File)>,
     /// The work the person let end with the program at the press.
     stops: Option<&'static str>,
+    /// The draft's `changes` at the last press that had the list of what is lost before it, where
+    /// the list had a line on the report ([`Session::report_named`]).
+    named: Option<u64>,
+    /// The documents with unsaved work at that press.
+    unsaved: Vec<DocumentId>,
     /// The last installation that failed.
     failed: Option<Failed>,
     /// The person has not seen it.
@@ -1766,18 +1771,51 @@ impl Session {
         self.updates_ref().failed.as_ref()?.kept.as_ref()
     }
 
-    /// Asks everything once more, for the new version was made ready while the program stayed
-    /// usable; then writes the windows down and lets the helper go.
-    fn go(&mut self) {
+    /// The way goes back to the state that shows the list of what is lost, where the list would now
+    /// name a report it did not name at the press, or unsaved work on a document that had none then;
+    /// whether it went. The person presses again.
+    fn lists_again(&mut self) -> bool {
+        let named = self.report_named();
+        let listed = &self.updates_ref().unsaved;
+        let new = |document: &DocumentId| {
+            // One made anew since is the document it was.
+            !listed.contains(document)
+                && !self.anew_of(*document).iter().any(|of| listed.contains(of))
+        };
+        let work = self.unsaved_documents().iter().any(new);
+        let updates = self.updates_mut();
+        if !work && (named.is_none() || named == updates.named) {
+            return false;
+        }
+        let state = match updates.is_installed() {
+            true => UpdateState::Installed,
+            false => updates.downloaded(None),
+        };
+        updates.stay(state);
+        true
+    }
+
+    /// Before a step that cannot be taken back, for the program stayed usable since the press:
+    /// whether work begun meanwhile, or a report no list has named, holds it. What is typed after
+    /// that step, while the system's own window stands or the new version starts, is not asked
+    /// about: a limit.
+    fn held_back(&mut self) -> bool {
         let stops = self.updates_ref().stops;
         let work = self.running_work().filter(|work| Some(*work) != stops);
-        if self.updates_ref().prepared.is_none() {
-            return;
-        }
         if let Some(work) = work {
             let only_close = false;
             let state = UpdateState::Working { work, only_close };
-            return self.updates_mut().stay(state);
+            self.updates_mut().stay(state);
+            return true;
+        }
+        self.lists_again()
+    }
+
+    /// Asks everything once more, for the new version was made ready while the program stayed
+    /// usable; then writes the windows down and lets the helper go.
+    fn go(&mut self) {
+        if self.updates_ref().prepared.is_none() || self.held_back() {
+            return;
         }
         if !self.updates_ref().running.alone() {
             return self.updates_mut().stay(UpdateState::Copies);
@@ -1799,7 +1837,10 @@ impl Session {
     /// system, or the helper, has it.
     pub(crate) fn hand_over(&mut self, jobs: &Jobs) {
         self.go();
-        if let Some(file) = self.updates_mut().checked.take() {
+        if self.updates_ref().checked.is_some()
+            && !self.held_back()
+            && let Some(file) = self.updates_mut().checked.take()
+        {
             match self.write_reopen() {
                 Ok(()) => self.updates_mut().open(jobs, file),
                 Err(error) => {
@@ -1811,7 +1852,7 @@ impl Session {
         }
         if std::mem::take(&mut self.updates_mut().over) {
             self.end_closed();
-            self.ask_window([WindowRequest::Quit]);
+            self.ask_window([WindowRequest::End]);
         }
     }
 
@@ -2279,7 +2320,8 @@ impl Command for ChooseChecks {
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InstallSettings {
-    /// Work that still runs, a report being sent or a file being written, ends with the program.
+    /// Work that still runs, a report being sent or a file being written, ends with the program; not
+    /// an addition to the open file, which nothing cuts.
     #[serde(default)]
     pub stop_work: bool,
     /// The program ends and opens nothing: the person runs the command shown.
@@ -2300,8 +2342,9 @@ impl Command for Install {
 
     fn run(&self, cx: &mut RunContext<'_>, settings: InstallSettings) -> Result<NoOutput, Error> {
         let (session, jobs) = cx.session_and_jobs();
-        let runs = session.running_work();
-        let work = runs.filter(|_| !settings.stop_work);
+        let (runs, named) = (session.running_work(), session.report_named());
+        let unsaved = session.unsaved_documents();
+        let work = runs.filter(|work| !settings.stop_work || *work == WRITING);
         let updates = session.updates_mut();
         let only_close = settings.only_close;
         match &updates.state {
@@ -2327,9 +2370,17 @@ impl Command for Install {
                 if !only_close => {}
             _ => return Err(refused(UPDATE_INSTALL)),
         }
+        // These two show the list of what is lost.
+        if let UpdateState::Downloaded { .. } | UpdateState::Installed = updates.state {
+            updates.named = named;
+            updates.unsaved = unsaved;
+        }
+        let ends = updates.is_installed() || only_close;
         if let Some(work) = work {
             updates.state = UpdateState::Working { work, only_close };
-        } else if updates.is_installed() {
+        } else if ends && session.lists_again() {
+            return Ok(NoOutput {});
+        } else if session.updates_ref().is_installed() {
             session.restart(jobs);
         } else if only_close {
             if let Err(error) = session.write_reopen() {
@@ -2337,12 +2388,15 @@ impl Command for Install {
                 return Err(Error::new("update.folder").arg("app", session.program_name()));
             }
             session.end_closed();
-            cx.request(WindowRequest::Quit);
-        } else if !updates.running.alone() {
-            updates.state = UpdateState::Copies;
+            cx.request(WindowRequest::End);
         } else {
-            updates.stops = runs;
-            updates.hold(jobs);
+            let updates = session.updates_mut();
+            if !updates.running.alone() {
+                updates.state = UpdateState::Copies;
+            } else {
+                updates.stops = runs;
+                updates.hold(jobs);
+            }
         }
         Ok(NoOutput {})
     }

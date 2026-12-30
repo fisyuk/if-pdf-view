@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use super::deletion::{Asked, is_ours, marker};
+use super::rights::{AccessLists, OfDocuments, Rights};
 use super::{
     Cells, ENGINE_REV, MOST_FILES, Message, Names, PageNotes, QUEUE, Shared, Tile, TileKey,
     WAIT_STEP, cells_of, decode, hex, is_free, k_of, revision, tile_name,
@@ -50,6 +51,8 @@ pub struct Found {
     names: Option<HashSet<String>>,
     /// Their index, made on the look's thread.
     cells: Cells,
+    /// The file's own; `None` while they did not come.
+    rights: Option<Rights>,
 }
 
 impl Found {
@@ -102,10 +105,12 @@ fn list(file: &Path, hash: &[u8; 32], ended: &AtomicBool) -> HashSet<String> {
 
 /// What is next to `file`, by its canonical path, asked for `limit` at most, on a thread that a
 /// `stopped` job and the limit leave behind: `None` when the file's own path did not come. Without
-/// `looks` no folder is asked.
+/// `looks` no folder is asked. The file's rights are read right after its path, and never again until
+/// it is opened anew ([`Rights`]), its access list by `lists`.
 pub(super) fn look(
     file: &Path,
     hash: [u8; 32],
+    lists: Option<Arc<dyn AccessLists>>,
     (looks, limit): (bool, Duration),
     stopped: impl Fn() -> bool,
 ) -> Option<Found> {
@@ -118,7 +123,9 @@ pub(super) fn look(
             file: file.clone(),
             names: None,
             cells: Cells::new(),
+            rights: None,
         });
+        let rights = Rights::of(&file, lists);
         let names = looks.then(|| list(&file, &hash, ended));
         let names = names.unwrap_or_default();
         let cells = cells_of(hash, &names);
@@ -126,6 +133,7 @@ pub(super) fn look(
             file,
             names: Some(names),
             cells,
+            rights: Some(rights),
         });
     })
 }
@@ -268,8 +276,6 @@ impl Voice {
 
 /// What the store's machine has beside its own where it writes next to a file.
 pub(super) struct Beside {
-    /// The PDF, whose rights the folders and the files get.
-    pub file: PathBuf,
     /// `<PDF>.ifpdf-cache`.
     pub folder: PathBuf,
     pub voice: Arc<Voice>,
@@ -286,36 +292,16 @@ pub(super) struct Beside {
     pub over: AtomicBool,
     /// [`OTHERS_AGE`] (the tests: none).
     pub age: Duration,
-    /// The PDF's mode and group, once read, with the number [`Shared::asks`] had then: they are
-    /// kept while nothing new is asked of the place, for the PDF may be on a slow drive.
-    #[cfg(unix)]
-    pub rights: Mutex<Option<(u64, u32, u32)>>,
+    /// The rights the folders and the files of each document get: the place's, added to by an opening.
+    pub rights: OfDocuments,
 }
 
-#[cfg(unix)]
 impl Beside {
-    /// Gives `file`, a new one of the cache, the PDF's group where that can be given, then its mode
-    /// ([`file_mode`]). A folder View did not make may be open to all, so the file guards itself by
-    /// these; an access list that folder hands down stays, for `std` has no call for it. Where the
-    /// PDF's rights cannot be read, it is the owner's alone. `asks` is [`Shared::asks`] now: a file
-    /// saved anew or opened again is asked anew.
-    pub(super) fn give_rights(&self, file: &fs::File, asks: u64) {
-        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, fchown};
-        let rights = || self.rights.lock().unwrap_or_else(PoisonError::into_inner);
-        let kept = rights().filter(|kept| kept.0 == asks);
-        // Not under the lock: the drive may hang.
-        let pdf = kept.or_else(|| {
-            let pdf = fs::metadata(&self.file).ok()?;
-            let pdf = (asks, pdf.mode(), pdf.gid());
-            *rights() = Some(pdf);
-            Some(pdf)
-        });
-        let mode = pdf.map_or(0o600, |(_, mode, group)| {
-            fchown(file, None, Some(group)).ok();
-            let same = file.metadata().is_ok_and(|file| file.gid() == group);
-            file_mode(mode, same)
-        });
-        file.set_permissions(fs::Permissions::from_mode(mode)).ok();
+    /// The rights of the document `hash`, as its last opening read them; without one, those under which
+    /// nothing is written ([`Rights::allow`]).
+    pub(super) fn rights(&self, hash: &[u8; 32]) -> Rights {
+        let rights = self.rights.lock().unwrap_or_else(PoisonError::into_inner);
+        rights.get(hash).cloned().unwrap_or_default()
     }
 }
 
@@ -367,10 +353,10 @@ impl Shared {
     /// cannot write; it waits for room there, for nobody waits for this thread.
     pub(super) fn hand_over(&self, key: TileKey, file: Vec<u8>, ceiling: u8, generation: u64) {
         let Some(beside) = &self.beside else { return };
-        if beside.both.load(Ordering::SeqCst) {
+        let system = &beside.system;
+        if beside.both.load(Ordering::SeqCst) || system.shut() {
             return;
         }
-        let system = &beside.system;
         // A Clear raises this place's number before the system's.
         let there = system.generation.load(Ordering::SeqCst);
         if self.generation.load(Ordering::SeqCst) != generation {
@@ -461,13 +447,19 @@ fn three<'a>(shared: &'a Shared, beside: &'a Beside, document: &'a Path) -> [&'a
     [&beside.folder, &shared.root, document]
 }
 
-/// Makes the folder `document` next to the PDF, each of the three by itself: one renamed or removed
-/// meanwhile, or the PDF's own, does not come back.
-pub(super) fn make_folders(shared: &Shared, beside: &Beside, document: &Path) -> io::Result<()> {
+/// Makes the folder `document` next to the PDF of these `rights`, each of the three by itself: one
+/// renamed or removed meanwhile, or the PDF's own, does not come back. None where the PDF's access list
+/// is not known.
+pub(super) fn make_folders(
+    shared: &Shared,
+    (beside, rights): (&Beside, &Rights),
+    document: &Path,
+) -> io::Result<()> {
+    rights.allow()?;
     for folder in three(shared, beside, document) {
         let made = match fs::symlink_metadata(folder) {
             Ok(_) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => make_one(folder, &beside.file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => rights.make_folder(folder),
             Err(error) => Err(error),
         };
         match made {
@@ -480,47 +472,6 @@ pub(super) fn make_folders(shared: &Shared, beside: &Beside, document: &Path) ->
         }
     }
     Ok(())
-}
-
-/// Makes `folder`, closed to all others at first, then with the rights of `file`.
-fn make_one(folder: &Path, file: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _, chown};
-        fs::DirBuilder::new().mode(0o700).create(folder)?;
-        // An error leaves the folder closed: no refusal.
-        if let Ok(file) = fs::metadata(file) {
-            chown(folder, None, Some(file.gid())).ok();
-            let same = fs::metadata(folder).is_ok_and(|folder| folder.gid() == file.gid());
-            let mode = fs::Permissions::from_mode(folder_mode(file.mode(), same));
-            fs::set_permissions(folder, mode).ok();
-        }
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = file;
-        fs::create_dir(folder)
-    }
-}
-
-/// The rights of a folder next to a PDF of the rights `file`: who reads the PDF may go in and read,
-/// who writes it may write, the owner all. Where the folder's group is not the PDF's (`same`), it
-/// gets only what the PDF gives its group and the others alike.
-#[cfg(unix)]
-fn folder_mode(file: u32, same: bool) -> u32 {
-    let class = |bits: u32| (bits & 6) | ((bits & 4) >> 2);
-    let (group, others) = ((file >> 3) & 7, file & 7);
-    let group = if same { group } else { group & others };
-    0o700 | (class(group) << 3) | class(others)
-}
-
-/// The rights of a file of the cache next to a PDF of the rights `pdf`: who reads the PDF reads it,
-/// the owner alone writes it, for a file is replaced, never written over. `same` as for
-/// [`folder_mode`].
-#[cfg(unix)]
-fn file_mode(pdf: u32, same: bool) -> u32 {
-    folder_mode(pdf, same) & 0o644
 }
 
 /// What a place next to a file gave.
@@ -564,6 +515,8 @@ pub(super) struct Place {
     names: Arc<Names>,
     pub voice: Arc<Voice>,
     pub writer: Option<Arc<Shared>>,
+    /// Those of each document opened from the file.
+    rights: OfDocuments,
 }
 
 /// A place asked for a tile, taken out of the lock.
@@ -654,6 +607,8 @@ pub(super) struct Routes {
 pub(super) struct Places {
     /// Whether View looks next to a file under System Folder too.
     pub looks: bool,
+    /// The application's calls for access lists, where it gives them.
+    pub lists: Option<Arc<dyn AccessLists>>,
     place: DiskPlace,
     files: BTreeMap<PathBuf, Place>,
 }
@@ -666,6 +621,7 @@ pub(super) struct Making {
     pub voice: Arc<Voice>,
     pub asked: Asked,
     pub both: bool,
+    pub rights: OfDocuments,
 }
 
 impl Places {
@@ -730,11 +686,21 @@ impl Places {
     }
 
     /// Takes in what an opening found: in place of a reading place's names, or of those of a writing
-    /// place that has not gone over its folder.
+    /// place that has not gone over its folder. The file's rights go to the place as those of `hash`
+    /// alone: what waits there of another document keeps its own.
     pub fn found(&mut self, hash: [u8; 32], found: Found, limit: Duration) {
-        let Found { file, names, cells } = found;
+        let Found {
+            file,
+            names,
+            cells,
+            rights,
+        } = found;
         let place = (self.files.entry(file)).or_insert_with_key(|file| Place::new(file, limit));
         place.hashes.insert(hash);
+        if let Some(rights) = rights {
+            let mut of = place.rights.lock().unwrap_or_else(PoisonError::into_inner);
+            of.insert(hash, rights);
+        }
         let Some(names) = names else {
             place.voice.hush();
             return;
@@ -791,11 +757,12 @@ impl Places {
                     voice: Arc::clone(&one.voice),
                     asked,
                     both,
+                    rights: Arc::clone(&one.rights),
                 });
             }
         }
-        let looks = self.looks();
-        (self.files).retain(|_, one| one.writer.is_some() || one.open && looks);
+        // An open file's place stays whatever the setting: it has the rights read at the opening.
+        (self.files).retain(|_, one| one.writer.is_some() || one.open);
     }
 
     /// A Clear: every writing place is told, a silent one too, for it may speak again; every other
@@ -818,6 +785,7 @@ impl Place {
             names: Arc::new(Names::listed()),
             voice: Arc::new(Voice::new(limit)),
             writer: None,
+            rights: Arc::default(),
         }
     }
 }
@@ -827,8 +795,10 @@ pub(super) type Lock = Mutex<Places>;
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{folder, names, returns, tile_of};
+    use super::super::tests::{folder, names, returns, tile_of, until};
     use super::*;
+    #[cfg(unix)]
+    use crate::store::rights::{file_mode, folder_mode};
     use crate::store::{StoredLevel, TILE_DISK_BYTES, TileStore};
     use ifpdf_host::Cancel;
 
@@ -846,12 +816,30 @@ mod tests {
         (folder, fs::canonicalize(pdf).unwrap())
     }
 
+    /// Plain files next to a PDF: the calls for the system's lists are the application's.
+    #[cfg(not(target_os = "linux"))]
+    #[derive(Debug)]
+    struct Plain;
+
+    #[cfg(not(target_os = "linux"))]
+    impl AccessLists for Plain {
+        fn of(&self, _: &Path) -> io::Result<Option<String>> {
+            Ok(None)
+        }
+
+        fn create(&self, _: &Path, _: &str) -> io::Result<fs::File> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+
     /// A store over the system folder `folder`, with what `set` changes in each writing place.
     fn store(folder: &Path, limit: Duration, set: Set) -> TileStore {
         let mut store = TileStore::open(folder, TILE_DISK_BYTES).unwrap();
         let front = Arc::get_mut(&mut store.0).unwrap();
         (front.limit, front.set) = (limit, Some(set));
         store.look_beside(true);
+        #[cfg(not(target_os = "linux"))]
+        store.set_access_lists(Arc::new(Plain));
         store
     }
 
@@ -1112,7 +1100,10 @@ mod tests {
                 store.keep(HashSet::new(), DiskPlace::Beside, delete);
             });
         };
-        let finish = |wait| store.finish(Instant::now() + wait);
+        let finish = |wait| {
+            let end = Instant::now() + wait;
+            store.finish(end, end)
+        };
         let tiles = [0, 2].map(|column| tile_of(1, column));
         opened(&store, &pdf, 1, DiskPlace::Beside);
         for tile in &tiles {
@@ -1164,6 +1155,22 @@ mod tests {
         place.gate.set(false);
         assert!(finish(FAR));
         assert!(holds(&next_to(&pdf, 1), &tiles[0]), "under System Folder");
+
+        // The end of the system's folder is past: what lies next to the file has its own.
+        for delete in [false, true] {
+            opened(&store, &pdf, 1, DiskPlace::Beside);
+            store.write(tile_of(1, 3), Arc::default(), 4);
+            let place = writer(&store, &pdf);
+            close(delete);
+            let release = std::thread::spawn(move || {
+                place.gate.held();
+                place.gate.set(false);
+            });
+            store.finish(Instant::now() + FAR, Instant::now());
+            assert_eq!(holds(&next_to(&pdf, 1), &tile_of(1, 3)), !delete);
+            assert_eq!(folder_of(&pdf).exists(), !delete);
+            release.join().unwrap();
+        }
         fs::remove_dir_all(&folder).ok();
     }
 
@@ -1191,7 +1198,8 @@ mod tests {
             }
             assert!(!next_to(&pdf, 1).exists(), "the old version's");
             store.keep(HashSet::new(), DiskPlace::Beside, false);
-            assert!(store.finish(Instant::now() + FAR));
+            let far = Instant::now() + FAR;
+            assert!(store.finish(far, far));
             assert!(holds(&next_to(&pdf, 2), &tile_of(2, 0)), "the last one's");
             assert_eq!(other.exists(), stays);
         }
@@ -1226,15 +1234,6 @@ mod tests {
         fs::remove_dir_all(&folder).ok();
     }
 
-    /// Waits until `done`, 60 s at most.
-    fn until(what: &str, done: impl Fn() -> bool) {
-        let far = Instant::now() + FAR;
-        while !done() {
-            assert!(Instant::now() < far, "{what}");
-            std::thread::sleep(WAIT_STEP);
-        }
-    }
-
     /// A share that does not answer holds nobody past the limit: a listing, a read, a write in hand;
     /// the place is silent then, until the file is opened with its thread free. Another document's
     /// wait does not see its queue.
@@ -1256,6 +1255,7 @@ mod tests {
                         file,
                         names: None,
                         cells: Cells::new(),
+                        rights: None,
                     });
                     held.recv().ok();
                 },
@@ -1382,6 +1382,7 @@ mod tests {
             (0o664, true, 0o775),
             (0o640, false, 0o700),
             (0o664, false, 0o755),
+            (0o604, false, 0o700),
         ] {
             let mode = folder_mode(0o100_000 | file, same);
             assert_eq!(mode, want, "{file:o} {same}: {mode:o}");
@@ -1409,6 +1410,7 @@ mod tests {
             (0o640, false, 0o600),
             (0o644, true, 0o644),
             (0o664, true, 0o644),
+            (0o604, false, 0o600),
         ] {
             let mode = file_mode(0o100_000 | file, same);
             assert_eq!(mode, want, "{file:o} {same}: {mode:o}");
@@ -1428,5 +1430,223 @@ mod tests {
             assert_eq!(mode(path), 0o600, "{}", path.display());
         }
         fs::remove_dir_all(&folder).ok();
+    }
+
+    /// a tile has the rights its PDF had when it was opened: not those of a file put at its
+    /// path since, and those of a PDF opened while the tiles went to the system's folder and nobody
+    /// looked next to it.
+    #[cfg(unix)]
+    #[test]
+    fn the_rights_are_those_of_the_opening() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let set = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mode_of = |store: &TileStore, pdf: &Path| {
+            let tile = tile_of(1, 0);
+            store.write(Arc::clone(&tile), Arc::default(), 4);
+            store.settle();
+            let file = next_to(pdf, 1).join(tile_name(&tile.key));
+            fs::metadata(file).unwrap().permissions().mode() & 0o777
+        };
+        let (folder, pdf) = job("rights-replaced");
+        set(&pdf, 0o600);
+        let store = plain(&folder.join("system"));
+        opened(&store, &pdf, 1, DiskPlace::Beside);
+        let other = folder.join("other.pdf");
+        fs::write(&other, "%PDF").unwrap();
+        set(&other, 0o666);
+        fs::rename(&other, &pdf).unwrap();
+        assert_eq!(mode_of(&store, &pdf), 0o600);
+        fs::remove_dir_all(&folder).ok();
+
+        let (folder, pdf) = job("rights-kept");
+        set(&pdf, 0o644);
+        let store = plain(&folder.join("system"));
+        store.look_beside(false);
+        opened(&store, &pdf, 1, DiskPlace::System);
+        store.keep(open(&pdf, 1), DiskPlace::Beside, false);
+        assert_eq!(mode_of(&store, &pdf), 0o644);
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// a tile that waits keeps the rights of its own document, though another file was put at
+    /// the path and opened since; that one's tiles have its own.
+    #[cfg(unix)]
+    #[test]
+    fn each_document_has_its_own_rights() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (folder, pdf) = job("rights-two");
+        fs::set_permissions(&pdf, fs::Permissions::from_mode(0o600)).unwrap();
+        let store = store(&folder.join("system"), FAR, |shared| shared.gate.set(true));
+        opened(&store, &pdf, 1, DiskPlace::Beside);
+        store.write(tile_of(1, 0), Arc::default(), 4);
+        let other = folder.join("other.pdf");
+        fs::write(&other, "%PDF").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o666)).unwrap();
+        fs::rename(&other, &pdf).unwrap();
+        look_and_hand(&store, &pdf, 2);
+        let mut two = open(&pdf, 1);
+        two.extend(open(&pdf, 2));
+        store.keep(two, DiskPlace::Beside, false);
+        store.write(tile_of(2, 0), Arc::default(), 4);
+        writer(&store, &pdf).gate.set(false);
+        store.settle();
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for (hash, of_folder, of_file) in [(1, 0o700, 0o600), (2, 0o777, 0o644)] {
+            let document = next_to(&pdf, hash);
+            assert_eq!(mode(&document), of_folder, "{hash}");
+            let files = names(&document);
+            assert_eq!(files.len(), 2, "the tile and the record: {files:?}");
+            for path in &files {
+                assert_eq!(mode(path), of_file, "{}", path.display());
+            }
+        }
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// what was put in the place of a folder just made is an error and stays as it is: a link to
+    /// a folder of the user's, a file, a folder with something in it, one of another owner.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_folder_is_known_by_its_handle() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (folder, pdf) = job("rights-handle");
+        let set = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set(&pdf, 0o666);
+        let rights = Rights::of(&pdf, None);
+        let [private, full, link, file] =
+            ["private", "full", "link", "file"].map(|name| folder.join(name));
+        for made in [&private, &full] {
+            fs::create_dir(made).unwrap();
+            set(made, 0o700);
+        }
+        for file in [&file, &full.join("a")] {
+            fs::write(file, [1]).unwrap();
+            set(file, 0o600);
+        }
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        for (path, seen, mode) in [
+            (&link, &private, 0o700),
+            (&full, &full, 0o700),
+            (&file, &file, 0o600),
+        ] {
+            assert!(rights.give_folder(path).is_err(), "{}", path.display());
+            let now = fs::metadata(seen).unwrap().permissions().mode() & 0o777;
+            assert_eq!(now, mode, "{}", seen.display());
+        }
+        // An empty folder of the administrator's on every Mac.
+        #[cfg(target_os = "macos")]
+        assert!(rights.give_folder(Path::new("/var/empty")).is_err());
+        assert!(rights.give_folder(&private).is_ok(), "the new one itself");
+        let now = fs::metadata(&private).unwrap().permissions().mode() & 0o777;
+        assert_eq!(now, 0o777);
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// where the application gives no calls for the system's lists, nothing is written next to
+    /// a file: the tiles go to the system's folder.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn without_the_system_s_lists_nothing_is_beside() {
+        let (folder, pdf) = job("no-lists");
+        let store = TileStore::open(&folder.join("system"), TILE_DISK_BYTES).unwrap();
+        store.look_beside(true);
+        opened(&store, &pdf, 1, DiskPlace::Beside);
+        let tile = tile_of(1, 0);
+        store.write(Arc::clone(&tile), Arc::default(), 4);
+        store.settle();
+        assert!(!folder_of(&pdf).exists());
+        assert!(holds(&in_system(&store, 1), &tile));
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// An access list as the attribute has it: acl(5) as `linux/posix_acl_xattr.h` lays it out, the
+    /// version 2, then of each entry its tag, its rights and its id. The user, a user named, the group,
+    /// the mask, the others.
+    #[cfg(target_os = "linux")]
+    fn posix_list([user, named, group, mask, others]: [u16; 5]) -> Vec<u8> {
+        const NOBODY: u32 = u32::MAX;
+        let mut bytes = 2_u32.to_le_bytes().to_vec();
+        for (tag, rights, id) in [
+            (0x01_u16, user, NOBODY),
+            (0x02, named, 65_534),
+            (0x04, group, NOBODY),
+            (0x10, mask, NOBODY),
+            (0x20, others, NOBODY),
+        ] {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(rights.to_le_bytes());
+            bytes.extend(id.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// the group's bits of a PDF with a list are the list's mask: `group::---` under `mask::rw-`
+    /// opens no folder to the group.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_list_s_mask_opens_no_folder() {
+        use rustix::fs::{XattrFlags, setxattr};
+        use std::os::unix::fs::PermissionsExt as _;
+        let (folder, pdf) = job("list-folder");
+        let list = posix_list([6, 6, 0, 6, 0]);
+        setxattr(&pdf, "system.posix_acl_access", &list, XattrFlags::empty())
+            .expect("a file system with access lists");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&pdf), 0o660, "the mask for the group");
+        let store = plain(&folder.join("system"));
+        opened(&store, &pdf, 1, DiskPlace::Beside);
+        let tile = tile_of(1, 0);
+        store.write(Arc::clone(&tile), Arc::default(), 4);
+        store.settle();
+        let document = next_to(&pdf, 1);
+        assert!(holds(&document, &tile));
+        for path in [&folder_of(&pdf), document.parent().unwrap(), &document] {
+            assert_eq!(mode(path), 0o700, "{}", path.display());
+        }
+        fs::remove_dir_all(&folder).ok();
+    }
+
+    /// in a folder made before, whose default list names another user, a tile has its PDF's own
+    /// list: none, or the same entries with the mask for reading alone, though the list gives the group
+    /// less than that mask.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tile_has_the_list_of_its_file() {
+        use rustix::fs::{XattrFlags, getxattr, setxattr};
+        use std::os::unix::fs::PermissionsExt as _;
+        const ACCESS: &str = "system.posix_acl_access";
+        for (name, own, want) in [
+            ("list-none", None, None),
+            ("list-own", Some([6, 6, 0, 6, 0]), Some([6, 6, 0, 4, 0])),
+        ] {
+            let (folder, pdf) = job(name);
+            fs::set_permissions(&pdf, fs::Permissions::from_mode(0o640)).unwrap();
+            let set = |path: &Path, name, rights| {
+                setxattr(path, name, &posix_list(rights), XattrFlags::empty())
+            };
+            if let Some(own) = own {
+                set(&pdf, ACCESS, own).expect("a file system with access lists");
+            }
+            let before = folder_of(&pdf);
+            fs::create_dir(&before).unwrap();
+            set(&before, "system.posix_acl_default", [7, 7, 7, 7, 7])
+                .expect("a file system with access lists");
+            let store = plain(&folder.join("system"));
+            opened(&store, &pdf, 1, DiskPlace::Beside);
+            let tile = tile_of(1, 0);
+            store.write(Arc::clone(&tile), Arc::default(), 4);
+            store.settle();
+            let mut bytes = [0; 256];
+            let file = next_to(&pdf, 1).join(tile_name(&tile.key));
+            assert!(file.is_file(), "{name}");
+            let length = getxattr(&file, ACCESS, &mut bytes[..]).ok();
+            let got = length.map(|length| bytes[..length].to_vec());
+            assert_eq!(got, want.map(posix_list), "{name}");
+            fs::remove_dir_all(&folder).ok();
+        }
     }
 }

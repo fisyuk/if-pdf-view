@@ -11,19 +11,18 @@ use ifpdf_view_commands::{Graph, GraphMark};
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ChildrenIds, CursorIcon, EventCtx, LayoutCtx, MeasureCtx, NewWidget, PaintCtx,
-    PointerButton, PointerEvent, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx,
-    StyleProperty, Update, UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod,
+    PointerButton, PointerEvent, PropertiesMut, PropertiesRef, QueryCtx, RegisterCtx, Update,
+    UpdateCtx, Widget, WidgetId, WidgetMut, WidgetPod,
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, BezPath, Circle, Join, Line, Point, Rect, Size, Stroke, Vec2};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::peniko::Color;
-use masonry::properties::ContentColor;
-use masonry::widgets::Label;
 use tracing::{Span, trace_span};
 
 use crate::content::SECONDARY;
 use crate::widgets::amount;
+use crate::widgets::elided::Elided;
 
 /// The field: from the left, where the numbers of the axis up stand, from the top, its height,
 /// and the room under it for the numbers of the axis across.
@@ -80,9 +79,9 @@ pub(crate) struct GraphView {
     name: String,
     /// The numbers of the axis up from 0, those of the axis across, then the axes' names, across
     /// and up.
-    labels: Vec<WidgetPod<Label>>,
+    labels: Vec<WidgetPod<Elided>>,
     /// The names of the named lines, in their order, and where each stands with its dash.
-    names: Vec<WidgetPod<Label>>,
+    names: Vec<WidgetPod<Elided>>,
     items: Vec<Rect>,
     /// The named line pointed at in the list.
     pointed: Option<usize>,
@@ -129,15 +128,14 @@ impl GraphView {
         let up = [0.0, 0.5, 1.0].map(number);
         let across = [number(0.0), number(0.5), format!("{} %", number(1.0))];
         let label = |text: String| {
-            let label = Label::new(text).with_style(StyleProperty::FontSize(FONT));
-            let label = NewWidget::new(label).with_props(ContentColor::new(SECONDARY));
-            label.to_pod()
+            let label = Elided::told(text).open().size(FONT).color(SECONDARY);
+            NewWidget::new(label).to_pod()
         };
         let texts = up.into_iter().chain(across).chain(axes);
         GraphView {
             labels: texts.map(label).collect(),
             names: (names.into_iter())
-                .map(|name| NewWidget::new(Label::new(name)).to_pod())
+                .map(|name| NewWidget::new(Elided::told(name).open()).to_pod())
                 .collect(),
             items: Vec::new(),
             pointed: None,
@@ -319,7 +317,8 @@ impl Widget for GraphView {
     ) -> Length {
         match (axis, len_req) {
             (Axis::Horizontal, LenReq::FitContent(space)) => space,
-            (Axis::Horizontal, _) => WIDTH.px(),
+            (Axis::Horizontal, LenReq::MinContent) => (LEFT + 2.0 * NAME).px(),
+            (Axis::Horizontal, LenReq::MaxContent) => WIDTH.px(),
             (Axis::Vertical, _) => {
                 let mut length = |name: &mut _, axis| {
                     let (whole, none) = (LenDef::MaxContent, LayoutSize::NONE);
@@ -340,8 +339,11 @@ impl Widget for GraphView {
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
         let field = field(size);
+        // An axis's name stands in the field.
+        let inside = Size::new((field.width() - 2.0 * NAME).max(0.0), size.height);
         for (index, label) in self.labels.iter_mut().enumerate() {
-            let own = ctx.compute_size(label, SizeDef::fit(size), size.into());
+            let room = if index < 6 { size } else { inside };
+            let own = ctx.compute_size(label, SizeDef::fit(room), room.into());
             ctx.run_layout(label, own);
             let part = (index % 3) as f64 / 2.0;
             let at = match index {
@@ -368,6 +370,8 @@ impl Widget for GraphView {
         let texts: Vec<Size> = (self.names.iter_mut())
             .map(|name| {
                 let own = ctx.compute_size(name, SizeDef::MAX, LayoutSize::NONE);
+                let room = size.width - 3.0 * SIDE - DASH.width;
+                let own = Size::new(own.width.min(room.max(0.0)), own.height);
                 ctx.run_layout(name, own);
                 own
             })
