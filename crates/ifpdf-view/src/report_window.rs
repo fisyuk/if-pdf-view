@@ -641,7 +641,8 @@ pub(crate) fn root(model: &Model, texts: &Texts, now: Instant) -> (NewWidget<Roo
     let description = TextBox::new(description)
         .boxed()
         .with_tag(DESCRIPTION_FIELD);
-    let description = NewWidget::new(Scroll::new(description)).with_tag(DESCRIPTION_SCROLL);
+    let description =
+        NewWidget::new(Scroll::new(description).of_field()).with_tag(DESCRIPTION_SCROLL);
     let description = SizedBox::new(description).height(DESCRIPTION.px());
     let lower = NewWidget::new(Flex::column().cross_axis_alignment(CrossAxisAlignment::Stretch))
         .with_tag(LOWER)
@@ -1931,9 +1932,16 @@ mod tests {
         let shot = picture();
         let registrar = registrar();
         let texts = registrar.text_tables();
+        let reasons = [
+            "proxy-password",
+            "proxy",
+            "proxy-later",
+            "certificate",
+            "timeout",
+        ];
         for language in [Language::ENGLISH, Language::RUSSIAN] {
             let mut said = Vec::new();
-            for reason in ["proxy-password", "proxy", "certificate", "timeout"] {
+            for reason in reasons {
                 let error = Error::new("report.network").arg("reason", reason);
                 let interrupted = Pdf::Interrupted {
                     received: 1,
@@ -1963,7 +1971,12 @@ mod tests {
             // Both lines give a reason alike, and no two reasons read the same.
             assert!(said.chunks(2).all(|pair| pair[0] == pair[1]), "{said:?}");
             said.dedup();
-            assert_eq!(said.len(), 4, "{said:?}");
+            assert_eq!(said.len(), 5, "{said:?}");
+            // The general sentence shows its reason: no other of them is told by it.
+            let general = said.pop().expect("the timeout's");
+            for (why, reason) in said.iter().zip(reasons) {
+                assert_ne!(*why, general.replace("timeout", reason));
+            }
         }
     }
 
@@ -2136,6 +2149,23 @@ mod tests {
             let cut = json!({ "title": "" });
             assert_eq!(acted(&mut bench), run("report.edit", cut));
         }
+    }
+
+    /// one Tab from Title is in the description, which takes the letters typed; Shift and Tab
+    /// lead back. Defect: the scroll around the field is a stop of its own, and the letters are lost.
+    #[test]
+    fn a_tab_from_title_is_in_the_description() {
+        let mut bench = bench(bare(Language::ENGLISH), None);
+        super::caret(bench.harness.render_root(), &bench.state);
+        bench.harness.press_tab_key(false);
+        let description = Some(bench.state.description);
+        assert_eq!(bench.harness.focused_widget_id(), description);
+        acted(&mut bench);
+        bench.harness.keyboard_type_chars("!");
+        let typed = json!({ "description": "!" });
+        assert_eq!(acted(&mut bench), run("report.edit", typed));
+        bench.harness.press_tab_key(true);
+        assert_eq!(bench.harness.focused_widget_id(), Some(bench.state.title));
     }
 
     /// the form come back after a report was sent has the caret in Title again, once: a

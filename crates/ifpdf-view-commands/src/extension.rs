@@ -721,7 +721,8 @@ pub enum Content {
     Rows(crate::PanelRows),
     /// A 16 × 16 square of `color` with a hairline border, then the label; `None`: an empty
     /// outlined square. With `run`, a click on the square runs it.
-    ///
+    /// In a row, with an empty label, this square and
+    /// that of [`Content::Swatches`] take their own width, 16, and name nothing.
     Swatch {
         color: Option<[u8; 3]>,
         label: Text,
@@ -1359,7 +1360,8 @@ pub struct PaletteGroup {
 
 /// A button of [`Content::Palette`]: its icon, its name (the tooltip and the accessible name),
 /// whether it is on, and what a click runs; a `note` stands under the name in its tooltip and
-/// after the group's name in its description for a screen reader.
+/// after the group's name in its description for a screen reader. One not `enabled` is
+/// dimmed at its place and takes no press.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PaletteItem {
     pub icon: Icon,
@@ -1367,6 +1369,7 @@ pub struct PaletteItem {
     pub on: bool,
     pub run: Invocation,
     pub note: Option<Text>,
+    pub enabled: bool,
 }
 
 /// What stands before a [`Content::Facts`]'s name.
@@ -2710,6 +2713,20 @@ impl Registrar {
             self.left_out,
             self.availability.as_ref().map(|(_, by)| by.clone()),
         );
+        // Without a provider nothing stands gray.
+        if self.availability.is_some() {
+            let commands = self.registry.specs().map(|spec| spec.id);
+            let titles = commands
+                .map(|id| (id.as_str(), TextKey::command_title(id)))
+                .chain((self.tools.iter()).map(|t| (t.spec.id, TextKey::tool_title(t.spec.id))))
+                .chain((self.checks.iter()).map(|c| (c.id, TextKey::check_title(c.id))));
+            let words = |key: TextKey| {
+                let title = Text::Key(key);
+                [Language::ENGLISH, Language::RUSSIAN]
+                    .map(|language| title.words(Some(&self.texts), &language))
+            };
+            session.set_titles(titles.map(|(id, key)| (id, words(key))).collect());
+        }
         session.declare_shortcuts(self);
         session.set_points(tools, panels)?;
         let attendants = std::mem::take(

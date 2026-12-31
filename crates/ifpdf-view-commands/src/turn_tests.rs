@@ -167,7 +167,7 @@ fn the_tool_and_the_check_go_along_with_a_turn() {
     bench.turn(a);
     bench.run_tab(a, "check.pick", json!({ "id": COVERAGE, "on": true }));
     bench.turn(b);
-    bench.session.give_way(|owner| owner == COVERAGE);
+    bench.session.give_way(|id| id == COVERAGE);
     bench.turn(a);
     assert_eq!(
         [check(&bench.session, a), check(&bench.session, b)],

@@ -1102,7 +1102,16 @@ fn the_last_save_wins() {
 
     // A window without a document has no file to attach.
     let refused = bench.run("log.report", json!({ "attach": true }));
-    assert_eq!(refused.map_err(|error| error.code), Err("report.attach"));
+    let refused = refused.expect_err("nothing is attached");
+    assert_eq!(refused.code, "report.attach");
+    for (tag, sentence) in [
+        ("en", "Nothing to attach: no document is open."),
+        ("ru", "Приложить нечего: документ не открыт."),
+    ] {
+        let language = ifpdf_view_commands::Language::new(tag);
+        let words = bench.registrar.text_tables().error(&language, &refused);
+        assert_eq!(words, sentence);
+    }
     assert_eq!(message(&bench), Some("report.attach"));
     save(&mut bench, &dir.join("one.jsonl"));
     assert_eq!(message(&bench), None, "after a report refused");

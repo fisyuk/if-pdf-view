@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ifpdf_view_updates::https::Blocked;
 use ifpdf_view_updates::order::{self, Build, Kept, LastCheck, Outcome, Standing};
 use ifpdf_view_updates::replace::{
     self, Failed, Mark, OldVersion, Own, Pressed, Reason, Way, look::Rest,
@@ -285,6 +286,17 @@ pub struct Setup {
     pub portal: Option<Desktop>,
 }
 
+/// What a download broke off by that may pass by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrokenBy {
+    /// No answer, or a break.
+    Connection,
+    /// The source answered that it cannot serve now.
+    Server,
+    /// The network's proxy answered that it cannot make the connection now.
+    Proxy,
+}
+
 /// Where the updates stand: one state, whatever window shows it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum UpdateState {
@@ -310,11 +322,10 @@ pub enum UpdateState {
     },
     Downloading,
     Paused,
-    /// The connection broke, or the source answered that it cannot serve now (`refused`); the next
-    /// try begins by itself at `at`.
+    /// The download broke off by `by`; the next try begins by itself at `at`.
     Broken {
         at: Instant,
-        refused: bool,
+        by: BrokenBy,
     },
     /// Another copy of the program is at this update (`update.busy`).
     Busy,
@@ -1465,15 +1476,20 @@ impl Updates {
                 if brought {
                     self.waits = 0;
                 }
-                let refused = matches!(fault, Fault::Unavailable(_));
-                match (fault, WAITS.get(self.waits)) {
-                    (Fault::Network(why) | Fault::Unavailable(why), Some(wait)) => {
-                        tracing::info!(why, ?wait, "the download broke off");
+                let by = match fault {
+                    Fault::Network(_) => Some(BrokenBy::Connection),
+                    Fault::Unavailable(_) => Some(BrokenBy::Server),
+                    Fault::Blocked(Blocked::ProxyLater) => Some(BrokenBy::Proxy),
+                    _ => None,
+                };
+                match (by, WAITS.get(self.waits)) {
+                    (Some(by), Some(wait)) => {
+                        tracing::info!(%fault, ?wait, "the download broke off");
                         self.waits += 1;
                         let at = self.now() + *wait;
-                        self.state = UpdateState::Broken { at, refused };
+                        self.state = UpdateState::Broken { at, by };
                     }
-                    (fault, _) => {
+                    _ => {
                         self.slot().give_up();
                         self.fail(UpdateStep::Download, fault);
                     }

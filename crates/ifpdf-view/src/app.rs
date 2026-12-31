@@ -2232,7 +2232,8 @@ impl Driver {
         let by = take(&mut self.terminate).then_some(By::System);
         #[cfg(not(target_os = "macos"))]
         let by = None;
-        let (act, requests) = take_requests(&mut self.shell, &mut self.ending, by, now);
+        let going = &mut DriverGoing { driver: self, ctx };
+        let (act, requests) = take_then_round(going, by, now);
         if self.comes_of(act, ctx) {
             return;
         }
@@ -2253,19 +2254,32 @@ impl Driver {
         #[cfg(target_os = "macos")]
         self.tell_text(ctx);
         #[cfg(target_os = "macos")]
-        self.tell_end();
+        self.tell_end(ctx);
     }
 
     /// Tells the system's own question of the end whether there is something to ask about, and wakes
     /// the driver when a file being saved comes to be that.
     #[cfg(target_os = "macos")]
-    fn tell_end(&mut self) {
+    fn tell_end(&mut self, ctx: &mut DriverCtx<'_>) {
+        let typing = self.typing(ctx);
         let (now, risk) = (Instant::now(), self.shell.session().at_risk());
         let unsaved = !self.shell.session().unsaved(None).is_empty();
-        crate::platform::macos::set_asks_at_end(self.ending.asked_about(risk, unsaved, now));
+        let asked = self.ending.asked_about(risk, unsaved, now);
+        // A text half typed is asked about too: it runs first, and may make work unsaved.
+        crate::platform::macos::set_asks_at_end(typing || asked);
         if let Some(at) = self.ending.asked_at(now) {
             self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
         }
+    }
+
+    /// Whether a field of any window is typed into.
+    #[cfg(target_os = "macos")]
+    fn typing(&self, ctx: &mut DriverCtx<'_>) -> bool {
+        (self.frames.iter()).any(|(id, state)| frame::typing(ctx.render_root(*id), state))
+            || (self.panels.iter())
+                .any(|(id, state)| crate::panel_window::typing(ctx.render_root(*id), state))
+            || (self.settings.iter())
+                .any(|(id, state)| crate::settings_window::typing(ctx.render_root(*id), state))
     }
 
     /// The question before something is left is over: its window goes, or shows what else waits.
@@ -2359,9 +2373,10 @@ impl Driver {
                 }
             }
             Act::End => {
-                let open = self.settings.keys().chain(self.panels.keys());
-                for id in open.copied().collect::<Vec<_>>() {
-                    self.take_typed(id, ctx);
+                let going = &mut DriverGoing { driver: self, ctx };
+                if let Some(act) = take_before_end(going, Instant::now()) {
+                    self.wake_after(true);
+                    return self.comes_of(act, ctx);
                 }
                 self.end(ctx);
                 return true;
@@ -2895,6 +2910,7 @@ impl Driver {
                 );
             }
             if let Some(state) = self.frames.get_mut(&id) {
+                frame::tell_rows(root, &mut self.shell, window, state);
                 let mut data = self.shell.frame(window, self.platform);
                 frame::light(root, &mut data, state);
                 // A row under the pointer that went away runs its `leave`.
@@ -3789,6 +3805,13 @@ impl Driver {
     /// caller's to close.
     fn answer(&mut self, save: Option<bool>, ctx: &mut DriverCtx<'_>) -> bool {
         let yes = save.is_some();
+        if matches!(
+            self.question.shown(),
+            Some(crate::question::Shown::Leave(Left::Unsaved(_)))
+        ) {
+            let leave = self.ending.leave(None);
+            take_before_answer(&mut DriverGoing { driver: self, ctx }, leave, save);
+        }
         match self.question.shown() {
             None => return false,
             Some(crate::question::Shown::Leave(left)) => {
@@ -4523,8 +4546,9 @@ impl Driver {
     /// is not the one handled.
     ///
     /// A value typed in a window that closes is taken first, while the document window it runs in is
-    /// there. The person's close brings no round of its own: where a command ran, a
-    /// document window that remains is woken to show it, and off macOS for its Window menu too.
+    /// there, and before anything is asked about unsaved work ([`Driver::may_go`]).
+    /// The person's close brings no round of its own: where a command ran, a document window that
+    /// remains is woken to show it, and off macOS for its Window menu too.
     fn close(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
         if self.questions.contains_key(&id) && self.question.shown().is_some() {
             // No, whichever way the person closes it. The window stays for the next group that
@@ -4571,11 +4595,6 @@ impl Driver {
             }
             self.shell.set_whole(None);
         }
-        if self.windows.len() == 1 && self.windows.contains_key(&id) {
-            for settings in self.settings.keys().copied().collect::<Vec<_>>() {
-                ran |= self.take_typed(settings, ctx);
-            }
-        }
         let tabs =
             (self.windows.get(&id)).map(|window| self.shell.session().tabs(*window).to_vec());
         let tabs = tabs.unwrap_or_default();
@@ -4586,7 +4605,6 @@ impl Driver {
         }
         let own = (self.windows.get(&id)).map(|window| self.kinds.panels(*window));
         for panel in own.unwrap_or_default() {
-            ran |= self.take_typed(panel, ctx);
             ran |= self.close_panel(panel, ctx);
         }
         let closed = self.kinds.remove(id);
@@ -4633,7 +4651,7 @@ impl Driver {
         }
         self.shell.set_whole(None);
         if self.may_go(Leave::Window(window), false, ctx) {
-            self.end_tabs(id, &[window], ctx);
+            self.end_tabs(&[window], ctx);
             self.wake_after(true);
         }
     }
@@ -4642,7 +4660,7 @@ impl Driver {
     /// question, and shows it.
     fn close_others(&mut self, stays: ifpdf_view_commands::WindowId, ctx: &mut DriverCtx<'_>) {
         let others = self.shell.others(stays);
-        let (Some(id), Some(&by)) = (self.masonry_window(stays), others.first()) else {
+        let (Some(_), Some(&by)) = (self.masonry_window(stays), others.first()) else {
             return;
         };
         self.shell.set_whole(Some(Whole::Others { stays, by }));
@@ -4650,26 +4668,15 @@ impl Driver {
             return;
         }
         self.shell.set_whole(None);
-        self.end_tabs(id, &others, ctx);
+        self.end_tabs(&others, ctx);
         self.wake_after(true);
     }
 
-    /// The documents of `tabs` go from the row of the window `id`, which keeps another one.
-    fn end_tabs(
-        &mut self,
-        id: WindowId,
-        tabs: &[ifpdf_view_commands::WindowId],
-        ctx: &mut DriverCtx<'_>,
-    ) {
+    /// The documents of `tabs` go from their window's row, which keeps another one.
+    fn end_tabs(&mut self, tabs: &[ifpdf_view_commands::WindowId], ctx: &mut DriverCtx<'_>) {
         for tab in tabs {
             if let Some(question) = self.kinds.file_question(*tab) {
                 self.close_file_question(question, ctx);
-            }
-            // What is typed in the row's windows is of this document while it is shown.
-            if self.windows.get(&id) == Some(tab) {
-                for panel in self.kinds.panels(*tab) {
-                    self.take_typed(panel, ctx);
-                }
             }
         }
         self.shell.close_windows(tabs);
@@ -4682,13 +4689,12 @@ impl Driver {
     /// program (`always`), it is looked at first, by the one question there is; what comes later comes
     /// by a signal.
     fn may_go(&mut self, leave: Leave, always: bool, ctx: &mut DriverCtx<'_>) -> bool {
-        let going = leave.window().map(|window| self.shell.going(window));
-        let worked = |tab: &ifpdf_view_commands::WindowId| self.shell.is_worked_on(*tab);
-        if !always && !going.unwrap_or_default().iter().any(worked) {
+        let going = &mut DriverGoing { driver: self, ctx };
+        let (ran, act) = take_then_look(going, leave, always, Instant::now());
+        self.wake_after(ran);
+        let Some(act) = act else {
             return true;
-        }
-        let begin = Some((leave, By::Person));
-        let act = end_of(&mut self.shell, &mut self.ending, begin, Instant::now());
+        };
         let goes = match leave {
             Leave::Program => Act::End,
             leave => Act::Go(leave),
@@ -4762,9 +4768,43 @@ impl Driver {
         }
     }
 
-    /// The value typed and not taken yet in the Settings window or a panel's own window `id`, which
-    /// is about to close, run as any command of that window; whether one ran. One the field does not
-    /// take goes with the window, untold.
+    /// [`Self::take_typed`] for every window that goes with what `leave` names: at the
+    /// program's end all of them; else the document window that shows one of its documents, and that
+    /// one's panels' own. Whether a command ran. A text taken is not run again.
+    fn take_going(&mut self, leave: Leave, ctx: &mut DriverCtx<'_>) -> bool {
+        let ids: Vec<WindowId> = match leave.window() {
+            None => (self.windows.keys())
+                .chain(self.panels.keys())
+                .chain(self.settings.keys())
+                .copied()
+                .collect(),
+            Some(window) => {
+                let going = self.shell.going(window);
+                let shown = self.masonry_window(window).and_then(|id| {
+                    let shown = self
+                        .windows
+                        .get(&id)
+                        .filter(|shown| going.contains(shown))?;
+                    Some((id, *shown))
+                });
+                match shown {
+                    Some((id, shown)) => std::iter::once(id)
+                        .chain(self.kinds.panels(shown))
+                        .collect(),
+                    None => Vec::new(),
+                }
+            }
+        };
+        let mut ran = false;
+        for id in ids {
+            ran |= self.take_typed(id, ctx);
+        }
+        ran
+    }
+
+    /// The value typed and not taken yet in the window `id`, a document window, a panel's own or the
+    /// Settings window, which is about to go, run as any command of that window; whether one ran.
+    /// One the field does not take goes with the window, untold.
     fn take_typed(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) -> bool {
         self.run_typed(id, ctx).unwrap_or(false)
     }
@@ -4775,6 +4815,10 @@ impl Driver {
         id: WindowId,
         ctx: &mut DriverCtx<'_>,
     ) -> Result<bool, ifpdf_view_commands::Error> {
+        if let (Some(&window), Some(state)) = (self.windows.get(&id), self.frames.get(&id)) {
+            let root = ctx.render_root(id);
+            return Ok(frame::take_closing(root, state, &mut self.shell, window));
+        }
         let run = if let Some(state) = self.settings.get(&id) {
             crate::settings_window::closing(ctx.render_root(id), state)?
         } else if let Some(state) = self.panels.get(&id) {
@@ -5218,6 +5262,82 @@ impl Driver {
             ctx.close_window(id);
         }
     }
+}
+
+/// Where something is left: the program's windows for the driver, a bench's for a test. The
+/// four functions below hold one order: a text half typed runs before unsaved work is looked at.
+trait Going {
+    /// The texts typed in what goes with `leave` run ([`Driver::take_going`]).
+    fn take(&mut self, leave: Leave) -> bool;
+    fn parts(&mut self) -> (&mut Shell, &mut Ending);
+}
+
+struct DriverGoing<'a, 'b> {
+    driver: &'a mut Driver,
+    ctx: &'a mut DriverCtx<'b>,
+}
+
+impl Going for DriverGoing<'_, '_> {
+    fn take(&mut self, leave: Leave) -> bool {
+        self.driver.take_going(leave, self.ctx)
+    }
+
+    fn parts(&mut self) -> (&mut Shell, &mut Ending) {
+        (&mut self.driver.shell, &mut self.driver.ending)
+    }
+}
+
+/// [`take_requests`], after the texts where the program's end is asked for.
+fn take_then_round(
+    going: &mut impl Going,
+    by: Option<By>,
+    now: Instant,
+) -> (Act, Vec<WindowRequest>) {
+    if by.is_some() || going.parts().0.quit_asked() {
+        going.take(Leave::Program);
+    }
+    let (shell, ending) = going.parts();
+    take_requests(shell, ending, by, now)
+}
+
+/// The first look at what `leave` names, after the texts: whether a command ran, and what comes of
+/// it; none where it goes unlooked, having no unsaved work and not being the program (`always`).
+fn take_then_look(
+    going: &mut impl Going,
+    leave: Leave,
+    always: bool,
+    now: Instant,
+) -> (bool, Option<Act>) {
+    // What it makes unsaved is in the question.
+    let ran = going.take(leave);
+    let (shell, ending) = going.parts();
+    let of = leave.window().map(|window| shell.going(window));
+    let worked = |tab: &ifpdf_view_commands::WindowId| shell.is_worked_on(*tab);
+    if !always && !of.unwrap_or_default().iter().any(worked) {
+        return (ran, None);
+    }
+    let begin = Some((leave, By::Person));
+    (ran, Some(end_of(shell, ending, begin, now)))
+}
+
+/// Before the program's unsaved work is saved by the answer: what was typed since the question came
+/// is saved with it. Not before Don't Save, which would give up work the question never named.
+fn take_before_answer(going: &mut impl Going, leave: Leave, save: Option<bool>) {
+    if leave == Leave::Program && save == Some(true) {
+        going.take(leave);
+    }
+}
+
+/// The program is about to end: what was typed since it was last looked at runs. Where that leaves
+/// unsaved work not given up, what comes of looking anew, instead of the end.
+fn take_before_end(going: &mut impl Going, now: Instant) -> Option<Act> {
+    let ran = going.take(Leave::Program);
+    let (shell, ending) = going.parts();
+    if !ran || shell.session().unsaved(None).is_empty() {
+        return None;
+    }
+    let begin = Some((Leave::Program, By::Person));
+    Some(end_of(shell, ending, begin, now))
 }
 
 /// The shell's requests of a round for the toolkit, and what comes of a leaving: of the program's end,
@@ -6344,21 +6464,23 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use ifpdf_view_commands::{
-        AppWindow, Attendant, Attending, Command, CommandId, DocumentId, Error, Extension, FLEXO,
-        Invocation, KeysNote, Language, NoOutput, NoSettings, QUIT, Registrar, RunContext, Spec,
-        Text, TextKey, Turn, ViewExtension, WindowId, WindowRequest,
+        AppWindow, Attendant, Attending, Command, CommandId, Content, DocumentId, Error, Extension,
+        FLEXO, Invocation, KeysNote, Language, NoOutput, NoSettings, Panel, PanelSpec, PanelView,
+        QUIT, Registrar, RunContext, Spec, Text, TextKey, Turn, ViewExtension, WindowId,
+        WindowRequest,
     };
     use masonry::widgets::Flex;
     use masonry_testing::{TestHarness, TestHarnessParams};
     use serde_json::json;
 
     use super::{
-        Act, Ask, Ending, Leave, answered, asked_over, look, not_browsed_site, refresh_view,
-        take_requests,
+        Act, Ask, Ending, Going, Leave, answered, asked_over, look, not_browsed_site, refresh_view,
+        take_before_answer, take_before_end, take_requests, take_then_look, take_then_round,
     };
+    use crate::frame;
     use crate::shell::groups::Came;
     use crate::shell::{OpenFrom, Shell};
-    use crate::testing::default_property_set;
+    use crate::testing::{self, Bench, acme, default_property_set};
     use crate::view::tests::{File, Stub, three_pages};
     use crate::view::{self, OPEN_BUTTON};
 
@@ -6896,5 +7018,211 @@ mod tests {
                 "{address}"
             );
         }
+    }
+
+    /// A command that writes a note, which is then unsaved work, and a section with a form's field
+    /// for it, to which no chord is taken.
+    #[derive(Clone, Default)]
+    struct Notes(Arc<Mutex<Vec<String>>>);
+
+    #[derive(Default, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+    struct Noted {
+        value: String,
+    }
+
+    impl Command for Notes {
+        type Settings = Noted;
+        type Output = NoOutput;
+
+        fn spec(&self) -> Spec {
+            Spec::new(CommandId::new("notes.write"))
+        }
+
+        fn run(&self, _: &mut RunContext<'_>, noted: Noted) -> Result<NoOutput, Error> {
+            self.0.lock().expect("whole").push(noted.value);
+            Ok(NoOutput {})
+        }
+    }
+
+    impl Attendant for Notes {
+        fn unsaved(&self, _: WindowId, _: DocumentId) -> Option<Text> {
+            let notes = self.0.lock().expect("whole");
+            (!notes.is_empty()).then(|| Text::Plain(notes.join(", ")))
+        }
+
+        fn turn(&mut self, _: &mut Attending<'_>) -> Turn {
+            Turn::default()
+        }
+    }
+
+    impl Panel for Notes {
+        fn spec(&self) -> PanelSpec {
+            PanelSpec::side("notes.all")
+        }
+
+        fn content(&self, _: &PanelView<'_>) -> Content {
+            Content::Field {
+                label: Text::Plain("Note".to_string()),
+                value: json!(""),
+                run: Invocation::bare("notes.write"),
+                key: "value".to_string(),
+            }
+        }
+    }
+
+    impl Extension for Notes {
+        fn name(&self) -> &'static str {
+            "notes"
+        }
+
+        fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+            r.command(self.clone())?;
+            r.panel(Box::new(self.clone()))?;
+            r.program_attendant("notes.works", Box::new(self.clone()))?;
+            let texts = "panel-notes-all = Notes\ncommand-notes-write = Write\n";
+            r.texts(Language::ENGLISH, texts)
+        }
+    }
+
+    /// What the driver's order asks of, on a bench: its document window and a panel's own.
+    struct Benched {
+        bench: Bench,
+        ending: Ending,
+    }
+
+    impl Going for Benched {
+        fn take(&mut self, _: Leave) -> bool {
+            let Bench {
+                harness,
+                state,
+                shell,
+                window,
+                ..
+            } = &mut self.bench;
+            let (window, mut ran) = (*window, false);
+            ran |= frame::take_closing(harness, state, shell, window);
+            let own = self.bench.panel_window(acme::PANEL);
+            let typed = own.and_then(|mut own| own.closing().expect("the field takes it"));
+            if let Some(run) = typed {
+                self.bench.shell.run(window, run);
+                ran = true;
+            }
+            ran
+        }
+
+        fn parts(&mut self) -> (&mut Shell, &mut Ending) {
+            (&mut self.bench.shell, &mut self.ending)
+        }
+    }
+
+    /// a text half typed runs before anything is asked about unsaved work, at the close of
+    /// the window, at Quit and at the close of a panel's own window with it; after Cancel a second
+    /// close does not run it again. One typed while the question stands is saved by Save, and one
+    /// typed after the answer is asked about before the program ends.
+    #[test]
+    fn a_half_typed_text_is_asked_about() {
+        use ifpdf_view_extension as wire;
+
+        let notes = Notes::default();
+        let field = wire::Content::Entry {
+            label: wire::Text::Plain("Beside".to_string()),
+            list: wire::Text::Plain("Notes".to_string()),
+            value: wire::Text::Plain(String::new()),
+            takes: wire::Takes::Words,
+            rows: Vec::new(),
+            tabs: None,
+            run: wire::Invocation {
+                id: "notes.write".to_string(),
+                settings: json!({}),
+            },
+            key: "value".to_string(),
+            wide: false,
+            entered: None,
+            focus: false,
+        };
+        let beside = acme::Beside::default();
+        *beside.lock().expect("whole") = Some(vec![field]);
+        let (mut registrar, _) = acme::registrar_with(Default::default(), beside);
+        registrar.add(&notes).expect("it registers");
+        let mut bench =
+            testing::bench_at("Acme", registrar, Arc::new(Stub), (1200, 1000), 1.0, None);
+        let file = File::new("half-typed", &three_pages());
+        bench.open(file.path());
+        let window = bench.window;
+        let ending = Ending::default();
+        let mut going = Benched { bench, ending };
+        let written = || notes.0.lock().expect("whole").clone();
+        let type_in = |going: &mut Benched, text: &str| {
+            let at = going.bench.find("notes.write", &json!({}))[0];
+            going.bench.click(at);
+            going.bench.type_text(text);
+        };
+        let ask = Act::Ask {
+            ask: Ask::Unsaved,
+            forward: true,
+        };
+        let now = Instant::now();
+        let cancel = |going: &mut Benched| {
+            going.ending.answer(false);
+            let (act, _) = take_then_round(going, None, now);
+            assert_eq!(act, Act::Stay(None));
+        };
+
+        type_in(&mut going, "one");
+        assert_eq!(written(), Vec::<String>::new());
+        assert!(
+            !going.bench.shell.is_worked_on(window),
+            "nothing to ask about"
+        );
+
+        // The title bar's button of the only window.
+        let (ran, act) = take_then_look(&mut going, Leave::Program, true, now);
+        assert!(ran);
+        assert_eq!(act, Some(ask));
+        assert_eq!(written(), ["one"]);
+        cancel(&mut going);
+
+        // The close of the window or of its tab: asked again, nothing run again.
+        let leave = Leave::Window(window);
+        let (ran, act) = take_then_look(&mut going, leave, false, now);
+        assert!(!ran);
+        assert_eq!(act, Some(ask));
+        cancel(&mut going);
+        assert_eq!(written(), ["one"]);
+
+        // A Quit by a menu, which leaves the focus in the field.
+        type_in(&mut going, "two");
+        going
+            .bench
+            .shell
+            .run(window, Invocation::bare(QUIT.as_str()));
+        assert_eq!(take_then_round(&mut going, None, now).0, ask);
+        assert_eq!(written().len(), 2);
+
+        // Typed while the question stands: Save saves it, Don't Save leaves it for the end.
+        type_in(&mut going, "three");
+        take_before_answer(&mut going, Leave::Program, Some(false));
+        assert_eq!(written().len(), 2);
+        take_before_answer(&mut going, Leave::Program, Some(true));
+        assert_eq!(written().len(), 3);
+        notes.0.lock().expect("whole").clear();
+        going.ending.answer(true);
+
+        // Typed after the answer: the end is put off and the question comes again.
+        type_in(&mut going, "later");
+        assert_eq!(take_then_round(&mut going, None, now).0, Act::End);
+        assert_eq!(take_before_end(&mut going, now), Some(ask));
+        assert_eq!(written().len(), 1);
+        cancel(&mut going);
+
+        going.bench.run(acme::WINDOW, json!({}));
+        let mut own = going.bench.panel_window(acme::PANEL).expect("it is open");
+        let at = own.find("notes.write", &json!({}))[0];
+        own.click(at);
+        own.type_text("beside");
+        let (ran, act) = take_then_look(&mut going, Leave::Program, true, now);
+        assert!(ran);
+        assert_eq!(act, Some(ask));
+        assert!(written()[1].ends_with("beside"), "{:?}", written());
     }
 }

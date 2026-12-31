@@ -4772,6 +4772,8 @@ fn rows_out_of_place_stop_the_guest() {
         });
     }
     let good = ifpdf_view_commands::PanelRows {
+        keys: Vec::new(),
+        moved: None,
         panel: "probe.tree".to_string(),
         id: "l".to_string(),
         count: 9,
@@ -4849,6 +4851,350 @@ fn rows_out_of_place_stop_the_guest() {
             stop.as_ref().is_some_and(|stop| stop.contains(reason)),
             "{what}: {stop:?}"
         );
+    }
+}
+
+/// A guest with a drawer and in it the long list `l` of a row for each of `keys`: what its answers say,
+/// and every request for its rows, in order.
+struct Keyed {
+    keys: Vec<u64>,
+    asked: Arc<Mutex<Vec<String>>>,
+    /// Its answer to `Rows`, else the rows by its keys.
+    rows: Option<wire::Response>,
+    /// Its answer to `RowsAt`, else by its keys; none in it: a failure.
+    at: Option<Option<wire::Response>>,
+}
+
+/// A row that says its key.
+fn row_of_key(key: u64) -> wire::Content {
+    wire::Content::Row {
+        items: vec![wire::Content::Label(wire::Text::Plain(key.to_string()))],
+        selected: false,
+        dimmed: false,
+        tooltip: None,
+        run: None,
+        context: None,
+        tree: None,
+        hover: None,
+    }
+}
+
+impl wire::Guest for Keyed {
+    fn declare(&self) -> wire::Declaration {
+        let mut declaration = Treeing(Vec::new()).declare();
+        declaration.panels[0].place = wire::PanelPlace::Drawer(wire::Icon::default());
+        declaration
+    }
+
+    fn handle(
+        &mut self,
+        _reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        let mut asked = self.asked.lock().unwrap();
+        Ok(match request {
+            wire::Request::Panel { .. } => wire::Response::Content(Some(wire::Content::Rows {
+                id: "l".to_string(),
+                count: self.keys.len() as u32,
+                height: 24.0,
+                show: None,
+            })),
+            wire::Request::Rows { from, to, .. } => {
+                asked.push(format!("{from}..{to}"));
+                let keys = &self.keys[from as usize..to as usize];
+                let row = |key: &u64| wire::KeyedRow {
+                    key: *key,
+                    row: Some(row_of_key(*key)),
+                };
+                let keyed = || wire::Response::KeyedRows(keys.iter().map(row).collect());
+                self.rows.clone().unwrap_or_else(keyed)
+            }
+            wire::Request::RowsAt { keys, .. } => {
+                asked.push("at".to_string());
+                let at = |key| self.keys.iter().position(|own| own == key);
+                let at = |key| at(key).map(|at| at as u32);
+                match &self.at {
+                    Some(answer) => (answer.clone()).ok_or_else(|| wire::Failure::new("no"))?,
+                    None => wire::Response::RowsAt(keys.iter().map(at).collect()),
+                }
+            }
+            _ => wire::Response::Done,
+        })
+    }
+}
+
+/// What the list `l` of `guest` shows in a window that held `keys` at `ranges`, its row `read` being
+/// read and `focused` with the focus; none of a guest that was stopped, for the reason.
+fn followed(
+    guest: Keyed,
+    keys: &[u64],
+    ranges: &[std::ops::Range<u32>],
+    (read, focused): (Option<u32>, Option<u32>),
+    near: &[std::ops::Range<u32>],
+) -> Result<ifpdf_view_commands::PanelRows, String> {
+    let mut r = view();
+    register(&mut r, Origin::BuiltIn, Box::new(guest)).expect("the guest registers");
+    let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+    r.give_points(&mut session).expect("the points hold");
+    let window = session.open_window();
+    let (panel, id) = ("probe.tree".to_string(), "l".to_string());
+    let near = ifpdf_view_commands::RowsNear {
+        panel: panel.clone(),
+        id: id.clone(),
+        ranges: near.to_vec(),
+    };
+    session.set_rows_near(window, near);
+    let places = ranges.iter().cloned().flatten();
+    let held = ifpdf_view_commands::RowsHeld {
+        panel,
+        id,
+        ranges: ranges.to_vec(),
+        keys: places.map(|at| (at, keys[at as usize])).collect(),
+        read,
+        focused,
+    };
+    session.set_rows_held(window, Some(held));
+    let panel = r.find_panel("probe.tree").expect("the panel");
+    let content = panel.content(&PanelView::new(&session, window));
+    match content {
+        Content::Rows(list) => Ok(list),
+        _ => Err(stopped(&r, "probe").expect("it was stopped")),
+    }
+}
+
+/// the rows a list held are found again by their keys, the one being read or the nearest
+/// left keeps its place, and the rows are asked where they moved to: no more requests than that takes.
+#[test]
+#[allow(clippy::single_range_in_vec_init)] // Each is a list of ranges.
+fn the_rows_of_a_long_list_are_found_by_their_keys() {
+    let was: Vec<u64> = (0..60).collect();
+    let without = |gone: std::ops::Range<u64>| -> Vec<u64> {
+        let stays = was.iter().filter(|key| !gone.contains(key));
+        stays.copied().collect()
+    };
+    let more = |rows: u64, keys: &[u64]| -> Vec<u64> {
+        (1000..1000 + rows).chain(keys.iter().copied()).collect()
+    };
+    let middle: Vec<u64> = [&was[..26], &[1000, 1001, 1002], &was[26..]].concat();
+    let turned: Vec<u64> = [&was[30..], &was[..30]].concat();
+    let mut equal = was.clone();
+    equal[24] = 23;
+    let view = [20..30];
+    let both = [4..7, 20..30];
+    let read = (Some(22), None);
+    let far = (Some(22), Some(5));
+    let at = |answer: Option<wire::Response>| (None, Some(answer));
+    let indexes = |index: u32| wire::Response::RowsAt(vec![Some(index); 10]);
+    let plain = was[20..30].iter().map(|key| Some(row_of_key(*key)));
+    let plain = (Some(wire::Response::Rows(plain.collect())), None);
+
+    // What is held, how it stands now, what the guest answers; the requests; the rows given, and what
+    // moved: the kept row. No keys told: as a list without them.
+    type Ranges<'a> = &'a [std::ops::Range<u32>];
+    type Kept = Option<(u32, u32)>;
+    let own = (None, None);
+    #[allow(clippy::type_complexity)]
+    let cases: Vec<(
+        &str,
+        (&[u64], Ranges<'_>, (Option<u32>, Option<u32>)),
+        Vec<u64>,
+        (Option<wire::Response>, Option<Option<wire::Response>>),
+        (&[&str], Ranges<'_>),
+        (bool, Option<Kept>),
+    )> = vec![
+        (
+            "nothing moved",
+            (&was, &view, read),
+            was.clone(),
+            own.clone(),
+            (&["20..30"], &[20..30]),
+            (true, None),
+        ),
+        (
+            "rows above",
+            (&was, &view, read),
+            more(40, &was),
+            own.clone(),
+            (&["20..30", "at", "60..70"], &[60..70]),
+            (true, Some(Some((22, 62)))),
+        ),
+        (
+            "rows in the middle",
+            (&was, &view, read),
+            middle,
+            own.clone(),
+            (&["20..30", "at"], &[20..30]),
+            (true, Some(Some((22, 22)))),
+        ),
+        (
+            "two groups that changed places",
+            (&was, &view, read),
+            turned,
+            own.clone(),
+            (&["20..30", "at", "50..60"], &[50..60]),
+            (true, Some(Some((22, 52)))),
+        ),
+        (
+            "the row gone, one after it",
+            (&was, &view, read),
+            without(22..23),
+            own.clone(),
+            (&["20..30", "at", "19..29"], &[19..29]),
+            (true, Some(Some((23, 22)))),
+        ),
+        (
+            "gone with all after it, the places past the end",
+            (&was, &view, read),
+            without(22..60),
+            own.clone(),
+            (&["20..22", "at"], &[20..22]),
+            (true, Some(Some((21, 21)))),
+        ),
+        (
+            "every place past the end",
+            (&was, &view, read),
+            was[20..40].to_vec(),
+            own.clone(),
+            (&["at", "0..10"], &[0..10]),
+            (true, Some(Some((22, 2)))),
+        ),
+        (
+            "all in view gone, the focused row far off there",
+            (&was, &both, far),
+            more(3, &without(20..30)),
+            own.clone(),
+            (&["4..7", "20..30", "at", "7..10"], &[7..10, 20..30]),
+            (true, Some(None)),
+        ),
+        (
+            "the focused row far off gone",
+            (&was, &both, far),
+            without(5..6),
+            own.clone(),
+            (&["4..7", "20..30", "at", "19..29"], &[19..29]),
+            (true, Some(Some((22, 21)))),
+        ),
+        (
+            "equal keys",
+            (&was, &view, read),
+            equal,
+            own.clone(),
+            (&["20..30"], &[20..30]),
+            (false, None),
+        ),
+        (
+            "equal indexes",
+            (&was, &view, read),
+            more(40, &was),
+            at(Some(indexes(3))),
+            (&["20..30", "at"], &[20..30]),
+            (false, None),
+        ),
+        (
+            "a failure",
+            (&was, &view, read),
+            more(40, &was),
+            at(None),
+            (&["20..30", "at"], &[20..30]),
+            (false, None),
+        ),
+        (
+            "rows without keys",
+            (&was, &view, read),
+            was.clone(),
+            plain,
+            (&["20..30"], &[20..30]),
+            (false, None),
+        ),
+    ];
+    let run = |what: &str,
+               (held, ranges, looks): (&[u64], Ranges<'_>, (Option<u32>, Option<u32>)),
+               now: Vec<u64>,
+               (rows, at): (Option<wire::Response>, Option<Option<wire::Response>>),
+               near: Ranges<'_>,
+               (requests, given): (&[&str], Ranges<'_>),
+               (keyed, moved): (bool, Option<Kept>)| {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let guest = Keyed {
+            keys: now.clone(),
+            asked: Arc::clone(&asked),
+            rows,
+            at,
+        };
+        let list = followed(guest, held, ranges, looks, near).expect(what);
+        assert_eq!(*asked.lock().unwrap(), requests, "{what}");
+        let given: Vec<u32> = given.iter().cloned().flatten().collect();
+        let key = |at: &u32| (*at, now[*at as usize]);
+        let row = |at: &u32| {
+            let label = Content::Label(Text::Plain(now[*at as usize].to_string()));
+            (*at, label)
+        };
+        let shown = list.rows.iter().map(|(at, row)| match row {
+            Some(Content::Row { items, .. }) => (*at, items[0].clone()),
+            other => panic!("{what}: {other:?}"),
+        });
+        let expected: Vec<_> = given.iter().map(row).collect();
+        assert_eq!(shown.collect::<Vec<_>>(), expected, "{what}");
+        let keys: Vec<_> = given.iter().filter(|_| keyed).map(key).collect();
+        assert_eq!(list.keys, keys, "{what}");
+        let places = ranges.iter().cloned().flatten();
+        let to = |at: u32| now.iter().position(|key| *key == held[at as usize]);
+        let rows = places.map(|at| (at, to(at).map(|to| to as u32))).collect();
+        let moved = moved.map(|kept| ifpdf_view_commands::RowsMoved { rows, kept });
+        assert_eq!(list.moved, moved, "{what}");
+    };
+    for (what, held, now, answers, asks, moves) in cases {
+        run(what, held, now, answers, held.1, asks, moves);
+    }
+    // The places are at the new indexes, and the list has not told them yet.
+    let held = more(40, &was);
+    run(
+        "rows added again",
+        (&held, &[60..70], (Some(62), None)),
+        [&[2000, 2001][..], &held].concat(),
+        own,
+        &view,
+        (&["60..70", "at", "62..72"], &[62..72]),
+        (true, Some(Some((62, 64)))),
+    );
+
+    // what stops it.
+    let row = |row| wire::KeyedRow { key: 1, row };
+    let none = wire::Content::Label(wire::Text::Plain("n".to_string()));
+    for (what, rows, at, reason) in [
+        (
+            "too many",
+            Some(wire::Response::KeyedRows(vec![row(None); 11])),
+            None,
+            "11 rows",
+        ),
+        (
+            "no row",
+            Some(wire::Response::KeyedRows(vec![row(Some(none))])),
+            None,
+            "that is none",
+        ),
+        (
+            "too many indexes",
+            None,
+            Some(Some(wire::Response::RowsAt(vec![None; 11]))),
+            "11 indexes",
+        ),
+        (
+            "another answer",
+            None,
+            Some(Some(wire::Response::Done)),
+            "`rows_at`",
+        ),
+    ] {
+        let guest = Keyed {
+            keys: more(40, &was),
+            asked: Arc::default(),
+            rows,
+            at,
+        };
+        let stop = followed(guest, &was, &view, read, &view).expect_err(what);
+        assert!(stop.contains(reason), "{what}: {stop}");
     }
 }
 

@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use ifpdf_view_commands::{FilesIn, FilesInside, Invocation, WindowId};
+use ifpdf_view_commands::{Error, FilesIn, FilesInside, Invocation, WindowId};
 use masonry::kurbo::Point;
 
 use super::record::{CommandFile, Document, Together};
@@ -147,9 +147,18 @@ impl Shell {
         let (documents, commands): (Vec<_>, Vec<_>) = rest.into_iter().partition(|item| {
             !self.is_command(item) || (!plain && !onto && self.has_both_uses(item))
         });
-        let mut commands = commands.into_iter();
-        let given = commands.next();
-        left.extend(commands);
+        // The first goes to its command, and with it those that go to the same one together.
+        let mut given: Vec<Item> = Vec::new();
+        for item in commands {
+            let goes = given.first().is_none_or(|first| {
+                let names = [first, &item].map(|item| item.path.to_string_lossy());
+                session.go_together(&names[0], &names[1])
+            });
+            match goes {
+                true => given.push(item),
+                false => left.push(item),
+            }
+        }
         left.sort_by_key(|item| item.at);
 
         let beside = inside && documents.len() == 1;
@@ -158,7 +167,8 @@ impl Shell {
         let mut parts: Vec<_> = documents.into_iter().map(|item| vec![item]).collect();
         match parts.first_mut() {
             Some(first) => first.extend(given),
-            None => parts.extend(given.map(|given| vec![given])),
+            None if given.is_empty() => {}
+            None => parts.push(given),
         }
         let here = match own {
             true => Vec::new(),
@@ -315,9 +325,9 @@ impl Shell {
         files.first().filter(opens)
     }
 
-    /// Opens the files of one window, `made` for them or not: the document, then the file that goes
-    /// to a command, which acts on it; not where the document has failed. With
-    /// no document the command acts on the window's own.
+    /// Opens the files of one window, `made` for them or not: the document, then the files that go
+    /// to a command in one run, which acts on it; not where the document has
+    /// failed. With no document the command acts on the window's own.
     pub(crate) fn open_part(
         &mut self,
         window: WindowId,
@@ -327,7 +337,7 @@ impl Shell {
         together: &mut Together,
     ) {
         let document = self.document_of(window, files, from);
-        let given = files.get(usize::from(document.is_some()));
+        let given = (files.get(usize::from(document.is_some())..)).unwrap_or_default();
         let mut failed = false;
         if let Some(item) = document {
             let watch = self.session.watch(window);
@@ -344,17 +354,42 @@ impl Shell {
             failed = document.failed(self);
             together.documents.push(document);
         }
-        if let Some(item) = given {
-            let onto = self.has_both_uses(item);
+        if let Some(item) = given.first() {
             let refused = match failed {
                 true => None,
-                false => self.bring_path(window, &item.path, from, onto).err(),
+                false => self.bring_together(window, given, from).err(),
             };
+            let names: Vec<_> = given.iter().map(Item::name).collect();
             together.file = Some(CommandFile {
                 at: item.place(),
-                name: item.name(),
+                name: names.join(", "),
                 refused,
             });
         }
+    }
+
+    /// Brings `files` to the command they go to, in one run. With a path that is not Unicode among
+    /// them nothing runs, and the window says which.
+    fn bring_together(
+        &mut self,
+        window: WindowId,
+        files: &[Item],
+        from: OpenFrom,
+    ) -> Result<(), Error> {
+        let [first, others @ ..] = files else {
+            return Ok(());
+        };
+        let path = |item: &Item| item.path.to_str().map(str::to_string);
+        let onto = self.has_both_uses(first);
+        if let Some(unnamed) = files.iter().find(|item| path(item).is_none()) {
+            tracing::warn!(files = files.len(), "not run: a path is not Unicode");
+            return self.bring_path(window, &unnamed.path, from, onto);
+        }
+        let others = others.iter().filter_map(path).collect();
+        self.session.bring_with(window, others);
+        let result = self.bring_path(window, &first.path, from, onto);
+        // Nothing of them stays for another file.
+        self.session.bring_with(window, Vec::new());
+        result
     }
 }

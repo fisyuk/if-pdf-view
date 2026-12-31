@@ -54,6 +54,7 @@ impl GuestSwitch {
             on: part.on,
             run: (self.hosted.invocation(part.run)).map_err(|error| error.to_string())?,
             note: part.note.map(|note| self.hosted.text(note)).transpose()?,
+            enabled: true,
         };
         let label = match self.group {
             CheckGroup::Find => "check-group-find",

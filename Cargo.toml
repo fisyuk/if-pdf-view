@@ -11,21 +11,21 @@ license = "AGPL-3.0-only"
 
 # Crates of ifPDF Engine: one `rev` for all.
 [workspace.dependencies]
-ifpdf-conform = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-content = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-cos = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-geometry = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-host = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-icc = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-image = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-info = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-inks = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-model = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-pdfx = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-preview = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-render = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-text = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
-ifpdf-xmp = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "5f3ecac3a2aaa27e653c178d3299d13504361781" }
+ifpdf-conform = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-content = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-cos = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-geometry = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-host = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-icc = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-image = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-info = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-inks = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-model = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-pdfx = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-preview = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-render = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-text = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
+ifpdf-xmp = { git = "https://github.com/fisyuk/if-pdf-engine.git", rev = "435dc2d48635868422831f97d37b45f36365c210" }
 
 # External dependencies of View: declared once here; a semver series the
 # engine's `Cargo.lock` also holds has exactly the engine's version.
@@ -115,10 +115,11 @@ overflow-checks = false
 opt-level = 1
 
 # Every crate that is not View's own (the engine, the decoders, the window's text and raster) in a debug build
-# and the tests, and below View's own pixel work (the tiles' composite, the checks' masks): the tests draw real pages.
-# All the tests took 793 s on Linux and 594 s on Windows; with the libraries at this level 362 s and 359 s, with the two
-# crates below as well 134 s and 127 s. Overflow checks and debug assertions stay on. View's other crates stay
-# unoptimized, for they are rebuilt on every edit. Release builds are untouched.
+# and the tests, and below View's own pixel work (the tiles' composite, the checks' masks, the comparison of pages):
+# the tests draw real pages. All the tests took 793 s on Linux and 594 s on Windows; with the libraries at this level
+# 362 s and 359 s, with the drawing and QC crates below as well 134 s and 127 s. Overflow checks and debug
+# assertions stay on. View's other crates stay unoptimized, for they are rebuilt on every edit. Release builds are
+# untouched.
 [profile.dev.package."*"]
 opt-level = 2
 
@@ -128,7 +129,15 @@ opt-level = 2
 [profile.dev.package.ifpdf-view-qc]
 opt-level = 2
 
+[profile.dev.package.ifpdf-view-compare]
+opt-level = 2
+
 # As in the engine's root manifest at `rev`.
 [profile.release.package.subsetter]
 overflow-checks = true
 debug-assertions = true
+
+#
+#
+[profile.release.package.ifpdf-geometry]
+codegen-units = 1

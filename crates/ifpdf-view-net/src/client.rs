@@ -36,16 +36,21 @@ pub enum Method {
     Get,
     Post,
     Put,
+    /// RFC 5789.
+    Patch,
     Delete,
 }
 
-/// Who on the way refused, so that asking again changes nothing until a person does something.
+/// Who on the way refused, so that asking again changes nothing until a person does something, but
+/// for [`Blocked::ProxyLater`], which passes by itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Blocked {
     /// The proxy asks for a name and a password, or did not take those it got.
     ProxyPassword,
     /// The proxy does not let the program through.
     Proxy,
+    /// The proxy answered that it cannot make the connection now; a later try may pass.
+    ProxyLater,
     /// Neither the built-in roots nor the system trust the certificate shown.
     Certificate,
 }
@@ -87,8 +92,11 @@ impl Failure {
         let blocked = match error {
             ureq::Error::ConnectProxyFailed(text) => match status(text) {
                 Some(407) => Some(Blocked::ProxyPassword),
-                // "Not now", which may pass (RFC 9110, 15.5.9; RFC 6585, 4).
-                Some(408 | 429) => None,
+                // No later try cures these: no CONNECT, not this version of HTTP (RFC 9110, 15.6.2 and
+                // 15.6.6), a person is to sign in to the network first (RFC 6585, 6).
+                Some(501 | 505 | 511) => Some(Blocked::Proxy),
+                // "Not now", which may pass (RFC 9110, 15.5.9 and 15.6; RFC 6585, 4).
+                Some(408 | 429 | 500..=599) => Some(Blocked::ProxyLater),
                 Some(400..=499) => Some(Blocked::Proxy),
                 _ => None,
             },
@@ -249,7 +257,7 @@ impl Client {
     }
 
     /// Sends a request and waits for the answer's head. A `body` has its length in `headers`; a
-    /// `POST` or `PUT` without one says it is empty.
+    /// `POST`, `PUT` or `PATCH` without one says it is empty.
     pub fn send(
         &self,
         method: Method,
@@ -262,6 +270,7 @@ impl Client {
                 Method::Get => http::Method::GET,
                 Method::Post => http::Method::POST,
                 Method::Put => http::Method::PUT,
+                Method::Patch => http::Method::PATCH,
                 Method::Delete => http::Method::DELETE,
             })
             .uri(address);
@@ -270,7 +279,9 @@ impl Client {
         }
         match (body, method) {
             (Some(body), _) => self.run(address, request.body(SendBody::from_owned_reader(body))),
-            (None, Method::Post | Method::Put) => self.run(address, request.body(&[0_u8; 0])),
+            (None, Method::Post | Method::Put | Method::Patch) => {
+                self.run(address, request.body(&[0_u8; 0]))
+            }
             (None, Method::Get | Method::Delete) => self.run(address, request.body(())),
         }
     }

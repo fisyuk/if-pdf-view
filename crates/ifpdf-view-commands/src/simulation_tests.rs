@@ -10,7 +10,8 @@ use ifpdf_view_document::testing::{
 };
 use ifpdf_view_document::{ColorWalk, FileInfo, WalkEnd, WalkStop};
 use ifpdf_view_drawing::{
-    EngineRender, OwnColor, PageBoxes, PageNotes, WideColor, output_key, output_profile, tile_cells,
+    Drawn, EngineRender, OwnColor, PageBoxes, PageNotes, WideColor, output_key, output_profile,
+    tile_cells,
 };
 use ifpdf_view_extension as wire;
 
@@ -20,6 +21,10 @@ use super::profiles::hold;
 use super::*;
 
 use crate::{Invocation, Near, Origin, PAGES, WindowRequest};
+
+/// the objects of a page an extension leaves out, by the hand and the engine of these tests.
+#[path = "paints_out_tests.rs"]
+mod paints_out;
 
 /// The extension the tests give by where no guest is asked.
 const GIVER: &str = "giver";
@@ -42,6 +47,8 @@ enum Held {
 struct Engine {
     /// The [`output_key`] of the calls for plates, composites and tints.
     asked: Mutex<Vec<Option<[u8; 32]>>>,
+    /// The page of each call for plates, and how it is drawn.
+    drawn: Mutex<Vec<(usize, Drawn)>>,
     plates: AtomicUsize,
     /// The cells of each call for plates.
     cells: Mutex<Vec<usize>>,
@@ -118,6 +125,7 @@ impl Render for Engine {
     ) -> Result<(Vec<Tile>, PageNotes), DrawError> {
         self.plates.fetch_add(1, Ordering::SeqCst);
         self.notes(request.drawn.output);
+        (self.drawn.lock().unwrap()).push((request.page, request.drawn.clone()));
         let raster = self.raster(document, request.page, request.ppi)?;
         let cells = tile_cells(request.region, raster)?.len();
         self.cells.lock().unwrap().push(cells);
@@ -1063,6 +1071,7 @@ fn an_extension_gives_a_profile_and_hears_of_it() {
         (Origin::BuiltIn, None),
         (Origin::Outside, None),
         (Origin::Outside, Some(on_open(None, every))),
+        (Origin::Outside, Some(paints_out::left_out(0, 1, None))),
     ] {
         let mut bench = window_of(&Engine::holding(Held::Nothing));
         let desk = hand(&mut bench, origin, "one");

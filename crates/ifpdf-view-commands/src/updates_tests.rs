@@ -533,8 +533,8 @@ fn a_break_past_the_waits() {
     assert_eq!(bench.asked()[0], 2);
 }
 
-/// a refusal on the way has words of its own, with the program's name where they
-/// want one, and is not tried again by itself, neither the check nor the download.
+/// each of the three final refusals on the way has words of its own, with the program's
+/// name where they want one, and is not tried again by itself, neither the check nor the download.
 #[test]
 fn a_refusal_on_the_way_is_not_tried_again() {
     for (blocked, code) in [
@@ -1339,6 +1339,7 @@ fn every_error_has_its_arguments() {
         Fault::Unavailable(words()),
         Fault::Blocked(Blocked::ProxyPassword),
         Fault::Blocked(Blocked::Proxy),
+        Fault::Blocked(Blocked::ProxyLater),
         Fault::Blocked(Blocked::Certificate),
         Fault::Signature,
         Fault::Older {

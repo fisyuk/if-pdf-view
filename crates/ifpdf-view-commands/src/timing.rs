@@ -4162,15 +4162,22 @@ pub fn who() -> (String, String) {
     }
 }
 
+/// `report.attach` where no document is open, or no window is there to have one.
+pub(crate) fn nothing_to_attach() -> Error {
+    Error::new("report.attach").arg("reason", "empty")
+}
+
 impl Session {
     /// The path a window's document was opened from, for a report's `attach`: a document from
-    /// a host's handle, or no document, refuses it.
+    /// a host's handle refuses it, and so does no document, with a reason of its own.
     pub(crate) fn attach_path(&self, window: WindowId) -> Result<PathBuf, Error> {
         self.views
             .get(&window)
             .and_then(|view| view.document)
             .and_then(|id| self.documents.get(&id))
-            .and_then(|open| open.path().map(Path::to_path_buf))
+            .ok_or_else(nothing_to_attach)?
+            .path()
+            .map(Path::to_path_buf)
             .ok_or_else(|| Error::new("report.attach"))
     }
 
@@ -4213,7 +4220,7 @@ impl Session {
                     hash: open.document.file_hash(),
                 })
             }
-            (true, None) => return Err(Error::new("report.attach")),
+            (true, None) => return Err(nothing_to_attach()),
             (false, _) => None,
         };
         let key = window.and_then(|window| self.document_key(window));

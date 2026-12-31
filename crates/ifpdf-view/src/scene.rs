@@ -398,6 +398,9 @@ impl Run {
             let _ = self.shell.take_copy();
             let texts = self.shell.texts();
             view::refresh(&mut self.root, &self.shell.shown(self.window), texts);
+            let (window, state) = (self.window, &mut self.state);
+            frame::tell_rows(&mut self.root, &mut self.shell, window, state);
+            let texts = self.shell.texts();
             let data = self.shell.frame(self.window, self.platform);
             frame::refresh(&mut self.root, texts, &data, &mut self.state);
             // A layout pass lets the widgets report their sizes.

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
     AbsentRow, Availability, Error, GuestMaker, Origin, Recent, Registrar, RunContext, Session,
-    Source, Text, Unavailable, ViewExtension, WindowId,
+    Source, Text, Unavailable, ViewExtension, WaitingFile, WindowId,
 };
 use ifpdf_view_document::testing::info_pdf;
 use ifpdf_view_extension as wire;
@@ -45,6 +45,7 @@ fn to_command() -> wire::FormatDecl {
         starts: Vec::new(),
         gives: wire::Gives::Command {
             id: "works.load".to_string(),
+            several: false,
         },
     }
 }
@@ -562,6 +563,148 @@ fn a_file_runs_its_command_on_its_own_document() {
         it.session.set_recent(stored);
         assert_eq!(it.recent(), ["a.plan", "b.pdf"], "on: {on}");
     }
+}
+
+/// The settings each run of `sheets.add` had.
+type Told = Arc<Mutex<Vec<Value>>>;
+
+/// Two formats, `.sheet` and `.roll`, whose files go to `sheets.add` all together; it refuses more
+/// than three.
+struct Sheets(Told);
+
+impl wire::Guest for Sheets {
+    fn declare(&self) -> wire::Declaration {
+        let format = |extension: &str| wire::FormatDecl {
+            id: format!("sheets.{extension}"),
+            extensions: vec![extension.to_string()],
+            gives: wire::Gives::Command {
+                id: "sheets.add".to_string(),
+                several: true,
+            },
+            ..to_command()
+        };
+        wire::Declaration {
+            about: wire::About {
+                id: "sheets".to_string(),
+                version: "1.0".to_string(),
+                ..Default::default()
+            },
+            commands: vec![wire::CommandDecl {
+                id: "sheets.add".to_string(),
+                settings: json!({ "type": "object", "properties": { "path": {} } }),
+                output: json!({ "type": "object" }),
+                ..Default::default()
+            }],
+            formats: vec![format("sheet"), format("roll")],
+            ..Default::default()
+        }
+    }
+
+    fn handle(
+        &mut self,
+        _: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        let wire::Request::Run { settings, .. } = request else {
+            return Ok(wire::Response::Done);
+        };
+        let many = settings["path"].as_array().is_some_and(|all| all.len() > 3);
+        self.0.lock().unwrap().push(settings);
+        match many {
+            true => Err(wire::Failure::new("sheets.many")),
+            false => Ok(wire::Response::Output(json!({}))),
+        }
+    }
+}
+
+/// files that come together to a command that asks for all are one run of it, `path`
+/// an array in their order, for one file too; on the document shown, and once one that opens shows.
+#[test]
+fn files_that_come_together_are_one_run() {
+    let told = Told::default();
+    let mut it = bench_of("together", |r, ran| {
+        let (told, ran) = (Arc::clone(&told), Arc::clone(ran));
+        let sheets: GuestMaker = Arc::new(move || Box::new(Sheets(Arc::clone(&told))));
+        r.guest_made(Origin::Module, sheets).expect("it registers");
+        let plans: GuestMaker = Arc::new(move || {
+            let ran = Arc::clone(&ran);
+            Box::new(Plans {
+                ran,
+                declares: true,
+            })
+        });
+        r.guest_made(Origin::Module, plans).expect("it registers");
+    });
+    for (one, other, together) in [
+        ("a.sheet", "b.SHEET", true),
+        ("a.sheet", "b.roll", true),
+        ("a.sheet", "a.plan", false),
+        ("a.plan", "b.plan", false),
+        ("a.sheet", "a.pdf", false),
+    ] {
+        assert_eq!(
+            it.session.go_together(one, other),
+            together,
+            "{one}, {other}"
+        );
+        assert_eq!(
+            it.session.go_together(other, one),
+            together,
+            "{other}, {one}"
+        );
+    }
+    let paths = |it: &Bench, names: &[&str]| -> Vec<String> {
+        let path = |name: &&str| it.path(name).to_str().unwrap().to_string();
+        names.iter().map(path).collect()
+    };
+    // There on the disk: a file that is not there is open to nobody.
+    for name in ["b.sheet", "a.roll", "c.sheet", "d.sheet"] {
+        std::fs::write(it.path(name), "sheet").expect("the file is written");
+    }
+    let runs = || std::mem::take(&mut *told.lock().unwrap());
+    let rows: [&[&str]; 3] = [
+        &["b.sheet"],
+        &["b.sheet", "a.roll", "c.sheet"],
+        &["b.sheet", "a.roll", "c.sheet", "d.sheet"],
+    ];
+    for opens in [false, true] {
+        for names in rows {
+            let all = paths(&it, names);
+            let refused = names.len() > 3;
+            let watch = it.session.watch(it.window);
+            it.give("one.pdf").expect("the PDF opens");
+            if !opens {
+                it.settle();
+            }
+            it.session.bring_with(it.window, all[1..].to_vec());
+            let given = it.give(names[0]);
+            if opens {
+                assert_eq!(it.session.file_watched(watch), WaitingFile::Waits);
+                assert_eq!(runs(), Vec::<Value>::new(), "not before the document shows");
+                let open = it.session.open_files();
+                let holds = |path: &String| open.refuse(Path::new(path)).is_err();
+                assert!(all.iter().all(holds), "each is open while it waits");
+                it.settle();
+            }
+            assert_eq!(runs(), [json!({ "path": all })], "{opens}, {names:?}");
+            let of_wait = it.session.file_watched(watch);
+            match (opens, refused) {
+                (false, _) => assert_eq!(given.is_err(), refused, "{names:?}"),
+                (true, true) => assert!(matches!(of_wait, WaitingFile::Refused(_))),
+                (true, false) => assert_eq!(of_wait, WaitingFile::Over),
+            }
+            it.session.unwatch(watch);
+        }
+    }
+    // What came with one file is not kept for the next, nor given to a command that takes one.
+    it.give("b.sheet").expect("the command runs");
+    let others = paths(&it, &["c.sheet"]);
+    it.session.bring_with(it.window, others);
+    it.give("a.plan").expect("the command runs");
+    it.give("b.sheet").expect("the command runs");
+    let one = json!({ "path": paths(&it, &["b.sheet"]) });
+    assert_eq!(runs(), [one.clone(), one]);
+    assert_eq!(it.ran().len(), 1);
 }
 
 /// where one format gives `.plan` to a command and others open it, the way the file comes

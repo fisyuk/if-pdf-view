@@ -639,6 +639,10 @@ fn the_window_of_a_download() {
     for (fault, why) in [
         (network(), "The connection was lost."),
         (server, "The update server is temporarily unavailable."),
+        (
+            SourceError::Blocked(Blocked::ProxyLater),
+            "The network's proxy cannot make the connection now.",
+        ),
     ] {
         let mut source = newer();
         source.refused[2] = Some(fault);

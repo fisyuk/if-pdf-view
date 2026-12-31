@@ -1,9 +1,9 @@
 //! The comparison bar: under the row of tabs while the tab shown is linked with another of
-//! its window. Swap Files with its key, the switch Blink Files, then "Every", a slider and the value.
-//! Where the window is too narrow the slider gives way first, then "Every" with the slider and value;
-//! the two buttons stay whole.
+//! its window. The icon buttons Swap Files and Blink Files, a switch, their names and keys in their
+//! tooltips, then a slider of the speed and its value. Where the window is too narrow the
+//! slider gives way first, then it goes with the value; the buttons stay whole.
 
-use ifpdf_view_commands::{BLINK_EVERY, NavigatorAct};
+use ifpdf_view_commands::{BLINK_EVERY, Icon, NavigatorAct};
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ActionCtx, ChildrenIds, ErasedAction, LayoutCtx, MeasureCtx, NewWidget, PaintCtx,
@@ -11,14 +11,14 @@ use masonry::core::{
 };
 use masonry::imaging::Painter;
 use masonry::kurbo::{Axis, Point, Size};
-use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
+use masonry::layout::{AsUnit, LenReq, Length, SizeDef};
 use tracing::{Span, trace_span};
 
 use super::elided::Elided;
 use super::icon::{IconButton, Keys, Pressed};
 use super::navigator::ZoomSlider;
 use super::tab_row::TABS;
-use crate::content::SECONDARY;
+use super::tip::Side;
 
 /// The bar's height: the row of tabs'.
 pub(crate) const COMPARE: f64 = TABS;
@@ -26,6 +26,10 @@ pub(crate) const COMPARE: f64 = TABS;
 const EDGE: f64 = 8.0;
 const GAP: f64 = 4.0;
 const GROUPS: f64 = 12.0;
+/// A button's side and its icon's: the toolbar's icon in the button of a tool's bar, for the
+/// toolbar's own, 32 high, has no room here.
+const BUTTON: f64 = 24.0;
+const ICON: f64 = 20.0;
 /// The slider's width, the least it gives way to, and the room of its value.
 const SLIDER: f64 = 160.0;
 const LEAST_SLIDER: f64 = 60.0;
@@ -33,21 +37,51 @@ const VALUE: f64 = 40.0;
 /// Between two speeds of the slider, milliseconds.
 const STEP: u32 = 100;
 
+/// A button of the bar: its icon, whether it is a switch, what a press does.
+struct Made {
+    icon: Icon,
+    switch: bool,
+    act: CompareAct,
+}
+
+/// The buttons, from the left; [`CompareShown::buttons`] tells of them in the same order. The disk in
+/// two halves is the blinking.
+const BUTTONS: [Made; 2] = [
+    Made {
+        icon: Icon("M7 4L3 8L7 12M3 8H17M17 12L21 16L17 20M21 16H7"),
+        switch: false,
+        act: CompareAct::Swap,
+    },
+    Made {
+        icon: Icon("M12 4A8 8 0 1 0 12 20A8 8 0 1 0 12 4M12 4V20"),
+        switch: true,
+        act: CompareAct::Blink,
+    },
+];
+
+/// A button as the frame shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ButtonShown {
+    /// The command's name with its key: the button's name, and the first line of its tooltip.
+    pub title: String,
+    /// The command's description, under it.
+    pub note: String,
+    /// Whether it is drawn pressed.
+    pub on: bool,
+}
+
 /// The bar as the frame shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CompareShown {
     /// The bar, for a screen reader.
     pub name: String,
-    /// The two buttons' words.
-    pub swap: String,
-    pub blink: String,
-    pub blinks: bool,
-    pub every_word: String,
+    pub buttons: [ButtonShown; BUTTONS.len()],
     /// How long each file is shown, milliseconds, and in words.
     pub every: u32,
     pub seconds: String,
-    /// The slider, for a screen reader.
+    /// The slider, for a screen reader, and its tooltip.
     pub speed: String,
+    pub speed_tip: String,
 }
 
 /// What was done with the bar.
@@ -73,9 +107,7 @@ fn every(at: f64) -> u32 {
 }
 
 pub(crate) struct CompareBar {
-    swap: WidgetPod<IconButton>,
-    blink: WidgetPod<IconButton>,
-    word: WidgetPod<Elided>,
+    buttons: [WidgetPod<IconButton>; BUTTONS.len()],
     slider: WidgetPod<ZoomSlider>,
     value: WidgetPod<Elided>,
     shown: CompareShown,
@@ -84,24 +116,19 @@ pub(crate) struct CompareBar {
 impl CompareBar {
     pub(crate) fn new() -> CompareBar {
         // Made enabled: the toolkit asks but once whether they take the focus.
-        let button = |button: IconButton| NewWidget::new(button.keys(Keys::Stop)).to_pod();
-        let text = |color| {
-            let text = Elided::new("").open().heard(false);
-            NewWidget::new(match color {
-                true => text.color(SECONDARY),
-                false => text,
-            })
-            .to_pod()
+        let button = |made: Made| {
+            let button = IconButton::new(made.icon, "", false, BUTTON, ICON);
+            let button = button.keys(Keys::Stop).tip(Side::Under);
+            NewWidget::new(if made.switch { button.switch() } else { button }).to_pod()
         };
         let slider = ZoomSlider::new(0.0, String::new(), String::new())
             .with_keys()
+            .with_tip()
             .step(f64::from(STEP) / f64::from(BLINK_EVERY.end() - BLINK_EVERY.start()));
         CompareBar {
-            swap: button(IconButton::words("")),
-            blink: button(IconButton::words("").switch()),
-            word: text(true),
+            buttons: BUTTONS.map(button),
             slider: NewWidget::new(slider).to_pod(),
-            value: text(false),
+            value: NewWidget::new(Elided::new("").open().heard(false)).to_pod(),
             shown: CompareShown::default(),
         }
     }
@@ -111,23 +138,19 @@ impl CompareBar {
             return;
         }
         let widget = &mut *this.widget;
-        let mut swap = this.ctx.get_mut(&mut widget.swap);
-        IconButton::set(&mut swap, shown.swap.clone(), true);
-        drop(swap);
-        let mut blink = this.ctx.get_mut(&mut widget.blink);
-        IconButton::set(&mut blink, shown.blink.clone(), true);
-        IconButton::set_current(&mut blink, shown.blinks);
-        drop(blink);
-        Elided::set_text(
-            &mut this.ctx.get_mut(&mut widget.word),
-            shown.every_word.clone(),
-        );
+        for (button, shown) in widget.buttons.iter_mut().zip(&shown.buttons) {
+            let mut button = this.ctx.get_mut(button);
+            IconButton::set(&mut button, shown.title.clone(), true);
+            IconButton::set_note(&mut button, Some(shown.note.clone()));
+            IconButton::set_current(&mut button, shown.on);
+        }
         Elided::set_text(
             &mut this.ctx.get_mut(&mut widget.value),
             shown.seconds.clone(),
         );
         let mut slider = this.ctx.get_mut(&mut widget.slider);
-        ZoomSlider::named(&mut slider, at(shown.every), &shown.speed, &shown.seconds);
+        let says = [&shown.speed, &shown.seconds, &shown.speed_tip].map(String::as_str);
+        ZoomSlider::named(&mut slider, at(shown.every), says);
         drop(slider);
         widget.shown = shown.clone();
         this.ctx.request_layout();
@@ -136,7 +159,8 @@ impl CompareBar {
 
     /// The swap, the switch of the blinking and the slider: what in the bar a pointer can hold down.
     pub(crate) fn parts(&self) -> [WidgetId; 3] {
-        [self.swap.id(), self.blink.id(), self.slider.id()]
+        let [swap, blink] = &self.buttons;
+        [swap.id(), blink.id(), self.slider.id()]
     }
 }
 
@@ -160,10 +184,9 @@ impl Widget for CompareBar {
             }
         } else if !action.is::<Pressed>() {
             return;
-        } else if source == self.swap.id() {
-            Some(CompareAct::Swap)
         } else {
-            Some(CompareAct::Blink)
+            let mut made = self.buttons.iter().zip(BUTTONS);
+            made.find_map(|(button, made)| (button.id() == source).then_some(made.act))
         };
         if let Some(act) = act {
             ctx.submit_action::<CompareAct>(act);
@@ -172,9 +195,9 @@ impl Widget for CompareBar {
     }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
-        ctx.register_child(&mut self.swap);
-        ctx.register_child(&mut self.blink);
-        ctx.register_child(&mut self.word);
+        for button in &mut self.buttons {
+            ctx.register_child(button);
+        }
         ctx.register_child(&mut self.slider);
         ctx.register_child(&mut self.value);
     }
@@ -197,29 +220,19 @@ impl Widget for CompareBar {
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
         let middle = |height: f64| ((size.height - height) / 2.0).round();
         let mut x = EDGE;
-        for button in [&mut self.swap, &mut self.blink] {
-            let auto = LenDef::MaxContent;
-            let width = ctx
-                .compute_length(button, auto, LayoutSize::NONE, Axis::Horizontal, None)
-                .get();
-            let own = Size::new(width, 24.0);
-            ctx.run_layout(button, own);
-            ctx.place_child(button, Point::new(x, middle(own.height)));
-            x += width + GAP;
+        for button in &mut self.buttons {
+            ctx.run_layout(button, Size::new(BUTTON, BUTTON));
+            ctx.place_child(button, Point::new(x, middle(BUTTON)));
+            x += BUTTON + GAP;
         }
         x += GROUPS - GAP;
-        let word = ctx.compute_size(&mut self.word, SizeDef::MAX, size.into());
-        let room = size.width - x - word.width - GAP - GAP - VALUE - EDGE;
+        let room = size.width - x - GAP - VALUE - EDGE;
         let fits = room >= LEAST_SLIDER;
-        ctx.set_stashed(&mut self.word, !fits);
         ctx.set_stashed(&mut self.slider, !fits);
         ctx.set_stashed(&mut self.value, !fits);
         if !fits {
             return;
         }
-        ctx.run_layout(&mut self.word, word);
-        ctx.place_child(&mut self.word, Point::new(x, middle(word.height)));
-        x += word.width + GAP;
         let slider = Size::new(room.min(SLIDER), 24.0);
         ctx.run_layout(&mut self.slider, slider);
         ctx.place_child(&mut self.slider, Point::new(x, middle(slider.height)));
@@ -241,13 +254,8 @@ impl Widget for CompareBar {
     }
 
     fn children_ids(&self) -> ChildrenIds {
-        ChildrenIds::from_slice(&[
-            self.swap.id(),
-            self.blink.id(),
-            self.word.id(),
-            self.slider.id(),
-            self.value.id(),
-        ])
+        let buttons = self.buttons.iter().map(WidgetPod::id);
+        buttons.chain([self.slider.id(), self.value.id()]).collect()
     }
 
     fn make_trace_span(&self, id: WidgetId) -> Span {

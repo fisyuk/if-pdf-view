@@ -497,6 +497,7 @@ impl Session {
                     args: vec![("name", name)],
                 }),
                 count("update-lost-layers", view.layers.changes.len()),
+                count("update-lost-left-out", view.pages_left_out()),
                 substrate.then(|| Text::Key(TextKey::message("update-lost-substrate"))),
                 profile,
                 count("update-lost-points", view.meter.points().len()),

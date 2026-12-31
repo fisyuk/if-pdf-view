@@ -2,6 +2,8 @@
 //! color picker.
 //!
 
+use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use ifpdf_view_extension as wire;
@@ -13,7 +15,7 @@ use crate::extension::{
 use crate::session::panel_window::WindowContent;
 use crate::session::quality::{ColorPick, MarkColor, MarkPick};
 use crate::session::{Session, WindowId};
-use crate::{Error, Invocation, PanelRows, ShowRow, Text, TextKey};
+use crate::{Error, Invocation, PanelRows, RowsHeld, RowsMoved, ShowRow, Text, TextKey};
 
 /// A guest's panel.
 pub(super) struct GuestPanel {
@@ -159,8 +161,14 @@ impl Hosted {
                     count,
                     height: fits::row_height(height),
                     apart: false,
-                    show: show.map(|wire::ShowRow { row, request }| ShowRow { row, request }),
+                    show: show.map(|show| ShowRow {
+                        row: show.row,
+                        request: show.request,
+                        top: show.place == Some(wire::RowPlace::Top),
+                    }),
                     rows: Vec::new(),
+                    keys: Vec::new(),
+                    moved: None,
                 };
                 self.rows(session, window, list).map(Content::Rows)
             }
@@ -176,46 +184,171 @@ impl Hosted {
     }
 
     /// `list` with the rows it has places for, asked of the guest now ([`wire::Request::Rows`]). A
-    /// failure of its own leaves them late.
+    /// failure of its own leaves them late. Of rows with keys that have moved since the list was shown
+    /// last those at the new places, and what moved.
     fn rows(
         &self,
         session: &Session,
         window: WindowId,
         mut list: PanelRows,
     ) -> Result<PanelRows, String> {
-        for asked in session.rows_asked(window, list.list(), list.count) {
-            let mut reach = Look {
-                id: self.id,
-                session,
-            };
-            let request = wire::Request::Rows {
-                window: window.0,
-                panel: list.panel.clone(),
-                id: list.id.clone(),
-                from: asked.start,
-                to: asked.end,
-            };
-            let rows = match self.call(&mut reach, request) {
-                Ok(wire::Response::Rows(rows)) => rows,
-                Ok(_) => return Err("an answer out of place to `rows`".to_string()),
-                Err(error) => {
-                    tracing::warn!(panel = list.panel, %error, "extension's rows failed");
-                    Vec::new()
-                }
-            };
-            if rows.len() > asked.len() {
-                let (given, asked) = (rows.len(), asked.len());
-                return Err(format!(
-                    "{given} rows of a long list where {asked} were asked"
-                ));
-            }
-            let mut rows = rows.into_iter();
-            for index in asked {
-                let row = rows.next().flatten().map(|row| self.list_row(row));
-                list.rows.push((index, row.transpose()?));
+        let asked = session.rows_asked(window, list.list(), list.count);
+        let ask = |range| self.rows_of(session, window, &list, range);
+        let mut given: Vec<Given> = asked.into_iter().map(ask).collect::<Result<_, _>>()?;
+        let mut moved = None;
+        let held = session.rows_held(window, list.list());
+        // No range left to ask: every place it held is past the end of a list that got shorter.
+        let keyed = given.is_empty() || given.iter().any(|given| given.keyed);
+        let followed = match held.filter(|_| keyed) {
+            Some(held) => self.follow(session, window, (&list, held), &given)?,
+            None if twice(keys(&given).map(|(_, key)| key)) => Followed::Lost("two equal keys"),
+            None => Followed::Stands,
+        };
+        match followed {
+            Followed::Stands => {}
+            Followed::Moved(now, by) => (given, moved) = (now, Some(by)),
+            // As a list without keys, this once.
+            Followed::Lost(why) => {
+                tracing::debug!(
+                    panel = list.panel,
+                    why,
+                    "the keys of a long list do not tell"
+                );
+                given.iter_mut().for_each(|given| given.keys.clear());
             }
         }
+        list.keys = keys(&given).collect();
+        list.rows = given.into_iter().flat_map(|given| given.rows).collect();
+        list.moved = moved;
         Ok(list)
+    }
+
+    /// The rows of one range of `list`, asked of the guest now.
+    fn rows_of(
+        &self,
+        session: &Session,
+        window: WindowId,
+        list: &PanelRows,
+        asked: Range<u32>,
+    ) -> Result<Given, String> {
+        let mut reach = Look {
+            id: self.id,
+            session,
+        };
+        let request = wire::Request::Rows {
+            window: window.0,
+            panel: list.panel.clone(),
+            id: list.id.clone(),
+            from: asked.start,
+            to: asked.end,
+        };
+        let (rows, keys, keyed) = match self.call(&mut reach, request) {
+            Ok(wire::Response::Rows(rows)) => (rows, Vec::new(), false),
+            Ok(wire::Response::KeyedRows(rows)) => {
+                let (rows, keys) = rows.into_iter().map(|keyed| (keyed.row, keyed.key)).unzip();
+                (rows, keys, true)
+            }
+            Ok(_) => return Err("an answer out of place to `rows`".to_string()),
+            Err(error) => {
+                tracing::warn!(panel = list.panel, %error, "extension's rows failed");
+                (Vec::new(), Vec::new(), false)
+            }
+        };
+        if rows.len() > asked.len() {
+            let (given, asked) = (rows.len(), asked.len());
+            return Err(format!(
+                "{given} rows of a long list where {asked} were asked"
+            ));
+        }
+        let mut rows = rows.into_iter();
+        let row = |index| {
+            let row = rows.next().flatten().map(|row| self.list_row(row));
+            Ok((index, row.transpose()?))
+        };
+        Ok(Given {
+            rows: asked.clone().map(row).collect::<Result<_, String>>()?,
+            keys: asked.clone().zip(keys).collect(),
+            range: asked,
+            keyed,
+        })
+    }
+
+    /// Where the rows `held` stand now, by the keys of those `given` for the places they had; where any
+    /// moved, by the guest ([`wire::Request::RowsAt`]), and the rows at the places they moved to.
+    fn follow(
+        &self,
+        session: &Session,
+        window: WindowId,
+        (list, held): (&PanelRows, &RowsHeld),
+        given: &[Given],
+    ) -> Result<Followed, String> {
+        let own = |(_, key): &(u32, u64)| *key;
+        if twice(held.keys.iter().map(own)) || twice(keys(given).map(|(_, key)| key)) {
+            return Ok(Followed::Lost("two equal keys"));
+        }
+        let stands = |(index, key): &(u32, u64)| {
+            let given = given.iter().find(|given| given.range.contains(index));
+            *index < list.count && given.is_none_or(|given| given.key(*index) == Some(*key))
+        };
+        if held.keys.iter().all(stands) {
+            return Ok(Followed::Stands);
+        }
+
+        let mut reach = Look {
+            id: self.id,
+            session,
+        };
+        let request = wire::Request::RowsAt {
+            window: window.0,
+            panel: list.panel.clone(),
+            id: list.id.clone(),
+            keys: held.keys.iter().map(own).collect(),
+        };
+        let at = match self.call(&mut reach, request) {
+            Ok(wire::Response::RowsAt(at)) => at,
+            Ok(_) => return Err("an answer out of place to `rows_at`".to_string()),
+            Err(error) => {
+                tracing::debug!(panel = list.panel, %error, "extension's keys failed");
+                return Ok(Followed::Lost("a failure"));
+            }
+        };
+        if at.len() > held.keys.len() {
+            let (given, asked) = (at.len(), held.keys.len());
+            return Err(format!("{given} indexes of rows where {asked} were asked"));
+        }
+        let mut at = at.into_iter();
+        let rows: Vec<(u32, Option<u32>)> = (held.keys.iter())
+            .map(|(index, _)| (*index, at.next().flatten().filter(|now| *now < list.count)))
+            .collect();
+        if twice(rows.iter().filter_map(|(_, now)| *now)) {
+            return Ok(Followed::Lost("two rows at one index"));
+        }
+
+        let kept = held.read.and_then(|read| kept(&rows, read));
+        let ranges = moved_ranges(held, &rows, kept, list.count);
+        let mut now = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            now.push(match given.iter().find(|given| given.range == range) {
+                Some(given) => given.clone(),
+                None => self.rows_of(session, window, list, range)?,
+            });
+        }
+        let keyed = |(was, _): &(u32, u32)| {
+            let key = held.keys.iter().find(|(index, _)| index == was);
+            key.map(|(_, key)| *key)
+        };
+        // Another there: the extension changed its list between two calls.
+        let changed = kept.is_some_and(|kept| {
+            let now = now.iter().find(|given| given.range.contains(&kept.1));
+            now.is_some_and(|given| given.key(kept.1) != keyed(&kept))
+        });
+        if changed {
+            return Ok(Followed::Lost("the list changed between two calls"));
+        }
+        if twice(keys(&now).map(|(_, key)| key)) {
+            return Ok(Followed::Lost("two equal keys"));
+        }
+        Ok(Followed::Moved(now, RowsMoved { rows, kept }))
     }
 
     /// A row of a long list: what stands in a panel alone, a list too, is refused in it.
@@ -225,6 +358,116 @@ impl Hosted {
         }
         (self.content(row)).map_err(|reason| format!("in a row of a long list: {reason}"))
     }
+}
+
+/// What a guest gave for one range of a long list.
+#[derive(Clone)]
+struct Given {
+    range: Range<u32>,
+    rows: Vec<(u32, Option<Content>)>,
+    keys: Vec<(u32, u64)>,
+    /// It answered with keys.
+    keyed: bool,
+}
+
+impl Given {
+    /// The key of the row at `index`.
+    fn key(&self, index: u32) -> Option<u64> {
+        let own = self.keys.iter().find(|(own, _)| *own == index);
+        own.map(|(_, key)| *key)
+    }
+}
+
+/// How the rows a list held stand to those given now.
+enum Followed {
+    Stands,
+    Moved(Vec<Given>, RowsMoved),
+    /// The keys do not tell, for this reason.
+    Lost(&'static str),
+}
+
+fn keys(given: &[Given]) -> impl Iterator<Item = (u32, u64)> {
+    given.iter().flat_map(|given| given.keys.iter().copied())
+}
+
+fn twice<T: Eq + std::hash::Hash>(mut all: impl Iterator<Item = T>) -> bool {
+    let mut seen = HashSet::new();
+    !all.all(|one| seen.insert(one))
+}
+
+/// The row that keeps its place on the screen, by its former and its new index: `read`, else the nearest
+/// after it that is there, else the nearest before it, of the `rows` that stood in one unbroken run with
+/// it. The run round a focused row out of view is another.
+fn kept(rows: &[(u32, Option<u32>)], read: u32) -> Option<(u32, u32)> {
+    let at = rows.iter().position(|(was, _)| *was == read)?;
+    let mut runs = rows.chunk_by(|a, b| a.0 + 1 == b.0);
+    let mut from = 0;
+    let run = runs.find(|run| {
+        from += run.len();
+        at < from
+    })?;
+    let there = |(was, now): &(u32, Option<u32>)| Some((*was, (*now)?));
+    let (before, after) = run.split_at(at + run.len() - from);
+    (after.iter().find_map(there)).or_else(|| before.iter().rev().find_map(there))
+}
+
+/// The ranges `held` had places for, moved with their rows: the view's by as much as the `kept` row, the
+/// focused row's own by as much as that row, none where that row is gone. In order, within `count`, joined
+/// where they meet.
+fn moved_ranges(
+    held: &RowsHeld,
+    rows: &[(u32, Option<u32>)],
+    kept: Option<(u32, u32)>,
+    count: u32,
+) -> Vec<Range<u32>> {
+    let now = |was: u32| {
+        rows.iter()
+            .find(|(own, _)| *own == was)
+            .map(|(_, now)| *now)
+    };
+    let has = |range: &Range<u32>, row: Option<u32>| row.is_some_and(|row| range.contains(&row));
+    let by = |range: &Range<u32>, (was, now): (u32, u32)| {
+        let to = |index: u32| {
+            let index = i64::from(index) + i64::from(now) - i64::from(was);
+            // Within a `u32` by the clamp.
+            index.clamp(0, i64::from(count)) as u32
+        };
+        to(range.start)..to(range.end)
+    };
+    let mut ranges = Vec::new();
+    for range in &held.ranges {
+        let view = match held.read {
+            Some(_) => has(range, held.read),
+            None => held.ranges.len() == 1 || !has(range, held.focused),
+        };
+        let focused = held.focused.filter(|row| range.contains(row));
+        if view {
+            ranges.push(by(range, kept.unwrap_or((0, 0))));
+        }
+        // Its key may not be known yet: then it is where it was.
+        if let Some(row) = focused
+            && let Some(to) = now(row).unwrap_or(Some(row))
+        {
+            match view {
+                // In view, and gone from there by itself: its own place, with its neighbors.
+                true => ranges.push(to.saturating_sub(1)..to.saturating_add(2).min(count)),
+                false => ranges.push(by(range, (row, to))),
+            }
+        }
+        if !view && focused.is_none() {
+            ranges.push(by(range, (0, 0)));
+        }
+    }
+    ranges.retain(|range| !range.is_empty());
+    ranges.sort_by_key(|range| range.start);
+    ranges.dedup_by(|next, range| {
+        let meet = next.start <= range.end;
+        if meet {
+            range.end = range.end.max(next.end);
+        }
+        meet
+    });
+    ranges
 }
 
 impl Hosted {

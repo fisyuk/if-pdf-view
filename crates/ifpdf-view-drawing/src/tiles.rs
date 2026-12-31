@@ -17,6 +17,7 @@ use crate::field::{Field, Repeat};
 use crate::format::Plane;
 use crate::lines::Lines;
 use crate::notes::PageNotes;
+use crate::paints_out::PaintsOut;
 use crate::store::{StoredLevel, TileStore};
 use crate::work::{Budget, last_grant};
 use crate::{DrawError, Kept, Region, Render, TILE_SIDE, grown, refused};
@@ -193,7 +194,8 @@ impl Default for LineWeight {
 }
 
 /// How a page is drawn: its layers, the filter of its images, the profiles of its CMYK objects,
-/// the weight of its lines, the given profile it is drawn by and the box it is shown by. Part of every tile's key.
+/// the weight of its lines, the given profile it is drawn by, the box it is shown by and the objects
+/// left out of it. Part of every tile's key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Drawn {
     pub layers: LayerChoice,
@@ -214,6 +216,9 @@ pub struct Drawn {
     /// The page by its media box: `Document::shows_media` of the document, and a request with
     /// another is refused.
     pub media: bool,
+    /// The objects of the page an extension leaves out; a request with those of another page is
+    /// refused.
+    pub paints_out: PaintsOut,
 }
 
 impl Drawn {
@@ -223,10 +228,20 @@ impl Drawn {
     /// makes of it the first 8 bytes, big-endian, of SHA-256 over that value as 8 bytes big-endian,
     /// then its letter: `I`, `P`, `O`, `C`. Then a weight of lines that is not the default adds `W` and its
     /// number as a byte in the same way, a scaled one its ratio in 16ths as a byte after it, an `output`
-    /// adds `G` and its 32 bytes, and last `media` adds `M`.
+    /// adds `G` and its 32 bytes, `media` adds `M`, and last `paints_out` that is not empty adds `L`
+    /// and the 32 bytes of its names' SHA-256.
     /// Stable across processes.
     pub fn options(&self) -> u64 {
         self.options_by(self.lines)
+    }
+
+    /// The same with nothing left out: how the page is drawn whole.
+    #[must_use]
+    pub fn whole(&self) -> Drawn {
+        Drawn {
+            paints_out: PaintsOut::default(),
+            ..self.clone()
+        }
     }
 
     /// The options the notes of a page are kept and asked under, whatever its lines' weight: what a page
@@ -241,7 +256,8 @@ impl Drawn {
         let weight = [b'W', lines.pixels, lines.finer];
         let weight = weight.get(..if lines.scaled() { 3 } else { 2 });
         let output = [b"G".as_slice(), &self.output.unwrap_or_default()].concat();
-        let letters: [(bool, &[u8]); 7] = [
+        let paints_out = [b"L".as_slice(), self.paints_out.digest()].concat();
+        let letters: [(bool, &[u8]); 8] = [
             (self.images == ImageFilter::Off, b"I"),
             (self.profiles == ObjectProfiles::Ignored, b"P"),
             (self.opaque, b"O"),
@@ -249,6 +265,7 @@ impl Drawn {
             (lines != LineWeight::default(), weight.unwrap_or_default()),
             (self.output.is_some(), &output),
             (self.media, b"M"),
+            (!self.paints_out.is_empty(), &paints_out),
         ];
         (letters.into_iter().filter(|(set, _)| *set)).fold(
             self.layers.options(),
@@ -2612,6 +2629,15 @@ pub(crate) mod tests {
     #[test]
     fn the_layer_choice_keys_the_tiles() {
         use super::{Drawn, ImageFilter, LayerChoice, LineWeight, ObjectProfiles, PREVIEW_OPTIONS};
+        use ifpdf_content::{PaintName, Pos, Span, StreamRef};
+        let span = |offset| {
+            let stream = StreamRef::Object(ifpdf_model::ObjId { num: 7, r#gen: 0 });
+            let at = |offset| Pos { stream, offset };
+            Span {
+                from: at(offset),
+                to: at(offset + 1),
+            }
+        };
         assert_eq!(LayerChoice::Document.options(), PREVIEW_OPTIONS);
         // `printf '\x00\x01\x52\x47\x42\x50\x00\x01S\x00\x00\x00\x05\x00\x00\x00\x00\x01' |
         // shasum -a 256`, its first 8 bytes.
@@ -2662,6 +2688,7 @@ pub(crate) mod tests {
                         lines: LineWeight::new(pixels),
                         output: None,
                         media: false,
+                        paints_out: PaintsOut::default(),
                     };
                     seen.push(drawn(1).options());
                     thick.extend([2, 8].map(|pixels| drawn(pixels).options()));
@@ -2705,6 +2732,39 @@ pub(crate) mod tests {
             seen.sort_unstable();
             seen.dedup();
             assert_eq!(seen.len(), 28, "{layers:?}: a key for the media box");
+
+
+            let name = |annotation, within: &[u64], operator| PaintName {
+                annotation,
+                within: within.iter().copied().map(span).collect(),
+                operator: span(operator),
+            };
+            let sets = [
+                vec![name(None, &[], 1)],
+                vec![name(None, &[], 1), name(None, &[], 2)],
+                vec![name(None, &[3], 1)],
+                vec![name(None, &[4], 1)],
+                vec![name(Some(0), &[], 1)],
+                vec![name(Some(1), &[], 1)],
+            ];
+            let keyed = |media, names: Vec<PaintName>| {
+                let drawn = Drawn {
+                    layers: layers.clone(),
+                    media,
+                    paints_out: PaintsOut::new(1, names.into_iter().collect()),
+                    ..Drawn::default()
+                };
+                drawn.options()
+            };
+            assert_eq!(keyed(false, Vec::new()), layers.options());
+            for names in sets {
+                let turned = names.iter().rev().cloned().collect();
+                assert_eq!(keyed(false, names.clone()), keyed(false, turned));
+                seen.extend([keyed(false, names.clone()), keyed(true, names)]);
+            }
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), 40, "{layers:?}: a key for the paints left out");
         }
     }
 
@@ -2760,6 +2820,57 @@ pub(crate) mod tests {
             let drawn = crate::EngineRender.plates(&file.by_media(shown), &request);
             assert_eq!(drawn.is_ok(), shown == asked, "{:?}", drawn.err());
         }
+    }
+
+
+    #[test]
+    fn the_paints_left_out_are_not_drawn() {
+        let (resources, content) = crate::testing::overlap_page();
+        let mut blank = content.clone();
+        // With the operators of its color, which alone list the ink.
+        let spot = (blank.windows(5).position(|word| word == b"/S cs")).expect("the spot ink");
+        blank[spot..].fill(b' ');
+        let open = |content: Vec<u8>| {
+            let page = (resources.clone(), content);
+            let pdf = ifpdf_view_document::testing::pages_pdf(100.0, 100.0, &[page.clone(), page]);
+            Document::open(pdf).expect("the file opens")
+        };
+        let (file, without) = (open(content), open(blank));
+        let tiles = |file: &Document, page, paints_out: PaintsOut| {
+            let mut request = need(0, 0, 1, 1);
+            request.page = page;
+            (request.region.width, request.region.height) = (100, 100);
+            request.drawn.paints_out = paints_out;
+            crate::EngineRender.plates(file, &request)
+        };
+        let spot = crate::testing::paint_names(&file, 1).pop();
+        let set = PaintsOut::new(1, spot.into_iter().collect());
+        let whole = tiles(&file, 1, PaintsOut::default()).expect("the whole page");
+        let hidden = tiles(&file, 1, set.clone()).expect("the page without the square");
+        let blank = tiles(&without, 1, PaintsOut::default()).expect("the page of one square");
+        assert_eq!((hidden.len(), blank.len()), (1, 1));
+        let (hidden, blank) = (&hidden[0], &blank[0]);
+        assert_eq!(hidden.plates.len(), blank.plates.len() + 1);
+        for plate in &hidden.plates {
+            let samples = |tile: &Tile| tile.plate(&plate.name).map(|plate| plate.samples.to_vec());
+            if plate.name == "Spot" {
+                assert!(samples(hidden).is_some_and(|spot| spot.iter().all(|value| *value == 0)));
+                assert!(samples(&whole[0]).is_some_and(|spot| spot.contains(&255)));
+            } else {
+                assert_eq!(samples(hidden), samples(blank), "{}", plate.name);
+            }
+        }
+        let refused = tiles(&file, 2, set).expect_err("a set of page 1");
+        assert!(
+            matches!(
+                refused,
+                DrawError::Refused {
+                    code: "draw.left_out",
+                    ..
+                }
+            ),
+            "{refused:?}"
+        );
     }
 
     /// a need of 7 × 3 cells seen through its middle row's 5 cells: the visible cells

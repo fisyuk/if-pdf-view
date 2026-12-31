@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
+use ifpdf_view_drawing::PaintNames;
 use ifpdf_view_extension as wire;
 use ifpdf_view_extension::{Guest, Reach};
 use serde_json::Value;
@@ -338,7 +339,8 @@ impl Hosted {
     /// clipboard and a place shown are a native guest's alone, a place of a page the document
     /// has, its tool the guest's own; a check put on is a native guest's alone, its own; an
     /// ink's opacity and a printing method's are of the guest that declared them, 1 to 99 percent;
-    /// making documents anew is of a guest that makes PDFs.
+    /// making documents anew is of a guest that makes PDFs; the paints of a page left out are a
+    /// native guest's alone, of a page the document has.
     /// A refused effect stops the guest; an ink not listed stops nothing.
     fn effects(
         &self,
@@ -360,6 +362,7 @@ impl Hosted {
         let mut answers = Vec::new();
         let mut profiles = Vec::new();
         let mut on_open = Vec::new();
+        let mut left_out = Vec::new();
         for effect in effects {
             let refused = match (&effect, self.origin) {
                 (wire::Effect::Copy { .. }, Origin::Outside) => {
@@ -379,6 +382,9 @@ impl Hosted {
                 }
                 (wire::Effect::SizeTaken { .. }, Origin::Outside) => {
                     Some("an outside extension asks to take a given size")
+                }
+                (wire::Effect::LeftOut { .. }, Origin::Outside) => {
+                    Some("an outside extension asks to leave objects of a page out")
                 }
                 _ => None,
             };
@@ -412,6 +418,38 @@ impl Hosted {
                     profiles.push((window, given));
                 }
                 wire::Effect::SimulationOnOpen { given, files } => on_open.push((given, files)),
+                wire::Effect::LeftOut {
+                    document,
+                    page,
+                    paints,
+                } => {
+                    let (window, shown, pages) = window
+                        .and_then(|window| {
+                            let view = cx.session().view(window)?;
+                            Some((window, view.document?.0, view.pages))
+                        })
+                        .ok_or_else(|| Error::new("command.window").arg("id", id))?;
+                    let set = match paints {
+                        None => None,
+                        Some(paints) => match paints.of::<PaintNames>() {
+                            Some(names) => Some((names.clone(), paints)),
+                            None => {
+                                self.stop(
+                                    "paints to leave out that are not `PaintNames` of the engine \
+                                     View is built with"
+                                        .to_string(),
+                                );
+                                return Err(self.stopped_error());
+                            }
+                        },
+                    };
+                    // The pages of a document that is gone are no longer known.
+                    if shown == document && !(1..=pages).contains(&page) {
+                        self.stop("a page off the document to leave paints out of".to_string());
+                        return Err(self.stopped_error());
+                    }
+                    left_out.push((window, document, page, set));
+                }
                 wire::Effect::Show { page, rect, tool } => {
                     let window =
                         window.ok_or_else(|| Error::new("command.window").arg("id", id))?;
@@ -561,6 +599,9 @@ impl Hosted {
                 Some(file) => (cx.session()).give_on_open(self.id, file.name, file.icc, files),
                 None => cx.session().take_back_on_open(self.id),
             }
+        }
+        for (window, document, page, set) in left_out {
+            (cx.session()).leave_out(window, self.id, document, page, set);
         }
         if remakes {
             let (session, jobs) = cx.session_and_jobs();
@@ -3882,7 +3923,12 @@ impl Session {
     /// View's answer to a guest's query that changes nothing, as the guest gets it, before it
     /// goes to an outside one as JSON.
     pub(crate) fn answer_for_test(&self, query: wire::Query) -> wire::Answer {
-        look("test", self, query).expect("an answer")
+        self.answer_to("test", query)
+    }
+
+    /// The answer to a query of the extension `id`.
+    pub(crate) fn answer_to(&self, id: &str, query: wire::Query) -> wire::Answer {
+        look(id, self, query).expect("an answer")
     }
 
     /// What tells a piece read in `window` from another.

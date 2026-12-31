@@ -86,7 +86,7 @@ pub(crate) fn info_refused(refused: &Refused) -> Error {
 
 /// Every error code of this crate and those of `ifpdf_view_updates` it tells; each has the message
 /// `error-<code, '.' replaced by '-'>` in English and Russian.
-pub const ERROR_CODES: [&str; 165] = [
+pub const ERROR_CODES: &[&str] = &[
     "command.id",
     "command.taken",
     "command.chord",
@@ -110,6 +110,7 @@ pub const ERROR_CODES: [&str; 165] = [
     "panel.unknown",
     "tool.unknown",
     "tool.unavailable",
+    "command.unavailable",
     "tool.gate",
     "check.unknown",
     "arrangement.read",
@@ -233,6 +234,7 @@ pub const ERROR_CODES: [&str; 165] = [
     "update.answer",
     "update.proxy-password",
     "update.proxy",
+    "update.proxy-later",
     "update.certificate",
     "update.signature",
     "update.older",

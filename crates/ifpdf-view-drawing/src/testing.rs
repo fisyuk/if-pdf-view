@@ -4,6 +4,8 @@
 
 
 
+use ifpdf_content::{Flow, Interpreter, Omitted, Operator, Paint, PaintName, Scope, Sink, Span};
+
 use crate::{Composite, OwnColor, Plate, PlatesRequest, ShownInks, Tile, TileKey, WideColor};
 use crate::{DrawError, tile_cells, tile_region};
 
@@ -173,4 +175,116 @@ pub fn fill_kept(kept: &crate::Kept, bytes: u64) {
     if let Some(kept) = &kept.store {
         let _ = kept.entry(key, || Ok::<_, std::convert::Infallible>(((), bytes)));
     }
+}
+
+/// The names of the paints of `page` in their order, a `Do` before what it draws, by a walk set as a
+/// drawing's own (the rustdoc of `ifpdf_content::PaintName`).
+pub fn paint_names(document: &ifpdf_view_document::Document, page: usize) -> Vec<PaintName> {
+    let options = ifpdf_content::Options {
+        annotations: ifpdf_content::AnnotationChoice::WithoutMarkup,
+        ..Default::default()
+    };
+    let (Ok(page), Ok(engine)) = (crate::page_of(document, page), crate::engine_of(document))
+    else {
+        return Vec::new();
+    };
+    let layers = engine.layers_ignored();
+    let mut interpreter = Interpreter::with_layers(engine, layers, options);
+    interpreter.set_gs_reading(true);
+    interpreter.set_viewer_appearances(true);
+    let mut names = Names::default();
+    let _ = interpreter.run(&page, &mut names);
+    names.names
+}
+
+/// The sink of [`paint_names`].
+#[derive(Default)]
+struct Names {
+    annotation: Option<usize>,
+    /// The last operator, where it is a `Do`.
+    last: Option<Span>,
+    within: Vec<Span>,
+    /// For each open part, whether a `Do` opened it.
+    open: Vec<bool>,
+    names: Vec<PaintName>,
+}
+
+impl Names {
+    fn keep(&mut self, operator: Option<Span>) {
+        let name = operator.map(|operator| PaintName {
+            annotation: self.annotation,
+            within: self.within.clone(),
+            operator,
+        });
+        // An operator that fills and strokes has one name, and so has the `Do` of an image.
+        if name.as_ref() != self.names.last() {
+            self.names.extend(name);
+        }
+    }
+}
+
+impl Sink for Names {
+    fn omitted(&mut self, _: Omitted) {}
+
+    fn operator(&mut self, operator: &Operator<'_>) -> Flow {
+        self.last = (operator.name == b"Do").then_some(operator.span);
+        self.keep(self.last);
+        Flow::Continue
+    }
+
+    fn paint(&mut self, paint: &Paint<'_>) -> Flow {
+        self.keep(paint.spans.last().copied());
+        Flow::Continue
+    }
+
+    fn enter(&mut self, scope: &Scope<'_>) -> Flow {
+        let opened = self.last.take();
+        match scope {
+            // What is painted inside one goes with the paint that uses it.
+            Scope::Pattern { .. } | Scope::Glyph { .. } | Scope::SoftMask { .. } => {
+                self.open.push(false);
+                return Flow::Skip;
+            }
+            Scope::Annotation { annotation, .. } => {
+                self.annotation = Some(annotation.index);
+                self.open.push(false);
+            }
+            _ => {
+                self.within.extend(opened);
+                self.open.push(opened.is_some());
+            }
+        }
+        Flow::Continue
+    }
+
+    fn leave(&mut self, scope: &Scope<'_>) {
+        if self.open.pop() == Some(true) {
+            self.within.pop();
+        }
+        if matches!(scope, Scope::Annotation { .. }) {
+            self.annotation = None;
+        }
+    }
+}
+
+/// The resources and the content of a page of 100 × 100 points: a square of Cyan from (10, 10) to
+/// (60, 60), and over its corner one of the ink "Spot" from (40, 40) to (90, 90), which is all that
+/// follows `/S cs`. They overprint: both inks lie at (50, 50).
+pub fn overlap_page() -> (String, Vec<u8>) {
+    let resources = "<< /ColorSpace << /S [/Separation /Spot /DeviceCMYK << /FunctionType 2 /Domain \
+                     [0 1] /C0 [0 0 0 0] /C1 [0 0.5 1 0] /N 1 >>] >> /ExtGState << /O << /OP true \
+                     /op true /OPM 1 >> >> >>";
+    let content = b"/O gs 1 0 0 0 k 10 10 50 50 re f /S cs 1 scn 40 40 50 50 re f".to_vec();
+    (resources.to_string(), content)
+}
+
+
+
+
+pub fn covered_page() -> Vec<u8> {
+    let resources = "<< /Font << /F << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >>";
+    let content = b"3 w 20 10 m 20 90 l S 1 w 20 20 60 60 re S \
+        BT /F 24 Tf 110 40 Td (Word) Tj ET 1 g 105 30 80 40 re f";
+    let page = (resources.to_string(), content.to_vec());
+    ifpdf_view_document::testing::pages_pdf(200.0, 100.0, &[page])
 }

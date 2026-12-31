@@ -180,7 +180,8 @@ pub enum SourceError {
     Answer(String),
     /// The source is there and cannot answer now: a download is tried again, as after a break.
     Unavailable(String),
-    /// Something on the way refused, and will again until a person does something.
+    /// Something on the way refused, and will again until a person does something; but
+    /// [`Blocked::ProxyLater`] passes by itself, and a download is tried again.
     Blocked(Blocked),
     /// The source wants something of the person first: its own words in `asked.language`, shown
     /// as they stand, and the id of the command whose button stands beside them, if it has one.
@@ -253,6 +254,7 @@ impl Error {
             Error::Answer(_) | Error::Unavailable(_) => Some("update.answer"),
             Error::Blocked(Blocked::ProxyPassword) => Some("update.proxy-password"),
             Error::Blocked(Blocked::Proxy) => Some("update.proxy"),
+            Error::Blocked(Blocked::ProxyLater) => Some("update.proxy-later"),
             Error::Blocked(Blocked::Certificate) => Some("update.certificate"),
             Error::Signature => Some("update.signature"),
             Error::Older { .. } => Some("update.older"),

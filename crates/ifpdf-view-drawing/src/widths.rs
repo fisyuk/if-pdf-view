@@ -14,7 +14,7 @@ use ifpdf_geometry::{Kind, Object};
 use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
 
-use crate::{DrawError, Painted, canceled, engine_of, page_of, refused};
+use crate::{DrawError, PaintNames, Painted, canceled, engine_of, page_of, refused};
 
 /// How much more a matrix may scale one way than the other for a stroke to have one width.
 const EVEN: f64 = 1.01;
@@ -68,16 +68,17 @@ impl Painted {
         page: usize,
         cancel: &Cancel,
     ) -> Result<Option<Widths>, DrawError> {
-        let strokes = strokes(document, page, self.stroked(), cancel)?;
+        let strokes = strokes(document, page, self.stroked(), self.left_out(), cancel)?;
         Ok(paired(self.engine().objects(), &strokes))
     }
 }
 
-/// The strokes of `page` in paint order, no more than one past `most`.
+/// The strokes of `page` in paint order without those of `left_out`, no more than one past `most`.
 fn strokes(
     document: &Document,
     page: usize,
     most: usize,
+    left_out: &PaintNames,
     cancel: &Cancel,
 ) -> Result<Vec<Stroke>, DrawError> {
     let page = page_of(document, page)?;
@@ -90,6 +91,7 @@ fn strokes(
     interpreter.set_gs_reading(true);
     interpreter.set_viewer_appearances(true);
     interpreter.set_cancel(cancel.clone());
+    interpreter.set_left_out(left_out.clone());
     let mut walk = Walk {
         most,
         strokes: Vec::new(),
@@ -337,7 +339,8 @@ mod tests {
             assert!(near, "stroke {at}: {found:?}, not {expected:?}");
         }
 
-        let mut strokes = strokes(&document, 1, painted.stroked(), &cancel).expect("a walk");
+        let mut strokes =
+            strokes(&document, 1, painted.stroked(), painted.left_out(), &cancel).expect("a walk");
         strokes.remove(1);
         assert_eq!(paired(objects, &strokes), None);
     }

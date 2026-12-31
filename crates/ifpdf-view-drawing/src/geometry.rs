@@ -19,7 +19,10 @@ use ifpdf_view_document::Document;
 
 use crate::dashes::{self, Color, Hatch, Pattern, Thing, Track, Wrong};
 use crate::fills::{self, Fill};
-use crate::{DrawError, LayerChoice, LineWeight, canceled, engine_of, page_of, refused};
+use crate::{
+    DrawError, LayerChoice, LineWeight, PaintNames, PaintsOut, canceled, engine_of, page_of,
+    refused,
+};
 
 /// The painted geometry of one page, walked once, with the crosses of its images'
 /// frames.
@@ -43,6 +46,8 @@ pub struct Painted {
     /// How many times the page was asked whether its ground is a rectangle.
     #[cfg(test)]
     asked: std::sync::atomic::AtomicUsize,
+    /// What is left out of the page.
+    left_out: PaintNames,
     /// The page breaks a rule of a page of lines: View draws none of its lines.
     left_to_engine: bool,
 }
@@ -139,11 +144,24 @@ impl Painted {
         layers: &LayerChoice,
         cancel: &Cancel,
     ) -> Result<Painted, DrawError> {
-        let lines = document.made().is_some_and(|made| made.lines);
-        Painted::walked(document, page, layers, lines, cancel).map(|(painted, _)| painted)
+        Painted::without(document, page, layers, &PaintsOut::default(), cancel)
     }
 
-    /// The walk of a page of lines, for View's drawer ([`crate::lines`]): that of [`Painted::new`],
+    /// [`Painted::new`] without the objects of `paints_out`: an index counts only those left, so one
+    /// of this walk names no object of another.
+    pub fn without(
+        document: &Document,
+        page: usize,
+        layers: &LayerChoice,
+        paints_out: &PaintsOut,
+        cancel: &Cancel,
+    ) -> Result<Painted, DrawError> {
+        let lines = document.made().is_some_and(|made| made.lines);
+        let walked = Painted::walked(document, page, layers, paints_out, lines, cancel);
+        walked.map(|(painted, _)| painted)
+    }
+
+    /// The walk of a page of lines, for View's drawer ([`crate::lines`]): that of [`Painted::without`],
     /// and what the page tells of its lines, the colors it names drawn. The lines of a page that
     /// breaks a rule of the interface ("A page of lines" of `ifpdf-view-extension`) stay the engine's
     /// ([`Painted::left_to_engine`]), and the tools read its walk all the same; the log says why, of every
@@ -152,6 +170,7 @@ impl Painted {
         document: &Document,
         page: usize,
         layers: &LayerChoice,
+        paints_out: &PaintsOut,
         cancel: &Cancel,
     ) -> Result<Painted, DrawError> {
         let logged = |object: Option<u32>, error: &DrawError| {
@@ -165,7 +184,7 @@ impl Painted {
                 );
             }
         };
-        let (mut painted, crop) = Painted::walked(document, page, layers, true, cancel)
+        let (mut painted, crop) = Painted::walked(document, page, layers, paints_out, true, cancel)
             .inspect_err(|error| logged(None, error))?;
         match painted.lines_told(document, crop, cancel) {
             Ok(told) => painted.told = told,
@@ -323,6 +342,7 @@ impl Painted {
         document: &Document,
         page: usize,
         layers: &LayerChoice,
+        paints_out: &PaintsOut,
         marked: bool,
         cancel: &Cancel,
     ) -> Result<(Painted, Option<[f64; 4]>), DrawError> {
@@ -332,6 +352,7 @@ impl Painted {
         options.layers = layers.engine();
         options.cancel = cancel.clone();
         options.marked = marked;
+        options.left_out = paints_out.names().clone();
         let geometry = PageGeometry::new(engine_of(document)?, &found, &options)
             .map_err(|error| geometry_error(error, cancel))?;
         let (crosses, crosses_refused) = match frames(&geometry, cancel) {
@@ -358,6 +379,7 @@ impl Painted {
             ground: Vec::new(),
             #[cfg(test)]
             asked: Default::default(),
+            left_out: options.left_out,
             left_to_engine: false,
         };
         Ok((painted, crop))
@@ -373,6 +395,11 @@ impl Painted {
     /// The engine's own, for the widths of its strokes ([`crate::Widths`]).
     pub(crate) fn engine(&self) -> &PageGeometry {
         &self.geometry
+    }
+
+    /// What the walk left out of the page.
+    pub(crate) fn left_out(&self) -> &PaintNames {
+        &self.left_out
     }
 
     /// The bytes the walked page is taken to hold: the engine tells its objects alone,
@@ -1240,8 +1267,14 @@ mod tests {
         let file = crate::dashes::pdf([100, 100], list, content);
         let document = Document::open(file).expect("the file opens");
         let cancel = Cancel::new();
-        let painted =
-            Painted::of_lines(&document, 1, &LayerChoice::Document, &cancel).expect("the walk");
+        let painted = Painted::of_lines(
+            &document,
+            1,
+            &LayerChoice::Document,
+            &PaintsOut::default(),
+            &cancel,
+        )
+        .expect("the walk");
         let area = [0.0, 0.0, 100.0, 100.0];
         let dashes = painted
             .middles(area, [0.1, 1.0, 0.0], &cancel)
@@ -1275,8 +1308,14 @@ mod tests {
         let file = crate::dashes::pdf([100, 100], list, &content);
         let document = Document::open(file).expect("the file opens");
         let cancel = Cancel::new();
-        let painted =
-            Painted::of_lines(&document, 1, &LayerChoice::Document, &cancel).expect("the walk");
+        let painted = Painted::of_lines(
+            &document,
+            1,
+            &LayerChoice::Document,
+            &PaintsOut::default(),
+            &cancel,
+        )
+        .expect("the walk");
         // Of the width 8 at a pixel to a point.
         let into = (8.0 - 1.25) / 2.0;
         // 4 before the end of the second piece, 2 past the beginning of the fifth.
@@ -1317,7 +1356,8 @@ mod tests {
             let document = Document::open(pdf).expect("the file opens");
             for page in 1..=document.page_count() {
                 let painted =
-                    Painted::of_lines(&document, page, &layers, &cancel).expect("the walk");
+                    Painted::of_lines(&document, page, &layers, &PaintsOut::default(), &cancel)
+                        .expect("the walk");
                 let area = [0.0, 0.0, 1000.0, 1000.0];
                 let near = [0.1, 1.0, 1.0];
                 let told = |found: Result<Middles, DrawError>| {
@@ -1345,7 +1385,7 @@ mod tests {
         let document =
             Document::open(crate::dashes::pdf([96; 2], "", content)).expect("the page opens");
         let layers = LayerChoice::Document;
-        let walk = Painted::of_lines(&document, 1, &layers, &Cancel::new());
+        let walk = Painted::of_lines(&document, 1, &layers, &PaintsOut::default(), &Cancel::new());
         let mut painted = walk.expect("the walk");
         for _ in 0..3 {
             let black = (String::from("Black"), 255);
@@ -1375,7 +1415,9 @@ mod tests {
         let whole = file.by_media(true);
         let told = [&file, &whole].map(|document| {
             let layers = LayerChoice::Document;
-            let walk = Painted::of_lines(document, 1, &layers, &Cancel::new()).expect("the walk");
+            let walk =
+                Painted::of_lines(document, 1, &layers, &PaintsOut::default(), &Cancel::new())
+                    .expect("the walk");
             assert!(!walk.left_to_engine());
             let told = walk.told.expect("its lines");
             let mut lines: Vec<_> = told.colors.into_iter().collect();
@@ -1385,5 +1427,59 @@ mod tests {
         let [of_file, of_whole] = told;
         assert_eq!(of_file.0.len(), 2);
         assert_eq!(of_whole, of_file);
+    }
+
+
+
+    #[test]
+    fn a_page_without_some_of_its_objects() {
+        use crate::testing::{covered_page, paint_names};
+        let document = Document::open(covered_page()).expect("the page opens");
+        let names = paint_names(&document, 1);
+        let [_, rectangle, _, cover] = names.as_slice() else {
+            panic!("four objects: {names:?}")
+        };
+        let hidden = [rectangle, cover].map(Clone::clone).into_iter().collect();
+        let hidden = PaintsOut::new(1, hidden);
+        let (layers, cancel) = (LayerChoice::Document, Cancel::new());
+        let kept = crate::Kept::with_cut_pages(&document, crate::KEPT_BYTES, crate::CUT_PAGE_BYTES);
+
+        let left = kept
+            .walk(&document, 1, &layers, &hidden, &cancel)
+            .expect("the walk");
+        let whole = kept
+            .walk_of_any_layers(&document, 1, &layers, &cancel)
+            .expect("the walk");
+        // Where the edges by the rectangle's left side stand.
+        let sides = |walk: &Painted| {
+            let area = [15.0, 45.0, 25.0, 55.0];
+            let mut budget = u64::MAX;
+            let edges = walk.edges(area, 0.01, Strokes::Outline, &["Black"], &mut budget, None);
+            let edges = edges.expect("the edges").expect("all of them");
+            let mut at: Vec<i64> = (edges.iter())
+                .flat_map(|edge| &edge.points)
+                .map(|point| (point[0] * 10.0).round() as i64)
+                .collect();
+            at.sort_unstable();
+            at.dedup();
+            at
+        };
+        assert_eq!(sides(&left), [185, 215], "the rule's");
+        assert_eq!(sides(&whole), [185, 195, 205, 215], "the rectangle's too");
+        let widths = |walk: &Painted| {
+            let widths = walk.widths(&document, 1, &cancel).expect("a walk");
+            let widths = widths.expect("the strokes are the geometry's");
+            let objects = walk.engine().objects().iter();
+            objects
+                .filter_map(|object| widths.of(object.index))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!((widths(&left), widths(&whole)), (vec![3.0], vec![3.0, 1.0]));
+
+        let words =
+            |letters: Result<crate::Letters, DrawError>| letters.expect("a list").runs.len();
+        let shown = crate::Letters::without(&document, 1, &layers, &hidden, &cancel);
+        let covered = crate::Letters::new(&document, 1, &layers, &cancel);
+        assert_eq!((words(shown), words(covered)), (1, 0));
     }
 }

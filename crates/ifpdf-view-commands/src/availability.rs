@@ -50,6 +50,14 @@ pub trait Availability: Send + Sync {
         Vec::new()
     }
 
+    /// What the program holds back and leaves gray at its place, asked again by `revision`: it
+    /// stands in the menu, the toolbar and the palette, runs nothing, and no text there says why.
+    /// Taken of a module's extensions and those from outside, and of the built-in ones that
+    /// [`Availability::built_in`] names.
+    fn gray(&self) -> Vec<Gray> {
+        Vec::new()
+    }
+
     /// The formats left out for a time, by id ([`ifpdf_view_extension::FormatDecl::id`]): a file of
     /// such a format's extension or leading bytes is one View does not know. Taken of any extension
     /// but View's own.
@@ -67,6 +75,18 @@ pub trait Availability: Send + Sync {
     /// session and asks again only then. Where the answers come from the state of an attendant
     /// ([`crate::Attendant`]), it is another before the turn that changed them answers `changed`.
     fn revision(&self) -> u64;
+}
+
+/// What of one extension stands gray ([`Availability::gray`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Gray {
+    pub extension: &'static str,
+    /// Its commands, tools and quality control tools, by id; `None`: all it has. The tool that the
+    /// section of a gray quality control tool holds is gray with it.
+    pub ids: Option<Vec<&'static str>>,
+    /// Told under the extension's row of Settings, Extensions. `None`: nothing is told there.
+    /// The command of a button in it must not be gray itself: the button would be dimmed.
+    pub why: Option<Unavailable>,
 }
 
 /// Why something cannot be used, in the provider's words, and what the user may do about it.
@@ -162,6 +182,7 @@ impl Provider {
             absent: by.absent(),
             withheld: by.withheld(),
             withheld_formats: by.withheld_formats(),
+            gray: by.gray(),
             pages_of_view: by.pages_of_view(),
         }
     }
@@ -175,6 +196,15 @@ pub(crate) struct Lacking {
     unavailable: HashMap<&'static str, Unavailable>,
     pub(crate) absent: Vec<AbsentRow>,
     left_out: LeftOut,
+    grays: Grays,
+}
+
+/// What a provider holds back gray, its names looked at where they are taken.
+#[derive(Clone, Default)]
+struct Grays {
+    ids: BTreeSet<&'static str>,
+    /// The groups with a reason, in the order given, of the names taken alone.
+    told: Vec<Gray>,
 }
 
 /// What a provider leaves out for a time, its names looked at where they are taken.
@@ -191,6 +221,7 @@ struct Answers {
     absent: Vec<AbsentRow>,
     withheld: Vec<&'static str>,
     withheld_formats: Vec<&'static str>,
+    gray: Vec<Gray>,
     pages_of_view: Vec<&'static str>,
 }
 
@@ -211,6 +242,7 @@ impl Session {
         let revision = by.by.revision();
         let answers = by.answers(&self.listing.guests);
         let left_out = self.left_out_of(&answers);
+        let grays = self.grays_of(answers.gray, &by.built_in);
         self.listing.lacking = Lacking {
             by: Some(by),
             revision,
@@ -219,7 +251,96 @@ impl Session {
                 .collect(),
             absent: answers.absent,
             left_out,
+            grays,
         };
+    }
+
+    /// What the answers hold back gray, but for what is passed by with a warning: an extension that
+    /// is View's own, a built-in one not `named` by the program, one nobody registered, and an id
+    /// that is not of the extension named.
+    fn grays_of(&self, groups: Vec<Gray>, named: &[&'static str]) -> Grays {
+        const PASSED: &str = "the availability names what it cannot leave gray";
+        let mut grays = Grays::default();
+        for mut group in groups {
+            let of = group.extension;
+            let built_in = crate::BUILT_IN.iter().any(|own| own.id == of);
+            if of == VIEW || built_in && !named.contains(&of) || !self.registered.contains(&of) {
+                tracing::warn!(point = "gray", name = of, "{PASSED}");
+                continue;
+            }
+            match &mut group.ids {
+                Some(ids) => {
+                    ids.retain(|id| {
+                        let known = self.owner(id) == Some(of);
+                        if !known {
+                            tracing::warn!(point = "gray", name = *id, "{PASSED}");
+                        }
+                        known
+                    });
+                    if ids.is_empty() {
+                        continue;
+                    }
+                    grays.ids.extend(ids.iter().copied());
+                }
+                None => grays.ids.extend(self.ids_of(of)),
+            }
+            if group.why.is_some() {
+                match self.switchable(of) {
+                    true => grays.told.push(group),
+                    // It has no row in the tab Extensions to tell it under.
+                    false => tracing::warn!(point = "gray.why", name = of, "{PASSED}"),
+                }
+            }
+        }
+        let held: Vec<_> = (self.checks_known())
+            .filter(|check| grays.ids.contains(check.spec().id))
+            .filter_map(|check| check.tool())
+            .collect();
+        grays.ids.extend(held);
+        for why in grays.told.iter().filter_map(|group| group.why.as_ref()) {
+            for action in why.action.iter().chain(&why.more) {
+                if grays.ids.contains(&*action.run.id) {
+                    tracing::warn!(point = "gray.why", name = %action.run.id, "{PASSED}");
+                }
+            }
+        }
+        grays
+    }
+
+    /// The ids of the commands, tools and quality control tools of `extension`.
+    pub(crate) fn ids_of(&self, extension: &str) -> BTreeSet<&'static str> {
+        (self.owners.iter())
+            .filter(|(_, owner)| **owner == extension)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// The program holds the command, tool or quality control tool `id` back and leaves it gray
+    /// ([`Availability::gray`]), whatever else takes it from sight: what is offered of these is
+    /// [`Session::offers`].
+    pub fn gray(&self, id: &str) -> bool {
+        self.listing.lacking.grays.ids.contains(id)
+    }
+
+    /// The groups told under the row of `extension` in Settings, Extensions.
+    pub(crate) fn grays_told(&self, extension: &str) -> impl Iterator<Item = &Gray> {
+        (self.listing.lacking.grays.told.iter()).filter(move |group| group.extension == extension)
+    }
+
+    /// The refusal of a gray command by its id, which names no reason.
+    pub(crate) fn gray_command(&self, id: &str) -> Result<(), Error> {
+        match self.gray(id) {
+            true => Err(Error::new("command.unavailable").arg("id", id)),
+            false => Ok(()),
+        }
+    }
+
+    /// The refusal of a gray tool or quality control tool: the one of a tool closed by its gate.
+    pub(crate) fn gray_tool(&self, id: &str) -> Result<(), Error> {
+        match self.gray(id) {
+            true => Err(Error::new("tool.unavailable").arg("id", id)),
+            false => Ok(()),
+        }
     }
 
     /// What the answers leave out, but for the names passed by with a warning: a command or a
@@ -306,13 +427,19 @@ impl Session {
         let mut away = left_out.withheld.clone();
         away.extend(
             (self.owners.iter())
-                .filter(|(_, owner)| self.unavailable(owner).is_some())
+                .filter(|(id, owner)| self.unavailable(owner).is_some() && !self.offers(id))
                 .map(|(id, _)| *id),
         );
         away.extend(&self.without);
         away.extend(self.not_here().iter().map(|id| id.as_str()));
-        let behind = (self.registered.iter().copied())
-            .filter(|id| !self.extension_on(id) || left_out.pages_of_view.contains(id));
+        // An extension that is away but for what of it stands gray has its pages for that.
+        let gray: BTreeSet<_> = (self.listing.lacking.grays.ids.iter())
+            .filter(|id| self.offers(id))
+            .filter_map(|id| self.owner(id))
+            .collect();
+        let behind = (self.registered.iter().copied()).filter(|id| {
+            !self.extension_on(id) && !gray.contains(id) || left_out.pages_of_view.contains(id)
+        });
         Offer {
             away,
             behind: behind.collect(),
@@ -321,7 +448,8 @@ impl Session {
 
     /// Asks the provider again once its revision changed; whether it did. An extension that goes
     /// or comes back takes the path of its switch ([`Session::turned`]), the user's choice as it
-    /// was; one he switched off has nothing to end or to begin. A provider that panics, as one may
+    /// was; one he switched off has nothing to end or to begin. What went gray gives way alone:
+    /// nothing else of its extension ends. A provider that panics, as one may
     /// whose state a panic left half changed, is asked no more: its last answers stand.
     pub(crate) fn poll_availability(&mut self) -> bool {
         let lacking = &self.listing.lacking;
@@ -343,6 +471,8 @@ impl Session {
             }
         };
         self.listing.lacking.left_out = self.left_out_of(&answers);
+        let grays = self.grays_of(answers.gray, &by.built_in);
+        let before = std::mem::replace(&mut self.listing.lacking.grays, grays);
         self.listing.lacking.revision = revision;
         for (id, now) in answers.unavailable {
             let on = now.is_none();
@@ -362,6 +492,11 @@ impl Session {
             }
         }
         self.listing.lacking.absent = answers.absent;
+        let now = &self.listing.lacking.grays.ids;
+        let went: BTreeSet<_> = now.difference(&before.ids).copied().collect();
+        if !went.is_empty() {
+            self.give_way(|id| went.contains(id));
+        }
         // Another reason of one unavailable still is what its guest refuses by.
         self.tell_switches();
         self.remake_shortcuts();

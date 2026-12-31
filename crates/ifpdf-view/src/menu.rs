@@ -854,7 +854,11 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
         add(MenuId::File, 0, 1, Item::Submenu { title, items });
     }
     // a tool that a check's section holds is not listed; its check's item opens it.
-    let held = |id: &str| session.checks().any(|check| check.tool() == Some(id));
+    let held = |id: &str| {
+        session
+            .checks_offered()
+            .any(|check| check.tool() == Some(id))
+    };
     let tools = (registrar.tools()).filter(|(_, tool)| !held(tool.id) && session.offers(tool.id));
     for (order, (_, tool)) in tools.enumerate() {
         let item = Item::Run {
@@ -868,14 +872,14 @@ pub(crate) fn model(shell: &Shell, window: WindowId, platform: Platform) -> Vec<
     }
     // the quality control tools, in the palette's order.
     let on = session.check(window).map(|check| check.spec().id);
-    for (order, check) in session.checks().enumerate() {
+    for (order, check) in session.checks_offered().enumerate() {
         let id = check.spec().id;
         let item = Item::Run {
             title: text(&TextKey::check_menu(id)),
             run: run(CHECK_PICK.as_str(), json!({ "id": id })),
             chord: keys.of_check(id),
             checked: Some(on == Some(id)),
-            enabled: true,
+            enabled: !session.gray(id),
         };
         add(MenuId::Tools, 1, order as u16, item);
     }
@@ -2129,6 +2133,181 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(buttons, 1, "its button stays, grayed");
+    }
+
+    /// A module's guest with a command, a tool and a quality control tool, which the provider of
+    /// [`a_gray_one_stands_and_does_nothing`] holds back.
+    struct Paid;
+
+    impl wire::Guest for Paid {
+        fn declare(&self) -> wire::Declaration {
+            let key = |key: &str| {
+                Some(wire::Chord {
+                    mods: wire::Mods::default(),
+                    key: key.to_string(),
+                })
+            };
+            let toolbar = |order| {
+                Some(wire::ToolbarPlace {
+                    group: 2,
+                    order,
+                    apart: false,
+                    yields: 0,
+                })
+            };
+            wire::Declaration {
+                about: wire::About {
+                    id: "paid".to_string(),
+                    version: "1.0".to_string(),
+                    author: "Test".to_string(),
+                    name: "paid-name".to_string(),
+                    about: "paid-name".to_string(),
+                },
+                texts: vec![wire::TextTable {
+                    language: "en".to_string(),
+                    ftl: "paid-name = Paid\ncommand-paid-count = Count Plates\n    .description = Counts.\n\
+                          tool-paid-tool = Plate Knife\n    .description = Cuts.\n\
+                          check-paid-check = Plate Check\n    .menu = Plate Check\n    .description = Checks.\n"
+                        .to_string(),
+                }],
+                commands: vec![wire::CommandDecl {
+                    id: "paid.count".to_string(),
+                    settings: json!({ "type": "object", "properties": {} }),
+                    output: json!({ "type": "object" }),
+                    menu: Some(wire::MenuPlace {
+                        menu: wire::Menu::Tools,
+                        group: 3,
+                        order: 0,
+                    }),
+                    chord: key("F7"),
+                    toolbar: toolbar(8).map(|place| wire::Button {
+                        place,
+                        icon: wire::Icon::default(),
+                    }),
+                    ..Default::default()
+                }],
+                tools: vec![wire::ToolDecl {
+                    id: "paid.tool".to_string(),
+                    chord: key("F8"),
+                    toolbar: toolbar(9),
+                    ..Default::default()
+                }],
+                checks: vec![wire::CheckDecl {
+                    id: "paid.check".to_string(),
+                    group: wire::CheckGroup::Find,
+                    icon: wire::Icon::default(),
+                    tool: None,
+                }],
+                ..Default::default()
+            }
+        }
+
+        fn handle(
+            &mut self,
+            _: &mut dyn wire::Reach,
+            _: wire::Request,
+        ) -> Result<wire::Response, wire::Failure> {
+            Ok(wire::Response::Output(json!({})))
+        }
+    }
+
+    /// a command, a tool and a quality control tool the program leaves gray stand once
+    /// each in the menu, on the toolbar and in the palette, not enabled, and no tooltip says why. The
+    /// command's key does nothing and says nothing; what the keys of the other two run is refused as
+    /// a tool closed by its gate, with the hand and what is on as they were.
+    #[test]
+    fn a_gray_one_stands_and_does_nothing() {
+        use crate::testing::acme::{Provider, Says, WHY};
+        use ifpdf_view_commands::{CHECK_PICK, WINDOW_SECTION};
+        use masonry::accesskit::Role;
+        use masonry::core::keyboard::{Code, Key as Logical, NamedKey};
+        let run = |id: &str, settings| Invocation {
+            id: id.to_string(),
+            settings,
+        };
+        let mut registrar = Registrar::new();
+        registrar
+            .add(&ViewExtension)
+            .expect("View's extension registers");
+        (registrar.guest_module(Arc::new(|| Box::new(Paid)))).expect("the module registers");
+        let provider = Provider::saying(Says {
+            gray: vec![ifpdf_view_commands::Gray {
+                extension: "paid",
+                ids: Some(vec!["paid.count", "paid.tool", "paid.check"]),
+                why: Some(ifpdf_view_commands::Unavailable {
+                    reason: ifpdf_view_commands::Text::Plain(WHY.to_string()),
+                    action: None,
+                    more: None,
+                }),
+            }],
+            ..Says::default()
+        });
+        (registrar.availability(provider)).expect("the first");
+        let render = Arc::new(EngineRender);
+        let mut bench =
+            crate::testing::bench_at("ifPDF View", registrar, render, (1400, 900), 1.0, None);
+        let w = bench.window;
+        let [count, tool, check] = [
+            Invocation::bare("paid.count"),
+            run(TOOL_PICK.as_str(), json!({ "id": "paid.tool" })),
+            run(CHECK_PICK.as_str(), json!({ "id": "paid.check" })),
+        ];
+
+        let menus = model(&bench.shell, w, Platform::Linux);
+        for one in [&count, &tool, &check] {
+            let items: Vec<_> = (menu(&menus, MenuId::Tools).items.iter())
+                .filter_map(|item| match item {
+                    Item::Run { run, enabled, .. } if run == one => Some(*enabled),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(items, [false], "{one:?} in the menu");
+        }
+        let frame = bench.shell.frame(w, Platform::Linux);
+        for (one, title, key) in [(&count, "Count Plates", "F7"), (&tool, "Plate Knife", "F8")] {
+            let tooltip = format!("{title} ({key})");
+            let buttons: Vec<_> = (frame.toolbar.iter())
+                .filter_map(|(_, entry)| match entry {
+                    ToolbarEntry::Button(item) if item.run == *one => {
+                        Some((item.enabled, item.tooltip.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(buttons, [(false, tooltip.as_str())], "on the bar");
+        }
+        let named = |bench: &mut crate::testing::Bench, name: &str| -> Vec<bool> {
+            crate::testing::nodes_of(
+                &mut bench.harness,
+                &[Role::Button, Role::Switch, Role::RadioButton],
+            )
+            .into_iter()
+            .filter(|(_, node)| node.label() == Some(name))
+            .map(|(_, node)| node.is_disabled())
+            .collect()
+        };
+        let quality = json!({ "id": ifpdf_view_commands::QUALITY, "open": true });
+        bench.run(WINDOW_SECTION.as_str(), quality);
+        assert_eq!(named(&mut bench, "Plate Check"), [true], "in the palette");
+        let coverage = named(&mut bench, "Total ink coverage");
+        assert_eq!(coverage, [false], "beside those that can be put on");
+
+        let state = |bench: &crate::testing::Bench| {
+            let session = bench.shell.session();
+            let on = session.check(w).map(|check| check.spec().id);
+            (session.tool(w).map(str::to_string), on)
+        };
+        let before = state(&bench);
+        let key = Chord::new(Mods::default(), Key::F7);
+        assert_eq!(bench.shell.session().shortcuts().run_of(key), Some(&count));
+        crate::testing::key(&mut bench, Code::F7, &Logical::Named(NamedKey::F7));
+        assert_eq!(bench.message(), None, "a gray command says nothing");
+        for run in [tool, check] {
+            bench.run(&run.id, run.settings);
+            let refused = bench.message().expect("a refusal");
+            assert_eq!(refused.code, "tool.unavailable");
+        }
+        assert_eq!(state(&bench), before);
     }
 
 

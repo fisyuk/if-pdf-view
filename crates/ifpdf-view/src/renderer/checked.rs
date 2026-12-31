@@ -102,6 +102,12 @@ impl Checked {
         drawn
     }
 
+    /// Whether the processor drew the last frame.
+    #[cfg(feature = "testing")]
+    pub(super) fn by_processor(&self) -> bool {
+        self.processor.is_some()
+    }
+
     /// Once a device: two windows in turn would make each frame the first of a run.
     fn tell(&mut self, why: &str) {
         if !std::mem::replace(&mut self.told, true) {
@@ -214,6 +220,74 @@ impl RenderSource for Marked<'_> {
     }
 }
 
+/// A texture as the toolkit makes a window's (masonry_winit 0.5.0, `vello_util.rs`), with `COPY_SRC` to
+/// read it.
+#[cfg(any(test, feature = "testing"))]
+pub(super) fn window_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
+    device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    })
+}
+
+/// The pixels of the texture, RGBA. An error where the card does not give them.
+#[cfg(any(test, feature = "testing"))]
+pub(super) fn pixels(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+) -> Result<Vec<u8>, String> {
+    let size = texture.size();
+    let line = 4 * size.width;
+    let padded = line.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(padded * size.height),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded),
+                rows_per_image: None,
+            },
+        },
+        size,
+    );
+    queue.submit([encoder.finish()]);
+    // Whether the card gave them is told by the range.
+    buffer.map_async(wgpu::MapMode::Read, .., |_| ());
+    let waited = device.poll(wgpu::PollType::wait_indefinitely());
+    waited.map_err(|error| error.to_string())?;
+    let bytes = buffer
+        .get_mapped_range(..)
+        .map_err(|error| error.to_string())?;
+    let lines = bytes.chunks_exact(padded as usize);
+    Ok(lines
+        .flat_map(|of| of.iter().take(line as usize))
+        .copied()
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -225,6 +299,8 @@ mod tests {
     use masonry::imaging::{PaintSink, Painter};
     use masonry::kurbo::Rect;
     use masonry::peniko::Color;
+
+    use super::{pixels, window_texture};
 
     use super::super::{
         DrawnBy, LostFrame, WindowRenderer, destroyed, forget_device, one_device, take_refused,
@@ -238,35 +314,6 @@ mod tests {
         pub(super) static WAITS: Cell<u32> = const { Cell::new(0) };
     }
 
-    /// Every pixel of the texture, RGBA.
-    fn pixels(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<[u8; 4]> {
-        let size = texture.size();
-        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(4 * size.width * size.height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * size.width),
-                    rows_per_image: None,
-                },
-            },
-            size,
-        );
-        queue.submit([encoder.finish()]);
-        buffer.map_async(wgpu::MapMode::Read, .., |mapped| mapped.expect("mapped"));
-        (device.poll(wgpu::PollType::wait_indefinitely())).expect("the card's answer");
-        let bytes = buffer.get_mapped_range(..).expect("the pixels");
-        bytes.as_chunks::<4>().0.to_vec()
-    }
-
     /// one window's frames in turn, each scene in a color of its own. An ordinary one is the
     /// card's alone; one that runs over the card's buffers
     /// is drawn all the same, by the processor,
@@ -277,25 +324,7 @@ mod tests {
     fn a_frame_the_card_left_empty_is_drawn() {
         let (_one, headless) = one_device();
         let (device, queue) = (headless.device.clone(), headless.queue.clone());
-        // The toolkit's usages (masonry_winit 0.5.0, `vello_util.rs`), and `COPY_SRC` to read it.
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: SIDE,
-                height: SIDE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
+        let texture = window_texture(&device, SIDE, SIDE);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut renderer = WindowRenderer::of(
             DrawnBy::Card,
@@ -328,7 +357,8 @@ mod tests {
             };
             let processor = card.borrow().as_ref().map(|card| card.processor.is_some());
             assert_eq!(processor, Some(mended), "row {row}: the processor");
-            let other = (pixels(&device, &queue, &texture).into_iter()).find(|of| *of != then);
+            let now = pixels(&device, &queue, &texture).expect("the pixels");
+            let other = now.as_chunks::<4>().0.iter().find(|of| **of != then);
             assert_eq!(other, None, "row {row}");
         }
     }

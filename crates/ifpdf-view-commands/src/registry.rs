@@ -8,7 +8,7 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::Error;
 use crate::jobs::panic_message;
@@ -417,10 +417,11 @@ impl Registry {
     }
 
     /// The entry of `id` for a run: a command the program leaves out for a time
-    /// ([`crate::Availability::withheld`]) is one nobody registered.
+    /// ([`crate::Availability::withheld`]) is one nobody registered; a gray one is refused as
+    /// such, withheld or not ([`offered`]).
     fn known(&self, cx: &mut RunContext<'_>, id: &str) -> Result<&Entry, Error> {
         (self.entry(id))
-            .filter(|_| !cx.session().withheld(id))
+            .filter(|_| !cx.session().withheld(id) || cx.session().gray(id))
             .ok_or_else(|| Error::new("command.unknown").arg("id", id))
     }
 
@@ -521,7 +522,7 @@ impl Registry {
         offered(cx, id)?;
         given.format.refusal().map_or(Ok(()), Err)?;
         preparing(cx, &entry.spec)?;
-        bordered(entry, cx, json!({ "path": given.path })).map(|_| ())
+        bordered(entry, cx, given.settings()).map(|_| ())
     }
 
     /// Whether the command `id` has the setting `path`; `None` where nobody registered it.
@@ -539,9 +540,11 @@ fn bordered(entry: &Entry, cx: &mut RunContext<'_>, settings: Value) -> Result<V
     })
 }
 
-/// A switched-off extension's commands refuse.
+/// A gray command refuses first, with no reason, then a switched-off extension's.
+///
 fn offered(cx: &mut RunContext<'_>, id: &str) -> Result<(), Error> {
     let session = cx.session();
+    session.gray_command(id)?;
     if session.offers(id) {
         return Ok(());
     }

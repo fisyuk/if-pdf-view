@@ -13,13 +13,27 @@ use super::{Session, WindowId};
 use crate::guest::Format;
 use crate::{Error, Registry, RunContext};
 
-/// A file and the format whose command it goes to.
+/// The files of one act and the format whose command they go to: one, or, of a format that asks for
+/// all that come together ([`ifpdf_view_extension::Gives::Command`]'s `several`), each of them in
+/// the order they came.
 pub(crate) struct Given {
     pub(crate) format: Format,
-    pub(crate) path: String,
+    pub(crate) paths: Vec<String>,
 }
 
-/// A file given while a window's document opened, one a window.
+impl Given {
+    /// The settings its command runs with: `path` is an array for a format that asks for all, for
+    /// one file too, as of the dialog for several files; else a string.
+    pub(crate) fn settings(&self) -> serde_json::Value {
+        match (self.format.several(), &self.paths[..]) {
+            (false, [path]) => serde_json::json!({ "path": path }),
+            (_, paths) => serde_json::json!({ "path": paths }),
+        }
+    }
+}
+
+/// A file given while a window's document opened. A window has the files of one act: they wait for
+/// one opening and run their command once, all together.
 pub(crate) struct Waiting {
     window: WindowId,
     /// The opening it was given in ([`crate::View`]'s generation): it runs under no other.
@@ -34,7 +48,8 @@ pub(crate) struct Waiting {
 impl Waiting {
     /// The file's path.
     pub(super) fn path(&self) -> std::path::PathBuf {
-        std::path::PathBuf::from(&self.given.path)
+        // Each that waits holds one ([`RunContext::give`]).
+        (self.given.paths.first()).map_or_else(Default::default, std::path::PathBuf::from)
     }
 }
 
@@ -142,11 +157,13 @@ impl Session {
     }
 
     /// Whether a file can go to the command of `format`: the format's extension is on and the
-    /// command is offered. One stopped after a fault counts as on: its file is refused there with
-    /// the reason, and never opens in place of the document.
+    /// command is offered and not gray. One stopped after a fault counts as on: its file is refused
+    /// there with the reason, and never opens in place of the document.
     fn command_on(&self, format: &Format) -> bool {
         self.extension_on(format.extension())
-            && format.command().is_some_and(|command| self.offers(command))
+            && format
+                .command()
+                .is_some_and(|command| self.offers(command) && !self.gray(command))
     }
 
     /// Whether a file of this name brought to a window's document goes to a command: by its
@@ -167,6 +184,23 @@ impl Session {
             self.opener_on(name)
                 .is_some_and(|on| on || !self.command_on(format))
         })
+    }
+
+    /// Whether two files of these names, come together, go to one command in one run: both their
+    /// formats give them to it and ask for all that come together.
+    pub fn go_together(&self, one: &str, other: &str) -> bool {
+        let command = |name: &str| {
+            (self.given_to(name))
+                .filter(|format| format.several())
+                .and_then(Format::command)
+        };
+        command(one).is_some_and(|id| command(other) == Some(id))
+    }
+
+    /// The files that come with the one `file.open` brings to `window` next, in their order, each
+    /// of which goes together with it ([`Session::go_together`]); empty: none.
+    pub fn bring_with(&mut self, window: WindowId, others: Vec<String>) {
+        self.with = Some((window, others)).filter(|(_, others)| !others.is_empty());
     }
 
     /// The opening of a window ended: told to who watches it. Its waiting file is ready where the
@@ -214,6 +248,7 @@ impl RunContext<'_> {
     /// document (`onto_document`) or by itself: it waits while the window's document opens, else
     /// stays here for [`Registry::run_json`] to run its command. Whether it goes to one.
     pub(crate) fn give(&mut self, window: WindowId, path: &str, onto_document: bool) -> bool {
+        let with = self.session.with.take().filter(|(of, _)| *of == window);
         let goes = match onto_document {
             true => self.session.goes_to_command(path),
             false => !self.session.opens(path),
@@ -221,8 +256,9 @@ impl RunContext<'_> {
         let Some(format) = self.session.given_to(path).filter(|_| goes).cloned() else {
             return false;
         };
-        let path = path.to_string();
-        let given = Given { format, path };
+        let with = with.filter(|_| format.several()).map(|(_, others)| others);
+        let mut paths = vec![path.to_string()];
+        paths.extend(with.unwrap_or_default());
         let opening = (self.session.views.get(&window))
             .filter(|view| view.comes())
             .map(|view| view.opening_generation);
@@ -232,15 +268,20 @@ impl RunContext<'_> {
                     .find(|watched| (watched.window, watched.generation) == (window, generation))
                     .map(|watched| watched.watch);
                 self.session.given.retain(|file| file.window != window);
-                self.session.given.push(Waiting {
-                    window,
-                    generation,
-                    ready: false,
-                    given,
-                    watch,
-                });
+                self.session
+                    .given
+                    .extend(paths.into_iter().map(|path| Waiting {
+                        window,
+                        generation,
+                        ready: false,
+                        given: Given {
+                            format: format.clone(),
+                            paths: vec![path],
+                        },
+                        watch,
+                    }));
             }
-            None => self.given = Some(given),
+            None => self.given = Some(Given { format, paths }),
         }
         true
     }
@@ -260,8 +301,18 @@ impl Registry {
         let (ready, waiting) = files.into_iter().partition(|file| file.ready);
         cx.session.given = waiting;
         let ready: Vec<Waiting> = ready;
-        let mut ran = false;
+        // The files of one act run their command once.
+        let mut acts: Vec<Waiting> = Vec::new();
         for file in ready {
+            match acts.last_mut() {
+                Some(act) if (act.window, act.generation) == (file.window, file.generation) => {
+                    act.given.paths.extend(file.given.paths);
+                }
+                _ => acts.push(file),
+            }
+        }
+        let mut ran = false;
+        for file in acts {
             let window = file.window;
             let opening = (cx.session.views.get(&window)).map(|view| view.opening_generation);
             if opening != Some(file.generation) {
@@ -272,7 +323,7 @@ impl Registry {
             cx.window = of;
             ran = true;
             if let Err(error) = result {
-                tracing::warn!(file = %file.given.path, %error, "the command refused its file");
+                tracing::warn!(files = ?file.given.paths, %error, "the command refused its file");
                 for watched in &mut cx.session.watched {
                     if file.watch == Some(watched.watch) {
                         watched.refused = Some(error.clone());

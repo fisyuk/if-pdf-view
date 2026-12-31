@@ -188,7 +188,7 @@ impl Session {
         Some(Key {
             document: view.document?,
             page: view.page,
-            how: view.read_as(),
+            how: view.measured_as(),
             ppi: self.meter_ppi(window),
             left_out: left_out.map(|ink| ink.name).collect(),
         })

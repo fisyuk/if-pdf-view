@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
     AbsentRow, Action, Arrangement, Availability, BUILT_IN, Command, CommandId, Content, EntryRow,
-    EntryTabs, Error, Extension, GuestMaker, HAND, Invocation, Language, NoOutput, NoSettings,
-    Origin, PanelView, Registrar, RunContext, Session, SettingsTab, Spec, Text, TextKey, ToolView,
-    Unavailable, ViewExtension, ViewWithout, WindowId, ZOOM_IN, visible_drawers, visible_sections,
+    EntryTabs, Error, Extension, Gray, GuestMaker, HAND, Invocation, Language, NoOutput,
+    NoSettings, Origin, PanelView, Registrar, RunContext, Session, SettingsTab, Spec, Text,
+    TextKey, ToolView, Unavailable, ViewExtension, ViewWithout, WindowId, ZOOM_IN, visible_drawers,
+    visible_sections,
 };
 use ifpdf_view_extension as wire;
 use serde_json::{Value, json};
@@ -578,6 +579,7 @@ struct Till {
     asked: Mutex<BTreeSet<String>>,
     held: Mutex<Vec<&'static str>>,
     withheld: Mutex<Vec<&'static str>>,
+    gray: Mutex<Vec<Gray>>,
     /// What the user may do about what is held back: a command's id.
     action: Option<&'static str>,
     panics: AtomicBool,
@@ -593,6 +595,11 @@ impl Till {
 
     fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().iter().cloned().collect()
+    }
+
+    fn leave_gray(&self, groups: Vec<Gray>) {
+        *self.gray.lock().unwrap() = groups;
+        self.revision.fetch_add(1, Ordering::SeqCst);
     }
 
     fn leave_out(&self, ids: &[&'static str]) {
@@ -632,6 +639,10 @@ impl Availability for Till {
             "the provider is broken"
         );
         self.withheld.lock().unwrap().clone()
+    }
+
+    fn gray(&self) -> Vec<Gray> {
+        self.gray.lock().unwrap().clone()
     }
 
     fn revision(&self) -> u64 {
@@ -697,6 +708,197 @@ fn an_extension_that_cannot_be_used_gives_way_and_comes_back() {
         refused.expect_err("the user's switch, kept").code,
         "extension.off"
     );
+}
+
+/// A group of what `extension` holds back gray, with no reason told.
+fn gray(extension: &'static str, ids: Option<&[&'static str]>) -> Gray {
+    Gray {
+        extension,
+        ids: ids.map(<[_]>::to_vec),
+        why: None,
+    }
+}
+
+/// what a program leaves gray stands at its place and is refused by its id with no
+/// reason, whatever else holds it back: left out too, its extension unavailable, switched off by the
+/// user or both. A name of View's or of another extension is passed by, and what comes alive runs.
+#[test]
+fn what_stands_gray_is_offered_and_runs_nothing() {
+    let mut own = shop("shop");
+    own.commands = vec![command("shop.sell"), command("shop.keep")];
+    own.tools = vec![tool("shop.tool")];
+    let mut second = shop("shop.second");
+    second.texts.clear();
+    second.commands = vec![wire::CommandDecl {
+        settings: json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+        ..command("second.sell")
+    }];
+    second.tools = vec![tool("second.tool")];
+    second.checks = vec![check("second.check")];
+    second.formats = vec![wire::FormatDecl {
+        id: "second.plan".to_string(),
+        name: "Plan".to_string(),
+        extensions: vec!["plan".to_string()],
+        starts: Vec::new(),
+        gives: wire::Gives::Command {
+            id: "second.sell".to_string(),
+            several: false,
+        },
+    }];
+    let mut bench = bench(&[], &[own, second]);
+    let till = Arc::new(Till::default());
+    (bench.r.availability(till.clone())).expect("the first");
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+
+    // Of each: whether it is offered, the help lists it and it can be used, and the code of its run.
+    let told = |bench: &mut Bench, id: &'static str| {
+        let (run, settings) = match id.rsplit('.').next() {
+            Some("tool") => ("tool.pick", json!({ "id": id })),
+            Some("check") => ("check.pick", json!({ "id": id, "on": false })),
+            _ => (id, json!({})),
+        };
+        let session = &bench.session;
+        let can = match run {
+            "tool.pick" => session.tool_available(bench.window, id),
+            "check.pick" => session.checks().any(|check| check.spec().id == id),
+            _ => session.command_available(bench.window, id),
+        };
+        let shown = [session.offers(id), session.offer().lists(id), can];
+        (
+            shown,
+            bench.run(run, settings).err().map(|error| error.code),
+        )
+    };
+    let polled = |bench: &mut Bench| assert!(bench.session.poll(&bench.jobs), "shown anew");
+    let (command_no, tool_no) = (Some("command.unavailable"), Some("tool.unavailable"));
+    let away = Some("extension.unavailable");
+    let second_ids = ["second.sell", "second.tool", "second.check"];
+
+    till.hold(&["shop.second"]);
+    let own_two = || gray("shop", Some(&["shop.sell", "shop.tool", "second.sell"]));
+    let of_view = || gray("view", Some(&[ZOOM_IN.as_str()]));
+    till.leave_gray(vec![own_two(), of_view()]);
+    polled(&mut bench);
+    assert_eq!(
+        told(&mut bench, "shop.sell"),
+        ([true, true, false], command_no)
+    );
+    assert_eq!(
+        told(&mut bench, "shop.tool"),
+        ([true, true, false], tool_no)
+    );
+    assert_eq!(told(&mut bench, "shop.keep"), ([true; 3], None));
+    let view = told(&mut bench, ZOOM_IN.as_str());
+    assert_eq!(view, ([true; 3], None), "View's own");
+    for id in second_ids {
+        let (shown, code) = told(&mut bench, id);
+        assert_eq!((&shown[..2], code), (&[false; 2][..], away), "{id}");
+    }
+    assert!(!bench.session.offer().pages("shop.second"));
+
+    till.leave_gray(vec![own_two(), gray("shop.second", None)]);
+    polled(&mut bench);
+    let refusals = [command_no, tool_no, tool_no];
+    for (id, code) in second_ids.into_iter().zip(refusals) {
+        assert_eq!(told(&mut bench, id), ([true, true, false], code), "{id}");
+    }
+    assert!(!bench.session.extension_on("shop.second"));
+    assert!(bench.session.offer().pages("shop.second"));
+    let file = bench.run("file.open", json!({ "path": "/no/such.plan" }));
+    assert_eq!(
+        file.expect_err("its command is gray").code,
+        "command.unavailable"
+    );
+
+    till.leave_out(&["shop.sell"]);
+    polled(&mut bench);
+    assert_eq!(told(&mut bench, "shop.sell"), ([false; 3], command_no));
+
+    // The user's switch, which one unavailable refuses.
+    till.hold(&[]);
+    polled(&mut bench);
+    let switch = |on: bool| json!({ "id": "shop.second", "on": on });
+    (bench.run("app.extension", switch(false))).expect("the user's switch");
+    let hidden = |bench: &mut Bench| {
+        for (id, code) in second_ids.into_iter().zip(refusals) {
+            let (shown, refused) = told(bench, id);
+            assert_eq!((shown[0], shown[2], refused), (false, false, code), "{id}");
+        }
+        assert!(!bench.session.offer().pages("shop.second"));
+    };
+    hidden(&mut bench);
+    till.hold(&["shop.second"]);
+    polled(&mut bench);
+    hidden(&mut bench);
+
+    till.hold(&[]);
+    till.leave_out(&[]);
+    till.leave_gray(Vec::new());
+    polled(&mut bench);
+    assert_eq!(told(&mut bench, "second.sell").1, Some("extension.off"));
+    (bench.run("app.extension", switch(true))).expect("the user's switch");
+    for id in ["shop.sell", "shop.tool"].into_iter().chain(second_ids) {
+        assert_eq!(told(&mut bench, id), ([true; 3], None), "{id}");
+    }
+}
+
+/// a tool and a quality control tool that go gray give way in every window, in a tab not
+/// shown too, a section's tool with its section; what else the extension has in hand and on stays.
+#[test]
+fn what_goes_gray_gives_way_alone() {
+    let mut own = shop("shop");
+    own.tools = ["shop.finder", "shop.pin", "shop.keep"].map(tool).to_vec();
+    let find = wire::CheckDecl {
+        tool: Some("shop.finder".to_string()),
+        ..check("shop.find")
+    };
+    own.checks = vec![find, check("shop.other")];
+    let mut bench = bench(&[], &[own]);
+    let till = Arc::new(Till::default());
+    (bench.r.availability(till.clone())).expect("the first");
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+    let shown = bench.window;
+    let hidden = bench.session.open_tab(shown);
+    let other = bench.session.open_window();
+    let pick = |bench: &mut Bench, window: WindowId, run: &str, id: &str| {
+        bench.window = window;
+        bench.run(run, json!({ "id": id })).expect(id);
+    };
+    let has = |bench: &Bench, window: WindowId| {
+        let check = bench.session.view(window).and_then(|view| view.check());
+        let tool = bench.session.tool(window).map(str::to_string);
+        (tool, check.map(str::to_string))
+    };
+    let both = |tool: &str, check: &str| (Some(tool.to_string()), Some(check.to_string()));
+    pick(&mut bench, shown, "check.pick", "shop.find");
+    pick(&mut bench, hidden, "check.pick", "shop.find");
+    pick(&mut bench, other, "check.pick", "shop.other");
+    pick(&mut bench, other, "tool.pick", "shop.keep");
+    let found = both("shop.finder", "shop.find");
+    assert_eq!(
+        [shown, hidden].map(|tab| has(&bench, tab)),
+        [found.clone(), found.clone()]
+    );
+    let kept = both("shop.keep", "shop.other");
+    assert_eq!(has(&bench, other), kept);
+
+    till.leave_gray(vec![gray("shop", Some(&["shop.find"]))]);
+    assert!(bench.session.poll(&bench.jobs), "shown anew");
+    let none = (Some(HAND.to_string()), None);
+    assert_eq!(
+        [shown, hidden].map(|tab| has(&bench, tab)),
+        [none.clone(), none.clone()]
+    );
+    assert_eq!(has(&bench, other), kept, "the rest of the extension");
+    assert!(!bench.session.tool_available(shown, "shop.finder"));
+
+    pick(&mut bench, shown, "tool.pick", "shop.pin");
+    till.leave_gray(vec![gray("shop", Some(&["shop.pin"]))]);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(has(&bench, shown), none);
+    pick(&mut bench, shown, "check.pick", "shop.find");
+    assert_eq!(has(&bench, shown), found, "alive again");
+    assert_eq!(has(&bench, other), kept);
 }
 
 
@@ -950,6 +1152,114 @@ fn the_button_of_a_row_whose_command_cannot_run() {
     assert_eq!(button(&bench), (false, Some(words)));
     switch(&mut bench, "shop.second", true);
     assert_eq!(button(&bench), (true, None));
+}
+
+/// why a program holds parts of an extension back stands under the extension's own two
+/// rows, group by group, the names of each on a dimmed line, one alike once, and none where it is
+/// all of the extension; a button whose command is gray is dimmed with no words of its own. A
+/// group with no reason, an extension that cannot be used and one switched off tell none.
+#[test]
+fn why_it_stands_gray_is_told_in_the_settings_alone() {
+    let mut own = shop("shop");
+    own.about.name = "shop-about".to_string();
+    own.texts[0].ftl += "command-shop-sell = Sell\ntool-shop-tool = Knife\ntool-shop-other = Knife\n\
+        tool-shop-pin = Pin\n";
+    own.commands = vec![command("shop.sell")];
+    own.tools = ["shop.tool", "shop.other", "shop.pin"].map(tool).to_vec();
+    let mut second = shop("second");
+    second.texts.clear();
+    second.commands = vec![command("second.sell")];
+    let mut bench = bench(&[], &[own, second]);
+    let till = Arc::new(Till::default());
+    bench.r.availability(till.clone()).expect("the first");
+    (bench.r.give_points(&mut bench.session)).expect("the points hold");
+
+    let because = |shelf: &str, run: Option<&'static str>, mut group: Gray| {
+        group.why = Some(Unavailable {
+            reason: Text::Message {
+                key: TextKey::message("shop-shelf"),
+                args: vec![("shelf", shelf.to_string())],
+            },
+            more: None,
+            action: run.map(|id| Action {
+                label: Text::Plain(format!("Run {id}")),
+                run: Invocation::bare(id),
+            }),
+        });
+        group
+    };
+    // The rows under the extension's first one, up to the next extension's: the words of each,
+    // whether it is dimmed, and of a button whether it works.
+    let under = |bench: &Bench| -> Vec<(String, bool)> {
+        let Content::List(tab) = (bench.session).settings_content(SettingsTab::Extensions, None)
+        else {
+            panic!("the tab is a list");
+        };
+        let Some(Content::List(rows)) = tab.into_iter().last() else {
+            panic!("the tab's rows");
+        };
+        let items = |row| match row {
+            Content::Row {
+                mut items, dimmed, ..
+            } => (items.pop().expect("a row shows something"), dimmed),
+            other => panic!("{other:?}"),
+        };
+        (rows.into_iter().map(items))
+            .skip_while(|(item, _)| match item {
+                Content::Toggle { label, .. } => !bench.words("en", label).starts_with("Sells"),
+                _ => true,
+            })
+            .skip(1)
+            .take_while(|(item, _)| !matches!(item, Content::Toggle { .. }))
+            .map(|(item, dimmed)| match item {
+                Content::Label(text) => (bench.words("en", &text), dimmed),
+                Content::Button { label, enabled, .. } => (bench.words("en", &label), !enabled),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    let row = |words: &str, dimmed| (words.to_string(), dimmed);
+    let about = row("Sells sizes", false);
+    assert_eq!(under(&bench), std::slice::from_ref(&about));
+
+    till.leave_gray(vec![
+        because(
+            "1",
+            Some("second.sell"),
+            gray("shop", Some(&["shop.tool", "shop.other", "shop.sell"])),
+        ),
+        because("2", None, gray("shop", Some(&["shop.pin"]))),
+    ]);
+    bench.session.poll(&bench.jobs);
+    let told = [
+        about.clone(),
+        row("Knife, Sell", true),
+        row("Shelf 1", false),
+        row("Run second.sell", false),
+        row("Pin", true),
+        row("Shelf 2", false),
+    ];
+    assert_eq!(under(&bench), told);
+    let switch = |on: bool| json!({ "id": "shop", "on": on });
+    (bench.run("app.extension", switch(false))).expect("the switch");
+    assert_eq!(under(&bench), std::slice::from_ref(&about), "switched off");
+    (bench.run("app.extension", switch(true))).expect("the switch");
+
+    till.leave_gray(vec![because("3", Some("shop.sell"), gray("shop", None))]);
+    bench.session.poll(&bench.jobs);
+    let whole = [
+        about.clone(),
+        row("Shelf 3", false),
+        row("Run shop.sell", true),
+    ];
+    assert_eq!(under(&bench), whole);
+    till.hold(&["shop"]);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(under(&bench), [row("Shelf 4", false)], "its own reason");
+    till.hold(&[]);
+    till.leave_gray(vec![gray("shop", None)]);
+    bench.session.poll(&bench.jobs);
+    assert_eq!(under(&bench), [about], "no reason given");
 }
 
 /// A module's extension with no guest, and its command.

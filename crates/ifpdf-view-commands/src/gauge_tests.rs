@@ -8,7 +8,7 @@ use ifpdf_view_document::testing::{
     EDGES_PAGE, EDGES_PANEL, EDGES_TURNED, EDGES_X, HEIGHTS_BOTH, HEIGHTS_X, edges_pdf, edges_turn,
     heights_pdf, inks_pdf, letters_pdf, page_pdf, separation,
 };
-use ifpdf_view_drawing::{EngineRender, LayerChoice, LetterRun, Letters};
+use ifpdf_view_drawing::{EngineRender, LayerChoice, LetterRun, Letters, testing as drawn};
 use serde_json::{Value, json};
 
 use super::{Bench, Folder, STUB_BOXES, Stub};
@@ -3098,4 +3098,36 @@ fn type_size_follows_the_inks_shown() {
         h.eye(name, false);
     }
     assert_eq!(h.size_read(first), None, "all four off");
+}
+
+
+
+#[test]
+fn the_gauge_passes_over_what_is_hidden() {
+    let bytes = drawn::covered_page();
+    let mut h = Hand::engine_on("gauge-hidden", 1.0, ("covered.pdf", &bytes));
+    h.bench.run("tool.pick", json!({ "id": GAUGE }));
+    h.bench.drain(&h.stub);
+    let (word, mut side) = (h.surface([117.0, 45.0]), h.surface([50.0, 80.5]));
+    side[1] -= 3.0;
+    let reads = |h: &mut Hand| {
+        h.moved(word);
+        let font = h.popup().map(|popup| letter_row(&popup).1[0].1.clone());
+        h.moved(side);
+        (font, caught_line(h).1.is_some())
+    };
+    assert_eq!(reads(&mut h), (None, true));
+
+    let window = h.bench.window;
+    let id = h.bench.view().document().expect("a document");
+    let names = drawn::paint_names(&h.bench.session.documents[&id].document, 1);
+    let [_, rectangle, _, cover] = names.as_slice() else {
+        panic!("four objects: {names:?}")
+    };
+    let hidden: ifpdf_view_drawing::PaintNames =
+        [rectangle, cover].map(Clone::clone).into_iter().collect();
+    let set = Some((hidden.clone(), ifpdf_view_extension::Native::new(hidden)));
+    (h.bench.session).leave_out(window, "tests", id.0, 1, set);
+    h.bench.drain(&h.stub);
+    assert_eq!(reads(&mut h), (Some("Helvetica".to_string()), false));
 }

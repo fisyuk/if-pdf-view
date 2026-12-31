@@ -80,7 +80,7 @@ use crate::widgets::notice::{Notice, NoticeShown};
 use crate::widgets::options::{Item, Options, Parts};
 use crate::widgets::picker::Picker;
 use crate::widgets::picture::PictureView;
-use crate::widgets::rows::{Made, Rows};
+use crate::widgets::rows::{Made, Rows, but_parent};
 use crate::widgets::scroll::{self, Scroll};
 use crate::widgets::section;
 use crate::widgets::sortable::{DropArea, Sorted};
@@ -804,6 +804,8 @@ pub(crate) struct FrameState {
     /// The choice [`refocus`] gave the focus back to, whose next `Focused` scrolls nothing: the
     /// person may have scrolled away while a job ran.
     given_back: Cell<Option<WidgetId>>,
+    /// The window it showed at the last refresh: each tab of a row is one.
+    of: Option<ifpdf_view_commands::WindowId>,
     /// The control that acted last, until the next refresh: where it had the focus and its own press
     /// took it away, the next one gets that.
     acted: Cell<Option<WidgetId>>,
@@ -1063,6 +1065,7 @@ pub(crate) fn frame(texts: &Texts, platform: Platform) -> (NewWidget<FrameRoot>,
         pages: None,
         side_list: None,
         followed: None,
+        of: None,
         long: None,
         hovered: RefCell::new(None),
         moved: RefCell::new(None),
@@ -1354,7 +1357,7 @@ pub(crate) fn into_view(tree: &mut (impl Tree + Focus), state: &FrameState) {
                 // Far out of view: the list comes to it, and the focus once it has a place for the row.
                 (None, Some(list)) => {
                     let by = tree.edit_id(list, |mut rows| {
-                        rows.downcast::<Rows>().widget.brings(index)
+                        rows.downcast::<Rows>().widget.brings(index, false)
                     });
                     if let Some(by) = by.flatten() {
                         let scroll = match part {
@@ -1635,6 +1638,131 @@ fn long_shown(panel: Option<&PanelShown>) -> Option<&PanelRows> {
         })
 }
 
+fn long_mut(panel: &mut PanelShown) -> Option<&mut PanelRows> {
+    let items = match &mut panel.content {
+        Content::List(items) => items.as_mut_slice(),
+        content => std::slice::from_mut(content),
+    };
+    items.iter_mut().find_map(|item| match item {
+        Content::Rows(list) => Some(list),
+        _ => None,
+    })
+}
+
+/// Tells the session what the drawer's long list has, where that gives keys, as a refresh of `window`
+/// begins: before each [`Shell::frame`](crate::shell::Shell::frame) for [`refresh`]. Of
+/// another window or document than the last one shown the list tells its places alone, and its keys are
+/// dropped.
+pub(crate) fn tell_rows(
+    tree: &mut impl Tree,
+    shell: &mut crate::shell::Shell,
+    window: ifpdf_view_commands::WindowId,
+    state: &mut FrameState,
+) {
+    let document = (shell.session().view(window)).and_then(|view| view.document());
+    let turned = state.of.replace(window).is_some_and(|of| of != window)
+        || (state.last.as_ref()).is_some_and(|last| last.page.document != document);
+    let list = state.list_of(Part::Drawer);
+    if let Some(list) = list.filter(|_| turned) {
+        tree.edit_id(list, |mut list| Rows::forget(&mut list.downcast()));
+    }
+    let held = list.and_then(|list| rows_held(tree, state, list));
+    shell.set_rows_held(window, held);
+}
+
+/// What the long `list` of the drawer holds, with the row being read: none is while the bar's
+/// thumb is dragged, or with the pointer on another control of the drawer, which stays under it.
+fn rows_held(
+    tree: &impl Tree,
+    state: &FrameState,
+    list: WidgetId,
+) -> Option<ifpdf_view_commands::RowsHeld> {
+    let [scroll, _] = state.scrolls;
+    let (offset, dragged) = tree.look(scroll, |scroll| {
+        let scroll = scroll.downcast::<Scroll<Flex>>()?;
+        Some((scroll.inner().offset(), scroll.inner().grabbed()))
+    })??;
+    let focused = (tree.focused().and_then(|id| state.row_of(id)))
+        .filter(|(part, _, _)| *part == Part::Drawer)
+        .map(|(_, index, _)| index);
+    let over = state
+        .last
+        .as_ref()
+        .filter(|_| state.pointer.over() == Some(scroll));
+    let under = over
+        .and_then(|last| hold::under(tree, &state.pointer, &in_scroll(state, last, Part::Drawer)));
+    tree.look(list, |list| {
+        let list = list.downcast::<Rows>()?;
+        let top = list.ctx().window_transform() * Point::ZERO;
+        let at = state.pointer.at().filter(|_| under == Some(true));
+        let mut held = list.inner().held(
+            at.map(|at| at.y - top.y),
+            focused,
+            offset > 0.0 || focused.is_some(),
+        )?;
+        if dragged || under == Some(false) {
+            held.read = None;
+        }
+        Some(held)
+    })?
+}
+
+/// Takes the rows of the drawer's long list to where their keys say they are now, before
+/// anything looks for one by its index: in the list, in `last` as it was shown, in the bindings and in
+/// what an arrow leads to, as if the list had always stood so. The scroll goes with the row that keeps its
+/// place on the screen, in the list's own layout.
+fn follow_rows(
+    tree: &mut impl Tree,
+    state: &mut FrameState,
+    last: &mut FrameShown,
+    shown: &FrameShown,
+) {
+    let Some(new) = long_shown(shown.drawer.as_ref()) else {
+        return;
+    };
+    let Some((moved, widget)) = new.moved.as_ref().zip(state.list_of(Part::Drawer)) else {
+        return;
+    };
+    let Some(old) = (last.drawer.as_mut())
+        .and_then(long_mut)
+        .filter(|old| old.list() == new.list())
+    else {
+        return;
+    };
+    let now = |was: u32| moved.rows.iter().find(|(own, _)| *own == was)?.1;
+    if let Some((was, is)) = moved.kept {
+        let by = f64::from(is) * crate::widgets::rows::step(new)
+            - f64::from(was) * crate::widgets::rows::step(old);
+        tree.edit(DRAWER_SCROLL, |mut scroll| Scroll::moves(&mut scroll, by));
+    }
+    tree.edit_id(widget, |mut list| {
+        Rows::follow(&mut list.downcast(), new, now);
+    });
+
+    (old.count, old.height, old.apart) = (new.count, new.height, new.apart);
+    let rows = std::mem::take(&mut old.rows).into_iter();
+    old.rows = (rows.filter_map(|(was, row)| Some((now(was)?, row)))).collect();
+    old.rows.sort_by_key(|(index, _)| *index);
+    for (index, row) in &mut old.rows {
+        let given = new.rows.iter().find(|(own, _)| own == index);
+        if let (Some(row), Some((_, Some(given)))) = (row, given)
+            && but_parent(row, given)
+        {
+            row.clone_from(given);
+        }
+    }
+    let rows = std::mem::take(&mut state.drawer.rows).into_iter();
+    state.drawer.rows = (rows.filter_map(|(was, row)| Some((now(was)?, row)))).collect();
+    bind_drawer(state);
+    if let Some(Going::Row(Part::Drawer, was)) = state.going.get()
+        && let Some((_, now)) = moved.rows.iter().find(|(own, _)| *own == was)
+    {
+        state
+            .going
+            .set(now.map(|now| Going::Row(Part::Drawer, now)));
+    }
+}
+
 /// Scrolls the drawer to the row its long list asks for, once for each `request`:
 /// after [`keep_pages`], by when the drawer is laid out with the list's own height. `widget` is the
 /// list's.
@@ -1665,11 +1793,17 @@ fn show_row(
     long.obeyed = Some(show.request);
     let by = widget.and_then(|id| {
         tree.edit_id(id, |mut rows| {
-            rows.downcast::<Rows>().widget.brings(show.row)
+            rows.downcast::<Rows>().widget.brings(show.row, show.top)
         })
     });
     if let Some(by) = by.flatten() {
-        tree.edit(DRAWER_SCROLL, |mut scroll| Scroll::by(&mut scroll, by));
+        tree.edit(DRAWER_SCROLL, |mut scroll| {
+            Scroll::by(&mut scroll, by);
+            // The pointer over the drawer keeps no room under the list's end here.
+            if show.top {
+                Scroll::to_end(&mut scroll);
+            }
+        });
     }
 }
 
@@ -1726,7 +1860,15 @@ fn bring_rows(
         changed |= panel.rows.len() != had;
     }
     let mut waits = false;
-    let lacking: Vec<(u32, Made)> = (widget.zip(long_of(shown, part)))
+    // The places a press holds are not the ones the rows were given for.
+    let list = long_of(shown, part).filter(|list| {
+        let stay = held && list.moved.is_some();
+        waits |= stay;
+        !stay
+    });
+    let mut keys = Vec::new();
+    let mut parents: Vec<(u32, Content)> = Vec::new();
+    let lacking: Vec<(u32, Made)> = (widget.zip(list))
         .and_then(|(id, shown)| {
             tree.look(id, |list| {
                 let list = list.downcast::<Rows>()?;
@@ -1741,11 +1883,23 @@ fn bring_rows(
                 let mut lacking = Vec::new();
                 for (index, row) in &shown.rows {
                     let (stop, steps) = stands(*index, row.as_ref());
-                    if !list.lacks(*index, (row.as_ref(), stop, steps)) {
+                    let lacks = list.lacks(*index, (row.as_ref(), stop, steps));
+                    if lacks && held && !(same && list.blank(*index)) {
+                        waits = true;
                         continue;
                     }
-                    if held && !(same && list.blank(*index)) {
-                        waits = true;
+                    let given = shown.keys.iter().find(|(own, _)| own == index);
+                    let key = given.map(|(_, key)| *key);
+                    if same && list.has(*index) && list.key(*index) != key {
+                        keys.push((*index, key));
+                    }
+                    if !lacks {
+                        continue;
+                    }
+                    if let Some(row) = row
+                        && list.reparents(*index, (row, stop, steps))
+                    {
+                        parents.push((*index, row.clone()));
                         continue;
                     }
                     let row = row.clone();
@@ -1756,11 +1910,29 @@ fn bring_rows(
         })
         .unwrap_or_default();
     let panel = panels.iter_mut().find(|panel| panel.list.is_some());
-    if let Some((id, panel)) = widget.zip(panel).filter(|_| !lacking.is_empty()) {
-        changed = true;
+    let brings = !(lacking.is_empty() && keys.is_empty() && parents.is_empty());
+    if let Some((id, panel)) = widget.zip(panel).filter(|_| brings) {
+        changed |= !(lacking.is_empty() && parents.is_empty());
         let bound = &mut panel.rows;
         tree.edit_id(id, |mut list| {
             let mut list = list.downcast::<Rows>();
+            Rows::learn(&mut list, keys);
+            for (index, row) in parents {
+                let parent = match &row {
+                    Content::Row { tree, .. } => tree.and_then(|tree| tree.parent),
+                    _ => None,
+                };
+                let own = bound.get_mut(&index).into_iter();
+                for (_, own) in own.flat_map(|row| &mut row.own) {
+                    if let Bound::Row {
+                        tree: Some(tree), ..
+                    } = own
+                    {
+                        tree.move_parent(parent);
+                    }
+                }
+                Rows::reparent(&mut list, index, row);
+            }
             for (index, made) in lacking {
                 let mut own = Vec::new();
                 let row = content::long_row(texts, index, &made, &mut own);
@@ -1841,8 +2013,7 @@ pub(crate) fn refresh(
         state.picker.close(tree, ROOT);
         state.bound.retain(|(part, _, _)| *part != Part::Picker);
     }
-    let last = state.last.take();
-    let changed = |part: &dyn Fn(&FrameShown) -> bool| last.as_ref().is_none_or(part);
+    let mut last = state.last.take();
     // while a pointer press holds a control of the toolbar, the drawer, the options
     // bar or the side panel, its part stays as shown, so that the control acts at its release with
     // what it was made with, but for what a number typed beside it has renamed ([`rebind`]); the
@@ -1862,6 +2033,12 @@ pub(crate) fn refresh(
             )
         })
         .filter(|_| last.is_some());
+    // The rows a press holds stay where they are: the keys wait with them.
+    if let Some(last) = last.as_mut().filter(|_| held != Some(Part::Drawer)) {
+        follow_rows(tree, state, last, shown);
+    }
+    let last = last;
+    let changed = |part: &dyn Fn(&FrameShown) -> bool| last.as_ref().is_none_or(part);
     // where a field's text ran a command, the field the focus is in, before a part is
     // made anew. A part held is made anew by a later refresh, which the mark waits for.
     let place = (last.as_ref())
@@ -2423,6 +2600,9 @@ pub(crate) fn refresh(
                 PictureView::tell(&mut picture.downcast())
             });
         }
+    }
+    if let Some(list) = kept.drawer.as_mut().and_then(long_mut) {
+        list.moved = None;
     }
     state.last = Some(kept);
     let hovered = state.hovered.get_mut();
@@ -4029,6 +4209,38 @@ pub(crate) fn closing_run<'a>(
     })
 }
 
+/// What is typed in a field of the document window and not taken yet, run in `window` as its leaving
+/// by Tab runs it, for the window or its document is about to go; whether a command ran.
+/// A text the field does not take goes untold, as in [`closing_run`].
+pub(crate) fn take_closing(
+    tree: &mut impl Tree,
+    state: &FrameState,
+    shell: &mut Shell,
+    window: ifpdf_view_commands::WindowId,
+) -> bool {
+    let bound = state.bound.iter().map(|(_, id, bound)| (*id, bound));
+    let mut run = closing_run(tree, bound).ok().flatten();
+    // The zoom field and the page field have no binding.
+    for id in [state.zoom, state.page] {
+        if run.is_none()
+            && let Some(text) = take_edit(tree, id, None)
+        {
+            run = field_run(state, id, &text).ok().flatten();
+        }
+    }
+    let Some(run) = run.filter(|_| shell.session().view(window).is_some()) else {
+        return false;
+    };
+    shell.input(window, Input::Run(run));
+    true
+}
+
+/// Whether a field of the document window is typed into.
+#[cfg(target_os = "macos")]
+pub(crate) fn typing(tree: &impl Tree, state: &FrameState) -> bool {
+    hands_on(state).any(|id| typed_into(tree, id))
+}
+
 /// The same of a field in any window.
 pub(crate) fn typed_run(bound: Bound, text: &str, left: bool) -> Read {
     match bound {
@@ -4777,6 +4989,7 @@ pub(crate) fn blank(item: &Content) -> Content {
         // Its panel and its own name are what the list is.
         Content::Rows(list) => {
             (list.count, list.height, list.apart, list.show) = (0, 0.0, false, None);
+            (list.keys, list.moved) = (Vec::new(), None);
             list.rows.clear();
         }
         Content::Stepped { amount, .. } => **amount = blank(amount),
@@ -12505,6 +12718,8 @@ pub(crate) mod tests {
                 }],
             }]),
             Content::Rows(PanelRows {
+                keys: Vec::new(),
+                moved: None,
                 panel: Lines::DRAWER.to_string(),
                 id: "rows".to_string(),
                 count: 1,
@@ -12628,6 +12843,7 @@ pub(crate) mod tests {
                         on: false,
                         run: run(),
                         note: None,
+                        enabled: true,
                     })
                     .collect(),
                 joined: false,
@@ -21284,8 +21500,65 @@ pub(crate) mod tests {
         assert_eq!(reached, [swap, blink, slider].map(Some));
     }
 
-    /// the bar at rest and while it blinks, in the whole window; in Russian; and narrow, the
-    /// slider giving way first, then the word, the slider and the value, the buttons whole.
+    /// under each button its name with the key it has now and its description, under the slider
+    /// the speed; clear of the bar's own controls. A press held on the slider shows none, and a tooltip
+    /// goes with the value it told.
+    #[test]
+    fn the_comparison_bar_tells_in_tooltips() {
+        let (mut bench, _file, all) = tabs_bench(2, (1200, 750));
+        run(&mut bench, "view.link", json!({ "window": all[1].0 }));
+        let parts = compare_parts(&bench);
+        let [swap, blink, slider] = parts;
+        let told = |bench: &mut Bench, widget: WidgetId| {
+            // The toolkit shows a widget's tooltip once until the pointer leaves it.
+            bench.harness.mouse_move(Point::ZERO);
+            rest_on(bench, widget);
+            let (text, at) = tooltip(bench, widget).expect("a tooltip");
+            for part in parts {
+                assert!(at.intersect(rect(bench, part)).is_zero_area(), "{text}");
+            }
+            text
+        };
+        let swaps = "Show the other of two files in linked tabs at the same place. \
+                     Hold the key to see it only as long as you hold it.";
+        let blinks = "Show two files in linked tabs by turns at the same place.";
+        assert_eq!(told(&mut bench, swap), format!("Swap Files (X)\n{swaps}"));
+        assert_eq!(told(&mut bench, blink), format!("Blink Files\n{blinks}"));
+        assert_eq!(told(&mut bench, slider), "Blink Speed: 0.8 s");
+
+        for (id, keys) in [
+            ("window.tab.swap", "Shift+X"),
+            ("window.tab.blink", "Shift+B"),
+        ] {
+            let give = json!({ "row": { "command": id }, "keys": keys });
+            run(&mut bench, "app.keys.give", give);
+        }
+        let key = |key| chord_text(Chord::new(Mods::SHIFT, key), Platform::Linux);
+        let (x, b) = (key(Key::X), key(Key::B));
+        assert_eq!(told(&mut bench, swap), format!("Swap Files ({x})\n{swaps}"));
+        assert_eq!(
+            told(&mut bench, blink),
+            format!("Blink Files ({b})\n{blinks}")
+        );
+
+        told(&mut bench, slider);
+        run(&mut bench, "window.tab.blink", json!({ "every": 1200 }));
+        assert_eq!(tooltip(&mut bench, slider), None, "of the speed before");
+        assert_eq!(told(&mut bench, slider), "Blink Speed: 1.2 s");
+        let primary = Some(PointerButton::Primary);
+        // Afresh, and pressed before the tooltip's time: after a tooltip shown the toolkit asks for none.
+        let on = rect(&bench, slider).center();
+        bench.harness.mouse_move(Point::ZERO);
+        bench.harness.mouse_move(on);
+        bench.harness.mouse_button_press(primary);
+        rest_on(&mut bench, slider);
+        assert_eq!(tooltip(&mut bench, slider), None, "in a press held still");
+        bench.harness.mouse_button_release(primary);
+    }
+
+    /// the bar at rest and while it blinks, in the whole window; in Russian; with a tooltip;
+    /// and narrow, the slider giving way first, then the slider and the value, the buttons
+    /// whole.
     #[test]
     fn the_comparison_bar_pictured() {
         use crate::widgets::compare_bar::CompareBar;
@@ -21308,10 +21581,15 @@ pub(crate) mod tests {
         pump(&mut bench);
         assert_render_snapshot!(bench.harness, "compare_3_russian");
         let russian = data(&bench).compare.expect("a bar");
+        run(&mut bench, "app.language", json!({ "language": "en" }));
+        bench.shell.settle();
+        let [swap, _, _] = compare_parts(&bench);
+        rest_on(&mut bench, swap);
+        assert_render_snapshot!(bench.harness, "compare_5_tooltip");
 
         // The least window's width, then narrower ones than any window has: in each language the
         // slider gives way at the second, and the group at the third.
-        let widths = [643.0, 440.0, 320.0, 643.0, 520.0, 420.0];
+        let widths = [643.0, 240.0, 160.0, 643.0, 240.0, 160.0];
         let mut column = Flex::column();
         let mut tags = Vec::new();
         for (at, width) in widths.iter().enumerate() {
@@ -29623,6 +29901,133 @@ pub(crate) mod tests {
             assert_eq!(tooltip(&mut bench, value), None);
         }
 
+        /// A square of a color with the words `label`, none to press.
+        fn ink(label: &str) -> Content {
+            Content::Swatch {
+                color: Some([230, 0, 126]),
+                label: plain(label),
+                run: None,
+            }
+        }
+
+        /// The rows of the drawer, and of each its squares.
+        fn inked(bench: &Bench) -> Vec<(WidgetId, Vec<Rect>)> {
+            let drawer = bench.harness.get_widget(DRAWER).id();
+            let rows = under::<crate::widgets::ink_row::InkRow>(bench, drawer).into_iter();
+            rows.map(|row| {
+                let squares = under::<crate::widgets::swatch::Swatch>(bench, row).into_iter();
+                (row, squares.map(|square| rect(bench, square)).collect())
+            })
+            .collect()
+        }
+
+        /// a square without words takes its own width, a gap from the next, and the name what
+        /// is left; such a square names no row, and squares and a number alone still fill theirs. It
+        /// shows the row's tooltip, but not while it is pressed.
+        #[test]
+        fn a_square_without_words_takes_its_own_width() {
+            const NAME: &str = "Artwork of the front panel";
+            let content = || {
+                let five = std::iter::repeat_with(|| ink("")).take(5);
+                let count = |n| Content::Note(plain(n));
+                let full = [Content::Label(plain(NAME))].into_iter().chain(five);
+                let full = row(full.chain([count("9")]).collect());
+                let quadrants = Content::Swatches {
+                    colors: vec![[0, 158, 224], [230, 0, 126]],
+                    label: plain(""),
+                };
+                let tipped = |mut row: Content, tip: &str| {
+                    if let Content::Row { tooltip, .. } = &mut row {
+                        *tooltip = Some(plain(tip));
+                    }
+                    row
+                };
+                let alone = row(vec![ink(""), quadrants, count("7")]);
+                let alone = tipped(alone, "Two inks");
+                let mut pressed = ink("");
+                if let Content::Swatch { run, .. } = &mut pressed {
+                    let settings = json!({ "id": "gauge.color", "settings": {} });
+                    *run = Some(invocation(MARK_PICKER, settings));
+                }
+                let led = row(vec![pressed, Content::Label(plain("Cyan"))]);
+                let led = tipped(led, "Cyan\nShown alone by a click");
+                Content::List(vec![full, alone, led])
+            };
+            let mut bench = drawn(content, 380);
+            let rows = inked(&bench);
+            let [(full, five), (alone, two), (led, one)] = &rows[..] else {
+                panic!("three rows: {rows:?}");
+            };
+            let side_by_side = |squares: &[Rect]| {
+                for pair in squares.windows(2) {
+                    assert_eq!((pair[0].width(), pair[1].x0 - pair[0].x1), (16.0, 4.0));
+                }
+            };
+            let name = label_in(&bench, *full, NAME);
+            let widget = bench.harness.get_widget_with_id(name);
+            assert!(!widget.downcast::<Elided>().expect("a label").is_cut());
+            assert_eq!(five.len(), 5);
+            side_by_side(five);
+            assert_eq!(five[0].x0 - rect(&bench, name).x1, 4.0, "what is left");
+
+            side_by_side(two);
+            assert_eq!(two[0].x0, rect(&bench, *alone).x0, "from the row's start");
+            let number = rect(&bench, label_in(&bench, *alone, "7"));
+            let above = rect(&bench, label_in(&bench, *full, "9"));
+            assert_eq!(number.x1, above.x1, "at the row's right end");
+            let empty = under::<Elided>(&bench, *alone).into_iter();
+            for label in empty.collect::<Vec<_>>() {
+                let widget = bench.harness.get_widget_with_id(label);
+                let text = widget.downcast::<Elided>().expect("a label").text().clone();
+                if text.is_empty() {
+                    assert!(node_of(&mut bench, label).is_hidden());
+                    assert_eq!(told(&mut bench, label).as_deref(), Some("Two inks"));
+                }
+            }
+
+            let name = rect(&bench, label_in(&bench, *led, "Cyan"));
+            assert_eq!(name.x0 - one[0].x1, 4.0);
+            // The tooltip's first line is the row's name, which a screen reader hears once.
+            let said = node_of(&mut bench, *led);
+            assert_eq!(said.description(), Some("Shown alone by a click"));
+
+            let squares = |bench: &Bench, row| under::<crate::widgets::swatch::Swatch>(bench, row);
+            for square in squares(&bench, *alone) {
+                assert_eq!(told(&mut bench, square).as_deref(), Some("Two inks"));
+            }
+            let bare = squares(&bench, *full)[0];
+            assert_eq!(told(&mut bench, bare), None, "a row without a tooltip");
+            let square = squares(&bench, *led)[0];
+            let whole = Some("Cyan\nShown alone by a click");
+            assert_eq!(told(&mut bench, square).as_deref(), whole);
+            let at = rect(&bench, square).center();
+            bench.harness.mouse_move(at);
+            let primary = Some(PointerButton::Primary);
+            bench.harness.mouse_button_press(primary);
+            rest_on(&mut bench, square);
+            assert_eq!(tooltip(&mut bench, square), None, "in a press held still");
+            bench.harness.mouse_button_release(primary);
+            pump(&mut bench);
+            assert!(data(&bench).picker.is_some(), "the press opens the picker");
+        }
+
+        /// a square with words stands as it did, its words 8 after it, and two share the row.
+        #[test]
+        fn a_square_with_words_stands_as_before() {
+            let content = || Content::List(vec![row(vec![ink("Cyan"), ink("Magenta")])]);
+            let bench = drawn(content, 380);
+            let rows = inked(&bench);
+            let [(own, two)] = &rows[..] else {
+                panic!("one row: {rows:?}");
+            };
+            for (square, words) in two.iter().zip(["Cyan", "Magenta"]) {
+                let words = rect(&bench, label_in(&bench, *own, words));
+                assert_eq!(words.x0 - square.x1, 8.0);
+            }
+            let half = (rect(&bench, *own).width() - 4.0) / 2.0;
+            assert!((two[1].x0 - two[0].x0 - half - 4.0).abs() < 1.0, "{two:?}");
+        }
+
         /// what Tab reaches is scrolled into view, the scroll itself aside.
         #[test]
         fn what_tab_reaches_is_in_view() {
@@ -29753,6 +30158,7 @@ pub(crate) mod tests {
                     label: plain(&format!("Tool {n}")),
                     note: None,
                     on: n == 1,
+                    enabled: true,
                     run: invocation("test.count", json!({ "n": n })),
                 };
                 let group = |tools: Vec<usize>, joined| ifpdf_view_commands::PaletteGroup {
@@ -30188,6 +30594,8 @@ pub(crate) mod tests {
             let long = || {
                 let row = |at: u32| (at, Some(running(&at.to_string())));
                 Content::Rows(ifpdf_view_commands::PanelRows {
+                    keys: Vec::new(),
+                    moved: None,
                     panel: "test.drawn".to_string(),
                     id: "long".to_string(),
                     count: 300,
@@ -31563,6 +31971,8 @@ panel-rowed-branches = Branches\ntool-rowed-tool = Rowed Tool\n";
             let long = || {
                 let row = |at: u32| (at, Some(row(vec![Content::Label(plain(&at.to_string()))])));
                 Content::Rows(ifpdf_view_commands::PanelRows {
+                    keys: Vec::new(),
+                    moved: None,
                     panel: "test.drawn".to_string(),
                     id: "long".to_string(),
                     count: 300,

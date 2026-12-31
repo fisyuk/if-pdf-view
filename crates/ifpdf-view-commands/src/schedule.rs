@@ -1554,7 +1554,7 @@ impl Session {
             };
             let held = store.cells_k1(&ifpdf_view_drawing::StoredLevel {
                 hash: open.document.hash(),
-                options: view.drawn().options(),
+                options: view.drawn_whole().options(),
                 page,
                 ppi,
             });
@@ -1626,7 +1626,7 @@ impl Session {
             },
             (1, view.ceiling()),
             &open.kept,
-            view.drawn(),
+            view.drawn_whole(),
             Cancel::new(),
         );
         let census = view.document.and_then(|id| self.info.get(&id));

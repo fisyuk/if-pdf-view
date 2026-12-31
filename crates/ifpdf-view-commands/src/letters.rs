@@ -1,14 +1,14 @@
 //! The live text under the Size Gauge's pointer:
 //! the page's runs read once a window in a job of their own kind, started at
 //! a poll where the gauge is in hand, whatever its snap switch, held for their key (the document's
-//! bytes, the page, the layers drawn), and asked by [`Session::gauge_letter`] at the tool's
+//! bytes, the page, the layers drawn, what is left out), and asked by [`Session::gauge_letter`] at the tool's
 //! pop-up alone, in default user space: the pointer's shown point taken to its home and through
 //! the inverse of the page's device matrix once, the runs' boxes left as held.
 
 use std::sync::Arc;
 
 use ifpdf_host::Cancel;
-use ifpdf_view_drawing::{DrawError, LayerChoice, LetterFont, LetterRun, Letters};
+use ifpdf_view_drawing::{DrawError, LayerChoice, LetterFont, LetterRun, Letters, PaintsOut};
 
 use super::{Kind, Running, Session, WindowId, draw_error, guarded};
 use crate::gauge::CLICK;
@@ -16,12 +16,14 @@ use crate::inks::Inks;
 use crate::jobs::{Job, JobError, JobResult, Jobs};
 use crate::view::{DrawState, View, apply, invert};
 
-/// What a page's runs are of: the document's bytes, the page, the layers drawn.
+/// What a page's runs are of: the document's bytes, the page, the layers drawn, what is left
+/// out.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LettersKey {
     document: [u8; 32],
     page: usize,
     layers: LayerChoice,
+    paints_out: PaintsOut,
 }
 
 /// A view's runs: the key of the list held or in flight, the list, and the
@@ -69,6 +71,7 @@ impl Session {
             document: open.document.hash(),
             page: view.page,
             layers: view.drawn().layers,
+            paints_out: view.paints_out(),
         })
     }
 
@@ -158,12 +161,13 @@ impl Session {
         };
         let document = open.document.clone();
         let (page, layers) = (key.page, key.layers.clone());
+        let paints_out = key.paints_out.clone();
         let generation = view.letters.generation;
         let handle = jobs.spawn(Job::new(move |stop| {
             let cancel = Cancel::new();
             let flag = cancel.clone();
             stop.on_stop(move || flag.cancel());
-            match guarded(|| Letters::new(&document, page, &layers, &cancel)) {
+            match guarded(|| Letters::without(&document, page, &layers, &paints_out, &cancel)) {
                 Ok(letters) => Ok(Box::new(letters)),
                 Err(DrawError::Canceled) => Err(JobError::Stopped),
                 Err(error) => Err(JobError::Failed(draw_error(&error))),

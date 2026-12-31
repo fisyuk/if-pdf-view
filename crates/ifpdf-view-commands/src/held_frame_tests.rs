@@ -1260,6 +1260,23 @@ fn a_profile_an_extension_gave_is_told_as_not_kept() {
     assert_eq!(bench.session.not_kept(), []);
     bench.session.take_back_on_open("strips.shop");
     assert_eq!(bench.session.not_kept(), lines);
+    // Beside it the pages with something left out, by their number.
+    let document = bench.session.shown_document(window).expect("a document");
+    let names =
+        ifpdf_view_drawing::testing::paint_names(&bench.session.documents[&document].document, 1);
+    let names: ifpdf_view_drawing::PaintNames = names.into_iter().collect();
+    let set = Some((names.clone(), wire::Native::new(names)));
+    (bench.session).leave_out(window, "strips.shop", document.0, 1, set);
+    let [line] = &bench.session.not_kept()[..] else {
+        panic!("one document")
+    };
+    let line = told(bench.registrar.text_tables(), line);
+    assert!(
+        line.contains(": 1 page with a hidden part, the simulation"),
+        "{line}"
+    );
+    (bench.session).take_back_left_out(window, "strips.shop", None);
+    assert_eq!(bench.session.not_kept(), lines);
     bench.session.take_back_profile(window, "strips.shop");
     assert_eq!(bench.session.not_kept(), []);
 
@@ -1353,6 +1370,7 @@ fn is_news(request: &wire::Request) -> bool {
         | R::Marks { .. }
         | R::Panel { .. }
         | R::Rows { .. }
+        | R::RowsAt { .. }
         | R::Offered { .. }
         | R::Window { .. }
         | R::SettingsTab { .. }

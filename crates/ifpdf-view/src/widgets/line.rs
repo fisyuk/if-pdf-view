@@ -256,6 +256,24 @@ impl Line {
         self.with(widget, Wide::Rest(least))
     }
 
+    /// How many parts it has: the place of the next one.
+    pub(crate) fn len(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Whether a child of it takes the rest of the width.
+    pub(crate) fn rests(&self) -> bool {
+        let rest = |part: &Part| matches!(part, Part::Widget(_, Wide::Rest(_)));
+        self.parts.iter().any(rest)
+    }
+
+    /// A child as wide as the others leave, at the place `at` among the parts.
+    pub(crate) fn rest_at(mut self, at: usize, widget: NewWidget<impl Widget + ?Sized>) -> Line {
+        let part = Part::Widget(widget.erased().to_pod(), Wide::Rest(0.0));
+        self.parts.insert(at.min(self.parts.len()), part);
+        self
+    }
+
     pub(crate) fn space(mut self, space: f64) -> Line {
         self.parts.push(Part::Space(space));
         self

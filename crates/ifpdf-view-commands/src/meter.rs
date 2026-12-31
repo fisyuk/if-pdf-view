@@ -1025,7 +1025,7 @@ impl Session {
             },
             false => Drawn {
                 images: view.images(),
-                ..view.read_as()
+                ..view.measured_as()
             },
         };
         let spots = census_spots(view.document.and_then(|id| self.info.get(&id)), page);

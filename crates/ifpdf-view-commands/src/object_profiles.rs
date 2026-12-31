@@ -14,7 +14,7 @@ use std::sync::Arc;
 use ifpdf_view_document::info::{Context, Pages};
 use ifpdf_view_document::{ColorFacts, ColorWalk, Document, FileInfo, NotRead, UnreadProfile};
 use ifpdf_view_drawing::{
-    Conversion, Drawn, ImageFilter, LayerChoice, LineWeight, ObjectProfiles, TileCache,
+    Conversion, Drawn, ImageFilter, LayerChoice, LineWeight, ObjectProfiles, PaintsOut, TileCache,
     kept_intent, output_key, simulation_sha256,
 };
 use schemars::JsonSchema;
@@ -324,6 +324,7 @@ impl Known {
                     lines: LineWeight::default(),
                     output: output_key(document),
                     media: document.shows_media(),
+                    paints_out: PaintsOut::default(),
                 };
                 for (page, notes) in cache.drawn_notes(document, &drawn) {
                     for profile in notes.profiles() {

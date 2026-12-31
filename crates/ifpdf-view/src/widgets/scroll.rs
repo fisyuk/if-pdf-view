@@ -85,6 +85,9 @@ pub(crate) struct Scroll<W: Widget + ?Sized> {
     /// The line of the caret in a text of many lines, in the content's coordinates, until the scroll
     /// has gone to it (`Scroll::on_action`).
     line: Option<(f64, f64)>,
+    /// How far the offset is to go together with what the content is to get at the next layout
+    /// ([`Scroll::moves`]).
+    moves: f64,
     /// Where in the thumb the pointer took hold, while it drags.
     grab: Option<f64>,
     /// The widget inside told of every scroll and layout.
@@ -141,6 +144,7 @@ impl<W: Widget + ?Sized> Scroll<W> {
             scrolled: 0.0,
             blanks: Default::default(),
             line: None,
+            moves: 0.0,
             grab: None,
             tell: None,
             dragged: None,
@@ -169,6 +173,11 @@ impl<W: Widget + ?Sized> Scroll<W> {
     /// How much of the offset the rule of what stays under the pointer has scrolled.
     pub(crate) fn scrolled(&self) -> f64 {
         self.scrolled
+    }
+
+    /// Whether the person drags the bar's thumb.
+    pub(crate) fn grabbed(&self) -> bool {
+        self.grab.is_some()
     }
 
     /// Whether the pointer is in an overlaid bar's strip.
@@ -304,6 +313,13 @@ impl<W: Widget + FromDynWidget + ?Sized> Scroll<W> {
     /// The drag in `list` has ended.
     pub(crate) fn leave(this: &mut WidgetMut<'_, Self>, list: WidgetId) {
         this.widget.dragged.take_if(|(of, _)| *of == list);
+    }
+
+    /// The rows inside are about to go down by `by`, and the offset with them: it waits for
+    /// the layout that brings them there, asked for by what changes them, for with one before the other
+    /// another row would come under the pointer between the two.
+    pub(crate) fn moves(this: &mut WidgetMut<'_, Self>, by: f64) {
+        this.widget.moves = by;
     }
 
     /// Scrolls down by `by`, as far as the content lets.
@@ -570,6 +586,7 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
+        self.offset = (self.offset + std::mem::take(&mut self.moves)).max(0.0);
         let mut height = |ctx: &mut LayoutCtx<'_>, width: f64| {
             let cross = Some(width.px());
             let auto = LenDef::MaxContent;

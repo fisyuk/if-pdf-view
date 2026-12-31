@@ -86,7 +86,7 @@ pub use arrangement::{
     TILE_MEMORY_MIB, TOOL_PICK, WINDOW_COMPARISON_BAR, WINDOW_DRAWER, WINDOW_SECTION, WINDOW_SIDE,
     WINDOW_TOOLBAR, WINDOW_WIDTH, visible_drawers, visible_sections,
 };
-pub use availability::{AbsentRow, Action, Availability, Offer, Unavailable};
+pub use availability::{AbsentRow, Action, Availability, Gray, Offer, Unavailable};
 pub use builtin::{
     ABOUT, BUILT_IN, BuiltIn, CLOSE_ALL_TABS, CLOSE_WINDOW, ENGLISH_TEXTS, HELP_LICENSES,
     HELP_NEWS, HELP_SHORTCUTS, HELP_SHOW, HELP_SITE, HelpSettings, MERGE_WINDOWS, MINIMIZE,
@@ -199,7 +199,7 @@ pub use session::repeat::{
     REPEAT_FAULTS, REPEAT_INK, REPEAT_LINES, REPEAT_ON, REPEAT_OVERHANG, REPEAT_OWN, REPEAT_SIZE,
     REPEAT_STAGGER, REPEAT_STEP, REPEAT_TRIM, RepeatBox, RepeatCopies,
 };
-pub use session::rows::{PanelRows, ROW_HEIGHT, RowsNear, ShowRow};
+pub use session::rows::{PanelRows, ROW_HEIGHT, RowsHeld, RowsMoved, RowsNear, ShowRow};
 pub use session::settings::{
     APP_CACHE_CLEAR, APP_CACHE_DISK, APP_CACHE_DISK_LOCATION, APP_CACHE_FREE, APP_CACHE_FREE_DISK,
     APP_CACHE_MEMORY, APP_CHANGED, APP_EXTENSION, APP_EXTENSIONS, APP_FILES, APP_FILES_INSIDE,

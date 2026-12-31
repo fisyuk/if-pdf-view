@@ -237,6 +237,11 @@ pub(crate) struct Branch {
 }
 
 impl Branch {
+    /// The row's parent stands at another index now.
+    pub(crate) fn move_parent(&mut self, to: Option<u32>) {
+        self.parent = to;
+    }
+
     /// Whether the row opens and closes.
     #[cfg(test)]
     pub(crate) fn opens(&self) -> bool {
@@ -1610,7 +1615,8 @@ pub(crate) fn build(
         Content::Palette(groups) => {
             let tools: Vec<_> = groups.iter().flat_map(|group| &group.items).collect();
             let current = tools.iter().position(|tool| tool.on);
-            let mut keys = strip::keys(&vec![true; tools.len()], current).into_iter();
+            let enabled: Vec<_> = tools.iter().map(|tool| tool.enabled).collect();
+            let mut keys = strip::keys(&enabled, current).into_iter();
             let mut palette = Vec::new();
             for group in groups {
                 let buttons = group.items.iter().map(|tool| {
@@ -1619,7 +1625,12 @@ pub(crate) fn build(
                     let button = IconButton::new(tool.icon, &name, tool.on, side, icon);
                     let note = tool.note.as_ref().map(|note| text(texts, note));
                     let button = button.in_palette(text(texts, &group.label), note);
-                    let button = NewWidget::new(button.keys(keys.next().unwrap_or_default()));
+                    let button = button.keys(keys.next().unwrap_or_default());
+                    let button = match tool.enabled {
+                        true => button,
+                        false => button.disabled(),
+                    };
+                    let button = NewWidget::new(button);
                     bound.push((button.id(), Bound::Run(tool.run.clone())));
                     button
                 });
@@ -2347,6 +2358,9 @@ pub(crate) fn build(
             let mut own_name = None;
             // What else a press on is one on the row: what holds its words, and words that do not name it.
             let mut title = Vec::new();
+            // Where the last square without words ends: such a one takes its own width and names
+            // nothing.
+            let mut bare = None;
             let apart = items.len() - usize::from(second.is_some()) - words.map_or(0, <[_]>::len);
             for (index, item) in items.iter().take(apart).enumerate() {
                 if index > 0 && pages.is_none() {
@@ -2434,23 +2448,35 @@ pub(crate) fn build(
 
                     Content::Swatch { color, label, run } => {
                         let label = text(texts, label);
-                        let square = square(texts, (color, &label), run, keys, bound);
+                        let mut square = square(texts, (color, &label), run, keys, bound);
                         inner.extend(run.is_some().then(|| square.id()));
-                        own_name.get_or_insert_with(|| label.clone());
-                        // The row's tooltip is its name's: the toolkit never asks the row.
-                        let (named_square, name) = swatch(square, label, 8.0, tooltip.clone());
-                        named.push(name);
-                        title.push(named_square.id());
-                        line.rest(named_square)
+                        if label.is_empty() {
+                            bare = Some(line.len() + 1);
+                            square.widget.set_tip(tooltip.clone());
+                            line.rigid(square)
+                        } else {
+                            own_name.get_or_insert_with(|| label.clone());
+                            // The row's tooltip is its name's: the toolkit never asks the row.
+                            let (named_square, name) = swatch(square, label, 8.0, tooltip.clone());
+                            named.push(name);
+                            title.push(named_square.id());
+                            line.rest(named_square)
+                        }
                     }
                     Content::Swatches { colors, label } => {
-                        let square = NewWidget::new(Swatch::of(colors, false));
+                        let mut square = NewWidget::new(Swatch::of(colors, false));
                         let label = text(texts, label);
-                        own_name.get_or_insert_with(|| label.clone());
-                        let (named_square, name) = swatch(square, label, 8.0, tooltip.clone());
-                        named.push(name);
-                        title.push(named_square.id());
-                        line.rest(named_square)
+                        if label.is_empty() {
+                            bare = Some(line.len() + 1);
+                            square.widget.set_tip(tooltip.clone());
+                            line.rigid(square)
+                        } else {
+                            own_name.get_or_insert_with(|| label.clone());
+                            let (named_square, name) = swatch(square, label, 8.0, tooltip.clone());
+                            named.push(name);
+                            title.push(named_square.id());
+                            line.rest(named_square)
+                        }
                     }
                     Content::Button { .. } if let Some(second) = second => {
                         let first = at_own_width(build(texts, item, false, bound));
@@ -2540,6 +2566,13 @@ pub(crate) fn build(
             let paged = pages.is_some();
             if let Some((switch, Some(buttons))) = pages {
                 line = line.rest(NewWidget::new(Pair::new(switch, buttons)));
+            }
+            // With nothing else to take the rest, the room after the last such square does, so that
+            // the row stays filled: what follows keeps to its right end. The row's tooltip is there.
+            if let Some(at) = bare.filter(|_| !line.rests()) {
+                let room = NewWidget::new(Elided::new("").tip(tooltip.clone()).heard(false));
+                title.push(room.id());
+                line = line.rest_at(at, room);
             }
             // A last mark keeps 8 to the row's right edge.
             if matches!(items.last(), Some(Content::Mark { .. })) {

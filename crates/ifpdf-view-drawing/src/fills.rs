@@ -529,6 +529,7 @@ impl Sums {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PaintsOut;
     use crate::dashes;
     use crate::geometry::Painted;
     use crate::{Drawn, EngineRender, Kept, LayerChoice, LineWeight, PlatesRequest, Render, Tile};
@@ -549,7 +550,14 @@ mod tests {
 
     fn painted(content: &str) -> Painted {
         let document = Document::open(page(content)).expect("the page opens");
-        Painted::of_lines(&document, 1, &LayerChoice::Document, &Cancel::new()).expect("the walk")
+        Painted::of_lines(
+            &document,
+            1,
+            &LayerChoice::Document,
+            &PaintsOut::default(),
+            &Cancel::new(),
+        )
+        .expect("the walk")
     }
 
     fn whole() -> Region {
@@ -854,8 +862,16 @@ mod tests {
         let pdf = crate::dashes::pdf([PAGE as usize; 2], list, &content);
         let document = Document::open(pdf).expect("the page opens");
         let cancel = Cancel::new();
-        let walk =
-            || Painted::of_lines(&document, 1, &LayerChoice::Document, &cancel).expect("the walk");
+        let walk = || {
+            Painted::of_lines(
+                &document,
+                1,
+                &LayerChoice::Document,
+                &PaintsOut::default(),
+                &cancel,
+            )
+            .expect("the walk")
+        };
         let time = least(|| {
             std::hint::black_box(walk());
         });
@@ -1115,7 +1131,8 @@ mod tests {
         let kept = Kept::with_cut_pages(&file, crate::KEPT_BYTES, crate::CUT_PAGE_BYTES);
         let walk = |document: &Document| {
             let layers = LayerChoice::Document;
-            (kept.walk(document, 1, &layers, &Cancel::new())).expect("the walk")
+            (kept.walk(document, 1, &layers, &PaintsOut::default(), &Cancel::new()))
+                .expect("the walk")
         };
         let _held = [walk(&file), walk(&file.under(Some(given)))];
         assert_eq!(kept.walks_started(), 1);
@@ -1431,7 +1448,13 @@ mod tests {
             assert!(tile.lines.is_none(), "{what}: no lines of View's");
             assert_eq!(tile.plates, plain.plates, "{what}");
             // The tools read the walk the tiles asked for.
-            let walk = kept.walk(&document, 1, &LayerChoice::Document, &Cancel::new());
+            let walk = kept.walk(
+                &document,
+                1,
+                &LayerChoice::Document,
+                &PaintsOut::default(),
+                &Cancel::new(),
+            );
             assert!(walk.is_ok(), "{what}: {walk:?}");
             assert_eq!(kept.walks_started(), 1, "{what}");
         }

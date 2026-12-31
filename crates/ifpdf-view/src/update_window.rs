@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::reopen::WRITING;
 use ifpdf_view_commands::updates::{
-    Checks, UPDATE_CANCEL, UPDATE_CHECK, UPDATE_CHECKS, UPDATE_DOWNLOAD, UPDATE_INSTALL,
+    BrokenBy, Checks, UPDATE_CANCEL, UPDATE_CHECK, UPDATE_CHECKS, UPDATE_DOWNLOAD, UPDATE_INSTALL,
     UPDATE_PAUSE, UpdateState, UpdateStep,
 };
 use ifpdf_view_commands::{
@@ -384,12 +384,12 @@ fn model(
             let on = button("update-continue", bare(UPDATE_DOWNLOAD));
             (lines, vec![cancel, on])
         }
-        UpdateState::Broken { at, refused } => {
+        UpdateState::Broken { at, by } => {
             let mut lines = coming();
-            let key = if *refused {
-                "update-unavailable"
-            } else {
-                "update-broken"
+            let key = match by {
+                BrokenBy::Connection => "update-broken",
+                BrokenBy::Server => "update-unavailable",
+                BrokenBy::Proxy => "update-proxy-later",
             };
             let wait = say.with(key, "number", seconds(*at, now));
             // The words before the seconds alone.

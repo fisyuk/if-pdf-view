@@ -1,6 +1,7 @@
 //! The client against a server and a proxy of its own.
 //!
 
+use std::io::{Read, Write};
 use std::sync::Arc;
 use std::sync::mpsc::channel;
 use std::thread;
@@ -8,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::{Blocked, Client, Failure, Limits, Method, Proxy};
 use crate::bench_tests::{
-    BODY, Does, Socks, cannot_judge, listen, office, proxy, socks, with_authority,
+    BODY, Does, Socks, cannot_judge, head, listen, office, proxy, socks, with_authority,
     without_authority,
 };
 use crate::choice::Sources;
@@ -72,9 +73,11 @@ fn a_refusal_on_the_way() {
     for (case, (scheme, port), blocked) in [
         ("407", http(407), Some(Blocked::ProxyPassword)),
         ("403", http(403), Some(Blocked::Proxy)),
-        ("408", http(408), None),
-        ("429", http(429), None),
-        ("502", http(502), None),
+        ("408", http(408), Some(Blocked::ProxyLater)),
+        ("429", http(429), Some(Blocked::ProxyLater)),
+        ("502", http(502), Some(Blocked::ProxyLater)),
+        // No later try gives this proxy the method.
+        ("501", http(501), Some(Blocked::Proxy)),
         (
             "a refused password",
             socks5(Socks::Password),
@@ -115,6 +118,42 @@ fn a_system_that_cannot_judge() {
             .expect("refused");
         let blocked = failure.blocked();
         assert_eq!(blocked, Some(Blocked::Certificate), "{has_verifier}");
+    }
+}
+
+/// `PATCH` (RFC 5789) arrives with its body and the length of it; without one it says it is empty.
+#[test]
+fn a_patch() {
+    let (tells, told) = channel();
+    let port = listen(move |mut stream| {
+        let head = head(&mut stream).to_ascii_lowercase();
+        let length = head
+            .split_once("\r\ncontent-length: ")
+            .and_then(|(_, rest)| rest.split_once('\r'))
+            .and_then(|(length, _)| length.parse().ok());
+        let mut body = vec![0; length.unwrap_or(0)];
+        stream.read_exact(&mut body).unwrap();
+        tells.send((head, length, body)).unwrap();
+        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+    });
+    let client = client("direct://".to_string(), with_authority());
+    let address = format!("http://127.0.0.1:{port}/a");
+    for sent in [Some("changed"), None] {
+        let length = sent.map(|sent| sent.len().to_string());
+        let headers: Vec<_> = length
+            .iter()
+            .map(|length| ("Content-Length", length.as_str()))
+            .collect();
+        let body = sent.map(|sent| Box::new(sent.as_bytes()) as Box<dyn Read>);
+        let answer = client
+            .send(Method::Patch, &address, &headers, body)
+            .unwrap();
+        assert_eq!(answer.status(), 204, "{sent:?}");
+        let (head, length, body) = told.recv_timeout(LIMIT).unwrap();
+        assert!(head.starts_with("patch /a http/1.1\r\n"), "{head}");
+        let sent = sent.unwrap_or_default().as_bytes();
+        assert_eq!(length, Some(sent.len()), "{head}");
+        assert_eq!(body, sent, "{head}");
     }
 }
 

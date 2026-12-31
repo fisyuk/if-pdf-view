@@ -235,6 +235,15 @@ fn two_files_blink_while_both_are_sharp() {
     assert_eq!(area(&of, b), area(&of, a), "at a resize");
     of.begin(b);
     of.stub.composites_gated.store(true, Ordering::SeqCst);
+    // Its look-up of the drawn tiles ends first: only its composite is left at work.
+    let mut start = crate::hang_tests::start();
+    while of.bench.session.view(b).expect("it").in_flight.is_some() || !of.bench.session.composes(b)
+    {
+        of.stub.open_all();
+        of.bench.session.poll(&of.bench.jobs);
+        start.polled(&of.bench.session, "it only composes");
+        std::thread::sleep(Duration::from_millis(1));
+    }
     of.bench.session.set_area(a, 1700.0, 2400.0, 1.0);
     of.bench.session.poll(&of.bench.jobs);
     let called = [a, b].map(|tab| of.bench.session.view(tab).expect("it").in_flight.is_some());

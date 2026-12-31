@@ -148,6 +148,8 @@ pub(crate) mod open_files;
 pub(crate) mod originals;
 #[path = "overlaps.rs"]
 pub(crate) mod overlaps;
+#[path = "paints_out.rs"]
+pub(crate) mod paints_out;
 #[path = "panel_window.rs"]
 pub(crate) mod panel_window;
 #[path = "pass.rs"]
@@ -686,7 +688,7 @@ struct Frame {
     seen: bool,
     /// What the long lists of its panels have places for, by panel ([`Session::set_rows_near`]):
     /// the list is the window's, so the tab turned to is asked for the places that stand.
-    rows_near: HashMap<String, rows::RowsNear>,
+    rows_near: rows::Places,
 }
 
 /// The tool in hand, with the check that is on: the two are tied.
@@ -766,6 +768,8 @@ pub struct Session {
     asking: HashMap<WindowId, file_question::Asking>,
     /// The files that go to a command, given while their windows' documents opened.
     given: Vec<given::Waiting>,
+    /// The files that come with the next one brought to a window ([`Session::bring_with`]).
+    with: Option<(WindowId, Vec<String>)>,
     /// The openings watched, and the number of the last watch.
     watched: Vec<given::Watched>,
     next_watch: u64,
@@ -1042,6 +1046,7 @@ impl Session {
             asking: HashMap::new(),
             objects: objects::Objects::default(),
             given: Vec::new(),
+            with: None,
             watched: Vec::new(),
             next_watch: 0,
             settings_folder: None,
@@ -2189,9 +2194,9 @@ impl Session {
 
     /// Whether the tool `id` can be taken in `window` now: its gate, if it has one, open.
     /// The one predicate of the toolbar's and the menus' graying, of `tool.pick`'s refusal and of
-    /// the hand's return.
+    /// the hand's return. A gray one ([`Session::gray`]) cannot.
     pub fn tool_available(&self, window: WindowId, id: &str) -> bool {
-        self.gates.get(id).is_none_or(|gate| gate(self, window))
+        !self.gray(id) && self.gates.get(id).is_none_or(|gate| gate(self, window))
     }
 
     /// Whether the command `id` has anything to act on in `window` now: not one of those that ask
@@ -2201,8 +2206,11 @@ impl Session {
     /// embedded profiles of CMYK objects where the document has none that differs; nor Arrange with
     /// one window; nor the link's with no window to link with, or none linked. The one
     /// predicate of the menus' and the toolbar's graying and of the window's run of a command, by a
-    /// key too.
+    /// key too. A gray one ([`Session::gray`]) has not, whatever it would act on.
     pub fn command_available(&self, window: WindowId, id: &str) -> bool {
+        if self.gray(id) {
+            return false;
+        }
         const SMOOTHS: [crate::CommandId; 2] = [smoothing::SMOOTHING, smoothing::SMOOTHING_SET];
         let smooths = || SMOOTHS.iter().any(|of| of.as_str() == id);
         if id == crate::viewing::RELOAD.as_str() {
@@ -2333,11 +2341,17 @@ impl Session {
     /// The one predicate of the switch: the command, tool or quality control tool `id` is
     /// offered, its extension on and itself not left out by the program
     /// ([`crate::Availability::withheld`], [`Session::set_site`]) nor by the system. Asked by
-    /// everything a window offers and by the registry's run.
+    /// everything a window offers and by the registry's run. A gray one ([`Session::gray`]) is
+    /// offered, to stand at its place, also where its extension is unavailable; the user's own
+    /// switch of that extension wins.
     pub fn offers(&self, id: &str) -> bool {
+        let stands = |extension: &str| {
+            self.extension_on(extension)
+                || self.gray(id) && !self.left_out(extension) && self.chosen(extension)
+        };
         !self.withheld(id)
             && !self.not_here().iter().any(|not| not.as_str() == id)
-            && (self.owners.get(id)).is_none_or(|extension| self.extension_on(extension))
+            && (self.owners.get(id)).is_none_or(|extension| stands(extension))
     }
 
     /// The commands this system cannot carry out: on Linux those of Window › Arrange, for on Wayland
@@ -2475,6 +2489,7 @@ impl Session {
         let Some(&tool) = self.tools.iter().find(|tool| **tool == id) else {
             return Err(Error::new("tool.unknown").arg("id", id));
         };
+        self.gray_tool(tool)?;
         if !self.offers(tool) {
             return Err(self.off_error(self.owner(tool).unwrap_or(tool)));
         }
@@ -2593,6 +2608,7 @@ impl Session {
         } else if holds_old && before != after {
             let kept = (self.hand_mut(window)).and_then(|hand| hand.kept.take());
             let back = kept
+                .filter(|kept| !self.gray(kept))
                 .and_then(|kept| self.tools.iter().copied().find(|tool| *tool == kept))
                 .unwrap_or(crate::HAND);
             self.take_tool(window, back, hand);
@@ -6288,6 +6304,13 @@ fn opened(
 ) -> JobResult {
     if stop.is_stopped() {
         return Err(JobError::Stopped);
+    }
+    // The engine opens a page tree with no pages; here such a file is one that does not open, so the
+    // document shown before stays.
+    if document.page_count() == 0 {
+        return Err(JobError::Failed(
+            Error::new("open.empty").arg("name", &name),
+        ));
     }
     let document = document.by_media(shows.whole).under(shows.given);
     // Here, off the interface's thread, which asks for swatches by the same link.

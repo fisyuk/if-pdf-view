@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::widgets::compare_bar::{CompareAct, CompareShown};
+use crate::widgets::compare_bar::{ButtonShown, CompareAct, CompareShown};
 use crate::widgets::notice::NoticeShown;
 use crate::widgets::tab_row::{TabAct, TabShown, TabsShown};
 use ifpdf_view_commands::display::DisplayColor;
@@ -2954,21 +2954,26 @@ impl Shell {
             let texts = self.registrar.text_tables();
             texts.get(&language, &key, args).unwrap_or(key.id)
         };
-        let worded = |id: CommandId| {
+        let button = |id: CommandId, on: bool| {
             let title = text(TextKey::command_title(id), &[]);
-            tooltip(&title, self.session.shortcuts().of_command(id.as_str()))
+            ButtonShown {
+                title: tooltip(&title, self.session.shortcuts().of_command(id.as_str())),
+                note: text(TextKey::command_description(id), &[]),
+                on,
+            }
         };
         let every = self.session.blink_every();
-        let seconds = (f64::from(every) / 1000.0).to_string();
+        let seconds = [("seconds", (f64::from(every) / 1000.0).to_string())];
         Some(CompareShown {
             name: text(TextKey::command_title(WINDOW_COMPARISON_BAR), &[]),
-            swap: worded(TAB_SWAP),
-            blink: worded(TAB_BLINK),
-            blinks: self.session.blinking(window).is_some(),
-            every_word: text(TextKey::message("compare-every"), &[]),
+            buttons: [
+                button(TAB_SWAP, false),
+                button(TAB_BLINK, self.session.blinking(window).is_some()),
+            ],
             every,
-            seconds: text(TextKey::message("compare-seconds"), &[("seconds", seconds)]),
+            seconds: text(TextKey::message("compare-seconds"), &seconds),
             speed: text(TextKey::message("menu-blink-speed"), &[]),
+            speed_tip: text(TextKey::message("compare-speed-tip"), &seconds),
         })
     }
 
@@ -3301,6 +3306,11 @@ impl Shell {
         !session.unsaved(of).is_empty() || session.saves_unsaved(of) || session.append_writes(of)
     }
 
+    /// Whether a Quit waits among the requests.
+    pub(crate) fn quit_asked(&self) -> bool {
+        self.requests.contains(&WindowRequest::Quit)
+    }
+
     pub(crate) fn take_requests(&mut self) -> Vec<WindowRequest> {
         std::mem::take(&mut self.requests)
     }
@@ -3391,6 +3401,21 @@ impl Shell {
         let key = TextKey::message("title-blink");
         let texts = self.registrar.text_tables();
         texts.get(&self.session.language(), &key, &args)
+    }
+
+    /// The command or tool `id` is offered and not gray: of what is no place in a menu, the toolbar
+    /// or the palette, where a gray one stands dimmed.
+    fn offered_now(&self, id: &str) -> bool {
+        self.session.offers(id) && !self.session.gray(id)
+    }
+
+    /// What the drawer's long list has as a refresh begins, told before [`Shell::frame`].
+    pub(crate) fn set_rows_held(
+        &mut self,
+        window: WindowId,
+        held: Option<ifpdf_view_commands::RowsHeld>,
+    ) {
+        self.session.set_rows_held(window, held);
     }
 
     /// What the frame of `window` shows; chords are written as `platform` writes them.
@@ -3596,7 +3621,7 @@ impl Shell {
                     _ => format!("panel:{id}"),
                 },
                 window: (spec.and_then(|spec| spec.window))
-                    .filter(|command| self.session.offers(command)),
+                    .filter(|command| self.offered_now(command)),
             }
         };
         let holding = self.session.holding(window);
@@ -4031,6 +4056,10 @@ impl Shell {
                 for (id, args) in self.session.layers_status(window) {
                     status.push(text(id, &args));
                 }
+                // The objects of the page an extension leaves out.
+                if let Some(id) = self.session.left_out_status(window) {
+                    status.push(text(id, &[]));
+                }
             }
             // The quality control tool that is on: why the page is dimmed, its first
             // tile pictures, drawn before the whole image is shown, included.
@@ -4077,7 +4106,7 @@ impl Shell {
         // again once it is on.
         for id in [ifpdf_view_commands::TAPE, ifpdf_view_commands::GAUGE] {
             if tool.is_none_or(|tool| tool.spec().id != id)
-                && self.session.offers(id)
+                && self.offered_now(id)
                 && let Some(aside) = self.kept.get(&(window, id))
             {
                 aside.overlay(&tool_view, &mut overlay);
@@ -4825,7 +4854,10 @@ mod tests {
         use crate::view::tests::{File, Stub, three_pages};
 
         /// Both formats and the command; its reader waits while the lock is held.
-        struct Pair(Arc<RwLock<()>>);
+        struct Pair(
+            Arc<RwLock<()>>,
+            Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        );
         impl wire::Guest for Pair {
             fn declare(&self) -> wire::Declaration {
                 let format = |id: &str, extensions: &[&str], gives| wire::FormatDecl {
@@ -4840,24 +4872,35 @@ mod tests {
                     id: id.clone(),
                     settings: json!({
                         "type": "object",
-                        "properties": { "path": { "type": "string" } },
+                        "properties": { "path": {} },
                     }),
                     output: json!({ "type": "object" }),
                     ..Default::default()
+                };
+                let all = |id: &str| wire::Gives::Command {
+                    id: id.to_string(),
+                    several: true,
+                };
+                let mark = wire::CommandDecl {
+                    id: "sample.mark".to_string(),
+                    ..load.clone()
                 };
                 wire::Declaration {
                     about: wire::About {
                         id: "sample".to_string(),
                         ..Default::default()
                     },
-                    commands: vec![load],
+                    commands: vec![load, mark],
                     formats: vec![
                         format(
                             "sample.plan",
                             &["plan", "both"],
-                            wire::Gives::Command { id },
+                            wire::Gives::Command { id, several: false },
                         ),
                         format("sample.both", &["both"], wire::Gives::Pages),
+                        format("sample.sheet", &["sheet"], all("sample.load")),
+                        format("sample.roll", &["roll"], all("sample.load")),
+                        format("sample.mark", &["mark"], all("sample.mark")),
                     ],
                     ..Default::default()
                 }
@@ -4868,7 +4911,10 @@ mod tests {
                 request: wire::Request,
             ) -> Result<wire::Response, wire::Failure> {
                 match request {
-                    wire::Request::Run { .. } => Ok(wire::Response::Output(json!({}))),
+                    wire::Request::Run { settings, .. } => {
+                        self.1.lock().unwrap().push(settings);
+                        Ok(wire::Response::Output(json!({})))
+                    }
                     wire::Request::Describe { .. } => {
                         let _free = self.0.read();
                         Err(wire::Failure::new("none"))
@@ -5001,12 +5047,14 @@ mod tests {
 
         let lock = Arc::new(RwLock::new(()));
         let of = Arc::clone(&lock);
+        let told = Arc::<std::sync::Mutex<Vec<serde_json::Value>>>::default();
+        let tells = Arc::clone(&told);
         let mut registrar = Registrar::new();
         (registrar.add(&ViewExtension)).expect("View's extension registers");
         registrar
             .guest_made(
                 Origin::BuiltIn,
-                Arc::new(move || Box::new(Pair(Arc::clone(&of)))),
+                Arc::new(move || Box::new(Pair(Arc::clone(&of), Arc::clone(&tells)))),
             )
             .expect("the formats register");
         let mut shell = Shell::new("ifPDF View", registrar, Arc::new(Stub), None, None)
@@ -5064,6 +5112,68 @@ mod tests {
             shell.settle();
         }
         std::fs::remove_file(&held).ok();
+
+        // the files of formats that ask for all, on the document shown and on one that
+        // still opens: one run with all of them in their order; what is left out; whether the
+        // document comes with them.
+        type Several<'a> = (&'a [&'a str], serde_json::Value, &'a [&'a str], bool);
+        let all = |names: &[&str]| -> serde_json::Value {
+            json!(
+                names
+                    .iter()
+                    .map(|name| folder.join(name))
+                    .collect::<Vec<_>>()
+            )
+        };
+        let rows: [Several<'_>; 6] = [
+            (&["b.sheet"], all(&["b.sheet"]), &[], false),
+            (
+                &["b.sheet", "a.sheet", "c.roll"],
+                all(&["b.sheet", "a.sheet", "c.roll"]),
+                &[],
+                false,
+            ),
+            (
+                &["b.sheet", "a.pdf", "a.sheet"],
+                all(&["b.sheet", "a.sheet"]),
+                &[],
+                true,
+            ),
+            (
+                &["b.sheet", "x.mark", "a.sheet"],
+                all(&["b.sheet", "a.sheet"]),
+                &["x.mark"],
+                false,
+            ),
+            (&["b.sheet", plan], all(&["b.sheet"]), &[plan], false),
+            // Without `several` the first alone, a string.
+            (
+                &[plan, "b.sheet", "e.plan"],
+                json!(folder.join(plan)),
+                &["b.sheet", "e.plan"],
+                false,
+            ),
+        ];
+        for opening in [false, true] {
+            for (files, path, left, comes) in &rows {
+                let row = format!("opening: {opening}, {files:?}");
+                let window = shell.open_window();
+                inside(&mut shell, window, "this-window");
+                shell.open_path(window, pdf.path(), CommandLine);
+                if !opening {
+                    shell.settle();
+                }
+                told.lock().unwrap().clear();
+                let from = if *comes { Dialog } else { Drop };
+                let group = shell.group(window, Came::new(paths(files), from));
+                assert_eq!(places(&group), sorted(files), "{row}: each path once");
+                assert_eq!(plain(&group.left), paths(left), "{row}");
+                shell.open_here(window, &group);
+                shell.settle();
+                let runs = std::mem::take(&mut *told.lock().unwrap());
+                assert_eq!(runs, [json!({ "path": path })], "{row}");
+            }
+        }
 
         // From outside View, by "Files from Other Programs": the files of each window, none for
         // the front one; the setting speaks of one document.
@@ -5891,13 +6001,16 @@ mod tests {
 
 
 
+
     #[test]
     fn the_given_profile_is_a_yellow_part() {
         use ifpdf_view_document::testing::{cmyk_profile, fields_for_pdf};
+        use ifpdf_view_drawing::{PaintNames, testing::paint_names};
         use ifpdf_view_extension as wire;
 
-        /// Gives its profile, or takes it back where it is none.
-        struct Giver;
+        /// Gives its profile, or takes it back where it is none; leaves the paints out of page 1 of
+        /// the document it is told, or none.
+        struct Giver(PaintNames);
         impl wire::Guest for Giver {
             fn declare(&self) -> wire::Declaration {
                 wire::Declaration {
@@ -5908,7 +6021,10 @@ mod tests {
                     },
                     commands: vec![wire::CommandDecl {
                         id: "giver.give".to_string(),
-                        settings: json!({ "type": "object", "properties": { "on": {} } }),
+                        settings: json!({
+                            "type": "object",
+                            "properties": { "on": {}, "hides": {}, "document": {} },
+                        }),
                         output: json!({ "type": "object" }),
                         ..Default::default()
                     }],
@@ -5933,9 +6049,18 @@ mod tests {
                     name: "Press 7, coated".to_string(),
                     icc: cmyk_profile("Press").into(),
                 });
+                let hides = settings["hides"] == json!(true);
+                let effect = match settings["document"].as_u64() {
+                    Some(document) => wire::Effect::LeftOut {
+                        document,
+                        page: 1,
+                        paints: hides.then(|| wire::Native::new(self.0.clone())),
+                    },
+                    None => wire::Effect::SimulationProfile { given },
+                };
                 Ok(wire::Response::Ran {
                     output: json!({}),
-                    effects: vec![wire::Effect::SimulationProfile { given }],
+                    effects: vec![effect],
                 })
             }
         }
@@ -5953,13 +6078,15 @@ mod tests {
         ] {
             let field: &[&str] = &["/P0 cs 0.2 0.4 0.6 0.1 sc"];
             let pdf = fields_for_pdf(intent, &[(&object, "")], &[field]);
+            let document = ifpdf_view_document::Document::open(pdf.clone()).expect("it opens");
+            let names: PaintNames = paint_names(&document, 1).into_iter().collect();
             let file = File::new("given-profile", &pdf);
             let mut registrar = Registrar::new();
             registrar
                 .add(&ViewExtension)
                 .expect("View's extension registers");
             registrar
-                .guest_module(Arc::new(|| Box::new(Giver)))
+                .guest_module(Arc::new(move || Box::new(Giver(names.clone()))))
                 .expect("the giver registers");
             let render = Arc::new(ifpdf_view_drawing::EngineRender);
             let mut shell =
@@ -5992,6 +6119,28 @@ mod tests {
                 Some(line)
             );
             assert_eq!(yellow(&mut shell, "giver.give", false).0, None);
+
+            // Another file, of three pages: a set stands whatever it names.
+            let pages = File::new("hidden-part", &three_pages());
+            shell.open_path(window, pages.path(), OpenFrom::CommandLine);
+            shell.settle();
+            let view = shell.session().view(window).expect("the window");
+            let document = view.document().expect("a document").0;
+            let mut told = |id: &str, settings: Value| {
+                let id = id.to_string();
+                shell.run(window, Invocation { id, settings });
+                shell.settle();
+                let shown = shell.shown(window);
+                assert_eq!(shown.status_warning, None);
+                shown.status.contains("Part of the page is hidden")
+            };
+            assert!(told(
+                "giver.give",
+                json!({ "document": document, "hides": true })
+            ));
+            assert!(!told("view.page.go", json!({ "page": 2 })));
+            assert!(told("view.page.go", json!({ "page": 1 })));
+            assert!(!told("giver.give", json!({ "document": document })));
         }
     }
 

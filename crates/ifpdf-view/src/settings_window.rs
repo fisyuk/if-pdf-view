@@ -44,6 +44,8 @@ use masonry::widgets::{Checkbox, Flex, Label};
 use tracing::{Span, trace_span};
 
 use crate::content::{self, Bound, ROW_GAP, Read};
+#[cfg(target_os = "macos")]
+use crate::frame::typed_into;
 use crate::frame::{
     Focus, areas, asked_by, closing_run, field_chord, of_field, step_in, stepped, typed_run,
 };
@@ -686,7 +688,7 @@ pub(crate) fn round(
 /// values waits for an open list alone, and a field with a typed text keeps it. The focus goes to
 /// the control at the same place of the body built anew, unless a field appears there that asks for
 /// it ([`appeared`]); from the list to a page and back, to the button back and to the page's own
-/// ([`focus_back`]).
+/// ([`focus_back`]); from what is gone with another tab, to the button of the tab that comes.
 pub(crate) fn refresh(
     tree: &mut (impl Tree + Focus),
     state: &mut State,
@@ -744,14 +746,7 @@ pub(crate) fn refresh(
         None => (false, false),
     };
     state.shown_mouse = mouse;
-    // What had the focus and goes with the tab gives it to what comes.
-    let held = !same_tab && {
-        let focused = tree.focused();
-        let bound: Vec<_> = (state.bound()).map(|(id, one)| (id, one.clone())).collect();
-        focused.is_some_and(|focused| {
-            bound.iter().any(|(id, _)| *id == focused) || areas(tree, &bound).contains(&focused)
-        })
-    };
+    let had_focus = !same_tab && tree.focused().is_some();
     if !same_tab {
         shut(tree, state);
     }
@@ -793,7 +788,6 @@ pub(crate) fn refresh(
     // The place is of the list the shown page stands for.
     state.place = place.filter(|_| page.is_some());
     let place = place.filter(|_| page.is_none() && state.tab == SettingsTab::Extensions);
-    let from_extensions = matches!(&last, Some((SettingsTab::Extensions, ..)));
     let mut focused = None;
     if let Some((_, _, old)) = last.as_ref().filter(|_| same_tab && !same_language) {
         focused = focused_control(tree, &state.bound, &controls(texts, old, &state.bound));
@@ -856,6 +850,9 @@ pub(crate) fn refresh(
             }
         });
     }
+    // What had the focus went with the tab, and the toolkit took the focus from it: what comes takes
+    // it.
+    let gone = had_focus && tree.focused().is_none();
     // The fields the tab had; another tab had none of them.
     let had = if same_tab {
         fields(&state.bound)
@@ -874,18 +871,18 @@ pub(crate) fn refresh(
             &control,
             before,
         );
-    } else if held && let Some(head) = &state.head {
+    } else if gone && let Some(head) = &state.head {
         tree.focus(head.back.0);
-    } else if held && from_extensions && state.tab == SettingsTab::Color {
-        // The button of an extension's rows there; the tab has no head to take the focus.
-        focus_tab(tree, SettingsTab::Color);
+    } else if gone {
+        // The tab has no head to take the focus.
+        focus_tab(tree, state.tab);
     }
     if let Some(left) = left.filter(|_| state.tab == SettingsTab::Extensions) {
         // The body is laid out by its own edit: the list has its height again.
         if let Some(place) = place {
             tree.edit(SCROLL, |mut scroll| Scroll::to(&mut scroll, place));
         }
-        if held {
+        if gone {
             focus_back(tree, &bound, &left, place.is_none());
         }
     }
@@ -1380,6 +1377,14 @@ pub(crate) fn closing(tree: &mut impl Tree, state: &State) -> Read {
         return Ok(shortcuts_page::take_name(tree, page));
     }
     closing_run(tree, state.bound.iter().map(|(id, bound)| (*id, bound)))
+}
+
+/// Whether a field of the window is typed into, the name of a shortcut set among them.
+#[cfg(target_os = "macos")]
+pub(crate) fn typing(tree: &impl Tree, state: &State) -> bool {
+    let naming = state.page.as_ref().and_then(shortcuts_page::naming);
+    let mut fields = (state.bound.iter().map(|(id, _)| *id)).chain(naming);
+    fields.any(|id| typed_into(tree, id))
 }
 
 /// The field whose list a key opens before the window's widgets see it: Alt+Down, with the focus in a
@@ -3925,6 +3930,7 @@ mod tests {
         use super::super::BODY;
         use super::*;
         use crate::view::Tree;
+        use crate::widgets::text_edit::TextBox;
         use crate::widgets::zoom_field::ZoomField;
 
         type Kept = Arc<Mutex<Value>>;
@@ -4472,6 +4478,35 @@ mod tests {
             );
             let widget = switch(&bench, "Names");
             assert_eq!(bench.harness.focused_widget_id(), Some(widget));
+        }
+
+        /// a tab that goes with the focus in it hands the focus to the button of the tab that
+        /// comes, from an extension's tab and from the keys' own page alike. Defect: the focus is on
+        /// nothing, and the next key goes nowhere.
+        #[test]
+        fn a_tab_gone_gives_the_focus_to_the_next_ones_button() {
+            let mut bench = shelves(json!({}));
+            let of_tab = control(&bench, "first.find");
+            assert!(bench.harness.render_root().focus_on(Some(of_tab)));
+            let off = json!({ "id": "first", "on": false });
+            command(&mut bench, "app.extension", off);
+            assert_eq!(bench.state.tab, SettingsTab::View);
+            let of_view = tab(&bench, SettingsTab::View);
+            let from_a_tab = bench.harness.focused_widget_id();
+
+            at_tab(&mut bench, "controls");
+            let find = bench.state.page.as_ref().expect("the keys' page").find();
+            let find = bench.harness.edit_widget_with_id(find, |mut field| {
+                let mut field = field.downcast::<TextBox>();
+                TextBox::text_mut(&mut field).ctx.widget_id()
+            });
+            assert!(bench.harness.render_root().focus_text(find));
+            command(&mut bench, "app.extensions", json!({}));
+            let of_extensions = tab(&bench, SettingsTab::Extensions);
+            assert_eq!(
+                [from_a_tab, bench.harness.focused_widget_id()],
+                [Some(of_view), Some(of_extensions)]
+            );
         }
 
         /// with the longest name of an extension in Russian, its author and the button: the

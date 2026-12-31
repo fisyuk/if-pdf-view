@@ -2486,7 +2486,12 @@ fn each_refusal_on_the_way_has_its_sentence() {
         let language = crate::Language::new(tag);
         let mut texts = crate::Texts::new();
         texts.add("view", &language, table).expect("View's texts");
-        let blocked = [Blocked::ProxyPassword, Blocked::Proxy, Blocked::Certificate];
+        let blocked = [
+            Blocked::ProxyPassword,
+            Blocked::Proxy,
+            Blocked::ProxyLater,
+            Blocked::Certificate,
+        ];
         let reasons = blocked.map(super::send::on_the_way);
         // The general sentence shows its reason.
         let general = |reason: &str| {

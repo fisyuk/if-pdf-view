@@ -2055,3 +2055,73 @@ fn a_turn_of_the_area_empties_the_list() {
         assert_eq!(codes(&bench.list()), [""; 0], "{on}, at rest");
     }
 }
+
+/// The engine, with the resolution of each call for plates and whether a set of paints goes with it.
+#[derive(Default)]
+struct Noting(Mutex<Vec<(u32, bool)>>);
+
+impl Render for Noting {
+    fn plates(&self, d: &Document, request: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+        let hides = !request.drawn.paints_out.is_empty();
+        self.0.lock().unwrap().push((request.ppi, hides));
+        EngineRender.plates(d, request)
+    }
+
+    fn composite(
+        &self,
+        d: &Document,
+        tile: &Tile,
+        inks: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
+        EngineRender.composite(d, tile, inks)
+    }
+
+    fn tints(&self, d: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        EngineRender.tints(d, equivalent)
+    }
+
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        EngineRender.from_lab(lab)
+    }
+
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        EngineRender.to_lab(color)
+    }
+
+    fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+        EngineRender.size(d, page)
+    }
+
+    fn raster(&self, d: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+        EngineRender.raster(d, page, ppi)
+    }
+
+    fn boxes(&self, d: &Document, page: usize) -> Result<PageBoxes, DrawError> {
+        EngineRender.boxes(d, page)
+    }
+}
+
+
+#[test]
+fn a_hidden_code_stays_in_the_list() {
+    let (render, stub) = (Arc::new(Noting::default()), Arc::new(Stub::default()));
+    let mut bench = Bench::with(render.clone(), stub, "codes-hidden", &codes_pdf());
+    let w = bench.window;
+    bench.pick(true);
+    bench.frame_page();
+    let (found, list) = (bench.session.codes_read(w, 1), bench.list());
+    assert_eq!(found.codes.len(), CODES.len());
+
+    let id = bench.session.views[&w].document().expect("a document");
+    let names = drawn::paint_names(&bench.session.documents[&id].document, 1);
+    let one: ifpdf_view_drawing::PaintNames = names.into_iter().take(1).collect();
+    let set = Some((one.clone(), wire::Native::new(one)));
+    render.0.lock().unwrap().clear();
+    bench.session.leave_out(w, "tests", id.0, 1, set);
+    bench.settle();
+    let asked = render.0.lock().unwrap().clone();
+    assert!(!asked.is_empty(), "the picture is drawn anew");
+    assert!(asked.iter().all(|(_, hides)| *hides), "{asked:?}");
+    assert!(Arc::ptr_eq(&found, &bench.session.codes_read(w, 1)));
+    assert_eq!(bench.list(), list);
+}

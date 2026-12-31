@@ -84,6 +84,7 @@ mod light;
 mod lines;
 mod notes;
 mod overview;
+mod paints_out;
 mod passes;
 mod print;
 mod screen;
@@ -128,6 +129,7 @@ pub use notes::{
     Reason, Repair, RepairReason,
 };
 pub use overview::{OVERVIEW, overview};
+pub use paints_out::{PaintNames, PaintsOut};
 pub use passes::next_window;
 pub use print::{Print, Table, print};
 #[cfg(any(test, feature = "testing"))]
@@ -313,20 +315,22 @@ impl Kept {
             .unwrap_or_default()
     }
 
-    /// The walk of `page` of `document` under `layers`, waited for until `cancel` is set: the one
-    /// somebody holds, else one started here.
+    /// The walk of `page` of `document` under `layers` without `paints_out`, waited for until `cancel`
+    /// is set: the one somebody holds, else one started here.
     pub fn walk(
         &self,
         document: &Document,
         page: usize,
         layers: &LayerChoice,
+        paints_out: &PaintsOut,
         cancel: &Cancel,
     ) -> Result<PageWalk, DrawError> {
-        self.joined(document, walk_key(document, page, layers), false, cancel)
+        let key = walk_key(document, page, layers, paints_out);
+        self.joined(document, key, false, cancel)
     }
 
     /// [`Kept::walk`] for a reader whose answer is the same under any layers
-    /// ([`Painted::ink_rings`]): any walk of the page does.
+    /// ([`Painted::ink_rings`]) and is the file's: any walk of the whole page does.
     pub fn walk_of_any_layers(
         &self,
         document: &Document,
@@ -334,7 +338,8 @@ impl Kept {
         layers: &LayerChoice,
         cancel: &Cancel,
     ) -> Result<PageWalk, DrawError> {
-        self.joined(document, walk_key(document, page, layers), true, cancel)
+        let key = walk_key(document, page, layers, &PaintsOut::default());
+        self.joined(document, key, true, cancel)
     }
 
     fn joined(
@@ -1087,6 +1092,14 @@ impl EngineRender {
             )
             .into());
         }
+        // Two pages may share one content, whose paints have the same names on both.
+        if !request.drawn.paints_out.fits(request.page) {
+            return Err(refused(
+                "draw.left_out",
+                "the paints left out are of another page".to_string(),
+            )
+            .into());
+        }
         let page = page_of(document, request.page)?;
         let raster = self.raster(document, request.page, request.ppi)?;
         let region = request.region;
@@ -1308,7 +1321,12 @@ fn walk_of(document: &Document, request: &PlatesRequest) -> Option<Arc<Walk<Pain
     if !has_walk(document, request) {
         return None;
     }
-    let key = walk_key(document, request.page, &request.drawn.layers);
+    let key = walk_key(
+        document,
+        request.page,
+        &request.drawn.layers,
+        &request.drawn.paints_out,
+    );
     let walked = walked(document, &key);
     match &request.kept {
         Some(kept) => Some(kept.walks.as_ref()?.take(key, walked)),
@@ -1316,11 +1334,18 @@ fn walk_of(document: &Document, request: &PlatesRequest) -> Option<Arc<Walk<Pain
     }
 }
 
-/// The key of the walk of `page` under `layers`: with the output for a page of lines alone.
-fn walk_key(document: &Document, page: usize, layers: &LayerChoice) -> walk::Key {
+/// The key of the walk of `page` under `layers` without `paints_out`: with the output for a page of
+/// lines alone.
+fn walk_key(
+    document: &Document,
+    page: usize,
+    layers: &LayerChoice,
+    paints_out: &PaintsOut,
+) -> walk::Key {
     let lines = document.made().is_some_and(|made| made.lines);
     let output = lines.then(|| output_key(document)).flatten();
-    (page, layers.clone(), output, document.shows_media())
+    let media = document.shows_media();
+    (page, layers.clone(), output, media, paints_out.clone())
 }
 
 /// What walks the page of `key` in `document`.
@@ -1328,16 +1353,16 @@ fn walked(
     document: &Document,
     key: &walk::Key,
 ) -> impl FnOnce(&Cancel) -> Result<Painted, DrawError> + Send + 'static {
-    let (document, (page, layers, ..)) = (document.clone(), key.clone());
+    let (document, (page, layers, _, _, paints_out)) = (document.clone(), key.clone());
     // One walk serves the drawer of lines and the tools: it tells the lines' colors and dashes too.
     let lines = document.made().is_some_and(|made| made.lines);
     move |cancel: &Cancel| {
         let walk = if lines {
             Painted::of_lines
         } else {
-            Painted::new
+            Painted::without
         };
-        walk(&document, page, &layers, cancel)
+        walk(&document, page, &layers, &paints_out, cancel)
     }
 }
 
@@ -1439,6 +1464,7 @@ fn request_options(
         options.render.color.spots = spots;
     }
     options.render.rough_window = request.rough;
+    options.render.left_out = request.drawn.paints_out.names().clone();
     Ok(options)
 }
 

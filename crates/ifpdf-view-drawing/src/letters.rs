@@ -13,7 +13,7 @@ use ifpdf_model::{Object, Page};
 use ifpdf_text::{AnnotationChoice, Glyph, Height, HeightFrom, Options, PageText, Run, page_text};
 use ifpdf_view_document::{Document, PROCESS, info::name as ink_name};
 
-use crate::{DrawError, LayerChoice, canceled, engine_of, page_of, refused};
+use crate::{DrawError, LayerChoice, PaintsOut, canceled, engine_of, page_of, refused};
 
 /// The glyphs a page's list may hold: the engine's note puts its default 2^22 at
 /// 1.5 GB when every show holds one glyph; a quarter of it held 420 MB while the walk ran on a page
@@ -87,6 +87,18 @@ impl Letters {
         layers: &LayerChoice,
         cancel: &Cancel,
     ) -> Result<Letters, DrawError> {
+        Letters::without(document, page, layers, &PaintsOut::default(), cancel)
+    }
+
+    /// [`Letters::new`] without the objects of `paints_out`: a show among them has no run, and what one
+    /// covers is not hidden by it.
+    pub fn without(
+        document: &Document,
+        page: usize,
+        layers: &LayerChoice,
+        paints_out: &PaintsOut,
+        cancel: &Cancel,
+    ) -> Result<Letters, DrawError> {
         let found = page_of(document, page)?;
         let mut options = Options::default();
         options.annotations = AnnotationChoice::WithoutMarkup;
@@ -96,6 +108,7 @@ impl Letters {
         options.limits.geometry.objects = SHOWN_OBJECTS;
         options.limits.geometry.points = SHOWN_POINTS;
         options.cancel = cancel.clone();
+        options.left_out = paints_out.names().clone();
         let text = page_text(engine_of(document)?, &found, &options).map_err(|error| {
             if canceled(cancel) {
                 DrawError::Canceled

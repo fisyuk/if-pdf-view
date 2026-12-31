@@ -16,8 +16,8 @@ use std::sync::{Arc, Weak};
 
 use ifpdf_host::Cancel;
 use ifpdf_view_drawing::{
-    Areas, DrawError, LayerChoice, PageBoxes, PageNote, PageWalk, Painted, Strokes, Widths,
-    wire_mask,
+    Areas, DrawError, LayerChoice, PageBoxes, PageNote, PageWalk, Painted, PaintsOut, Strokes,
+    Widths, wire_mask,
 };
 use ifpdf_view_extension::{AreaShapes, FillRule};
 use ifpdf_view_qc::snap::{FINE, Near, Of, Place, Spot, middle_box, side_box, snapped};
@@ -32,12 +32,14 @@ use crate::gauge::along;
 use crate::jobs::{Job, JobError, JobResult, Jobs};
 use crate::view::{DrawState, View, apply, invert};
 
-/// What a page's geometry is of: the document's bytes, the page, the layers drawn.
+/// What a page's geometry is of: the document's bytes, the page, the layers drawn, what is left
+/// out.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GeometryKey {
     document: [u8; 32],
     page: usize,
     layers: LayerChoice,
+    paints_out: PaintsOut,
 }
 
 /// A view's painted geometry: the key of the walk held or in flight, the walk's
@@ -106,6 +108,7 @@ impl Session {
             document: open.document.hash(),
             page: view.page,
             layers: view.drawn().layers,
+            paints_out: view.paints_out(),
         })
     }
 
@@ -245,12 +248,13 @@ impl Session {
         };
         let (document, kept) = (open.document.clone(), open.kept.clone());
         let (page, layers) = (key.page, key.layers.clone());
+        let paints_out = key.paints_out.clone();
         let generation = view.geometry.generation;
         let handle = jobs.spawn(Job::new(move |stop| {
             let cancel = Cancel::new();
             let flag = cancel.clone();
             stop.on_stop(move || flag.cancel());
-            match guarded(|| kept.walk(&document, page, &layers, &cancel)) {
+            match guarded(|| kept.walk(&document, page, &layers, &paints_out, &cancel)) {
                 Ok(painted) => Ok(Box::new(painted)),
                 Err(DrawError::Canceled) => Err(JobError::Stopped),
                 Err(error) => Err(JobError::Failed(draw_error(&error))),

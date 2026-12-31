@@ -1359,30 +1359,28 @@ impl Session {
         self.remake_shortcuts();
         self.switch_reader(id);
         if !on {
-            self.give_way(|owner| owner == id);
+            let ids = self.ids_of(id);
+            self.give_way(|of| ids.contains(of));
         }
         asked
     }
 
-    /// What the extensions `gone` have in hand and on gives way in every window: a tool to the
-    /// Hand, a quality control tool goes off.
+    /// The tools and quality control tools `gone`, by id, give way in every window: a tool in the
+    /// hand to the Hand, a quality control tool goes off.
     pub(crate) fn give_way(&mut self, gone: impl Fn(&str) -> bool) {
         for row in self.rows() {
             let Some(shown) = self.row_shown(row) else {
                 continue;
             };
             let tabs = self.row_tabs(row).to_vec();
-            let tool = self.tool(shown).and_then(|tool| self.owner(tool));
-            if tool.is_some_and(&gone) {
+            if self.tool(shown).is_some_and(&gone) {
                 let _ = self.pick_tool(shown, crate::viewing::HAND);
                 for tab in tabs.iter().filter(|tab| **tab != shown) {
                     self.clear_frame(*tab);
                 }
             }
             // The row's own first: the tab shown may have it off by its mode.
-            let off = |check: Option<&'static str>| {
-                (check.and_then(|check| self.owner(check))).is_some_and(&gone)
-            };
+            let off = |check: Option<&'static str>| check.is_some_and(&gone);
             let hand = off(self.hand(shown).and_then(|hand| hand.check));
             let of = |tab: &WindowId| off(self.view(*tab).and_then(|view| view.check));
             let ends: Vec<_> = tabs.into_iter().filter(of).collect();
@@ -1597,12 +1595,18 @@ impl Session {
         self.listing = Listing {
             lacking: Lacking::default(),
             icons,
+            titles: HashMap::new(),
             guests,
             refused,
             left_out,
         };
         self.set_availability(availability);
         self.tell_switches();
+    }
+
+    /// The words of the titles, English and Russian, of what a program may leave gray.
+    pub(crate) fn set_titles(&mut self, titles: HashMap<&'static str, [String; 2]>) {
+        self.listing.titles = titles;
     }
 
     /// Tells each guest its switch, which the jobs of its formats' readers look at.
@@ -1620,7 +1624,9 @@ impl Session {
     /// program lacks; under "Other extensions", only when there is one, each outside extension
     /// registered, then each refused. The first row ends with the buttons of the extension's pages of
     /// settings, if it has any ([`Session::page_buttons`]). A part of an extension has no row. What
-    /// cannot be used says why in place of what it does, over the buttons of its actions.
+    /// cannot be used says why in place of what it does, over the buttons of its actions. Under the
+    /// two rows of one that is on stands why the program leaves parts of it gray
+    /// ([`Session::gray_rows`]).
     fn extensions_content(&self) -> Vec<Content> {
         let mut list = Vec::new();
         let icon = |id: &str| self.listing.icons.get(id).copied().unwrap_or(Icon::NONE);
@@ -1637,6 +1643,9 @@ impl Session {
             let mut rows = self.extension_rows(id, icon(id), name, credit, line, switch);
             if let Some(Content::Row { items, .. }) = rows.first_mut() {
                 items.extend(self.page_buttons(id));
+            }
+            if self.extension_on(id) {
+                rows.extend(self.grays_told(id).flat_map(|group| self.gray_rows(group)));
             }
             rows
         };
@@ -1714,6 +1723,46 @@ impl Session {
         ]
     }
 
+    /// Why a group of an extension's commands and tools stands gray ([`crate::Gray`]): their names on a
+    /// dimmed line, one alike once and none where it is all the extension has, then the reason and
+    /// the buttons of its actions.
+    fn gray_rows(&self, group: &crate::Gray) -> Vec<Content> {
+        let Some(why) = &group.why else {
+            return Vec::new();
+        };
+        let russian = self.language() == Language::RUSSIAN;
+        let mut told = std::collections::BTreeSet::new();
+        let mut names: Vec<Text> = Vec::new();
+        for id in group.ids.iter().flatten() {
+            let words = (self.listing.titles.get(id)).map_or(*id, |[en, ru]| match russian {
+                true => ru.as_str(),
+                false => en.as_str(),
+            });
+            if !told.insert(words) {
+                continue;
+            }
+            let title = if self.tools.contains(id) {
+                TextKey::tool_title(id)
+            } else if self.checks.iter().any(|check| check.spec().id == *id) {
+                TextKey::check_title(id)
+            } else {
+                TextKey::command_title(crate::CommandId::new(id))
+            };
+            if !names.is_empty() {
+                names.push(Text::Plain(", ".to_string()));
+            }
+            names.push(Text::Key(title));
+        }
+        let line = |text: Text, dimmed| tab_row(vec![blank_mark(), Content::Label(text)], dimmed);
+        let mut rows = Vec::new();
+        if !names.is_empty() {
+            rows.push(line(Text::Join(names), true));
+        }
+        rows.push(line(why.reason.clone(), false));
+        rows.extend(self.action_rows(why));
+        rows
+    }
+
     /// The buttons of the pages of settings of the extension `id`, dimmed while it is off: "Settings…"
     /// for the only one, the page's title for each of more. One that is a tab of the window has none;
     /// one on the Color tab has it whatever the extension answers now.
@@ -1740,7 +1789,8 @@ impl Session {
 
     /// The buttons under a row of the Extensions tab, on one line: what the user may do about it.
     /// Where the extension a button leads to is off, unavailable or stopped it is dimmed, over what
-    /// that one refuses by: the extension of its command, or of the tab `app.settings` opens. The
+    /// that one refuses by: the extension of its command, or of the tab `app.settings` opens. One
+    /// whose command is gray ([`Session::gray`]) is dimmed with no words of its own. The
     /// reasons stand under the line in the buttons' order, one alike written once.
     fn action_rows(&self, why: &crate::Unavailable) -> Vec<Content> {
         let mut buttons = vec![blank_mark()];
@@ -1753,11 +1803,12 @@ impl Session {
             } else {
                 (self.owner(&action.run.id)).and_then(|id| self.guest(id))
             };
-            let refusal = leads_to.and_then(|guest| guest.refusal());
+            let gray = self.gray(&action.run.id);
+            let refusal = (leads_to.filter(|_| !gray)).and_then(|guest| guest.refusal());
             buttons.push(Content::Button {
                 label: action.label.clone(),
                 run: action.run.clone(),
-                enabled: refusal.is_none(),
+                enabled: refusal.is_none() && !gray,
                 tip: None,
             });
             if let Some(error) = refusal {
@@ -1870,6 +1921,9 @@ const VIEW_AUTHOR: &str = "ifPDF View";
 pub(crate) struct Listing {
     /// Each extension's icon: its first tool's, else its first quality control tool's.
     icons: HashMap<&'static str, Icon>,
+    /// The words of the titles of what may stand gray, by id, in English and in Russian
+    /// ([`Session::gray_rows`]).
+    titles: HashMap<&'static str, [String; 2]>,
     /// The registered guests; an outside one is a row of "Other extensions".
     pub(crate) guests: Vec<Arc<Hosted>>,
     /// The signed folders the loader refused.

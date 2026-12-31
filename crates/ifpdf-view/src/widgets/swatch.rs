@@ -7,6 +7,7 @@
 //! one of a choice of colors, in a cell with room for the
 //! ring of the chosen one, is a button with its color's name. One that opens the color picker says so
 //! to a screen reader, and one of a choice of colors is then a button, not a radio button.
+//! One without words in a list row shows the row's tooltip under a resting pointer.
 
 use masonry::accesskit::{Action, Node, Role};
 use masonry::core::{
@@ -23,6 +24,7 @@ use tracing::{Span, trace_span};
 use super::icon::{INK, Keys, presses};
 use super::ring;
 use super::sortable::THRESHOLD;
+use super::tip;
 
 /// A press on a clickable swatch: the swatch's top in the window, and its lower left there, under
 /// which the options bar's swatch opens its picker; the
@@ -65,6 +67,8 @@ pub(crate) struct Swatch {
     /// Its key is pressed on it. Enter's press closes the picker, and its release, by when the focus is
     /// back, is no press of the swatch.
     held: bool,
+    /// The text a resting pointer shows: its row's tooltip, where no words beside it show that.
+    tip: Option<String>,
 }
 
 impl Swatch {
@@ -84,6 +88,7 @@ impl Swatch {
             name: String::new(),
             keys: Keys::None,
             held: false,
+            tip: None,
         }
     }
 
@@ -107,6 +112,12 @@ impl Swatch {
             opens: said,
             ..self
         }
+    }
+
+    /// Shows `tip` under a resting pointer. Before the widget is added: the toolkit asks once whether it
+    /// takes a tooltip.
+    pub(crate) fn set_tip(&mut self, tip: Option<String>) {
+        self.tip = tip;
     }
 
     /// Pressed by its key or a screen reader: as by a click, but the focus comes back to it.
@@ -255,10 +266,23 @@ impl Widget for Swatch {
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
-        if let Update::FocusChanged(_) = event {
-            self.held = false;
-            ctx.request_render();
+        match event {
+            Update::FocusChanged(_) => {
+                self.held = false;
+                ctx.request_render();
+            }
+            // Not in a press or a drag held still: the pointer is then the swatch's.
+            Update::TooltipRequested(at) if !ctx.is_active() => {
+                if let Some(tip) = &self.tip {
+                    tip::show(ctx, tip, *at);
+                }
+            }
+            _ => {}
         }
+    }
+
+    fn accepts_tooltips(&self) -> bool {
+        self.tip.is_some()
     }
 
     fn register_children(&mut self, _ctx: &mut RegisterCtx<'_>) {}

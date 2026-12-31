@@ -26,6 +26,7 @@ use crate::surface::{
 };
 use crate::widgets::icon::INK;
 use crate::widgets::ring;
+use crate::widgets::tip::{self, Side, TipBox};
 
 /// The gray box's height over its width, and the least room between the page and its edge.
 const RATIO: f64 = 138.0 / 260.0;
@@ -474,6 +475,8 @@ pub(crate) struct ZoomSlider {
     keys: bool,
     /// How far a key or a screen reader moves the knob.
     step: f64,
+    /// Its tooltip, if it has one.
+    tip: Option<String>,
 }
 
 /// How far a key or a screen reader moves the knob, unless the slider has its own.
@@ -487,12 +490,20 @@ impl ZoomSlider {
             percent,
             keys: false,
             step: STEP,
+            tip: None,
         }
     }
 
     /// Its keys move the knob by `step` of the rail.
     pub(crate) fn step(self, step: f64) -> ZoomSlider {
         ZoomSlider { step, ..self }
+    }
+
+    /// The slider with a tooltip, which [`ZoomSlider::named`] gives: the toolkit asks once,
+    /// when a widget is added, whether it has one.
+    pub(crate) fn with_tip(self) -> ZoomSlider {
+        let tip = Some(String::new());
+        ZoomSlider { tip, ..self }
     }
 
     pub(crate) fn with_keys(self) -> ZoomSlider {
@@ -504,8 +515,15 @@ impl ZoomSlider {
         ctx.set_handled();
     }
 
-    /// [`ZoomSlider::set`], its name too.
-    pub(crate) fn named(this: &mut WidgetMut<'_, Self>, at: f64, name: &str, shown: &str) {
+    /// [`ZoomSlider::set`], its name and its tooltip too.
+    /// A tooltip that no longer tells the value goes.
+    pub(crate) fn named(this: &mut WidgetMut<'_, Self>, at: f64, [name, shown, tip]: [&str; 3]) {
+        if this.widget.tip.as_deref().is_some_and(|old| old != tip) {
+            this.widget.tip = Some(tip.to_string());
+            if let Some(shown) = this.ctx.get_attached_subwindow::<TipBox>() {
+                this.ctx.remove_subwindow(shown);
+            }
+        }
         if this.widget.name != name {
             this.widget.name = name.to_string();
             this.ctx.request_accessibility_update();
@@ -586,9 +604,18 @@ impl Widget for ZoomSlider {
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _: &mut PropertiesMut<'_>, event: &Update) {
-        if let Update::FocusChanged(_) = event {
-            ctx.request_render();
+        match (event, &self.tip) {
+            (Update::FocusChanged(_), _) => ctx.request_render(),
+            // Not in a drag held still: the value stands beside the slider.
+            (Update::TooltipRequested(_), Some(tip)) if !ctx.is_active() && !ctx.is_stashed() => {
+                tip::show_beside(ctx, tip, Side::Under, ctx.content_box());
+            }
+            _ => {}
         }
+    }
+
+    fn accepts_tooltips(&self) -> bool {
+        self.tip.is_some()
     }
 
     fn accepts_focus(&self) -> bool {

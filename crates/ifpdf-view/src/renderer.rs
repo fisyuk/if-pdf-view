@@ -861,6 +861,29 @@ pub(crate) fn thumbnail(width: u32, height: u32, rgba: &[u8], side: u32) -> (u32
     (w, h, pixels)
 }
 
+/// The picture of a scene by the card, as [`Checked`] draws a window's frame, without a window; RGBA. An
+/// error where there is no card, or where the processor drew the frame in its place.
+#[cfg(feature = "testing")]
+pub(crate) fn by_card(scene: &mut Scene, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    let headless = pollster::block_on(imaging_wgpu::request_headless_device())
+        .map_err(|error| format!("there is no card: {error}"))?;
+    let (device, queue) = (headless.device.clone(), headless.queue.clone());
+    if headless.adapter.get_info().device_type == wgpu::DeviceType::Cpu {
+        return Err("there is no card, only the system's software adapter".to_string());
+    }
+    let texture = checked::window_texture(&device, width, height);
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let mut checked = Checked::new(headless.adapter, headless.device, headless.queue)
+        .map_err(|error| error.to_string())?;
+    checked
+        .draw(scene, TextureViewTarget::new(&view, width, height))
+        .map_err(|error| error.to_string())?;
+    if checked.by_processor() {
+        return Err("the card left the frame empty, the processor drew it".to_string());
+    }
+    checked::pixels(&device, &queue, &texture)
+}
+
 /// A test's own graphics device, one at a time in the program: the software driver of Linux (Mesa
 /// 26.2.4, lavapipe) crashes now and then when two threads make and drop their devices together (20
 /// of 2845 runs of the two tests below; none of 3073 one after the other). Bind both parts: the

@@ -15,7 +15,7 @@ use ifpdf_view_commands::{
     JobId, JobOf, JobWhen, Key, Language, News, PictureAct, PictureDo, Registrar, Turn,
     WindowRequest,
 };
-use ifpdf_view_document::testing::{info_pdf, inks_pdf};
+use ifpdf_view_document::testing::{info_pdf, inks_pdf, pages_pdf};
 use ifpdf_view_extension as wire;
 use ifpdf_view_help::Added;
 use serde_json::{Value, json};
@@ -105,6 +105,7 @@ impl wire::Guest for Boards {
                 starts: Vec::new(),
                 gives: wire::Gives::Command {
                     id: "works.load".to_string(),
+                    several: false,
                 },
             }],
             ..Default::default()
@@ -1961,7 +1962,20 @@ struct Plan {
     changed: bool,
     /// The rows asked since the panel was asked last.
     asked: Vec<Range<u32>>,
+    /// The rows have lasting keys.
+    keys: bool,
+    /// The rows added at the top, the newest first: each a sheet [`ADDED`], its part its number.
+    added: u32,
+    /// The window whose list has these rows; that of any other has 40 more.
+    of: Option<u64>,
+    /// So many are added as the module is told of a document opened.
+    opened: u32,
+    /// A row over the list that runs `plan.pick` for [`BUTTON`].
+    button: bool,
 }
+
+const ADDED: u32 = 5_000_000;
+const BUTTON: Of = (6_000_000, 0);
 
 type Planned = Arc<Mutex<Plan>>;
 
@@ -1987,6 +2001,11 @@ impl Plan {
             wake: None,
             changed: false,
             asked: Vec::new(),
+            keys: false,
+            added: 0,
+            of: None,
+            opened: 0,
+            button: false,
         }
     }
 
@@ -2005,12 +2024,20 @@ impl Plan {
 
     /// Where a row stands among the open ones.
     fn index(&self, (sheet, part): Of) -> u32 {
+        if sheet == ADDED {
+            return self.added - 1 - part;
+        }
         let turned = self.turned.range(..sheet).count() as u32;
-        (sheet - turned) * self.of_sheet(self.open) + turned * self.of_sheet(!self.open) + part
+        let above = turned * self.of_sheet(!self.open) + self.added;
+        above + (sheet - turned) * self.of_sheet(self.open) + part
     }
 
     /// The row at `index`: by arithmetic between the sheets turned.
     fn at(&self, mut index: u32) -> Of {
+        if index < self.added {
+            return (ADDED, self.added - 1 - index);
+        }
+        index -= self.added;
         let (all, mut first) = (self.of_sheet(self.open), 0);
         for sheet in &self.turned {
             let before = (sheet - first) * all;
@@ -2028,15 +2055,27 @@ impl Plan {
         (first + index / all, index % all)
     }
 
+    /// Where the row of this key stands, if it is there.
+    fn found(&self, key: u64) -> Option<u32> {
+        let of = ((key / 1_000) as u32, (key % 1_000) as u32);
+        let there = match of {
+            (ADDED, part) => part < self.added,
+            (sheet, part) => part == 0 || self.is_open(sheet),
+        };
+        there.then(|| self.index(of))
+    }
+
     fn row(&self, of: Of) -> wire::Content {
         let (sheet, part) = of;
+        let level = if sheet == ADDED { 0 } else { part.min(1) };
         let name = match part {
+            part if sheet == ADDED => format!("Added {part}"),
             0 => format!("Sheet {}", sheet + 1),
             part => format!("Part {part} of sheet {}", sheet + 1),
         };
-        let folded = (part == 0).then(|| !self.is_open(sheet));
+        let folded = (part == 0 && sheet != ADDED).then(|| !self.is_open(sheet));
         let fold = wire::Content::Fold {
-            depth: part.min(1),
+            depth: level,
             folded,
             run: folded.map(|_| run("plan.fold", json!({ "sheet": sheet }))),
             label: plain("Parts"),
@@ -2053,9 +2092,9 @@ impl Plan {
             run: (!self.mute || part > 0).then(|| run("plan.pick", is(of))),
             context: None,
             tree: (!self.flat).then(|| wire::TreeItem {
-                level: 1 + part.min(1),
+                level: 1 + level,
                 expanded: folded.map(|folded| !folded),
-                parent: (self.parents && part > 0).then(|| match of {
+                parent: (self.parents && level > 0).then(|| match of {
                     (1, 400) => self.index((1, 401)),
                     _ => self.index((sheet, 0)),
                 }),
@@ -2138,7 +2177,17 @@ impl wire::Guest for Drafts {
                 }
                 Response::Output(json!({}))
             }
-            Request::Panel { .. } => {
+            Request::Opened { .. } => {
+                plan.added += plan.opened;
+                Response::Done
+            }
+            Request::RowsAt { keys, .. } => {
+                Response::RowsAt(keys.into_iter().map(|key| plan.found(key)).collect())
+            }
+            Request::Panel { window, .. } => {
+                if plan.of.is_some_and(|of| of != window) {
+                    plan.added = 40;
+                }
                 plan.asked.clear();
                 let line = |at| Content::Label(plain(&format!("Line {}", at + 1)));
                 let list = Content::Rows {
@@ -2147,7 +2196,17 @@ impl wire::Guest for Drafts {
                     height: ROW,
                     show: plan.show,
                 };
-                let lines = (0..plan.lines).map(line);
+                let button = plan.button.then(|| Content::Row {
+                    items: vec![Content::Label(plain("Button"))],
+                    selected: false,
+                    dimmed: false,
+                    tooltip: None,
+                    run: Some(run("plan.pick", is(BUTTON))),
+                    context: None,
+                    tree: None,
+                    hover: None,
+                });
+                let lines = (0..plan.lines).map(line).chain(button);
                 Response::Content(Some(match plan.lines {
                     0 => list,
                     _ => Content::List(lines.chain([list]).collect()),
@@ -2172,6 +2231,16 @@ impl wire::Guest for Drafts {
                     wake();
                 }
                 let row = |index| (index < there).then(|| plan.row(plan.at(index)));
+                if plan.keys {
+                    let keyed = |index| {
+                        let (sheet, part) = plan.at(index);
+                        wire::KeyedRow {
+                            key: u64::from(sheet) * 1_000 + u64::from(part),
+                            row: row(index),
+                        }
+                    };
+                    return Ok(Response::KeyedRows((from..to).map(keyed).collect()));
+                }
                 Response::Rows((from..to).map(row).collect())
             }
             _ => Response::Done,
@@ -2428,7 +2497,13 @@ fn a_long_list_by_the_bench() {
 
     // 9. A row brought into view, the focus where it was.
     let next = focus_next(&mut bench);
-    let show = |row: u32, request: u32| Some(wire::ShowRow { row, request });
+    let show = |row: u32, request: u32| {
+        Some(wire::ShowRow {
+            row,
+            request,
+            place: None,
+        })
+    };
     change(&shared, &mut bench, |plan| plan.show = show(250_000, 1));
     let view = whole(&shared, &mut bench, full - 1);
     in_middle(250_000, &view);
@@ -2449,6 +2524,35 @@ fn a_long_list_by_the_bench() {
     change(&shared, &mut bench, |plan| plan.show = show(9_000_000, 3));
     assert_eq!(whole(&shared, &mut bench, full - 1).end, 500_000);
 
+    // To the top: a row far away, one whole in view, one near the end with the pointer over
+    // the drawer, and once for each request.
+    let top = |row: u32, request: u32| {
+        let place = Some(wire::RowPlace::Top);
+        Some(wire::ShowRow {
+            row,
+            request,
+            place,
+        })
+    };
+    for (row, request) in [(100_000, 11), (100_003, 12)] {
+        change(&shared, &mut bench, |plan| plan.show = top(row, request));
+        let view = whole(&shared, &mut bench, full - 1);
+        assert_eq!(view.start, row);
+        // Its first pixels are in view, and the last of the row above are not.
+        bench.hover(row_of(&bench, sheet(row)).at([0.5, 0.05]));
+        let above = row_of(&bench, sheet(row - 1)).at([0.5, 0.95]);
+        assert!(catch_unwind(AssertUnwindSafe(|| bench.hover(above))).is_err());
+        bench.ran();
+    }
+    bench.wheel(row_of(&bench, sheet(100_005)), [0.0, -3.0 * ROW]);
+    let view = whole(&shared, &mut bench, full - 1);
+    assert_eq!(view.start, 100_006);
+    change(&shared, &mut bench, |_| {});
+    assert_eq!(whole(&shared, &mut bench, full - 1), view, "obeyed once");
+    change(&shared, &mut bench, |plan| plan.show = top(499_998, 13));
+    let end = whole(&shared, &mut bench, full).end;
+    assert_eq!(end, 500_000, "no room under the end");
+
     change(&shared, &mut bench, |plan| fold(plan, false));
     change(&shared, &mut bench, |plan| {
         fold(plan, true);
@@ -2467,6 +2571,177 @@ fn a_long_list_by_the_bench() {
         plan.show = show(200_000, 5);
     });
     in_middle(200_000, &whole(&shared, &mut bench, full - 1));
+}
+
+/// A list with keys, a tree or plain, beside the document `a.pdf` of `folder`, and how many of its rows
+/// are in view.
+fn keyed(folder: &Folder, plan: Plan) -> (Planned, Bench, usize) {
+    let (shared, mut bench) = planned(Plan { keys: true, ..plan });
+    bench.open(&folder.0.join("a.pdf"));
+    let full = in_view(&shared, &mut bench).len();
+    off(&mut bench);
+    (shared, bench, full)
+}
+
+/// The pointer out of the drawer.
+fn off(bench: &mut Bench) {
+    bench.hover(bench.document());
+    bench.ran();
+}
+
+fn top_of(bench: &Bench, of: Of) -> f64 {
+    bench.place(row_of(bench, of))[1]
+}
+
+/// Adds 40 rows above `of`: it stands at its pixel, 40 rows further down the list, and nothing runs.
+#[track_caller]
+fn stands(shared: &Planned, bench: &mut Bench, of: Of) {
+    let top = top_of(bench, of);
+    let index = shared.lock().unwrap().index(of);
+    bench.ran();
+    for more in [40, 0] {
+        change(shared, bench, |plan| plan.added += more);
+        assert_eq!(top_of(bench, of), top, "{of:?}");
+        assert_eq!(way(bench), [], "{of:?}");
+    }
+    assert_eq!(shared.lock().unwrap().index(of), index + 40);
+}
+
+/// rows added above a list with keys, by what the person has in hand.
+#[test]
+fn a_keyed_list_keeps_the_row_being_read() {
+    let folder = Folder::new("keys");
+    let flat = || Plan {
+        flat: true,
+        ..Plan::new(1_000)
+    };
+    let scroll = |bench: &mut Bench, from: Of, by: f64| {
+        bench.wheel(row_of(bench, from), [0.0, -by]);
+        off(bench);
+    };
+
+    // (a) In the middle, part of a row above the view.
+    let (shared, mut bench, full) = keyed(&folder, flat());
+    scroll(&mut bench, (0, 4), 250_000.0 * ROW + 7.0);
+    let view = whole(&shared, &mut bench, full);
+    off(&mut bench);
+    let first = shared.lock().unwrap().at(view.start + 1);
+    stands(&shared, &mut bench, first);
+
+    // (b) At the very top nothing is read: the rows added come into view.
+    let (shared, mut bench, _) = keyed(&folder, flat());
+    let top = top_of(&bench, (0, 0));
+    change(&shared, &mut bench, |plan| plan.added += 40);
+    assert_eq!(top_of(&bench, (ADDED, 39)), top);
+    let (shared, mut bench, _) = keyed(&folder, flat());
+    scroll(&mut bench, (0, 4), 1.0);
+    stands(&shared, &mut bench, (0, 1));
+
+    // (c) There too with the pointer on a row, and once it has left.
+    let (shared, mut bench, _) = keyed(&folder, flat());
+    bench.hover(row_of(&bench, (0, 4)));
+    stands(&shared, &mut bench, (0, 4));
+    let top = top_of(&bench, (0, 4));
+    bench.hover(bench.document());
+    assert_eq!(way(&mut bench), [("plan.leave".to_string(), (0, 4))]);
+    bench.settle();
+    assert_eq!(top_of(&bench, (0, 4)), top);
+
+    // (d) With the focus on a row in view, and on one far out of it.
+    let (shared, mut bench, _) = keyed(&folder, flat());
+    onto(&mut bench, (0, 2), (0, 3));
+    off(&mut bench);
+    stands(&shared, &mut bench, (0, 3));
+    bench.key(Key::Enter);
+    assert_eq!(picks(&mut bench), [(0, 3)]);
+    scroll(&mut bench, (0, 3), 100.0 * ROW);
+    let far = (0, 105);
+    stands(&shared, &mut bench, far);
+    bench.key(Key::Enter);
+    assert_eq!(picks(&mut bench), [(0, 3)]);
+
+    // (e) A button over the list, under the pointer, with a line more above it.
+    let (shared, mut bench, _) = keyed(
+        &folder,
+        Plan {
+            button: true,
+            ..flat()
+        },
+    );
+    scroll(&mut bench, (0, 4), 5.0);
+    let top = top_of(&bench, BUTTON);
+    bench.hover(row_of(&bench, BUTTON));
+    change(&shared, &mut bench, |plan| {
+        plan.lines += 1;
+        plan.added += 40;
+    });
+    assert_eq!(top_of(&bench, BUTTON), top);
+
+    // (f) A triangle held: all moves once it is let go.
+    let (shared, mut bench, _) = keyed(&folder, Plan::new(1_000));
+    let triangle = one(&bench.find("plan.fold", &json!({ "sheet": 0 })));
+    let tops = |bench: &Bench| [(0, 0), (0, 5)].map(|of| top_of(bench, of));
+    let before = tops(&bench);
+    bench.hold(triangle, Button::Primary, false);
+    change(&shared, &mut bench, |plan| plan.added += 40);
+    assert_eq!(tops(&bench), before);
+    assert_eq!(bench.find("plan.pick", &is((ADDED, 0))), []);
+    bench.let_go(triangle, Button::Primary, false);
+    assert_eq!(shared.lock().unwrap().turned, BTreeSet::from([0]));
+    assert_eq!(top_of(&bench, (0, 0)), before[0]);
+    row_of(&bench, (ADDED, 0));
+
+    // (g) A row asked for in the same answer is stronger.
+    let (shared, mut bench, full) = keyed(&folder, flat());
+    change(&shared, &mut bench, |plan| {
+        plan.added += 40;
+        plan.show = Some(wire::ShowRow {
+            row: 100_000,
+            request: 1,
+            place: Some(wire::RowPlace::Top),
+        });
+    });
+    assert_eq!(whole(&shared, &mut bench, full).start, 100_000);
+
+    // (h) A tree whose parts name their sheet's row.
+    let (shared, mut bench, _) = keyed(
+        &folder,
+        Plan {
+            parents: true,
+            ..Plan::new(1_000)
+        },
+    );
+    onto(&mut bench, (0, 4), (0, 5));
+    bench.hover(row_of(&bench, (0, 5)));
+    stands(&shared, &mut bench, (0, 5));
+    bench.key(Key::Left);
+    bench.key(Key::Enter);
+    assert_eq!(picks(&mut bench), [(0, 0)]);
+
+    // (i) The keys are of one document: another tab, and another file in the same one.
+    for tab in [true, false] {
+        let (shared, mut bench, full) = keyed(&folder, flat());
+        scroll(&mut bench, (0, 4), 100.0 * ROW);
+        let view = whole(&shared, &mut bench, full);
+        off(&mut bench);
+        let other = folder.0.join("c.pdf");
+        if tab {
+            let of = bench.window().0;
+            shared.lock().unwrap().of = Some(of);
+            bench.open_tab(&other);
+        } else {
+            shared.lock().unwrap().opened = 40;
+            bench.open(&other);
+        }
+        assert_eq!(shared.lock().unwrap().added, 40, "tab: {tab}");
+        for _ in 0..2 {
+            // The row of tabs takes the last row's place.
+            let now = whole(&shared, &mut bench, full);
+            assert_eq!(now.start, view.start, "tab: {tab}");
+            assert_eq!(view.end - now.end, u32::from(tab), "tab: {tab}");
+            off(&mut bench);
+        }
+    }
 }
 
 /// The rows picked since the last question.
@@ -2603,6 +2878,7 @@ fn the_parent_far_above_in_a_long_tree() {
             plan.show = Some(wire::ShowRow {
                 row: index,
                 request: 1,
+                place: None,
             });
         });
         onto(&mut bench, (own.0, own.1 - 1), own);
@@ -2657,4 +2933,54 @@ fn a_sheet_that_runs_nothing_keeps_the_focus_by_its_own_key() {
     folds(&mut bench);
     bench.key(Key::Enter);
     assert_eq!(way(&mut bench), [], "nor a neighbor");
+}
+
+/// The document's area as pixels, with the place of the page on them: a rectangle of the page stands
+/// where the page's corner and the ppi put it, the page whole in the window and larger than it.
+#[test]
+fn the_area_tells_where_the_page_stands() {
+    let folder = Folder::new("area");
+    let file = folder.0.join("red.pdf");
+    // 60 points from the left of the page and 50 from its top, 30 wide and 20 high.
+    let page = ("<< >>".to_string(), b"0 1 1 0 k 60 130 30 20 re f".to_vec());
+    std::fs::write(&file, pages_pdf(300.0, 200.0, &[page])).expect("the PDF is written");
+    let app = App::new(Identity::new("area-view", "Area", "1.0"));
+    let mut bench = Bench::new(app, (900, 700), 2.0);
+    bench.open(&file);
+    let mut ppis = Vec::new();
+    for zoom in ["opened", "near"] {
+        if zoom == "near" {
+            let view = bench.session().view(bench.window()).expect("a view");
+            let on = |at| view.area_point(at).expect("a page");
+            let ([left, top], [right, bottom]) = (on([50.0, 40.0]), on([110.0, 80.0]));
+            let sides = json!({ "left": left, "top": top, "right": right, "bottom": bottom });
+            bench.run("view.zoom.rect", sides);
+        }
+        let area = bench.surface();
+        let [wide, high] = area.size.map(|side| side as usize);
+        assert_eq!(area.rgb.len(), 3 * wide * high);
+        let red = |at: &usize| {
+            let pixel = &area.rgb[3 * at..][..3];
+            pixel[0] > 150 && pixel[1] < 100 && pixel[2] < 100
+        };
+        let (mut x, mut y) = ([usize::MAX, 0], [usize::MAX, 0]);
+        for at in (0..wide * high).filter(red) {
+            let (column, row) = (at % wide, at / wide);
+            x = [x[0].min(column), x[1].max(column + 1)];
+            y = [y[0].min(row), y[1].max(row + 1)];
+        }
+        let points = |axis: usize, at: f64| area.corner[axis] + at * area.ppi / 72.0;
+        let want = [
+            points(0, 60.0),
+            points(0, 90.0),
+            points(1, 50.0),
+            points(1, 70.0),
+        ];
+        for (found, want) in [x[0], x[1], y[0], y[1]].into_iter().zip(want) {
+            let off = (found as f64 - want).abs();
+            assert!(off <= 1.0, "{zoom}: a side at {found}, not {want}");
+        }
+        ppis.push(area.ppi);
+    }
+    assert!(ppis[1] > 2.0 * ppis[0], "two zooms: {ppis:?}");
 }

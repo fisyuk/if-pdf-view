@@ -422,13 +422,13 @@ fn drawing(
 impl View {
     /// Whether the window shows its page as the file has it, which is how a page is drawn in small of
     /// the view's document, `document`: every ink as the file gives it, on white, from the front, with
-    /// the file's layers and profiles, and nothing made of the picture. The weight of lines is a look
-    /// and does not count.
+    /// the file's layers and profiles, no object left out, and nothing made of the picture. The weight
+    /// of lines is a look and does not count.
     fn as_filed(&self, document: &Document) -> bool {
         if self.treatment.is_some()
             || self.trial.is_some()
             || self.repeats()
-            || self.read_as() != filed(document)
+            || self.measured_as() != filed(document)
         {
             return false;
         }

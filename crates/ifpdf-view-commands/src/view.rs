@@ -979,6 +979,8 @@ pub struct View {
     /// while the file's own profile is in force: both set by [`crate::session`]'s `simulation` alone.
     pub(crate) given: Option<Gift>,
     pub(crate) output: Option<[u8; 32]>,
+    /// What extensions leave out of the pages: set by [`crate::session`]'s `paints_out` alone.
+    pub(crate) paints_out: crate::session::paints_out::Sets,
     /// The page is drawn by its whole media box: the wish of [`View::whole_media`] where the document
     /// has a page that is cropped.
     pub(crate) media: bool,
@@ -1274,6 +1276,8 @@ impl View {
             sides: _,
             die: _,
             die_generation: _,
+            // The names are of the old version's operators.
+            paints_out: _,
         } = old;
         let mut inks = self.inks.set_as(inks);
         if crossing.inks_shown {
@@ -1363,6 +1367,7 @@ impl Default for View {
             whole_media: false,
             given: None,
             output: None,
+            paints_out: Default::default(),
             media: false,
             mode: Mode::Preview,
             check: None,
@@ -1790,15 +1795,15 @@ impl View {
         (self.treatment.as_deref()).map_or(ImageFilter::Document, |treatment| treatment.images)
     }
 
-    /// How the window draws its page, its look: the view's layers, [`View::images`] and, on a page of
-    /// lines alone, their weight on the display the window stands on now. A picture is asked by
-    /// [`View::drawn_at`].
-    pub(crate) fn drawn(&self) -> Drawn {
+    /// How the window draws its page, its look: the view's layers, what an extension leaves out of the
+    /// page shown, [`View::images`] and, on a page of lines alone, their weight on the display the
+    /// window stands on now. A picture is asked by [`View::drawn_at`].
+    pub fn drawn(&self) -> Drawn {
         let lines = self.lines.then(|| self.line_width.weight(self.area.scale));
         Drawn {
             images: self.images(),
             lines: lines.unwrap_or_default(),
-            ..self.read_as()
+            ..self.measured_as()
         }
     }
 
@@ -1824,8 +1829,9 @@ impl View {
         (self.page, self.ppi(), self.picture_drawn().lines)
     }
 
-    /// How the page is drawn for what reads its plates, whatever the window's tool: the view's
-    /// layers and profiles, the file's filter of images and the thinnest lines.
+    /// How a page is drawn for what reads the file by its plates, whatever the window's tool: the
+    /// view's layers and profiles, the file's filter of images and the thinnest lines, and nothing left
+    /// out. What is measured on the picture goes by [`View::measured_as`].
     pub(crate) fn read_as(&self) -> Drawn {
         Drawn {
             layers: self.layers.choice.clone(),

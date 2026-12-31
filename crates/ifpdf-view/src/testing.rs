@@ -33,6 +33,7 @@ use masonry::core::{
 };
 use masonry::dpi::PhysicalPosition;
 use masonry::kurbo::{Point, Rect, Vec2};
+use masonry::peniko::Color;
 use masonry_testing::{PRIMARY_MOUSE, TestHarness, TestHarnessParams};
 use serde_json::Value;
 use tracing::level_filters::LevelFilter;
@@ -46,6 +47,7 @@ use crate::keys::{Presses, TextMenu};
 use crate::menu::Platform;
 use crate::panel_window::{self, PanelRoot};
 use crate::program_log;
+use crate::renderer::{by_card, composed};
 use crate::settings_window::{self, SettingsRoot};
 use crate::shell::groups::Came;
 use crate::shell::{FrameShown, Input, OpenFrom, Shell};
@@ -275,6 +277,19 @@ pub struct SettingsBench<'a> {
 pub struct PanelBench<'a> {
     bench: &'a mut Bench,
     panel: &'static str,
+}
+
+/// The document's area as drawn ([`Bench::surface`]).
+pub struct SurfacePicture {
+    /// The sides in pixels of the display.
+    pub size: [u32; 2],
+    /// Three bytes a pixel, row by row.
+    pub rgb: Vec<u8>,
+    /// Where the page's top left corner stands, in pixels from the area's; off it where the page is
+    /// larger than the area.
+    pub corner: [f64; 2],
+    /// Pixels of the display on an inch of the page.
+    pub ppi: f64,
 }
 
 /// A widget of a window; gone once what holds it is built anew.
@@ -654,9 +669,53 @@ impl Bench {
         found_hover(&self.harness, bound, id, settings)
     }
 
+    /// Where the widget's top left corner stands in the window, logical pixels.
+    pub fn place(&self, of: Found) -> [f64; 2] {
+        let widget = self.harness.get_widget_with_id(of.widget);
+        let place = widget.ctx().window_transform() * Point::ZERO;
+        [place.x, place.y]
+    }
+
     /// The document's area.
     pub fn document(&self) -> Found {
         Found::new(self.harness.get_widget(view::SURFACE).id())
+    }
+
+    /// The document's area as the window draws it now. Panics with no document.
+    pub fn surface(&mut self) -> SurfacePicture {
+        let place = rect(self, self.document().widget);
+        let picture = Picture::of(&mut self.harness, place);
+        self.surface_of(picture)
+    }
+
+    /// The same by the graphics card, without a window. An error where there is no card, or where it
+    /// left the frame to the processor.
+    pub fn surface_by_card(&mut self) -> Result<SurfacePicture, String> {
+        let place = rect(self, self.document().widget);
+        let scale = self.harness.render_root().scale_factor();
+        let size = self.harness.window_size();
+        let (plan, _) = self.harness.redraw();
+        let mut scene = composed(&plan, Color::BLACK, scale, size.width, size.height);
+        let rgba = by_card(&mut scene, size.width, size.height)?;
+        let picture = Picture::cut(&rgba, [size.width, size.height], scale, place);
+        Ok(self.surface_of(picture))
+    }
+
+    fn surface_of(&mut self, picture: Picture) -> SurfacePicture {
+        let place = rect(self, self.document().widget);
+        let view = self.session().view(self.window).expect("the window's view");
+        let corner = view.area_point([0.0, 0.0]).expect("a page");
+        let (scale, ppi) = (view.area().scale, 72.0 * view.level());
+        // A picture begins at the whole pixel the place stands in.
+        let into = |from: f64, at: f64| (from * scale).fract() + at * scale;
+        let corner = [into(place.x0, corner[0]), into(place.y0, corner[1])];
+        let Picture { size, rgb } = picture;
+        SurfacePicture {
+            size,
+            rgb,
+            corner,
+            ppi,
+        }
     }
 
     /// A picture of a panel, in its section or drawer; it has no command to be found by. Panics
@@ -1550,7 +1609,13 @@ impl Picture {
     pub(crate) fn of<R: Widget>(harness: &mut TestHarness<R>, place: Rect) -> Picture {
         let scale = harness.render_root().scale_factor();
         let picture = harness.render();
-        let (wide, high) = (picture.width() as usize, picture.height() as usize);
+        let size = [picture.width(), picture.height()];
+        Picture::cut(picture.as_raw(), size, scale, place)
+    }
+
+    /// The place's part of a window's pixels, RGBA.
+    fn cut(rgba: &[u8], size: [u32; 2], scale: f64, place: Rect) -> Picture {
+        let [wide, high] = size.map(|side| side as usize);
         let pixels = |from: f64, to: f64, most: usize| {
             let [from, to] = [(from * scale).floor(), (to * scale).ceil()];
             (from.max(0.0) as usize)..(to as usize).min(most)
@@ -1564,7 +1629,7 @@ impl Picture {
             rgb: Vec::with_capacity(3 * columns.len() * rows.len()),
         };
         for row in rows {
-            let line = &picture.as_raw()[4 * (row * wide + columns.start)..][..4 * columns.len()];
+            let line = &rgba[4 * (row * wide + columns.start)..][..4 * columns.len()];
             let line = line.as_chunks::<4>().0.iter().flat_map(|pixel| &pixel[..3]);
             now.rgb.extend(line);
         }
@@ -1708,6 +1773,8 @@ fn apply_by(bench: &mut Bench, turns: &mut Turns) {
         bench.shell.settle();
         let shown = bench.shell.shown(bench.window);
         view::refresh(&mut bench.harness, &shown, bench.shell.texts());
+        let (window, state) = (bench.window, &mut bench.state);
+        frame::tell_rows(&mut bench.harness, &mut bench.shell, window, state);
         let mut data = data(bench);
         frame::light(&mut bench.harness, &mut data, &mut bench.state);
         let left = refresh(
@@ -1893,6 +1960,8 @@ pub(crate) fn round(bench: &mut Bench) -> bool {
         &bench.shell.shown(bench.window),
         bench.shell.texts(),
     );
+    let (window, state) = (bench.window, &mut bench.state);
+    frame::tell_rows(&mut bench.harness, &mut bench.shell, window, state);
     let mut data = data(bench);
     frame::light(&mut bench.harness, &mut data, &mut bench.state);
     let left = refresh(
@@ -2571,6 +2640,7 @@ command-acme-paint = Paint
         /// The built-in extensions it names as it registers.
         pub(crate) built_in: Vec<&'static str>,
         pub(crate) unavailable: Vec<&'static str>,
+        pub(crate) gray: Vec<ifpdf_view_commands::Gray>,
     }
 
     /// Why it says an extension cannot be used.
@@ -2614,6 +2684,10 @@ command-acme-paint = Paint
 
         fn withheld(&self) -> Vec<&'static str> {
             self.0.lock().expect("no panic held it").withheld.clone()
+        }
+
+        fn gray(&self) -> Vec<ifpdf_view_commands::Gray> {
+            self.0.lock().expect("no panic held it").gray.clone()
         }
 
         fn pages_of_view(&self) -> Vec<&'static str> {

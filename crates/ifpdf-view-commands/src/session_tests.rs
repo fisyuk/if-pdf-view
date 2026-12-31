@@ -1479,22 +1479,19 @@ fn broken_inputs_are_messages() {
     let told = log(&bench);
     let told = told.iter().rfind(|event| event.name == "document");
     assert_eq!(told.and_then(|e| e.text("cause")), Some("pdf.malformed"));
-    bench.open(&empty);
-    bench.session.settle(&bench.jobs);
-    // The engine refuses a page tree with no pages at opening ("pdf.malformed: no pages in the
-    // page tree"), so the case ends in the engine's refusal, not in `open.empty`.
-    assert_eq!(
-        bench.message(),
-        Some("open.pdf"),
-        "{:?}",
-        bench.view().message()
-    );
-    assert!(bench.view().shown().is_none(), "nothing is drawn");
     bench.open(&three);
     bench.session.settle(&bench.jobs);
     assert_eq!(bench.message(), None);
     assert_eq!((bench.view().page(), bench.view().pages()), (1, 3));
     assert!(bench.view().shown().is_some(), "page 1 is drawn");
+    // The engine opens a page tree with no pages: the refusal is View's, and the
+    // document shown before stays.
+    let before = bench.view().document();
+    bench.open(&empty);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(bench.message(), Some("open.empty"));
+    assert_eq!((bench.view().document(), bench.view().pages()), (before, 3));
+    assert!(bench.view().shown().is_some(), "page 1 still shows");
 
     let stub = Stub::new(A4, false);
     let mut bench = Bench::new(stub.clone(), 2);

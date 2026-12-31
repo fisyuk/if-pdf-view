@@ -1220,9 +1220,14 @@ fn run_rename(name: String) -> Invocation {
     }
 }
 
+/// The field of a shortcut set's name, while one is being named.
+pub(crate) fn naming(page: &Page) -> Option<WidgetId> {
+    Some(page.bar.as_ref().filter(|bar| bar.shown.naming)?.parts[0])
+}
+
 /// The name typed and not taken yet, as at leaving its field; the field's edit ends.
 pub(crate) fn take_name(tree: &mut impl Tree, page: &Page) -> Option<Invocation> {
-    let field = page.bar.as_ref().filter(|bar| bar.shown.naming)?.parts[0];
+    let field = naming(page)?;
     let name = tree.edit_id(field, |mut field| {
         ZoomField::take(&mut field.downcast::<ZoomField>())
     });

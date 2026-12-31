@@ -292,7 +292,7 @@ pub(crate) mod tests {
                     ..Default::default()
                 }],
                 formats: vec![
-                    format("plan", wire::Gives::Command { id }),
+                    format("plan", wire::Gives::Command { id, several: false }),
                     format("held", wire::Gives::Pages),
                 ],
                 ..Default::default()

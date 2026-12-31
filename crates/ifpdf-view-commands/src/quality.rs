@@ -293,9 +293,21 @@ impl Session {
         }
     }
 
-    /// The quality control tools offered, in the palette's order.
+    /// The quality control tools that can be put on, in the palette's
+    /// order: those of [`Session::checks_offered`] that are not gray.
     pub fn checks(&self) -> impl Iterator<Item = &dyn Check> {
-        (self.checks.iter().map(Arc::as_ref)).filter(|check| self.offers(check.spec().id))
+        (self.checks_offered()).filter(|check| !self.gray(check.spec().id))
+    }
+
+    /// The quality control tools that have their places in the menu and the palette, in the
+    /// palette's order, gray ones among them ([`Session::gray`]).
+    pub fn checks_offered(&self) -> impl Iterator<Item = &dyn Check> {
+        (self.checks_known()).filter(|check| self.offers(check.spec().id))
+    }
+
+    /// Every quality control tool registered, offered or not.
+    pub(crate) fn checks_known(&self) -> impl Iterator<Item = &dyn Check> {
+        self.checks.iter().map(Arc::as_ref)
     }
 
     /// The quality control tool that is on in a window.
@@ -327,6 +339,7 @@ impl Session {
         else {
             return Err(Error::new("check.unknown").arg("id", id));
         };
+        self.gray_tool(id)?;
         if !self.offers(id) {
             return Err(self.off_error(self.owner(id).unwrap_or(id)));
         }
@@ -429,7 +442,7 @@ impl Panel for Quality {
         let session = cx.session();
         let picked = session.check(cx.window());
         let id = picked.map(|check| check.spec().id);
-        let specs: Vec<CheckSpec> = session.checks().map(Check::spec).collect();
+        let specs: Vec<CheckSpec> = session.checks_offered().map(Check::spec).collect();
         let item = |spec: &CheckSpec| {
             let on = id == Some(spec.id);
             PaletteItem {
@@ -438,6 +451,7 @@ impl Panel for Quality {
                 on,
                 run: run(CHECK_PICK, json!({ "id": spec.id, "on": !on })),
                 note: None,
+                enabled: !session.gray(spec.id),
             }
         };
         let groups = specs

@@ -186,6 +186,10 @@ pub(super) fn look(
             native_alone(id, session, "the pixels of a page")?;
             wire::Answer::Raster(session.raster_of(of(window), page, ppi))
         }
+        wire::Query::LeftOut { window, page } => {
+            native_alone(id, session, "the paints left out of a page")?;
+            wire::Answer::LeftOut(session.left_out_by(of(window), id, page))
+        }
         wire::Query::Mode { window } => {
             let mode = session.view(of(window)).map(|view| view.mode());
             wire::Answer::Mode(mode.map(|mode| mode.id().to_string()))

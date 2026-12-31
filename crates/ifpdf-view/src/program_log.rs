@@ -498,7 +498,7 @@ mod tests {
             assert!(!written.contains(name), "{name} in\n{written}");
         }
         // A code of another shape would bring its arguments along.
-        for code in ERROR_CODES {
+        for &code in ERROR_CODES {
             let error = Error::new(code).arg("name", "Box varnish");
             assert_eq!(log.clean(&error.to_string()), code);
         }

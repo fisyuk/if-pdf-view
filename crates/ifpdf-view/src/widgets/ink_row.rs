@@ -315,7 +315,7 @@ impl InkRow {
         self.index = Some(index);
     }
 
-    /// The same of a row that stands there already.
+    /// The same of a row that stands there already, or whose list moved it.
     pub(crate) fn set_stand(this: &mut WidgetMut<'_, Self>, index: u32) {
         if this.widget.index != Some(index) {
             this.widget.index = Some(index);

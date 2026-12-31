@@ -507,12 +507,17 @@ impl Widget for ToolMenu {
         Role::Menu
     }
 
-    /// Its rows, those of an open submenu under the row that opens it, and the marked one.
+    /// Its rows, those of an open submenu under the row that opens it, and the marked one. Its box is
+    /// the menu's: the widget spans the window, and the toolkit gave the node that box before this.
     fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, node: &mut Node) {
         if let Some(menu) = self.menus.first() {
             node.set_label(menu.title.clone());
         }
         if let Some(column) = self.columns.first() {
+            let own = column.rect();
+            node.set_bounds(masonry::accesskit::Rect::new(
+                own.x0, own.y0, own.x1, own.y1,
+            ));
             let (ids, rows) = column.told();
             node.set_size_of_set(rows);
             node.set_children(ids);
@@ -559,7 +564,10 @@ pub(crate) fn new(rows: Vec<Row>, at: Rect, name: String) -> NewWidget<ToolMenu>
 
 #[cfg(test)]
 mod tests {
+    use masonry_testing::{TestHarness, TestHarnessParams};
+
     use super::*;
+    use crate::testing::default_property_set;
 
     /// the menu and its submenu placed in a window of 1200 × 750, a
     /// 200 × 172 menu whose fourth row (the edge and three rows of 24) opens a 120 × 200 submenu.
@@ -601,5 +609,48 @@ mod tests {
             assert_eq!(s.expect("a submenu").x, 300.0 - OVERLAP);
         }
         assert_eq!(of(551.0).0.y, 551.0 - menu.height, "no room under it");
+    }
+
+    /// a screen reader's box of the menu is the menu's own, not the window's, over which the
+    /// widget lies to take every press; its rows lie inside.
+    #[test]
+    fn the_box_of_the_menu_is_its_own() {
+        let row = |title: &str| Row::Gray {
+            title: title.to_string(),
+            note: String::new(),
+        };
+        let at = Rect::new(400.0, 300.0, 500.0, 324.0);
+        let menu = new(vec![row("One"), row("Two")], at, "Ink".to_string());
+        let mut params = TestHarnessParams::default();
+        params.window_size = (1200, 750).into();
+        let mut harness = TestHarness::create_with(default_property_set(), menu, params);
+        harness.redraw();
+        let own = harness.root_widget().inner().columns[0].rect();
+        let mut nodes = vec![harness.access_tree().state().root()];
+        let menu = loop {
+            let node = nodes.pop().expect("the menu's node");
+            if node.role() == Role::Menu {
+                break node;
+            }
+            nodes.extend(node.children());
+        };
+        let boxed = |at: Option<masonry::accesskit::Rect>| {
+            let at = at.expect("a box");
+            Rect::new(at.x0, at.y0, at.x1, at.y1)
+        };
+        assert_eq!(boxed(menu.bounding_box()), own);
+        assert_eq!(
+            own.origin(),
+            Point::new(400.0, 324.0),
+            "under what it is of"
+        );
+        let rows: Vec<_> = (menu.children())
+            .map(|row| boxed(row.bounding_box()))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(
+            rows.iter().all(|row| own.contains_rect(*row)),
+            "{rows:?} in {own:?}"
+        );
     }
 }

@@ -181,7 +181,7 @@ impl Open {
     /// its own page under its options.
     pub fn holds(&self, view: &View) -> bool {
         matches!(self.row, Opened::Remark(_))
-            || self.options == view.drawn().options() && self.page == view.page
+            || self.options == view.drawn_whole().options() && self.page == view.page
     }
 }
 
@@ -423,7 +423,7 @@ impl Session {
             view.brought = shown.map(|place| Brought::new(place, by, None));
             view.omitted.open = Some(Open {
                 row,
-                options: view.drawn().options(),
+                options: view.drawn_whole().options(),
                 page,
                 at,
                 clicked: Instant::now(),

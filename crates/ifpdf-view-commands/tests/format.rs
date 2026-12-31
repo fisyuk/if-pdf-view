@@ -1567,7 +1567,10 @@ fn a_format_that_leads_nowhere_is_refused() {
                 .collect(),
             gives: match *to {
                 To::Pages => wire::Gives::Pages,
-                To::Command(id) => wire::Gives::Command { id: id.to_string() },
+                To::Command(id) => wire::Gives::Command {
+                    id: id.to_string(),
+                    several: false,
+                },
                 To::Pdf { from_pdf } => wire::Gives::Pdf {
                     from_pdf,
                     lines: false,

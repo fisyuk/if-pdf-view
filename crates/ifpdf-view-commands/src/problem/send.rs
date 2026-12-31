@@ -514,6 +514,7 @@ pub(super) fn on_the_way(blocked: Blocked) -> &'static str {
     match blocked {
         Blocked::ProxyPassword => "proxy-password",
         Blocked::Proxy => "proxy",
+        Blocked::ProxyLater => "proxy-later",
         Blocked::Certificate => "certificate",
     }
 }

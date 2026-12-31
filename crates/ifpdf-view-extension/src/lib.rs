@@ -57,6 +57,13 @@
 //! on, and the file is refused there with the reason. A file with a PDF's header that comes by itself
 //! and has no format to ask is not refused: it opens as the PDF it is.
 //!
+//! **Files that come together.** Of the files brought together to a document, dropped or picked in one
+//! act, a command gets the first alone, as a string, and the others are left out and named. A format
+//! with `several` ([`Gives::Command`]) asks for all: its command runs once with an array of them, for one
+//! file too, in the order the system gave them. The files of two formats go together where both give them
+//! to the same command and both say `several`; those of another command are left out. A name that is not
+//! Unicode among them refuses them all. Files that come later are another run: nothing is kept for it.
+//!
 //! ## What a call may do
 //!
 //! | | `TakesPdf` | `Make` |
@@ -245,7 +252,9 @@
 //! panel for its content ([`Request::Panel`]). Where the answer holds a list, View asks right after it
 //! for the rows the list has places for ([`Request::Rows`]): those in view with one more on each side
 //! and, where the row with the focus is out of view, that row with its two neighbors; at most two
-//! requests a refresh. The list tells its places once it is laid out, so the first answer with a new
+//! requests a refresh. Of a list with keys ("Lasting keys") whose rows have moved it asks once more
+//! where they are now ([`Request::RowsAt`]), then for the rows at their new places: at most two
+//! requests more. The list tells its places once it is laid out, so the first answer with a new
 //! list is followed by no request, and the refresh right after it by the first. A list shown before in
 //! this window may first be asked for the places it had then. View keeps no row: what the extension
 //! answers is what is shown, and nothing has to be told to be out of date.
@@ -270,9 +279,13 @@
 //! | a second list | one panel |
 //! | more rows than asked | [`Response::Rows`] |
 //! | a row that is no [`Content::Row`] | [`Response::Rows`] |
+//! | more rows with keys than asked | [`Response::KeyedRows`] |
+//! | a row with a key that is no [`Content::Row`] | [`Response::KeyedRows`] |
+//! | more indexes than keys, or another answer | [`Response::RowsAt`] |
 //! | a list, a picture, the Navigator or the buttons of a place ([`Content::Places`]) | in a row |
 //!
-//! A failure of [`Request::Rows`] stops nothing: its rows are late.
+//! A failure of [`Request::Rows`] stops nothing: its rows are late. Nor does one of
+//! [`Request::RowsAt`]: that refresh is as of a list without keys.
 //!
 //! ## A row brought into view
 //!
@@ -280,15 +293,76 @@
 //! another order. View scrolls once for each `request`: one that differs from the last it obeyed for this
 //! list, whatever `row` says. So each wish has a new `request`, and the same pair may stay in the
 //! answers after it. A row whole in view moves nothing; any other comes to the middle, as near as the
-//! ends of the list let it. The focus stays where it is. A `show` left in the answer is obeyed again
+//! ends of the list let it. With [`RowPlace::Top`] the row's top comes to the top of the view, also of one
+//! whole in view, and what stands over the list in the drawer scrolls off; with too few rows under it the
+//! list stands at its end. The focus stays where it is. A `show` left in the answer is obeyed again
 //! when the drawer opens again, and one given with `count` 0 is spent.
 //!
 //! ## A tree
 //!
 //! A tree is the same list with the rows of its open nodes in it. [`Content::Row`]'s `tree` says a row's
 //! level and whether it is open, and a [`Content::Fold`] first among its items draws the triangle and the
-//! indent and runs the extension's command; the state after it gives another `count`. A row put in or
-//! taken out above the view moves what is seen, for the scroll keeps its distance from the top.
+//! indent and runs the extension's command; the state after it gives another `count`. In a list without
+//! keys a row put in or taken out above the view moves what is seen, for the scroll keeps its distance
+//! from the top; in one with keys the row being read stays where it is on the screen.
+//!
+//! ## Lasting keys
+//!
+//! A list whose rows come and go while the person reads it, as while a file is being read, gives each row
+//! a key: it answers [`Request::Rows`] by [`Response::KeyedRows`] in place of [`Response::Rows`]. View
+//! then knows its rows again at other indexes. The row being read keeps its place on the screen: the one
+//! under the pointer, else the one with the focus, if it is whole in view, else the first whole in view.
+//! None is while the scroll bar is dragged or the pointer is on another control of the drawer. Each row
+//! keeps its focus, and no hover ends or begins. At the very top, with neither the pointer nor the focus
+//! on a row, the list stays at its top, and rows added there come into view. A row that is gone gives
+//! its place to the nearest one after it that View has, else to the nearest before it. [`ShowRow`] in
+//! the same answer is stronger.
+//!
+//! - **A key is the row's** for as long as the list's `id` lives, and is never given to another row. A
+//!   group's own row has one too, and a late row has its own.
+//! - **Always or never**: a list gives keys with every answer or with none.
+//! - **Within one document of one window**: keys are compared there alone, so the rows of each document
+//!   may be numbered from 1.
+//! - **New rows are taken up at [`Request::Panel`]**, not between it and [`Request::Rows`] or
+//!   [`Request::RowsAt`]: the three tell of one list.
+//! - **[`Request::RowsAt`] comes only when something moved**, with no more keys than the list has places,
+//!   so a search through the list serves as well as a map.
+//!
+//! Rows added at the top, each with its number as its key:
+//!
+//! ```
+//! use ifpdf_view_extension::{Content, Failure, KeyedRow, Reach, Request, Response, Text};
+//!
+//! /// The keys of the rows, from the top.
+//! fn handle(keys: &[u64], request: Request) -> Result<Response, Failure> {
+//!     let row = |key: u64| Content::Row {
+//!         items: vec![Content::Label(Text::Plain(format!("Row {key}")))],
+//!         selected: false,
+//!         dimmed: false,
+//!         tooltip: None,
+//!         run: None,
+//!         context: None,
+//!         tree: None,
+//!         hover: None,
+//!     };
+//!     match request {
+//!         Request::Rows { from, to, .. } => {
+//!             let asked = keys.get(from as usize..to as usize).unwrap_or_default();
+//!             let rows = asked.iter().map(|&key| KeyedRow { key, row: Some(row(key)) });
+//!             Ok(Response::KeyedRows(rows.collect()))
+//!         }
+//!         Request::RowsAt { keys: held, .. } => {
+//!             let at = |key: &u64| keys.iter().position(|own| own == key).map(|at| at as u32);
+//!             Ok(Response::RowsAt(held.iter().map(at).collect()))
+//!         }
+//!         _ => Ok(Response::Done),
+//!     }
+//! }
+//! # let request = Request::RowsAt {
+//! #     window: 1, panel: "a.list".into(), id: "all".into(), keys: vec![1, 7],
+//! # };
+//! # assert_eq!(handle(&[3, 2, 1], request), Ok(Response::RowsAt(vec![Some(2), None])));
+//! ```
 //!
 //! ## An example of a list
 //!
@@ -351,7 +425,7 @@ use serde_json::Value;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 38);
+pub const INTERFACE: (u16, u16) = (0, 40);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -1428,7 +1502,8 @@ pub enum Content {
         at: f64,
         text: Text,
     },
-    /// A square of a color (none: crossed out) and its label; `run` opens a picker.
+    /// A square of a color (none: crossed out) and its label; `run` opens a picker. In a row, with
+    /// an empty label, it is as wide as its square and names nothing.
     Swatch {
         color: Option<[u8; 3]>,
         label: Text,
@@ -1720,6 +1795,26 @@ pub struct Turn {
 pub struct ShowRow {
     pub row: u32,
     pub request: u32,
+    #[serde(default)]
+    pub place: Option<RowPlace>,
+}
+
+/// Where a row is brought to (0.40); without it the middle, and nowhere if it is whole in view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowPlace {
+    /// Its top at the top of the view, also of one whole in view.
+    Top,
+}
+
+/// A row of [`Content::Rows`] and its lasting key (0.40; the crate's document, "Lasting keys"): `row` is a
+/// [`Content::Row`], none where it is late.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyedRow {
+    pub key: u64,
+    #[serde(default)]
+    pub row: Option<Content>,
 }
 
 /// A node of a [`Content::Tree`]: its row and the nodes under it.
@@ -2219,14 +2314,23 @@ pub enum Request {
     Panel { window: u64, panel: String },
     /// The rows `from` to `to` of the list `id` its panel just showed ([`Content::Rows`]), `to` not
     /// among them, `from` under `to` and both within the `count` just given; answered by
-    /// [`Response::Rows`]. Asked at every refresh, so the answer is what is at hand, and no lock is
-    /// waited for that a job holds for long.
+    /// [`Response::Rows`] or [`Response::KeyedRows`]. Asked at every refresh, so the answer is what is
+    /// at hand, and no lock is waited for that a job holds for long.
     Rows {
         window: u64,
         panel: String,
         id: String,
         from: u32,
         to: u32,
+    },
+    /// Where the rows of `keys` are now in the list `id` its panel just showed (0.40), asked of a list
+    /// that gives keys, and only when something in it has moved; answered by [`Response::RowsAt`], at
+    /// once, as [`Request::Rows`].
+    RowsAt {
+        window: u64,
+        panel: String,
+        id: String,
+        keys: Vec<u64>,
     },
     /// Whether `panel`, one it declared with [`PanelContext::Asked`], is offered in the window now;
     /// answered by [`Response::Offered`]. Asked often, so the answer is one it has at hand, and only
@@ -2391,6 +2495,11 @@ pub enum Response {
     /// The rows asked by [`Request::Rows`], in order, each a [`Content::Row`]. `None`, or an answer
     /// shorter than asked: that row is late, its place empty, and it is asked again.
     Rows(Vec<Option<Content>>),
+    /// In place of [`Response::Rows`], of a list whose rows have lasting keys (0.40): the rows asked by
+    /// [`Request::Rows`], in order.
+    KeyedRows(Vec<KeyedRow>),
+    /// Of [`Request::RowsAt`]: the index of each key now, in their order; none: the row is gone.
+    RowsAt(Vec<Option<u32>>),
     Aim(Aim),
     Done,
     /// Of [`Request::Found`]: taken, and the frame held has something to show already. Of a
@@ -2715,6 +2824,50 @@ pub enum Effect {
         given: Option<ProfileFile>,
         files: OpenedFiles,
     },
+    /// (0.39) Draw `page`, from 1, of the document of the window the command ran in without some of
+    /// its objects, so that what lies under them shows; the file is not changed. View says in the
+    /// status line that a part of the page is hidden, and shows nothing else of it.
+    ///
+    /// `document` is [`Shows::document`] of the document the names were read of: one the window shows
+    /// no more is dropped without a word, for the names of one version name other objects in the next.
+    /// A page the document has not stops the extension.
+    ///
+    /// `paints` holds `ifpdf_content::PaintNames`, the names of the paints left out, of the very
+    /// revision of the engine View is built with; any other value stops the extension. None, or an
+    /// empty set, takes back what this extension gave. The names come from a walk of the page with the
+    /// settings of the drawing, as `ifpdf_content::PaintName` tells: a walk with others misses paints
+    /// that are drawn. A name takes a whole operator: the fill and the stroke of one, all that a `Do`
+    /// draws. A name that no paint of the page has does nothing, but View says that a part is hidden as
+    /// long as a set stands that is not empty: an extension that hides nothing gives none.
+    ///
+    /// Each page of each window has a set of its own, which stands while other pages are shown. One
+    /// given takes the place of the one there, of any extension; only the one that gave it takes it
+    /// back. It goes with the document: another one opened, a new version of the file read, the
+    /// document made anew or written by this program, the other area of its pages shown
+    /// ([`Request::Opened`] each time); with the window; and with the extension switched off or
+    /// stopped. Layers, profiles and tools changed leave it. It is stored nowhere.
+    /// [`Query::LeftOut`] gives back the value while it stands.
+    ///
+    /// By the page without those objects go: the picture at every zoom, its separations, the readings
+    /// at a point and over an area ([`Query::Reading`]), Total Ink Coverage and every other mark made
+    /// from the plates shown, [`Query::Edge`], [`Query::Snap`], [`Query::Letter`] and the outlines of
+    /// Wireframe. An ink that has nothing left stays in the list, at zero. By the file, whatever is
+    /// hidden, go: Messages, a finder and its passes, the die's outline, the file information and the
+    /// pages in small.
+    ///
+    /// A set changed costs one walk of the page and one drawing, for one name or for a thousand. Build
+    /// it once and give it, and ask [`Query::LeftOut`] for it, rather than build it at each question.
+    /// An extension with a walk of its own that leaves the same paints out drops the numbers of objects
+    /// it holds at each change of the set: they are counted among the objects left.
+    ///
+    /// A native extension's alone (an outside one is stopped for asking), and without JSON, for the
+    /// value.
+    #[serde(skip)]
+    LeftOut {
+        document: u64,
+        page: usize,
+        paints: Option<Native>,
+    },
 }
 
 /// (0.37) The files opened that a profile given for them is laid on
@@ -2865,6 +3018,12 @@ pub enum Query {
     /// The profile the window's document is shown through, and whose it is; answered by
     /// [`Answer::SimulationProfile`], `None` with no document.
     SimulationProfile { window: u64 },
+    /// (0.39) What the asking extension left out of `page`, from 1, of the window
+    /// ([`Effect::LeftOut`]): the very value it gave, while it stands; answered by
+    /// [`Answer::LeftOut`]. None where another extension's stands there, or none. A native
+    /// extension's alone, and without JSON.
+    #[serde(skip)]
+    LeftOut { window: u64, page: usize },
     /// A question of a built-in extension in a type both it and View are built with, answered by
     /// [`Answer::Native`]; one of a type View does not know stops the extension. It has no JSON,
     /// so an outside extension cannot ask it.
@@ -2913,6 +3072,9 @@ pub enum Answer {
     Mode(Option<String>),
     Whole(Whole),
     SimulationProfile(Option<SimulationProfile>),
+    /// (0.39) Without JSON, as [`Query::LeftOut`].
+    #[serde(skip)]
+    LeftOut(Option<Native>),
     Native(Native),
 }
 
@@ -4315,7 +4477,13 @@ pub enum Gives {
     /// file came to. A built-in extension's or a module's
     /// alone. Where a format that opens names the extension too, the way the file comes decides,
     /// and which of the two is on (the crate's page, "Which files come").
-    Command { id: String },
+    Command {
+        id: String,
+        /// (0.40) The files of one act of the person come together, `{ "path": [<file>, ..] }`: an array
+        /// for one file too, in the order the system gave them.
+        #[serde(default)]
+        several: bool,
+    },
     /// A PDF the extension makes of the file ([`Request::Make`]). A built-in extension's or a
     /// module's alone.
     Pdf {

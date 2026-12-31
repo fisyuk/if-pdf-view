@@ -162,7 +162,7 @@ command-ink-color-lab = Ink Display Color (Lab)
 command-ink-color-reset = Reset Ink Color
     .description = Show an ink on the screen in its own color again.
 command-ink-kind = Ink Kind
-    .description = Show an ink as normal, opaque (it hides the inks printed before it), semi-opaque (it covers them by the percent that the file, the program that opened the document or the printing method gives), technical (not printed, drawn over all inks) or varnish (drawn over all inks at half strength). Nothing in the document changes.
+    .description = Show an ink as normal, opaque (it hides the inks printed before it), semi-opaque (it covers them by the percent that you set or that the file, the program that opened the document or the printing method gives), technical (not printed, drawn over all inks) or varnish (drawn over all inks at half strength). Nothing in the document changes.
 command-ink-method = Printing Method
     .description = Set the printing method of an ink on the screen. Nothing in the document changes.
 command-ink-opacity = Set Ink Opacity
@@ -741,6 +741,7 @@ omitted-others = Engine notes
 omitted-unknown = The page is not drawn yet.
 omitted-none = Everything the window shows is drawn.
 omitted-drawing = What the window shows is being drawn.
+omitted-left-out = Part of the page is hidden, so this list may not be complete.
 omitted-undrawn = This part of the page was not drawn at this zoom, so objects may be missing.
 omitted-undrawn-stopped = This part of the page was not drawn at this zoom, so objects may be missing. Move the page or change the zoom to draw it.
 omitted-all = All { $count }
@@ -908,6 +909,7 @@ status-layers-configuration = Layer configuration: { $name }
 status-layers-changed = Layers: { $changed } changed
 status-layers-alone = { $layer } alone
 status-layers-all = All layers shown
+status-left-out = Part of the page is hidden
 status-coverage = Total ink coverage over { $limit } %
 status-coverage-wait = Total ink coverage: not checked yet
 status-coverage-checking = Total ink coverage over { $limit } %: checking at { $ppi } ppi, { $n } %
@@ -1428,6 +1430,7 @@ error-keys-write = { $reason ->
 error-panel-unknown = There is no panel “{ $id }” of that kind.
 error-tool-unknown = There is no tool “{ $id }”.
 error-tool-unavailable = The tool “{ $id }” is unavailable now.
+error-command-unavailable = The command “{ $id }” is unavailable now.
 error-tool-gate = The extension “{ $source }” sets a gate for the tool “{ $id }”, which it does not declare.
 error-check-unknown = There is no quality control tool { $id }.
 error-arrangement-read = The stored arrangement cannot be read: { $reason }.
@@ -1665,6 +1668,7 @@ error-report-write = { $reason ->
 }
 error-report-attach = { $reason ->
     [changed] The report is not saved: the file it was to go with is no longer open in this window.
+    [empty] Nothing to attach: no document is open.
    *[disk] This file cannot be attached: it was not opened from a disk.
 }
 error-report-picture = { $reason ->
@@ -1715,6 +1719,7 @@ error-report-pdf = the PDF cannot be read ({ $reason }). It may have been moved 
 error-report-network = { $reason ->
     [proxy-password] The network's proxy did not let the connection through: it asks for a name and a password. Save the report as a zip and upload it at the page.
     [proxy] The network's proxy did not let the connection through. Save the report as a zip and upload it at the page.
+    [proxy-later] The network's proxy cannot make the connection now: try again, or save the report as a zip and upload it at the page.
     [certificate] A certificate shown on the way to the report service is not trusted on this computer. Save the report as a zip and upload it at the page.
    *[other] The report service cannot be reached ({ $reason }): try again, or save the report as a zip and upload it at the page.
 }
@@ -1727,6 +1732,7 @@ error-update-network = No connection to the network.
 error-update-answer = The update address gave no usable answer.
 error-update-proxy-password = The network's proxy did not let { $app } through: it asks for a name and a password.
 error-update-proxy = The network's proxy did not let { $app } through.
+error-update-proxy-later = The network's proxy cannot make the connection now. Try again later.
 error-update-certificate = A certificate shown on the way to the update address is not trusted on this computer.
 error-update-signature = The update has no valid signature. It was not used.
 error-update-older = The address offers an older version than before. It was not used.
@@ -1956,7 +1962,7 @@ menu-unlink = Unlink
 tabs-name = Documents
 tabs-close = Close { $name }
 tabs-all = All Tabs
-compare-every = Every
+compare-speed-tip = { menu-blink-speed }: { compare-seconds }
 compare-seconds = { $seconds } s
 menu-close-tab = Close Tab
 menu-close-window = Close Window
@@ -2486,6 +2492,7 @@ report-pdf-interrupted = The PDF stopped at part { $part } of { $parts }: { $rea
 report-pdf-network = { $reason ->
     [proxy-password] the network's proxy did not let the connection through: it asks for a name and a password.
     [proxy] the network's proxy did not let the connection through.
+    [proxy-later] the network's proxy cannot make the connection now.
     [certificate] a certificate shown on the way to the report service is not trusted on this computer.
    *[other] the report service cannot be reached ({ $reason }).
 }
@@ -2586,6 +2593,10 @@ update-unavailable = The update server is temporarily unavailable. Trying again 
     [one] { $number } second.
    *[other] { $number } seconds.
     }
+update-proxy-later = The network's proxy cannot make the connection now. Trying again in { $number ->
+    [one] { $number } second.
+   *[other] { $number } seconds.
+    }
 update-busy = Another open { $app } is already busy with this update.
 update-downloaded = Version { update-new } is downloaded
 update-check-failed = Could not check for updates
@@ -2679,6 +2690,10 @@ update-lost-configuration = the layer configuration “{ $name }”
 update-lost-layers = { $number ->
     [one] { $number } layer switched
    *[other] { $number } layers switched
+    }
+update-lost-left-out = { $number ->
+    [one] { $number } page with a hidden part
+   *[other] { $number } pages with hidden parts
     }
 update-lost-substrate = the substrate set by hand
 # The name of the extension follows it.

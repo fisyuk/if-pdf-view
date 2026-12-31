@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use ifpdf_view_commands::{Content, PanelRows, RowsNear};
+use ifpdf_view_commands::{Content, PanelRows, RowsHeld, RowsNear};
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
     AccessCtx, ChildrenIds, LayoutCtx, MeasureCtx, NewWidget, PaintCtx, PropertiesRef, RegisterCtx,
@@ -18,6 +18,8 @@ use masonry::kurbo::{Axis, Point, Rect, Size};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
 use masonry::theme::DEFAULT_GAP;
 use tracing::{Span, trace_span};
+
+use super::ink_row::InkRow;
 
 /// How much of a row may be out of view for it to count as whole there: the tops stand on whole
 /// pixels, the scroll does not.
@@ -43,6 +45,11 @@ pub(crate) struct Rows {
     /// Between two rows.
     gap: f64,
     places: BTreeMap<u32, (WidgetPod<Place>, Option<Made>)>,
+    /// The lasting key of the row in each place that is known: it goes with the place, or as
+    /// another row comes into it.
+    keys: BTreeMap<u32, u64>,
+    /// The list gives keys.
+    keyed: bool,
     /// What the frame was told last.
     told: Option<Told>,
     /// The list's top in the view and the view's height, as of the last telling.
@@ -59,6 +66,11 @@ fn gap(apart: bool) -> f64 {
     if apart { DEFAULT_GAP.get() } else { 0.0 }
 }
 
+/// From the top of a row of the list `shown` to that of the next.
+pub(crate) fn step(shown: &PanelRows) -> f64 {
+    shown.height + gap(shown.apart)
+}
+
 impl Rows {
     pub(crate) fn new(shown: &PanelRows, name: String) -> Rows {
         Rows {
@@ -68,6 +80,8 @@ impl Rows {
             height: shown.height,
             gap: gap(shown.apart),
             places: BTreeMap::new(),
+            keys: BTreeMap::new(),
+            keyed: false,
             told: None,
             stood: None,
             refilled: None,
@@ -87,6 +101,7 @@ impl Rows {
             return;
         }
         (w.count, w.height, w.gap) = (count, height, gap(apart));
+        w.keys.split_off(&count);
         for (_, (place, _)) in w.places.split_off(&count) {
             this.ctx.remove_child(place);
         }
@@ -94,9 +109,106 @@ impl Rows {
         this.ctx.request_layout();
     }
 
+    /// Takes the rows held to where they are `now`, by their former index, in the list as `shown` has it:
+    /// each keeps its widget, and one that is gone or not known goes.
+    pub(crate) fn follow(
+        this: &mut WidgetMut<'_, Self>,
+        shown: &PanelRows,
+        now: impl Fn(u32) -> Option<u32>,
+    ) {
+        let w = &mut *this.widget;
+        (w.count, w.height, w.gap) = (shown.count, shown.height, gap(shown.apart));
+        for (index, (mut place, made)) in std::mem::take(&mut w.places) {
+            let Some(now) = now(index) else {
+                this.ctx.remove_child(place);
+                continue;
+            };
+            {
+                let mut own = this.ctx.get_mut(&mut place);
+                let own = &mut own;
+                if let Some(row) = &mut own.widget.row
+                    && let Some(mut row) = own.ctx.get_mut(row).try_downcast::<InkRow>()
+                {
+                    InkRow::set_stand(&mut row, now);
+                }
+            }
+            w.places.insert(now, (place, made));
+        }
+        let keys = std::mem::take(&mut w.keys).into_iter();
+        w.keys = keys.filter_map(|(at, key)| Some((now(at)?, key))).collect();
+        w.refilled = w.refilled.and_then(now);
+        this.ctx.children_changed();
+        this.ctx.request_layout();
+        this.ctx.request_accessibility_update();
+    }
+
+    /// Forgets the keys: the list is of another document now.
+    pub(crate) fn forget(this: &mut WidgetMut<'_, Self>) {
+        this.widget.keys.clear();
+    }
+
+    /// The key of the row in the place `index`, where it is known.
+    pub(crate) fn key(&self, index: u32) -> Option<u64> {
+        self.keys.get(&index).copied()
+    }
+
+    /// Learns the keys of the rows in these places, or that they have none.
+    pub(crate) fn learn(this: &mut WidgetMut<'_, Self>, keys: Vec<(u32, Option<u64>)>) {
+        for (index, key) in keys {
+            this.widget.keyed |= key.is_some();
+            match key.filter(|_| this.widget.has(index)) {
+                Some(key) => this.widget.keys.insert(index, key),
+                None => this.widget.keys.remove(&index),
+            };
+        }
+    }
+
+    /// What the list holds as a refresh begins, none of one without keys. The row being read
+    /// is the one at `pointed`, from the top of the list; else the one `focused`, if it is whole in view;
+    /// else, where `first`, the first whole in view, or the first: of those whose key is known.
+    pub(crate) fn held(
+        &self,
+        pointed: Option<f64>,
+        focused: Option<u32>,
+        first: bool,
+    ) -> Option<RowsHeld> {
+        let (ranges, _) = self.told.as_ref().filter(|_| self.keyed)?;
+        let known = |index: &u32| self.keys.contains_key(index);
+        let whole = |index: &u32| {
+            let own = self.stands(*index);
+            own.is_some_and(|(from, to, view)| from >= -PART && to <= view + PART)
+        };
+        let under = pointed.and_then(|y| {
+            let row = self.rows_in(y, y).start;
+            let from = f64::from(row) * self.step();
+            // None between two of them.
+            (row < self.count && from <= y && y < from + self.height).then_some(row)
+        });
+        let seen = || self.in_view().filter(|_| first).into_iter().flatten();
+        let read = (under.filter(known))
+            .or_else(|| focused.filter(|row| known(row) && whole(row)))
+            .or_else(|| seen().find(|row| known(row) && whole(row)))
+            .or_else(|| seen().find(known));
+        Some(RowsHeld {
+            panel: self.panel.clone(),
+            id: self.id.clone(),
+            ranges: ranges.clone(),
+            keys: self.keys.iter().map(|(at, key)| (*at, *key)).collect(),
+            read,
+            focused,
+        })
+    }
+
     /// From the top of a row to that of the next.
     fn step(&self) -> f64 {
         self.height + self.gap
+    }
+
+    /// The upper and the lower edge of the row `index` in the view, and the view's height.
+    fn stands(&self, index: u32) -> Option<(f64, f64, f64)> {
+        let (top, view) = self.stood?;
+        let from = top + f64::from(index) * self.step();
+        Some((from, from + self.height, view))
     }
 
     /// The rows from the `from`th pixel of the list to the `to`th, those it cuts too.
@@ -153,6 +265,7 @@ impl Rows {
             .collect();
         if !gone.is_empty() || !made.is_empty() {
             for index in gone {
+                w.keys.remove(&index);
                 if let Some((place, _)) = w.places.remove(&index) {
                     this.ctx.remove_child(place);
                 }
@@ -207,6 +320,24 @@ impl Rows {
         (self.places.get(&index)).is_some_and(|(_, was)| !was.as_ref().is_some_and(same))
     }
 
+    /// Whether the row in the place `index` differs from the row `now` in the index of its parent alone:
+    /// it needs no new widget.
+    pub(crate) fn reparents(&self, index: u32, now: (&Content, bool, bool)) -> bool {
+        let made = (self.places.get(&index)).and_then(|(_, made)| made.as_ref());
+        made.is_some_and(|made| {
+            let row = made.row.as_ref();
+            (made.stop, made.steps) == (now.1, now.2)
+                && row.is_some_and(|row| but_parent(row, now.0))
+        })
+    }
+
+    /// Notes that the row in the place `index` is made from `row` now.
+    pub(crate) fn reparent(this: &mut WidgetMut<'_, Self>, index: u32, row: Content) {
+        if let Some((_, Some(made))) = this.widget.places.get_mut(&index) {
+            made.row = Some(row);
+        }
+    }
+
     /// Whether the place of the row `index` is there and has had no row yet.
     pub(crate) fn blank(&self, index: u32) -> bool {
         (self.places.get(&index)).is_some_and(|(_, was)| was.is_none())
@@ -250,13 +381,14 @@ impl Rows {
         }
     }
 
-    /// How far its scroll is to go so that the middle of the row `row`, or of the last one,
-    /// stands in the middle of the view; none where the row is whole in view or there are no rows.
-    pub(crate) fn brings(&self, row: u32) -> Option<f64> {
-        let (top, view) = self.stood?;
+    /// How far its scroll is to go so that the row asked for, or the last one, stands in the middle of
+    /// the view, none where it is whole in view; or its top at the top of the view. None of no rows.
+    pub(crate) fn brings(&self, row: u32, top: bool) -> Option<f64> {
         let row = row.min(self.count.checked_sub(1)?);
-        let from = top + f64::from(row) * self.step();
-        let to = from + self.height;
+        let (from, to, view) = self.stands(row)?;
+        if top {
+            return Some(from);
+        }
         let whole = from >= -PART && to <= view + PART;
         (!whole).then_some((from + to - view) / 2.0)
     }
@@ -269,6 +401,25 @@ impl Rows {
         };
         self.places.values().any(row)
     }
+}
+
+/// Whether two rows of a tree differ in the index of the parent alone.
+pub(crate) fn but_parent(one: &Content, two: &Content) -> bool {
+    let parent = |row: &Content| match row {
+        Content::Row { tree, .. } => tree.map(|tree| tree.parent),
+        _ => None,
+    };
+    let Some(two_parent) = parent(two).filter(|_| parent(one) != parent(two)) else {
+        return false;
+    };
+    let mut one = one.clone();
+    if let Content::Row {
+        tree: Some(tree), ..
+    } = &mut one
+    {
+        tree.parent = two_parent;
+    }
+    one == *two
 }
 
 impl Widget for Rows {
@@ -477,6 +628,8 @@ mod tests {
     /// The list in a scroll that tells it, as the drawer's does, its rows in their places.
     fn scrolled(shown: &Shown, count: u32, height: f64) -> List {
         let list = PanelRows {
+            keys: Vec::new(),
+            moved: None,
             panel: "a.list".to_string(),
             id: "all".to_string(),
             count,
@@ -660,5 +813,66 @@ mod tests {
         );
         shown.fill(&mut harness);
         assert_render_snapshot!(harness, "rows_late_and_tall");
+    }
+
+    /// scrolled up, its new places blank yet, the row being read is the first whole
+    /// in view whose key is known, else the first in view with one. the rows held keep their
+    /// widgets at their new indexes, and the scroll goes with them.
+    #[test]
+    fn the_row_being_read_has_a_key() {
+        let shown = Shown {
+            tree: false,
+            selected: None,
+            late: None,
+        };
+        let learned = |scrolled_to: f64| {
+            let mut harness = scrolled(&shown, COUNT, HIGH);
+            to(&mut harness, scrolled_to);
+            shown.fill(&mut harness);
+            let made = places(&harness);
+            let keys = made.iter().map(|at| (*at, Some(u64::from(*at) + 7)));
+            let keys = keys.collect();
+            harness.edit_widget(ROWS, |mut rows| Rows::learn(&mut rows, keys));
+            (harness, made[0])
+        };
+        let read = |harness: &List| {
+            let held = harness.get_widget(ROWS).inner().held(None, None, true);
+            held.expect("a list with keys").read
+        };
+        let middle = 1_000.0 * HIGH;
+        let (mut harness, first) = learned(middle);
+        for (above, what) in [(5.0 * HIGH, "whole"), (f64::from(VIEW.1) - 10.0, "cut")] {
+            to(&mut harness, f64::from(first) * HIGH - above);
+            assert!(places(&harness)[0] < first, "{what}: blank ones above it");
+            assert_eq!(read(&harness), Some(first), "{what}");
+        }
+
+        let (mut harness, first) = learned(middle + 7.0);
+        let stood = |harness: &List, index| {
+            let row = row(harness, index);
+            (row, edges(harness, row))
+        };
+        let before = stood(&harness, first + 3);
+        let list = PanelRows {
+            panel: "a.list".to_string(),
+            id: "all".to_string(),
+            count: COUNT + 40,
+            height: HIGH,
+            apart: false,
+            show: None,
+            rows: Vec::new(),
+            keys: Vec::new(),
+            moved: None,
+        };
+        harness.edit_widget(BOX, |mut scroll| Scroll::moves(&mut scroll, 40.0 * HIGH));
+        harness.edit_widget(ROWS, |mut rows| {
+            Rows::follow(&mut rows, &list, |was| Some(was + 40));
+        });
+        assert_eq!(stood(&harness, first + 43), before);
+        harness.redraw();
+        let tree = harness.access_tree().state();
+        let node = tree.node_by_tree_local_id(before.0.into(), TreeId::ROOT);
+        let node = node.expect("its node");
+        assert_eq!(node.position_in_set(), Some(first as usize + 43));
     }
 }

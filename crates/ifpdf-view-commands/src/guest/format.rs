@@ -242,9 +242,14 @@ impl Format {
     /// The command its files go to, if they go to one.
     pub(crate) fn command(&self) -> Option<&str> {
         match &self.decl.gives {
-            Gives::Command { id } => Some(id),
+            Gives::Command { id, .. } => Some(id),
             Gives::Pages | Gives::Pdf { .. } => None,
         }
+    }
+
+    /// Whether its command takes all the files that come together in one run.
+    pub(crate) fn several(&self) -> bool {
+        matches!(self.decl.gives, Gives::Command { several: true, .. })
     }
 
     /// Whether it names the extension of the file `name`, in any case.

@@ -249,6 +249,9 @@ pub(crate) struct Omitted {
 /// it: "None" is said of a part a call has looked at, and of no other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Told {
+    /// An extension hides objects of it: the notes are of the drawings of the whole page,
+    /// which may never have been made of this part.
+    Hidden,
     /// It is drawn, or will be: a call in flight may still bring a record of it.
     Waiting,
     /// The drawing was stopped before a call looked at it.
@@ -262,6 +265,9 @@ enum Told {
 impl Told {
     /// Of what `view` shows; `noted`: the page has notes, without which nothing is ever whole.
     fn of(view: &View, noted: bool) -> Told {
+        if view.hides_paints() {
+            return Told::Hidden;
+        }
         if view.drawing() {
             return Told::Waiting;
         }
@@ -283,7 +289,7 @@ impl Told {
     fn word(self) -> &'static str {
         match self {
             Told::Waiting => "omitted-waiting-short",
-            Told::Stopped | Told::Refused => "omitted-undrawn-short",
+            Told::Hidden | Told::Stopped | Told::Refused => "omitted-undrawn-short",
             Told::Whole => "omitted-none-short",
         }
     }
@@ -291,6 +297,7 @@ impl Told {
     /// The line where the list has no row; `noted` as in [`Told::of`].
     fn line(self, noted: bool) -> &'static str {
         match self {
+            Told::Hidden => "omitted-left-out",
             Told::Waiting if noted => "omitted-drawing",
             Told::Waiting => "omitted-unknown",
             // After a refusal no advice: a page the engine cannot draw is refused each time.
@@ -727,7 +734,9 @@ impl Session {
     pub(crate) fn omitted(&self, window: WindowId) -> Option<Omitted> {
         let view = self.views.get(&window)?;
         let open = view.document.and_then(|id| self.documents.get(&id))?;
-        let notes = self.cache.notes(&open.document, view.page, &view.drawn());
+        let notes = self
+            .cache
+            .notes(&open.document, view.page, &view.drawn_whole());
         let sight = Sight::of(view);
         let met = (notes.iter())
             .flat_map(|notes| notes.omissions().iter().enumerate())
@@ -777,12 +786,12 @@ impl Session {
         Some(made)
     }
 
-    /// The set of a page of the window's document under its options; `None` with no document
-    /// or the page not drawn yet.
+    /// The set of a page of the window's document under its options, nothing hidden by an extension;
+    /// `None` with no document or the page not drawn yet.
     pub(super) fn page_notes(&self, window: WindowId, page: usize) -> Option<Arc<PageNotes>> {
         let view = self.views.get(&window)?;
         let open = view.document.and_then(|id| self.documents.get(&id))?;
-        self.cache.notes(&open.document, page, &view.drawn())
+        self.cache.notes(&open.document, page, &view.drawn_whole())
     }
 
     /// What the notes "Engine notes" shows lead to; empty while it is folded.
@@ -2022,12 +2031,13 @@ pub struct ListedNote {
 #[derive(Serialize, JsonSchema)]
 pub struct OmittedList {
     pub page: usize,
-    /// Whether the page is drawn so far under the window's options: before, nothing is known.
+    /// Whether the page is drawn so far under the window's options with nothing hidden by an
+    /// extension: before, nothing is known.
     pub known: bool,
     /// The objects the engine left out, in its order; `at` of `omitted.show` counts from 1 here.
     pub objects: Vec<ListedObject>,
-    /// Whether `objects` are all the engine left out of the parts of the page drawn so far; false
-    /// where it counted more, or nothing is drawn yet.
+    /// Whether `objects` are all the engine left out of the parts of the page drawn so far with
+    /// nothing hidden by an extension; false where it counted more, or nothing is drawn yet.
     pub complete: bool,
     /// The objects past the engine's list, counted by reason, the most one call of it counted: some
     /// may be in `objects` by another call, so these are no numbers of objects to add.
@@ -2113,7 +2123,8 @@ pub struct RepairedDefect {
 #[derive(Serialize, JsonSchema)]
 pub struct RepairedList {
     pub page: usize,
-    /// Whether the page is drawn so far under the window's options: before, nothing is known.
+    /// Whether the page is drawn so far under the window's options with nothing hidden by an
+    /// extension: before, nothing is known.
     pub known: bool,
     /// The defects with an object drawn; one whose objects are all left out is missing here, and
     /// the others keep their numbers.

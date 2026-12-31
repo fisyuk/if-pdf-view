@@ -13,7 +13,8 @@ impl Session {
     /// Ends the work of the extension `id`, still on when this is called: what the windows are
     /// asked for with it. Simulate Seamless Print goes off with the zoom and the place of before,
     /// a mode of the extension's gives way to Preview, a profile it gave to the file's own, and none
-    /// of it stands for the files opened, a finder's reading ends, its panels' own windows close.
+    /// of it stands for the files opened, what it left out of a page is drawn again, a finder's reading
+    /// ends, its panels' own windows close.
     pub(crate) fn extension_ended(&mut self, id: &str) -> Vec<WindowRequest> {
         let mut asked = Vec::new();
         self.stop_attended(|of, _| of == id);
@@ -24,6 +25,7 @@ impl Session {
             .collect();
         for window in self.windows.clone() {
             self.take_back_profile(window, id);
+            self.take_back_left_out(window, id, None);
             for finder in &finders {
                 self.finder_ended(window, *finder);
             }
@@ -39,12 +41,13 @@ impl Session {
     }
 
     /// The extensions with an own part of a module, a mode of the window, a profile given for a
-    /// document or for the files opened, or an attendant, and the attendants of the program, that
-    /// are stopped and whose work has not ended; one id may come twice.
+    /// document or for the files opened, objects left out of a page, or an attendant, and the
+    /// attendants of the program, that are stopped and whose work has not ended; one id may come twice.
     pub(super) fn stopped_to_end(&self) -> impl Iterator<Item = Border> {
         (self.listing.guests.iter())
             .filter_map(|guest| {
-                let given = || self.gives_profile(guest.id()).then(|| guest.border());
+                let gives = |id| self.gives_profile(id) || self.leaves_out(id);
+                let given = || gives(guest.id()).then(|| guest.border());
                 guest.ended_border().or_else(given)
             })
             .chain(self.attendance.of_extensions().cloned())
@@ -67,7 +70,8 @@ impl Session {
             }
             let asked = self.extension_ended(id);
             self.ask_window(asked);
-            self.give_way(|owner| owner == id);
+            let ids = self.ids_of(id);
+            self.give_way(|of| ids.contains(of));
             if let Some(front) = self.reported_window(None) {
                 let mut error = border.stop.error(id);
                 if self.attendance.of_program().any(|of| of.id == id) {

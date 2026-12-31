@@ -826,21 +826,32 @@ fn pan_draws(bench: &mut Bench, stub: &Stub) {
 /// Test 9.
 #[test]
 fn a_version_that_does_not_open_leaves_the_old_one() {
-    for at_once in [false, true] {
+    let broken = b"%PDF-1.7\nno objects\n%%EOF\n".to_vec();
+    // The engine opens it with 0 pages.
+    let empty = Version {
+        pages: 0,
+        ..Version::new(0)
+    };
+    let cases = [
+        (false, &broken, "open.pdf"),
+        (true, &broken, "open.pdf"),
+        (false, &empty.bytes(), "open.empty"),
+    ];
+    for (at_once, bytes, code) in cases {
         let mut file = File::new("changed-broken", &Version::new(0).bytes());
         let (mut bench, stub) = bench_of(&file);
         if at_once {
             reload_at_once(&mut bench);
         }
         let (w, old) = (bench.window, shown(&bench, bench.window));
-        file.save(b"%PDF-1.7\nno objects\n%%EOF\n");
+        file.save(bytes);
         notice(&mut bench, &file);
         if !at_once {
             bench.run("file.reload", json!({}));
         }
         bench.session.settle(&bench.jobs);
         let strip = bench.session.file_strip(w).expect("a strip");
-        assert_eq!(strip.failed.map(|error| error.code), Some("open.pdf"));
+        assert_eq!(strip.failed.map(|error| error.code), Some(code));
         assert!(!strip.reloading);
         assert_eq!((shown(&bench, w), bench.message()), (old, None));
         pan_draws(&mut bench, &stub);

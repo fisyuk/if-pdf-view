@@ -630,6 +630,12 @@ pub(crate) fn closing(tree: &mut impl Tree, state: &State, session: &Session) ->
     Ok(run.filter(|_| session.panel_runs(state.panel)))
 }
 
+/// Whether a field of the window is typed into.
+#[cfg(target_os = "macos")]
+pub(crate) fn typing(tree: &impl Tree, state: &State) -> bool {
+    state.bound().any(|(id, _)| typed_into(tree, id))
+}
+
 /// What the hands do in the window, by the rule of [`crate::frame::hands`].
 pub(crate) fn hands(tree: &impl Tree, state: &State) -> Hands {
     if tree.pressed().is_some() {

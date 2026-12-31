@@ -533,6 +533,14 @@ pub(crate) fn before<'a>(
     }
 }
 
+/// What a refresh would hold under the pointer in the `panels`, and whether that is their long list, whose
+/// row it is not told.
+pub(crate) fn under(tree: &impl Tree, pointer: &Pointer, panels: &[Panel<'_, '_>]) -> Option<bool> {
+    before(tree, pointer, panels)
+        .anchor
+        .map(|anchor| anchor.long)
+}
+
 /// What of a panel is held with the pointer at `at`: the row under it, whatever in the row it is on, or
 /// the row over the text under it; else the innermost control that does something.
 fn anchor<'a>(

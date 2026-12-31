@@ -1529,7 +1529,7 @@ impl Command for Edit {
                 .arg("reason", format!("there is no picture {n}")));
         }
         if settings.attach == Some(true) {
-            let window = reported.ok_or_else(|| Error::new("report.attach"))?;
+            let window = reported.ok_or_else(crate::timing::nothing_to_attach)?;
             session.attach_path(window)?;
         }
         let draft = session.draft_mut();
