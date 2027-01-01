@@ -19,19 +19,14 @@ use crate::session::{RunContext, Session, WindowId};
 /// The source of a command added by [`Registry::add`] rather than by an extension.
 pub const APPLICATION: &str = "application";
 
-/// The id of a command: words of `[a-z0-9]` joined by `.`, two or more (`view.zoom.fit`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct CommandId(&'static str);
+pub use ifpdf_program::{CommandId, Icon};
 
-impl CommandId {
-    /// An id; its form is checked when the command registers.
-    pub const fn new(id: &'static str) -> CommandId {
-        CommandId(id)
-    }
-
-    pub fn as_str(&self) -> &'static str {
-        self.0
-    }
+/// Which switch of the toolbar a button is of: the extension that has it and the text that
+/// names it. Two switches of one wording are two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwitchOf {
+    pub owner: &'static str,
+    pub name: &'static str,
 }
 
 /// The name has the form of a command id: words of `[a-z0-9]` joined by `.`, two or more.
@@ -89,20 +84,10 @@ impl MenuPlace {
     }
 }
 
-/// An icon: SVG path data (the `d` attribute) in a 24 × 24 box, y down, stroked by the Window in
-/// the theme's text color. No toolkit type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Icon(pub &'static str);
-
-impl Icon {
-    /// No icon: an empty slot.
-    pub const NONE: Icon = Icon("");
-}
-
 /// The place of a tool or a command on the toolbar: the group (separated by a hairline) and the
 /// order in the group. Ties keep the order of registration. The two blocks with labels are the
 /// groups [`ToolbarPlace::NAVIGATE`] and [`ToolbarPlace::MEASURE`]; a group after them has no label.
-///
+/// The units stand after every group, at the right edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ToolbarPlace {
     pub group: u16,
@@ -111,7 +96,8 @@ pub struct ToolbarPlace {
     pub apart: bool,
     /// When the button goes from a window too narrow for the whole toolbar: 1 at the step after the
     /// page count, which goes after the labels, 2 at the next; 0 and anything above 2 never. A
-    /// command whose button goes has a menu item.
+    /// command whose button goes has a menu item. A button that never goes, in a row wider than the
+    /// window, leaves the row cut at the right edge, the units first.
     pub yields: u8,
 }
 
@@ -158,11 +144,12 @@ pub struct Spec {
     pub also: Vec<(Chord, Value)>,
     /// The place on the toolbar and the button's icon.
     pub toolbar: Option<(ToolbarPlace, Icon)>,
-    /// The button is one of a switch's, exactly one of them pressed at any time: the text
-    /// that names the switch. A click on it asks the command's `on: true`; a switch of one button
-    /// is not shown.
-    pub switch: Option<&'static str>,
-    /// The button's rank in its switch, by which buttons of one place stand; 0 with no switch.
+    /// The button shows the command's title in place of its icon while the toolbar has the room.
+    pub words: bool,
+    /// The button is one of a switch's, exactly one of them pressed at any time. A click on
+    /// it asks the command's `on: true`; a switch of one button is not shown.
+    pub switch: Option<SwitchOf>,
+    /// The button's rank in its switch, by which the switch's buttons stand; 0 with no switch.
     pub rank: u8,
     /// Refused while its window waits for its level, as an extension's says of itself; View's own
     /// are listed ([`crate::session::REFUSED_WAITING`]).
@@ -186,6 +173,7 @@ impl Spec {
             chord: None,
             also: Vec::new(),
             toolbar: None,
+            words: false,
             switch: None,
             rank: 0,
             refused_waiting: false,
@@ -246,10 +234,9 @@ impl Spec {
         self
     }
 
-    /// The toolbar's button as one of the switch the text `name` names, at `rank` in it:
-    /// [`Spec::switch`].
-    pub(crate) fn one_of(mut self, name: &'static str, rank: u8) -> Spec {
-        self.switch = Some(name);
+    /// The toolbar's button as one of the switch `of`, at `rank` in it: [`Spec::switch`].
+    pub(crate) fn one_of(mut self, of: SwitchOf, rank: u8) -> Spec {
+        self.switch = Some(of);
         self.rank = rank;
         self
     }
@@ -296,6 +283,15 @@ struct Entry {
     keys: BTreeSet<String>,
     run: Runner,
     checked: Checker,
+}
+
+/// The settings a command's schema has by name: a call with any other is refused.
+pub(crate) fn settings_keys(settings: &Value) -> BTreeSet<String> {
+    settings
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|properties| properties.keys().cloned().collect())
+        .unwrap_or_default()
 }
 
 /// The registry of commands.
@@ -390,11 +386,7 @@ impl Registry {
                     .arg("type", kind.unwrap_or("none")));
             }
         }
-        let keys = settings
-            .get("properties")
-            .and_then(Value::as_object)
-            .map(|properties| properties.keys().cloned().collect())
-            .unwrap_or_default();
+        let keys = settings_keys(&settings);
         let at = self.entries.len();
         self.by_id.insert(id, at);
         for chord in spec.chords() {

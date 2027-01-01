@@ -14,12 +14,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
+pub(crate) use ifpdf_ui::testing::rect_in;
+#[cfg(test)]
+pub(crate) use ifpdf_ui::testing::{nodes_of, reader};
 use ifpdf_view_commands::{
     AppWindow, Button, Chord, Error, Invocation, Key, KeyEvent, Layout, Registrar, Session,
     Shortcuts, Texts, WindowId, WindowRequest,
 };
 use ifpdf_view_drawing::{EngineRender, Render};
-use masonry::accesskit::Action;
 #[cfg(test)]
 use masonry::accesskit::{Node, NodeId, Role};
 use masonry::core::keyboard::{Code, Key as Logical, KeyState};
@@ -28,8 +30,8 @@ use masonry::core::pointer::{
     PointerUpdate,
 };
 use masonry::core::{
-    DefaultProperties, ErasedAction, FromDynWidget, KeyboardEvent, Modifiers, PointerButton,
-    TextEvent, Widget, WidgetId, WidgetMut, WidgetRef, WidgetTag,
+    DefaultProperties, ErasedAction, KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget,
+    WidgetId, WidgetRef,
 };
 use masonry::dpi::PhysicalPosition;
 use masonry::kurbo::{Point, Rect, Vec2};
@@ -41,7 +43,7 @@ use tracing::level_filters::LevelFilter;
 use crate::App;
 use crate::content::{Bound, Read};
 use crate::frame::{
-    self, Focus as _, FrameRoot, FrameState, SIDE_SCROLL, Spot, frame, input_of, refresh,
+    self, Focus as _, FrameRoot, FrameState, SIDE_SCROLL, Spot, frame, input_of, meant_for, refresh,
 };
 use crate::keys::{Presses, TextMenu};
 use crate::menu::Platform;
@@ -49,166 +51,18 @@ use crate::panel_window::{self, PanelRoot};
 use crate::program_log;
 use crate::renderer::{by_card, composed};
 use crate::settings_window::{self, SettingsRoot};
+#[cfg(test)]
+use crate::shell::FrameShown;
 use crate::shell::groups::Came;
-use crate::shell::{FrameShown, Input, OpenFrom, Shell};
+use crate::shell::{Input, OpenFrom, Shell};
 use crate::store::Store;
-use crate::view::{self, Tree};
+use crate::view;
+use crate::view_kinds::ViewBound;
 use crate::widgets::amount::{Amount, Typed};
+use crate::widgets::combo_box::{ComboBox, ComboList, Listed};
 use crate::widgets::picture::PictureView;
 use crate::widgets::thumbnails::Grid;
-use crate::widgets::zoom_field::{Listed, ZoomField, ZoomList};
 use crate::windows::{KeyRoute, Kind, Route, Windows};
-
-impl frame::Focus for TestHarness<FrameRoot> {
-    fn focus(&mut self, id: WidgetId) -> bool {
-        self.try_get_widget_with_id(id).is_some() && self.render_root().focus_on(Some(id))
-    }
-
-    fn open_list(&mut self, id: WidgetId) {
-        self.process_access_event(frame::expand(id));
-    }
-
-    fn show_widget(&mut self, id: WidgetId) {
-        self.process_access_event(frame::asked(Action::ScrollIntoView, id));
-    }
-}
-
-impl Tree for TestHarness<FrameRoot> {
-    fn edit<W: Widget + FromDynWidget + ?Sized, R>(
-        &mut self,
-        tag: WidgetTag<W>,
-        f: impl FnOnce(WidgetMut<'_, W>) -> R,
-    ) -> R {
-        self.edit_widget(tag, f)
-    }
-
-    fn focus_fallback<W: Widget + FromDynWidget + ?Sized>(&mut self, tag: WidgetTag<W>) {
-        self.set_focus_fallback(tag);
-    }
-
-    fn edit_id<R>(
-        &mut self,
-        id: WidgetId,
-        f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
-    ) -> Option<R> {
-        self.try_get_widget_with_id(id)?;
-        Some(self.edit_widget_with_id(id, f))
-    }
-
-    fn focus_text(&mut self, id: WidgetId) -> bool {
-        if self.try_get_widget_with_id(id).is_none() || !self.render_root().focus_on(Some(id)) {
-            return false;
-        }
-        self.edit_widget_with_id(id, |mut area| crate::view::select_all(area.downcast()));
-        true
-    }
-
-    fn focused(&self) -> Option<WidgetId> {
-        self.focused_widget_id()
-    }
-
-    fn captured(&self) -> Option<WidgetId> {
-        self.pointer_capture_target_id()
-    }
-
-    fn look<R>(&self, id: WidgetId, f: impl FnOnce(WidgetRef<'_, dyn Widget>) -> R) -> Option<R> {
-        self.try_get_widget_with_id(id).map(f)
-    }
-}
-
-impl Tree for TestHarness<PanelRoot> {
-    fn edit<W: Widget + FromDynWidget + ?Sized, R>(
-        &mut self,
-        tag: WidgetTag<W>,
-        f: impl FnOnce(WidgetMut<'_, W>) -> R,
-    ) -> R {
-        self.edit_widget(tag, f)
-    }
-
-    fn edit_id<R>(
-        &mut self,
-        id: WidgetId,
-        f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
-    ) -> Option<R> {
-        self.try_get_widget_with_id(id)?;
-        Some(self.edit_widget_with_id(id, f))
-    }
-
-    fn focus_text(&mut self, id: WidgetId) -> bool {
-        self.render_root().focus_text(id)
-    }
-
-    fn captured(&self) -> Option<WidgetId> {
-        self.pointer_capture_target_id()
-    }
-
-    fn focused(&self) -> Option<WidgetId> {
-        self.focused_widget_id()
-    }
-
-    fn look<R>(&self, id: WidgetId, f: impl FnOnce(WidgetRef<'_, dyn Widget>) -> R) -> Option<R> {
-        self.try_get_widget_with_id(id).map(f)
-    }
-}
-
-impl frame::Focus for TestHarness<PanelRoot> {
-    fn focus(&mut self, id: WidgetId) -> bool {
-        self.render_root().focus(id)
-    }
-
-    fn open_list(&mut self, id: WidgetId) {
-        self.process_access_event(frame::expand(id));
-    }
-
-    fn show_widget(&mut self, id: WidgetId) {
-        self.process_access_event(frame::asked(Action::ScrollIntoView, id));
-    }
-}
-
-impl Tree for TestHarness<SettingsRoot> {
-    fn edit<W: Widget + FromDynWidget + ?Sized, R>(
-        &mut self,
-        tag: WidgetTag<W>,
-        f: impl FnOnce(WidgetMut<'_, W>) -> R,
-    ) -> R {
-        self.edit_widget(tag, f)
-    }
-
-    fn edit_id<R>(
-        &mut self,
-        id: WidgetId,
-        f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
-    ) -> Option<R> {
-        self.try_get_widget_with_id(id)?;
-        Some(self.edit_widget_with_id(id, f))
-    }
-
-    fn focused(&self) -> Option<WidgetId> {
-        self.focused_widget_id()
-    }
-
-    fn focus_text(&mut self, id: WidgetId) -> bool {
-        self.render_root().focus_text(id)
-    }
-
-    fn look<R>(&self, id: WidgetId, f: impl FnOnce(WidgetRef<'_, dyn Widget>) -> R) -> Option<R> {
-        self.try_get_widget_with_id(id).map(f)
-    }
-}
-
-impl frame::Focus for TestHarness<SettingsRoot> {
-    fn focus(&mut self, id: WidgetId) -> bool {
-        self.render_root().focus(id)
-    }
-
-    fn open_list(&mut self, id: WidgetId) {
-        self.process_access_event(frame::expand(id));
-    }
-
-    fn show_widget(&mut self, id: WidgetId) {
-        self.process_access_event(frame::asked(Action::ScrollIntoView, id));
-    }
-}
 
 /// The toy of a format that gives a PDF, with remarks about it.
 #[cfg(test)]
@@ -718,8 +572,8 @@ impl Bench {
         }
     }
 
-    /// A picture of a panel, in its section or drawer; it has no command to be found by. Panics
-    /// where none shows.
+    /// A picture or a canvas of a panel, in its section or drawer; it has no command to be found by.
+    /// Panics where none shows.
     #[track_caller]
     pub fn picture(&self, panel: &str, id: &str) -> Found {
         let bound = self.state.bound.iter();
@@ -924,7 +778,7 @@ impl PanelBench<'_> {
         found_hover(&own.harness, own.state.bound(), id, settings)
     }
 
-    /// A picture of the window. Panics where it shows none of that id.
+    /// A picture or a canvas of the window. Panics where it shows none of that id.
     #[track_caller]
     pub fn picture(&self, id: &str) -> Found {
         picture_in(self.own().state.bound(), self.panel, id)
@@ -1223,7 +1077,13 @@ pub(crate) fn default_property_set() -> DefaultProperties {
             tracing::error!(error = %fault, "RUST_LOG is not read whole");
         }
     });
-    masonry::theme::default_property_set()
+    ifpdf_ui::look::properties()
+}
+
+/// The parameters of a bench of what has no ground of its own: the program gives the window that of the
+/// look, and the toolkit's own is equal to it by chance alone.
+pub(crate) fn on_ground() -> TestHarnessParams {
+    TestHarnessParams::default().with_background(ifpdf_ui::look::color::GROUND)
 }
 
 /// A document window's frame with no display, made for Linux, `size` logical pixels on a display of
@@ -1234,7 +1094,7 @@ fn document_window(
     scale: f64,
 ) -> (TestHarness<FrameRoot>, FrameState) {
     let (root, state) = frame(texts, Platform::Linux);
-    let mut params = TestHarnessParams::default();
+    let mut params = on_ground();
     params.window_size = size.into();
     params.scale_factor = scale;
     params.max_screenshot_size = 256 * TestHarnessParams::KIBIBYTE;
@@ -1288,6 +1148,10 @@ pub(crate) fn give<R: Widget>(
         frame::Fate::Runs(chord, key) => return Some((chord, key)),
         frame::Fate::Dropped => {}
         frame::Fate::Widgets => {
+            let mut event = event;
+            if frame::debugs(&event) {
+                event.key = Logical::Named(masonry::core::keyboard::NamedKey::Unidentified);
+            }
             harness.process_text_event(TextEvent::Keyboard(event));
         }
     }
@@ -1325,14 +1189,14 @@ fn left_over<R: Widget>(harness: &mut TestHarness<R>) -> Vec<TextEvent> {
 }
 
 /// The fields with a list, or that could have one, that show in a window.
-fn fields<R: Widget>(harness: &TestHarness<R>) -> Vec<WidgetRef<'_, ZoomField>> {
+fn fields<R: Widget>(harness: &TestHarness<R>) -> Vec<WidgetRef<'_, ComboBox>> {
     let (mut under, mut fields) = (vec![harness.root_widget().as_dyn()], Vec::new());
     while let Some(widget) = under.pop() {
         if widget.ctx().is_stashed() {
             continue;
         }
         under.extend(widget.children());
-        fields.extend(widget.downcast::<ZoomField>());
+        fields.extend(widget.downcast::<ComboBox>());
     }
     fields
 }
@@ -1341,11 +1205,18 @@ fn runs_just(run: &Invocation, id: &str, settings: &Value) -> bool {
     run.id == id && run.settings == *settings
 }
 
+/// The parts of a field's list, open or not, each with what a click on it runs.
+pub(crate) fn listed(field: &ComboBox) -> Vec<(Listed, Invocation)> {
+    let parts = field.listed().into_iter();
+    let run = |(part, run)| Some((part, crate::content::run_of(&run)?.clone()));
+    parts.filter_map(run).collect()
+}
+
 /// The row or the place of an open list that runs just this.
 fn in_open_list<R: Widget>(harness: &TestHarness<R>, id: &str, settings: &Value) -> Option<Found> {
     fields(harness).into_iter().find_map(|field| {
         let list = field.inner().list()?;
-        let mut parts = field.inner().listed().into_iter();
+        let mut parts = listed(field.inner()).into_iter();
         let (part, _) = parts.find(|(_, run)| runs_just(run, id, settings))?;
         Some(Found {
             part: Some(part),
@@ -1357,7 +1228,7 @@ fn in_open_list<R: Widget>(harness: &TestHarness<R>, id: &str, settings: &Value)
 /// The fields whose list has a row or a place that runs just this, from the top down.
 fn with_list<R: Widget>(harness: &TestHarness<R>, id: &str, settings: &Value) -> Vec<Found> {
     let fields = fields(harness).into_iter().filter(|field| {
-        let mut parts = field.inner().listed().into_iter();
+        let mut parts = listed(field.inner()).into_iter();
         parts.any(|(_, run)| runs_just(&run, id, settings))
     });
     let fields = fields.map(|field| field.inner().text_area().unwrap_or(field.id()));
@@ -1367,11 +1238,11 @@ fn with_list<R: Widget>(harness: &TestHarness<R>, id: &str, settings: &Value) ->
 /// The arrow of the field `at`, by itself or by its text area, and whether its list is open; none
 /// where it has no list or an empty one.
 fn arrow_of<R: Widget>(harness: &TestHarness<R>, at: Found) -> Option<(Found, bool)> {
-    let is = |field: &WidgetRef<'_, ZoomField>| {
+    let is = |field: &WidgetRef<'_, ComboBox>| {
         field.id() == at.widget || field.inner().text_area() == Some(at.widget)
     };
     let field = fields(harness).into_iter().find(is)?;
-    let arrow = (field.inner().arrow()).filter(|_| !field.inner().listed().is_empty())?;
+    let arrow = (field.inner().arrow()).filter(|_| !listed(field.inner()).is_empty())?;
     Some((
         Found::new(field.id()).at(arrow),
         field.inner().list().is_some(),
@@ -1384,10 +1255,10 @@ fn sides<R: Widget>(harness: &mut TestHarness<R>, at: Found) -> Rect {
         return rect_in(harness, at.widget);
     };
     harness.edit_widget_with_id(at.widget, |mut list| {
-        ZoomList::scroll_to(&mut list.downcast::<ZoomList>(), part);
+        ComboList::scroll_to(&mut list.downcast::<ComboList>(), part);
     });
     let list = harness.get_widget_with_id(at.widget);
-    let part = (list.downcast::<ZoomList>()).and_then(|list| list.inner().listed(part));
+    let part = (list.downcast::<ComboList>()).and_then(|list| list.inner().listed(part));
     let part = part.expect("the list has other rows now: find it again");
     list.ctx().window_transform().transform_rect_bbox(part)
 }
@@ -1421,7 +1292,7 @@ fn found<'a, R: Widget>(
     let found = bound
         .filter(|(_, bound)| runs(bound))
         .filter_map(|(widget, bound)| match bound {
-            Bound::Thumbnails(_) => {
+            bound if ViewBound::is_grid(bound) => {
                 let page = settings.get("page")?.as_u64()?;
                 let grid = harness.get_widget_with_id(widget).downcast::<Grid>()?;
                 grid.inner().cell(page as usize).map(Found::new)
@@ -1444,14 +1315,20 @@ fn found_hover<'a, R: Widget>(
     from_the_top(harness, found.collect())
 }
 
-/// The picture `id` of `panel` in `bound`.
+/// The picture or the canvas `id` of `panel` in `bound`.
 #[track_caller]
 fn picture_in<'a>(
     mut bound: impl Iterator<Item = (WidgetId, &'a Bound)>,
     panel: &str,
     id: &str,
 ) -> Found {
-    let is = |bound: &Bound| matches!(bound, Bound::Picture { panel: of, id: own } if of == panel && own == id);
+    let is = |bound: &Bound| match bound {
+        Bound::Picture { panel: of, id: own } => of == panel && own == id,
+        bound => match ViewBound::of(bound) {
+            Some(ViewBound::Canvas(key)) => (key.panel(), key.id()) == (panel, id),
+            _ => false,
+        },
+    };
     let picture = bound.find(|(_, bound)| is(bound));
     let (widget, _) = picture.unwrap_or_else(|| panic!("no picture `{id}` of `{panel}` shows"));
     Found::new(widget)
@@ -1473,6 +1350,9 @@ fn named<'a, R: Widget>(
     if let Bound::Picture { panel, id } = bound {
         return Some(format!("the picture `{id}` of `{panel}`"));
     }
+    if let Some(ViewBound::Canvas(key)) = ViewBound::of(bound) {
+        return Some(format!("the canvas `{}` of `{}`", key.id(), key.panel()));
+    }
     let own = bound.runs().into_iter().next().map(|(run, _)| run);
     let run = own.or_else(|| hovers(bound))?;
     Some(format!(
@@ -1491,7 +1371,7 @@ fn acting<R: Widget>(harness: &TestHarness<R>, widget: WidgetId, bound: &Bound) 
         }
         Bound::Field { .. } => whole.downcast::<Typed>().map(|field| field.inner().area()),
         Bound::Entry { .. } => whole
-            .downcast::<ZoomField>()
+            .downcast::<ComboBox>()
             .and_then(|field| field.inner().text_area()),
         _ => None,
     };
@@ -1754,28 +1634,30 @@ fn apply_by(bench: &mut Bench, turns: &mut Turns) {
         let mut acted = false;
         if let Some((action, widget)) = bench.harness.pop_action_erased() {
             acted = true;
-            bench.acted = type_of(&bench.harness, widget);
-            let own = text_menu(&mut bench.harness, &bench.shell, (widget, action));
-            let input = own.and_then(|action| input_of(&bench.state, widget, action));
-            frame::into_view(&mut bench.harness, &bench.state);
-            if let Some(input) = input {
-                bench.shell.input(bench.window, input);
+            if act_on(bench, (action, widget)) {
                 follow_tabs(bench);
             }
         } else {
             while let Some(event) = bench.harness.pop_root_text_event() {
                 acted = true;
                 let focused = bench.harness.focused_widget_id().is_some();
+                let (tree, shell) = (&mut bench.harness, &mut bench.shell);
+                frame::before_reload(tree, &bench.state, shell, bench.window, &event);
                 view::text_event(&mut bench.shell, bench.window, &event, focused);
             }
         }
-        bench.shell.aimed(bench.window);
+        aimed(bench);
         bench.shell.settle();
-        let shown = bench.shell.shown(bench.window);
-        view::refresh(&mut bench.harness, &shown, bench.shell.texts());
         let (window, state) = (bench.window, &mut bench.state);
-        frame::tell_rows(&mut bench.harness, &mut bench.shell, window, state);
-        let mut data = data(bench);
+        frame::refresh_middle(&mut bench.harness, &mut bench.shell, window, state);
+        let (mut data, ran) = frame::to_show(
+            &mut bench.harness,
+            &mut bench.shell,
+            window,
+            state,
+            Platform::Linux,
+        );
+        acted |= ran;
         frame::light(&mut bench.harness, &mut data, &mut bench.state);
         let left = refresh(
             &mut bench.harness,
@@ -1783,6 +1665,7 @@ fn apply_by(bench: &mut Bench, turns: &mut Turns) {
             &data,
             &mut bench.state,
         );
+        frame::tend_canvases(&mut bench.harness, &bench.state, &bench.shell);
         if let Some(leave) = left {
             acted = true;
             bench.shell.input(bench.window, Input::Hover(leave));
@@ -1833,7 +1716,7 @@ pub(crate) fn pump(bench: &mut Bench) {
 fn pump_by(bench: &mut Bench, turns: &mut Turns) {
     loop {
         follow_tabs(bench);
-        bench.shell.aimed(bench.window);
+        aimed(bench);
         bench.shell.settle();
         follow_tabs(bench);
         take_asked(bench);
@@ -1851,16 +1734,49 @@ fn pump_by(bench: &mut Bench, turns: &mut Turns) {
     }
 }
 
+/// Gives a widget's action to the shell, to the document of the pane it came from, which a press makes
+/// the active one first. Whether it was an input.
+fn act_on(bench: &mut Bench, (action, widget): (ErasedAction, WidgetId)) -> bool {
+    bench.acted = type_of(&bench.harness, widget);
+    let own = text_menu(&mut bench.harness, &bench.shell, (widget, action));
+    let meant = own
+        .as_ref()
+        .map(|action| meant_for(&bench.state, widget, action, bench.window));
+    let input = own.and_then(|action| input_of(&bench.state, widget, action));
+    frame::into_view(&mut bench.harness, &bench.state);
+    let Some((input, (pane, other))) = input.zip(meant) else {
+        return false;
+    };
+    if other && input.activates() {
+        bench.shell.press_in(bench.window, pane);
+        follow_tabs(bench);
+    }
+    bench.shell.input(pane, input);
+    true
+}
+
+/// The aim of each pane's document.
+fn aimed(bench: &mut Bench) {
+    for pane in bench.shell.session().panes(bench.window).to_vec() {
+        bench.shell.aimed(pane);
+    }
+}
+
 /// The window shows the document its row does by now, as the driver brings it about.
 fn follow_tabs(bench: &mut Bench) {
     let now = bench.shell.session().shown_tab(bench.window);
-    if let Some(now) = now.filter(|now| *now != bench.window) {
+    let other = |now: &WindowId| {
+        *now != bench.window || frame::panes_differ(&bench.state, &bench.shell, *now)
+    };
+    if let Some(now) = now.filter(other) {
         let was = std::mem::replace(&mut bench.window, now);
-        bench.shell.focus_lost(was);
-        let (root, state) = (&mut bench.harness, &bench.state);
+        if was != now {
+            bench.shell.turned_from(was);
+        }
+        let (root, state) = (&mut bench.harness, &mut bench.state);
         frame::turned(root, state, &mut bench.shell, (was, now), None);
         for own in &mut bench.panels {
-            own.state.window = now;
+            panel_window::turned(&mut own.harness, &mut own.state, &mut bench.shell, now);
         }
         bench.shell.refreshed();
     }
@@ -1955,14 +1871,15 @@ pub(crate) fn round(bench: &mut Bench) -> bool {
     if let Some(text) = bench.shell.take_copy() {
         frame::copy(&mut bench.harness, text);
     }
-    view::refresh(
-        &mut bench.harness,
-        &bench.shell.shown(bench.window),
-        bench.shell.texts(),
-    );
     let (window, state) = (bench.window, &mut bench.state);
-    frame::tell_rows(&mut bench.harness, &mut bench.shell, window, state);
-    let mut data = data(bench);
+    frame::refresh_middle(&mut bench.harness, &mut bench.shell, window, state);
+    let (mut data, ran) = frame::to_show(
+        &mut bench.harness,
+        &mut bench.shell,
+        window,
+        state,
+        Platform::Linux,
+    );
     frame::light(&mut bench.harness, &mut data, &mut bench.state);
     let left = refresh(
         &mut bench.harness,
@@ -1970,8 +1887,9 @@ pub(crate) fn round(bench: &mut Bench) -> bool {
         &data,
         &mut bench.state,
     );
+    frame::tend_canvases(&mut bench.harness, &bench.state, &bench.shell);
     let hands = frame::hands(&bench.harness, &bench.state);
-    let mut acted = bench.shell.hands(bench.window, None, hands);
+    let mut acted = bench.shell.hands(bench.window, None, hands) || ran;
     // As the application: a row under the pointer that went away runs its `leave`.
     if let Some(leave) = left {
         acted = true;
@@ -1979,13 +1897,7 @@ pub(crate) fn round(bench: &mut Bench) -> bool {
     }
     while let Some((action, widget)) = bench.harness.pop_action_erased() {
         acted = true;
-        bench.acted = type_of(&bench.harness, widget);
-        let own = text_menu(&mut bench.harness, &bench.shell, (widget, action));
-        let input = own.and_then(|action| input_of(&bench.state, widget, action));
-        frame::into_view(&mut bench.harness, &bench.state);
-        if let Some(input) = input {
-            bench.shell.input(bench.window, input);
-        }
+        act_on(bench, (action, widget));
     }
     while let Some(event) = bench.harness.pop_root_text_event() {
         acted = true;
@@ -1995,6 +1907,7 @@ pub(crate) fn round(bench: &mut Bench) -> bool {
     acted
 }
 
+#[cfg(test)]
 pub(crate) fn data(bench: &Bench) -> FrameShown {
     bench.shell.frame(bench.window, Platform::Linux)
 }
@@ -2010,7 +1923,7 @@ pub(crate) fn rect(bench: &Bench, widget: WidgetId) -> Rect {
 #[cfg(test)]
 pub(crate) fn rows_apart<R: Widget>(
     harness: &TestHarness<R>,
-    column: WidgetTag<masonry::widgets::Flex>,
+    column: masonry::core::WidgetTag<masonry::widgets::Flex>,
 ) {
     use masonry::widgets::Label;
 
@@ -2039,40 +1952,6 @@ pub(crate) fn rows_apart<R: Widget>(
         above = lowest(row, &mut wraps).max(own.y1);
     }
     assert!(wraps, "a text of more lines than one");
-}
-
-pub(crate) fn rect_in<R: Widget>(harness: &TestHarness<R>, widget: WidgetId) -> Rect {
-    let widget = harness.get_widget_with_id(widget);
-    let whole = widget.ctx().border_box();
-    widget.ctx().window_transform().transform_rect_bbox(whole)
-}
-
-/// What a screen reader's focus stands on: its role and its name.
-#[cfg(test)]
-pub(crate) fn reader<R: Widget>(harness: &mut TestHarness<R>) -> (Role, String) {
-    harness.redraw();
-    let focused = harness.access_tree().state().focus_in_tree();
-    let at = focused.active_descendant().unwrap_or(focused);
-    (at.role(), at.label().unwrap_or_default())
-}
-
-/// The nodes of the window with one of these roles, in the tree's order.
-#[cfg(test)]
-pub(crate) fn nodes_of<R: Widget>(
-    harness: &mut TestHarness<R>,
-    roles: &[Role],
-) -> Vec<(NodeId, Node)> {
-    harness.redraw();
-    let mut nodes = vec![harness.access_tree().state().root()];
-    let mut found = Vec::new();
-    while let Some(node) = nodes.pop() {
-        if roles.contains(&node.role()) {
-            found.push((node.locate().0, node.data().clone()));
-        }
-        let children: Vec<_> = node.children().collect();
-        nodes.extend(children.into_iter().rev());
-    }
-    found
 }
 
 /// The names a screen reader says of the texts typed into in the window; each has one.
@@ -2239,18 +2118,19 @@ pub(crate) mod acme {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
+    pub(crate) use ifpdf_ui::testing::ask;
     use ifpdf_view_commands::{
         AbsentRow, Attendant, Attending, Availability, Chord, Invocation, Key, Mods, Registrar,
         Turn, Unavailable, ViewExtension, WindowId, WindowRequest,
     };
     use ifpdf_view_extension as wire;
-    use masonry::accesskit::{Action, ActionRequest, NodeId, TreeId};
+    use masonry::accesskit::{Action, NodeId, TreeId};
     use masonry::core::keyboard::{Code, Key as Logical};
     use masonry::core::{KeyboardEvent, Modifiers, Widget, WidgetId};
     use masonry_testing::TestHarness;
     use serde_json::{Value, json};
 
-    use crate::widgets::zoom_field::ZoomField;
+    use crate::widgets::combo_box::ComboBox;
 
     pub(crate) const ID: &str = "acme.numbers";
     pub(crate) const PANEL: &str = "acme.board";
@@ -2388,18 +2268,10 @@ command-acme-paint = Paint
         (value, open.expect("a state"))
     }
 
-    /// What a screen reader asks of the field `id`.
-    pub(crate) fn ask<R: Widget>(harness: &mut TestHarness<R>, id: WidgetId, action: Action) {
-        harness.process_access_event(ActionRequest {
-            action,
-            ..crate::frame::expand(id)
-        });
-    }
-
     /// Whether the list of the field `id` is open, and whether a text is half typed in it.
     pub(crate) fn state<R: Widget>(harness: &TestHarness<R>, id: WidgetId) -> (bool, bool) {
         let field = harness.get_widget_with_id(id);
-        let field = field.downcast::<ZoomField>().expect("a field");
+        let field = field.downcast::<ComboBox>().expect("a field");
         (field.inner().list().is_some(), field.inner().typing())
     }
 
@@ -2500,7 +2372,10 @@ command-acme-paint = Paint
                 id: PAINT.to_string(),
                 settings: json!({
                     "type": "object",
-                    "properties": { "n": whole, "r": whole, "g": whole, "b": whole },
+                    "properties": {
+                        "n": whole, "r": whole, "g": whole, "b": whole,
+                        "text": { "type": "string" },
+                    },
                 }),
                 output: json!({ "type": "object" }),
                 ..Default::default()

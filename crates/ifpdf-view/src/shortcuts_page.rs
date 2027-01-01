@@ -6,6 +6,8 @@
 
 use std::sync::Arc;
 
+use ifpdf_ui::look;
+use ifpdf_ui::look::size::{self, CORNERS_CELL, by_text};
 use ifpdf_view_commands::{
     Chord, Invocation, KEYS_BACK, KEYS_DELETE, KEYS_DUPLICATE, KEYS_EXPORT, KEYS_GIVE, KEYS_IMPORT,
     KEYS_RENAME, KEYS_SET, Key, KeySet, KeysNote, Language, MenuId, Mods, Platform, Refusal, RowId,
@@ -31,43 +33,50 @@ use masonry::widgets::{Flex, Label, TextAction};
 use serde_json::json;
 use tracing::{Span, trace_span};
 
+use crate::content::run_of;
 use crate::frame::Focus;
 use crate::settings_window::{BODY, HEAD, SCROLL};
 use crate::view::Tree;
+use crate::widgets::combo_box::{ComboAct, ComboBox};
 use crate::widgets::elided::Elided;
 use crate::widgets::menu_bar::Row;
 use crate::widgets::ring;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::text_edit::{TextBox, TextEdit};
-use crate::widgets::zoom_field::{ZoomAct, ZoomField};
 
 /// The layout's colors.
-const TEXT: Color = Color::from_rgb8(0xee, 0xee, 0xee);
-const GRAY: Color = Color::from_rgb8(0xaa, 0xaa, 0xaa);
-const NONE: Color = Color::from_rgb8(0x77, 0x77, 0x77);
-const EDGE: Color = Color::from_rgb8(0x55, 0x55, 0x55);
-const GROUND: Color = Color::from_rgb8(0x24, 0x24, 0x24);
-const OFF_EDGE: Color = Color::from_rgb8(0x3d, 0x3d, 0x3d);
-const OWN: Color = Color::from_rgb8(0xbc, 0xd1, 0xff);
-const OWN_EDGE: Color = Color::from_rgb8(0x6f, 0x96, 0xe0);
-const WAIT: Color = Color::from_rgb8(0x3f, 0x63, 0xa5);
-const WAIT_EDGE: Color = Color::from_rgb8(0xdf, 0xe8, 0xff);
-const CHOSEN: Color = Color::from_rgb8(0x35, 0x35, 0x35);
-const ASK: Color = Color::from_rgb8(0xe9, 0xc4, 0x6a);
-const HOVER: Color = Color::from_rgb8(0x31, 0x31, 0x31);
+const TEXT: Color = look::color::keys::TEXT;
+const GRAY: Color = look::color::CAPTION;
+const NONE: Color = look::color::keys::NONE;
+const EDGE: Color = look::color::BORDER;
+const GROUND: Color = look::color::keys::GROUND;
+const OFF_EDGE: Color = look::color::keys::OFF_EDGE;
+const OWN: Color = look::color::keys::OWN;
+const OWN_EDGE: Color = look::color::keys::OWN_EDGE;
+const WAIT: Color = look::color::keys::WAIT;
+const WAIT_EDGE: Color = look::color::keys::WAIT_EDGE;
+const CHOSEN: Color = look::color::keys::CHOSEN;
+const ASK: Color = look::color::keys::ASK;
+const HOVER: Color = look::color::keys::HOVER;
 
 const SIDE: f64 = 18.0;
-const ROW: f64 = 34.0;
-const CELL: f64 = 26.0;
+/// The width of a line.
+const LINE: f64 = size::LINE.get();
+const ROW: f64 = CELL + size::GAP;
+const CELL: f64 = size::CELL;
 /// The layout's 74 and what the Russian word of a row without keys needs over it, so that the
 /// cells stand in one column.
-const CELL_LEAST: f64 = 82.0;
+const CELL_LEAST: f64 = 2.0 * CELL_PAD + by_text(62.0);
 const CELL_PAD: f64 = 10.0;
-const BACK: f64 = 28.0;
+const BACK: f64 = size::SERVICE_BUTTON;
 const STRIP_OVER: f64 = 2.0;
 const STRIP_UNDER: f64 = 10.0;
-const CAPTION_OVER: f64 = 12.0;
-const CAPTION_UNDER: f64 = 4.0;
+const CAPTION_OVER: f64 = size::GAP_LARGE;
+const CAPTION_UNDER: f64 = size::GAP_SMALL;
+/// The room over the text of the search field; under the bar of the sets, whose row stands over that
+/// field.
+const FIND_PAD: f64 = 5.0;
+const SETS_UNDER: f64 = 6.0;
 
 /// ↺ around `center`, drawn, for not every system's font has it: most of a circle, open at the top
 /// left, and the head of the arrow there.
@@ -130,7 +139,7 @@ pub(crate) struct KeysButton {
 
 impl KeysButton {
     fn new(text: String, said: String, face: Face) -> KeysButton {
-        let label = Label::new(text.clone()).accessibility_hidden(true);
+        let label = look::label(text.clone()).accessibility_hidden(true);
         let label = NewWidget::new(label).with_props(ContentColor::new(face.color()));
         KeysButton {
             label: label.to_pod(),
@@ -161,7 +170,7 @@ impl Face {
             Face::Own => OWN,
             Face::None => NONE,
             Face::Back => GRAY,
-            Face::Waiting => Color::WHITE,
+            Face::Waiting => look::color::keys::ON_WAIT,
             Face::Act => TEXT,
             Face::Off => NONE,
         }
@@ -282,18 +291,18 @@ impl Widget for KeysButton {
         painter: &mut Painter<'_>,
     ) {
         let area = ctx.content_box();
-        let shape = RoundedRect::from_rect(area.inset(-0.5), 5.0);
+        let shape = RoundedRect::from_rect(area.inset(-LINE / 2.0), CORNERS_CELL);
         let (edge, line) = match self.face {
-            Face::Keys => (EDGE, Stroke::new(1.0)),
-            Face::Own => (OWN_EDGE, Stroke::new(1.0)),
+            Face::Keys => (EDGE, Stroke::new(LINE)),
+            Face::Own => (OWN_EDGE, Stroke::new(LINE)),
             Face::None => {
-                let line = Stroke::new(1.0).with_caps(Cap::Butt);
+                let line = Stroke::new(LINE).with_caps(Cap::Butt);
                 (EDGE, line.with_dashes(0.0, [3.0, 3.0]))
             }
-            Face::Back => (Color::TRANSPARENT, Stroke::new(1.0)),
-            Face::Waiting => (WAIT_EDGE, Stroke::new(1.0)),
-            Face::Act => (EDGE, Stroke::new(1.0)),
-            Face::Off => (OFF_EDGE, Stroke::new(1.0)),
+            Face::Back => (Color::TRANSPARENT, Stroke::new(LINE)),
+            Face::Waiting => (WAIT_EDGE, Stroke::new(LINE)),
+            Face::Act => (EDGE, Stroke::new(LINE)),
+            Face::Off => (OFF_EDGE, Stroke::new(LINE)),
         };
         let ground = match self.face {
             Face::Waiting => WAIT,
@@ -305,7 +314,9 @@ impl Widget for KeysButton {
         painter.stroke(shape, &line, edge).draw();
         if self.face == Face::Back {
             let (turn, head) = arrow(shape.rect().center());
-            painter.stroke(turn, &Stroke::new(1.5), GRAY).draw();
+            painter
+                .stroke(turn, &Stroke::new(size::STROKE), GRAY)
+                .draw();
             painter.fill(head, GRAY).draw();
         }
         if ctx.is_focus_target() {
@@ -582,7 +593,7 @@ struct Strip {
 impl Strip {
     /// A strip that says `text`, and its buttons' ids in the order of `buttons`.
     fn new(text: String, buttons: &[String]) -> (NewWidget<Strip>, Vec<WidgetId>) {
-        let label = Label::new(text.clone()).accessibility_hidden(true);
+        let label = look::label(text.clone()).accessibility_hidden(true);
         let label =
             NewWidget::new(label).with_props((ContentColor::new(ASK), LineBreaking::WordWrap));
         let mut line = Flex::row().with(label, 1.0);
@@ -591,7 +602,7 @@ impl Strip {
             let button = KeysButton::new(button.clone(), button.clone(), Face::Act);
             let button = NewWidget::new(button);
             ids.push(button.id());
-            line = line.with_fixed_spacer(8.0.px()).with_fixed(button);
+            line = line.with_fixed_spacer(size::GAP.px()).with_fixed(button);
         }
         let line = NewWidget::new(line).with_props(Gap::ZERO).to_pod();
         (NewWidget::new(Strip { line, text }), ids)
@@ -664,7 +675,7 @@ struct Caption {
 
 impl Caption {
     fn new(text: &str) -> Caption {
-        let label = Label::new(text.to_string()).accessibility_hidden(true);
+        let label = look::label(text.to_string()).accessibility_hidden(true);
         let label = NewWidget::new(label).with_props(ContentColor::new(GRAY));
         Caption {
             label: label.to_pod(),
@@ -1043,7 +1054,7 @@ fn refresh_bar(
     if let Some(bar) = &page.bar
         && bar.shown.language == shown.language
         && tree.edit_id(bar.parts[0], |mut choice| {
-            choice.downcast::<ZoomField>().widget.list().is_some()
+            choice.downcast::<ComboBox>().widget.list().is_some()
         }) == Some(true)
     {
         return true;
@@ -1062,10 +1073,10 @@ fn refresh_bar(
     let choice = if shown.naming {
         let given = (shown.chosen.as_ref()).map_or_else(String::new, |set| set.name.clone());
         let name = words.say("keys-sets-name", &[]);
-        ZoomField::entry(&name, "", given, Vec::new()).filling()
+        ComboBox::entry(&name, "", given, Vec::new()).filling()
     } else {
         let (given, rows) = set_rows(&words, &shown, session);
-        ZoomField::pick(&words.say("keys-sets", &[]), given, rows)
+        ComboBox::pick(&words.say("keys-sets", &[]), given, rows)
             .setting()
             .filling()
     };
@@ -1087,7 +1098,7 @@ fn refresh_bar(
     ];
     let [duplicate, rename, delete, import, export] = buttons.each_ref().map(NewWidget::id);
     let ids = [choice.id(), duplicate, rename, delete, import, export];
-    let label = Label::new(words.say("keys-sets-label", &[]));
+    let label = look::label(words.say("keys-sets-label", &[]));
     let mut parts = vec![
         NewWidget::new(label)
             .with_props(ContentColor::new(GRAY))
@@ -1158,10 +1169,10 @@ fn set_rows(words: &Words<'_>, shown: &BarShown, session: &Session) -> (String, 
             title,
             chord: String::new(),
             checked: Some(checked),
-            run: Invocation {
+            run: crate::content::given(Invocation {
                 id: KEYS_SET.as_str().to_string(),
                 settings: json!({ "id": id }),
-            },
+            }),
             swatch: None,
         }
     };
@@ -1201,11 +1212,11 @@ fn act_bar(page: &mut Page, part: usize) -> Option<Invocation> {
 }
 
 /// What the drop-down asks: a set, or the name typed in its place.
-fn act_choice(page: &mut Page, action: &ZoomAct) -> Option<Invocation> {
+fn act_choice(page: &mut Page, action: &ComboAct) -> Option<Invocation> {
     let name = match action {
-        ZoomAct::List(run) => return Some(run.clone()),
-        ZoomAct::Entered(name) => Some(name.clone()),
-        ZoomAct::Left(name) => name.clone(),
+        ComboAct::List(run) => return run_of(run).cloned(),
+        ComboAct::Entered(name) => Some(name.clone()),
+        ComboAct::Left(name) => name.clone(),
         _ => return None,
     };
     let name = name.filter(|_| page.naming);
@@ -1229,7 +1240,7 @@ pub(crate) fn naming(page: &Page) -> Option<WidgetId> {
 pub(crate) fn take_name(tree: &mut impl Tree, page: &Page) -> Option<Invocation> {
     let field = naming(page)?;
     let name = tree.edit_id(field, |mut field| {
-        ZoomField::take(&mut field.downcast::<ZoomField>())
+        ComboBox::take(&mut field.downcast::<ComboBox>())
     });
     name.flatten().map(run_rename)
 }
@@ -1241,7 +1252,7 @@ struct BarLine {
 }
 
 impl BarLine {
-    const APART: f64 = 8.0;
+    const APART: f64 = size::GAP;
     /// The place of the drop-down, the last of the first line.
     const REST: usize = 1;
     /// The place of the first of the parts at the right edge.
@@ -1323,11 +1334,11 @@ fn made(tree: &mut impl Tree, words: &Words<'_>, keys: &Arc<Shortcuts>) -> Page 
     let area = TextEdit::new("")
         .named(&find)
         .with_word_wrap(false)
-        .with_style(StyleProperty::FontSize(15.0));
+        .with_style(StyleProperty::FontSize(size::TEXT));
     let field = TextBox::new(NewWidget::new(area))
         .with_placeholder(find)
         .with_clip(true);
-    let field = field.padded(Padding::from_vh(5.0.px(), 12.0.px()));
+    let field = field.padded(Padding::from_vh(FIND_PAD.px(), size::TEXT_BOX_PAD.1.px()));
     let find = field.id();
     let field = NewWidget::new(FindField(field.to_pod()));
     let bar = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
@@ -1335,15 +1346,15 @@ fn made(tree: &mut impl Tree, words: &Words<'_>, keys: &Arc<Shortcuts>) -> Page 
         Gap::ZERO,
         Padding {
             top: 0.0.px(),
-            bottom: 6.0.px(),
+            bottom: SETS_UNDER.px(),
             left: SIDE.px(),
             right: SIDE.px(),
         },
     ));
     let sets = bar.id();
     let row = NewWidget::new(Flex::row().with(field, 1.0)).with_props(Padding {
-        top: 8.0.px(),
-        bottom: 8.0.px(),
+        top: size::GAP.px(),
+        bottom: size::GAP.px(),
         left: SIDE.px(),
         right: SIDE.px(),
     });
@@ -1445,7 +1456,7 @@ fn refresh_list(
     page.entries = tree.edit(BODY, |mut body| {
         Flex::clear(&mut body);
         if now.is_empty() {
-            let none = Label::new(words.say("keys-nothing", &[]));
+            let none = look::label(words.say("keys-nothing", &[]));
             let none = NewWidget::new(none).with_props(ContentColor::new(GRAY));
             Flex::add_fixed(&mut body, none);
         }
@@ -1617,7 +1628,7 @@ pub(crate) fn act(
         let mut parts = bar.parts.iter();
         parts.position(|part| *part == widget)
     });
-    if let (Some(0), Some(action)) = (part, action.downcast_ref::<ZoomAct>()) {
+    if let (Some(0), Some(action)) = (part, action.downcast_ref::<ComboAct>()) {
         return act_choice(page, action);
     }
     action.downcast_ref::<KeysPressed>()?;

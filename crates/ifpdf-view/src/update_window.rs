@@ -6,6 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ifpdf_ui::look;
+use ifpdf_ui::look::color::LABEL;
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::reopen::WRITING;
 use ifpdf_view_commands::updates::{
@@ -29,7 +31,6 @@ use masonry::parley::{FontWeight, OverflowWrap};
 use masonry::peniko::Color;
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{ContentColor, Gap, LineBreaking, Padding};
-use masonry::theme::TEXT_COLOR;
 use masonry::widgets::{Button, ButtonPress, Flex, Label, ProgressBar};
 use serde_json::json;
 use tracing::{Span, trace_span};
@@ -42,13 +43,13 @@ use crate::widgets::scroll::Scroll;
 pub(crate) const SIZE: (f64, f64) = (CONTENT + 2.0 * MARGIN, 340.0);
 pub(crate) const MIN_SIZE: (f64, f64) = (CONTENT + 2.0 * MARGIN, 240.0);
 
-pub(crate) const MARGIN: f64 = 24.0;
+pub(crate) const MARGIN: f64 = look::size::WINDOW_MARGIN;
 /// The widest row of buttons fits, 523 in Russian with GNOME's font.
 ///
-const CONTENT: f64 = 540.0;
-pub(crate) const GAP: f64 = 8.0;
-pub(crate) const HEAD_SIZE: f32 = 16.0;
-pub(crate) const TEXT_SIZE: f32 = 13.0;
+const CONTENT: f64 = look::size::by_service(540.0);
+pub(crate) const GAP: f64 = look::size::GAP;
+pub(crate) const HEAD_SIZE: f32 = look::size::HEAD;
+pub(crate) const TEXT_SIZE: f32 = look::size::TEXT_SERVICE;
 
 const ROOT: WidgetTag<Flex> = WidgetTag::named("update root");
 const SCROLL: WidgetTag<Scroll<Flex>> = WidgetTag::named("update scroll");
@@ -598,12 +599,12 @@ pub(crate) fn label(
     (size, weight): (f32, FontWeight),
     color: Color,
 ) -> NewWidget<Label> {
-    let text = Label::new(text.to_string())
+    let text = look::label(text.to_string())
         .with_style(StyleProperty::FontSize(size))
         .with_style(StyleProperty::FontWeight(weight))
         .with_style(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
     let label = NewWidget::new(text).with_props(LineBreaking::WordWrap);
-    match color == TEXT_COLOR {
+    match color == LABEL {
         true => label,
         false => label.with_props(ContentColor::new(color)),
     }
@@ -615,15 +616,15 @@ fn widgets(line: &Line) -> Vec<NewWidget<dyn Widget>> {
     let strong = (TEXT_SIZE, FontWeight::SEMI_BOLD);
     match line {
         Line::Head(text) => {
-            let head = label(text, (HEAD_SIZE, FontWeight::SEMI_BOLD), TEXT_COLOR);
+            let head = label(text, (HEAD_SIZE, FontWeight::SEMI_BOLD), LABEL);
             vec![head.erased()]
         }
         Line::Text(text) => vec![label(text, plain, SECONDARY).erased()],
-        Line::Note(text) => vec![label(text, plain, TEXT_COLOR).erased()],
+        Line::Note(text) => vec![label(text, plain, LABEL).erased()],
         Line::Progress(part) => vec![NewWidget::new(ProgressBar::new(Some(*part))).erased()],
-        Line::News(title) => vec![label(title, strong, TEXT_COLOR).erased()],
+        Line::News(title) => vec![label(title, strong, LABEL).erased()],
         Line::Entry(title, text) => vec![
-            label(title, strong, TEXT_COLOR).erased(),
+            label(title, strong, LABEL).erased(),
             label(text, plain, SECONDARY).erased(),
         ],
     }
@@ -694,7 +695,7 @@ pub(crate) fn show(tree: &mut impl Tree, state: &mut State, model: Model) {
             Flex::clear(&mut buttons);
             Flex::add_spacer(&mut buttons, 1.0);
             for (text, asked) in &model.buttons {
-                let text = Label::new(text.clone()).with_style(StyleProperty::FontSize(TEXT_SIZE));
+                let text = look::label(text.clone()).with_style(StyleProperty::FontSize(TEXT_SIZE));
                 let button = NewWidget::new(Button::new(NewWidget::new(text)));
                 bound.push((button.id(), asked.clone()));
                 Flex::add_fixed(&mut buttons, button);
@@ -839,15 +840,15 @@ mod width_tests {
     use std::time::Instant;
 
     use masonry::widgets::Flex;
-    use masonry_testing::{TestHarness, TestHarnessParams};
+    use masonry_testing::TestHarness;
 
     use super::{BODY, CONTENT, Line, Model, SCROLL, SIZE, root, show};
-    use crate::testing::default_property_set;
+    use crate::testing::{default_property_set, on_ground};
 
     /// The window `times` as wide as at first, showing `lines`.
     fn window(times: f64, lines: Vec<Line>) -> TestHarness<Flex> {
         let (root, mut state) = root(Instant::now());
-        let mut params = TestHarnessParams::default();
+        let mut params = on_ground();
         params.window_size = ((SIZE.0 * times) as u32, SIZE.1 as u32).into();
         let mut harness = TestHarness::create_with(default_property_set(), root, params);
         let model = Model {

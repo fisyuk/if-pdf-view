@@ -3,7 +3,8 @@
 //! PDF no extension made, View's own warnings of the colors it converts,
 //! known as its information arrives, after the first picture, and
 //! fuller once its pages are walked; where that information was
-//! not read, or not whole, a note says so ([`of_info`]). The order
+//! not read, or not whole, a note says so ([`of_info`]), and a warning names the layers the file itself
+//! keeps off, while they are not shown. The order
 //! and the limit are made once, as the maker's answer is taken ([`kept`]), so every reader of
 //! [`Session::remarks`] has them: Messages ([`messages`]), the status line
 //! ([`Session::remarks_status`]), the sign at the page ([`worst`]) and the log ([`count`]), which tells
@@ -21,6 +22,7 @@ use serde_json::json;
 use crate::error::{info_refused, refused_args};
 use crate::panels::{WRONG_ICON, error_text, unread_words};
 use crate::session::object_profiles::{ObjectProfile, PROFILES_USED};
+use crate::session::objects::OBJECTS_VIEW;
 use crate::session::omitted::at_least;
 use crate::session::places::{buttons, remark_run, turn_note};
 use crate::session::{Session, WindowId, meter};
@@ -44,6 +46,9 @@ pub(crate) struct Remark {
     /// Whether a press on its row opens the question about the file
     /// ([`file_question`](crate::FileQuestion)).
     pub asks: bool,
+    /// Whether it is the warning of the layers the file keeps off ([`of_kept_off`]), with a button that
+    /// opens Objects.
+    pub layers: bool,
 }
 
 /// The remarks that are kept, errors, then warnings, then notes, each in the order given, and how
@@ -184,6 +189,9 @@ const NAME_MAX: usize = 80;
 /// The most output intents a warning names beside the used one.
 const INTENTS_MAX: usize = 3;
 
+/// The most layers the warning of those the file keeps off names.
+const NAMES_MAX: usize = 3;
+
 /// The warnings of `colors`, of a document of `pages` pages drawn by `picture`: RGB, Lab, then the
 /// output intents. None says anything of the file but what View does with it.
 pub(crate) fn of_colors(
@@ -191,6 +199,8 @@ pub(crate) fn of_colors(
     picture: &PictureProfile,
     pages: usize,
 ) -> Vec<Remark> {
+    // Of ink values, as every text here: by the profile the plates are made by.
+    let picture = picture.of_plates();
     let converted = |id: &str, on: &[[u32; 2]], kinds: &[(ObjectKind, Pages)]| {
         (!on.is_empty()).then(|| {
             let mut parts = vec![key(id)];
@@ -221,6 +231,7 @@ pub(crate) fn of_colors(
             places: Vec::new(),
             more: false,
             asks: false,
+            layers: false,
         })
         .collect()
 }
@@ -278,6 +289,7 @@ pub(crate) fn of_profiles(
     picture: &PictureProfile,
     pages: usize,
 ) -> Vec<Remark> {
+    let picture = picture.of_plates();
     let text = |of: &ObjectProfile| {
         let all = pages > 1 && of.pages.first() == Some(&[1, u32::try_from(pages).ok()?]);
         let one = matches!(of.pages.as_slice(), [[first, last]] if first == last);
@@ -329,6 +341,7 @@ pub(crate) fn of_profiles(
             places: Vec::new(),
             more: false,
             asks: false,
+            layers: false,
         })
         .collect()
 }
@@ -353,6 +366,7 @@ fn of_unread(on: &[[u32; 2]], pages: usize) -> Option<Remark> {
         places: Vec::new(),
         more: false,
         asks: false,
+        layers: false,
     })
 }
 
@@ -520,7 +534,50 @@ fn of_info(state: &InfoState) -> Option<Remark> {
         places: Vec::new(),
         more: false,
         asks: false,
+        layers: false,
     })
+}
+
+/// The warning of the layers the file itself keeps off, by their names
+/// and their ids: [`NAMES_MAX`] of them named, one of a blank name by its id, with the `pages` of all, where
+/// known, in a document of `count` pages when it has several.
+pub(crate) fn of_kept_off(
+    layers: &[(&str, String)],
+    pages: Option<&[[u32; 2]]>,
+    count: usize,
+) -> Remark {
+    let of_number = |id| Text::Message {
+        key: TextKey::message(id),
+        args: vec![("number", layers.len().to_string())],
+    };
+    let mut parts = vec![of_number("layers-kept-off")];
+    for (index, (name, id)) in layers.iter().take(NAMES_MAX).enumerate() {
+        parts.push(plain(if index > 0 { ", " } else { " " }));
+        parts.push(Text::Message {
+            key: TextKey::message("layers-kept-off-name"),
+            args: vec![("layer", named(name).unwrap_or_else(|| id.clone()))],
+        });
+    }
+    let more = layers.len().saturating_sub(NAMES_MAX);
+    if more > 0 {
+        parts.push(plain(" "));
+        parts.push(Text::Message {
+            key: TextKey::message("info-more"),
+            args: vec![("n", more.to_string())],
+        });
+    }
+    if let Some(pages) = pages.filter(|_| count > 1) {
+        parts.extend([plain(" ("), units::pages(pages, count), plain(")")]);
+    }
+    parts.extend([plain(". "), of_number("layers-kept-off-why")]);
+    Remark {
+        level: Level::Warning,
+        text: Text::Join(parts),
+        places: Vec::new(),
+        more: false,
+        asks: false,
+        layers: true,
+    }
 }
 
 /// How many of `remarks` are of `level`.
@@ -548,7 +605,8 @@ fn plain(text: &str) -> Text {
 /// places runs `remarks.show`, a press on its text too, and has their number, and so does one that
 /// asks about the file, a note under the word of it with no triangle; the open one, `turn`, by
 /// its index and its place in turn, says which of them is shown, and has the buttons of a
-/// place under its text ([`buttons`]), `near` as the window is.
+/// place under its text ([`buttons`]), `near` as the window is. That of the layers the file keeps off
+/// has its button under its text at all times.
 pub(crate) fn messages<'a>(
     remarks: impl IntoIterator<Item = &'a Remark>,
     turn: Option<(usize, usize)>,
@@ -614,6 +672,15 @@ pub(crate) fn messages<'a>(
             let places = (&remark.places[..], remark.more);
             buttons(at, places, near, &run)
         }));
+        rows.extend(remark.layers.then(|| Content::Button {
+            label: key("layers-kept-off-open"),
+            run: Invocation {
+                id: OBJECTS_VIEW.to_string(),
+                settings: json!({ "view": "structure" }),
+            },
+            enabled: true,
+            tip: None,
+        }));
     }
     rows
 }
@@ -652,13 +719,29 @@ impl Session {
         of_info(self.file_info(id)?)
     }
 
+    /// The warning of the layers the file of `window` keeps off ([`of_kept_off`]).
+    fn kept_off_remark(&self, window: WindowId) -> Option<Remark> {
+        let (layers, off) = self.layers_kept_off(window)?;
+        let of = |item: &usize| {
+            let name = layers
+                .items
+                .get(*item)
+                .and_then(|layer| layer.name.as_deref());
+            (name.unwrap_or_default(), layers.id_text(*item))
+        };
+        let named: Vec<_> = off.iter().map(of).collect();
+        let count = self.view(window).map_or(0, crate::View::pages);
+        Some(of_kept_off(&named, layers.pages_of(&off).as_deref(), count))
+    }
+
     /// Every remark of `window` in the order of Messages, which numbers them: those about the file,
-    /// the note on its information, those of the profiles; and whether there are any of the last.
+    /// the note on its information, the warning of the layers it keeps off, those of the profiles; and whether there are any of the last.
     pub(crate) fn listed_remarks(&self, window: WindowId) -> (Vec<Remark>, bool) {
         let profiles = self.profile_remarks(window);
         let of_profiles = !profiles.is_empty();
         let mut remarks = self.remarks(window).to_vec();
         remarks.extend(self.info_remark(window));
+        remarks.extend(self.kept_off_remark(window));
         remarks.extend(profiles);
         (remarks, of_profiles)
     }
@@ -778,6 +861,7 @@ mod tests {
         // None is used under a profile an extension gave: the values are for that one.
         let given = PictureProfile::Given {
             name: "Press 7, coated".to_string(),
+            picture_alone: false,
             file: Box::new(PictureProfile::BuiltIn(None)),
         };
         assert_eq!(

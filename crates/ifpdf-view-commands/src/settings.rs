@@ -31,6 +31,7 @@ use crate::registry::{Command, CommandId, Icon, MenuId, MenuPlace, NoOutput, NoS
 use crate::split::CallRule;
 use crate::texts::{Language, TextKey};
 use crate::units::Units;
+use crate::view_kinds::ViewKind;
 use crate::{Chord, Key, Mods};
 use crate::{Content, Error, Invocation, Registrar, Text};
 
@@ -56,10 +57,10 @@ pub const APP_CACHE_DISK: CommandId = CommandId::new("app.cache.disk");
 pub const APP_CACHE_DISK_LOCATION: CommandId = CommandId::new("app.cache.disk.location");
 /// `app.wheel`: what the mouse wheel does with a modifier held or none.
 pub const APP_WHEEL: CommandId = CommandId::new("app.wheel");
-/// `app.files`: where a file opened from outside View opens.
-pub const APP_FILES: CommandId = CommandId::new("app.files");
-/// `app.files.inside`: where a file opened from View itself opens.
-pub const APP_FILES_INSIDE: CommandId = CommandId::new("app.files.inside");
+/// `app.files.new`: where a file opens that takes the place of no other.
+pub const APP_FILES_NEW: CommandId = CommandId::new("app.files.new");
+/// `app.files.outside`: where one file opened from outside View opens.
+pub const APP_FILES_OUTSIDE: CommandId = CommandId::new("app.files.outside");
 /// `app.changed`: what happens when another program changes the file of an open document.
 pub const APP_CHANGED: CommandId = CommandId::new("app.changed");
 /// The commands of the library of printing methods.
@@ -426,38 +427,68 @@ pub struct WheelSettings {
     pub does: WheelDoes,
 }
 
-/// The window a file opened from outside View takes: a double click on it, a drop on the
-/// program's icon, another program.
+/// Where a file that does not take the place of another opens: one of several opened together, and
+/// one from outside View by [`FilesOutside::New`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum FilesIn {
-    /// A tab beside the documents of the window in front.
+pub enum FilesNew {
+    /// A tab beside the document of the window given to.
     #[default]
-    #[serde(rename = "new-tab")]
-    NewTab,
-    /// An empty document window, else a new one.
-    #[serde(rename = "new-window")]
-    NewWindow,
-    /// The document window in front, in place of its document.
-    #[serde(rename = "front-window")]
-    FrontWindow,
+    #[serde(rename = "tab")]
+    Tab,
+    /// A window of its own, an empty one first.
+    #[serde(rename = "window")]
+    Window,
 }
 
-impl FilesIn {
+impl FilesNew {
     /// The options' order in the row.
-    pub const ALL: [FilesIn; 3] = [FilesIn::NewTab, FilesIn::NewWindow, FilesIn::FrontWindow];
+    pub const ALL: [FilesNew; 2] = [FilesNew::Tab, FilesNew::Window];
 
     pub fn name(self) -> &'static str {
         match self {
-            FilesIn::NewTab => "new-tab",
-            FilesIn::NewWindow => "new-window",
-            FilesIn::FrontWindow => "front-window",
+            FilesNew::Tab => "tab",
+            FilesNew::Window => "window",
         }
     }
 
     /// The value of a stored word; another word, the first value, as [`WheelDoes::of`].
-    pub fn of(word: &str) -> FilesIn {
-        let named = |one: &FilesIn| one.name() == word;
-        FilesIn::ALL.into_iter().find(named).unwrap_or_default()
+    pub fn of(word: &str) -> FilesNew {
+        let named = |one: &FilesNew| one.name() == word;
+        FilesNew::ALL.into_iter().find(named).unwrap_or_default()
+    }
+}
+
+/// Where one file opened from outside View opens: a double click on it, a drop on the program's
+/// icon, another program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum FilesOutside {
+    /// In place of the document of the active tab in the window in front.
+    #[serde(rename = "same")]
+    Same,
+    /// Beside it, in a tab or a window by [`FilesNew`].
+    #[default]
+    #[serde(rename = "new")]
+    New,
+}
+
+impl FilesOutside {
+    /// The options' order in the row.
+    pub const ALL: [FilesOutside; 2] = [FilesOutside::Same, FilesOutside::New];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            FilesOutside::Same => "same",
+            FilesOutside::New => "new",
+        }
+    }
+
+    /// The value of a stored word; another word, the first value, as [`WheelDoes::of`].
+    pub fn of(word: &str) -> FilesOutside {
+        let named = |one: &FilesOutside| one.name() == word;
+        FilesOutside::ALL
+            .into_iter()
+            .find(named)
+            .unwrap_or_default()
     }
 }
 
@@ -502,45 +533,6 @@ pub struct CacheInSettings {
     pub cache_in: CacheIn,
 }
 
-/// The window a file opened from View itself takes: File › Open, Open Recent, a drop onto a
-/// document window.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum FilesInside {
-    /// A tab beside the document it was opened over.
-    #[default]
-    #[serde(rename = "new-tab")]
-    NewTab,
-    /// The window it was opened in, in place of its document.
-    #[serde(rename = "this-window")]
-    ThisWindow,
-    /// That window if it is empty, else a new one.
-    #[serde(rename = "new-window")]
-    NewWindow,
-}
-
-impl FilesInside {
-    /// The options' order in the row.
-    pub const ALL: [FilesInside; 3] = [
-        FilesInside::NewTab,
-        FilesInside::ThisWindow,
-        FilesInside::NewWindow,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            FilesInside::NewTab => "new-tab",
-            FilesInside::ThisWindow => "this-window",
-            FilesInside::NewWindow => "new-window",
-        }
-    }
-
-    /// The value of a stored word; another word, the first value, as [`FilesIn::of`].
-    pub fn of(word: &str) -> FilesInside {
-        let named = |one: &FilesInside| one.name() == word;
-        FilesInside::ALL.into_iter().find(named).unwrap_or_default()
-    }
-}
-
 /// What happens when another program changes the file of an open document.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum FileChanged {
@@ -564,27 +556,27 @@ impl FileChanged {
         }
     }
 
-    /// The value of a stored word; another word, the first value, as [`FilesIn::of`].
+    /// The value of a stored word; another word, the first value, as [`WheelDoes::of`].
     pub fn of(word: &str) -> FileChanged {
         let named = |one: &FileChanged| one.name() == word;
         FileChanged::ALL.into_iter().find(named).unwrap_or_default()
     }
 }
 
-/// The settings of `app.files`.
+/// The settings of `app.files.new`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct FilesSettings {
+pub struct FilesNewSettings {
     #[serde(rename = "in")]
-    pub files_in: FilesIn,
+    pub new: FilesNew,
 }
 
-/// The settings of `app.files.inside`.
+/// The settings of `app.files.outside`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct FilesInsideSettings {
+pub struct FilesOutsideSettings {
     #[serde(rename = "in")]
-    pub files_inside: FilesInside,
+    pub outside: FilesOutside,
 }
 
 /// The settings of `app.changed`.
@@ -595,36 +587,7 @@ pub struct ChangedSettings {
     pub does: FileChanged,
 }
 
-/// An interface language.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum LanguageChoice {
-    #[default]
-    #[serde(rename = "en")]
-    English,
-    #[serde(rename = "ru")]
-    Russian,
-}
-
-impl LanguageChoice {
-    /// The choices in the Settings window's order.
-    pub const ALL: [LanguageChoice; 2] = [LanguageChoice::English, LanguageChoice::Russian];
-
-    /// The stored tag.
-    pub fn tag(self) -> &'static str {
-        match self {
-            LanguageChoice::English => "en",
-            LanguageChoice::Russian => "ru",
-        }
-    }
-
-    /// The choice's name in its own language, never translated.
-    pub fn own_name(self) -> &'static str {
-        match self {
-            LanguageChoice::English => "English",
-            LanguageChoice::Russian => "Русский",
-        }
-    }
-}
+pub use ifpdf_program::LanguageChoice;
 
 /// The settings of `app.language`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
@@ -708,7 +671,7 @@ const MEMORY_ALWAYS: u32 = 4096;
 const MEMORY_DEFAULT: u32 = 1024;
 /// What Unlimited leaves the tiles, in bytes, however much the kept stores hold: less would draw
 /// the shown page again and again.
-const TILES_LEAST: u64 = 1 << 30;
+pub(crate) const TILES_LEAST: u64 = 1 << 30;
 
 /// The Memory Cache choices on a machine of `memory` bytes, the largest last: the sizes
 /// up to [`MEMORY_ALWAYS`]; a larger one under half of the memory; Unlimited where that half is
@@ -840,14 +803,14 @@ impl Session {
             .collect()
     }
 
-    /// Where a file opened from outside View opens, the stored setting's.
-    pub fn files_in(&self) -> FilesIn {
-        FilesIn::of(&self.start.files_in)
+    /// Where a new file opens, the stored setting's.
+    pub fn files_new(&self) -> FilesNew {
+        FilesNew::of(&self.start.files_new)
     }
 
-    /// Where a file opened from View itself opens, the stored setting's.
-    pub fn files_inside(&self) -> FilesInside {
-        FilesInside::of(&self.start.files_inside)
+    /// Where one file opened from outside View opens, the stored setting's.
+    pub fn files_outside(&self) -> FilesOutside {
+        FilesOutside::of(&self.start.files_outside)
     }
 
     /// What happens when another program changes the file of an open document, the stored setting's.
@@ -855,40 +818,44 @@ impl Session {
         FileChanged::of(&self.start.file_changed)
     }
 
-    /// The View tab's row of [`Session::files_in`], after Units.
-    fn files_row(&self) -> Content {
-        let options = FilesIn::ALL.map(|files_in| {
-            let text = key(&format!("settings-files-{}", files_in.name()));
-            (text, invocation(APP_FILES, json!({ "in": files_in })))
+    /// The View tab's row of [`Session::files_new`], after Units.
+    fn files_new_row(&self) -> Content {
+        let options = FilesNew::ALL.map(|new| {
+            let text = key(&format!("settings-files-new-{}", new.name()));
+            (text, invocation(APP_FILES_NEW, json!({ "in": new })))
         });
-        let chosen = FilesIn::ALL.iter().position(|one| *one == self.files_in());
+        let chosen = FilesNew::ALL
+            .iter()
+            .position(|one| *one == self.files_new());
         setting(
-            "settings-files",
-            choice("settings-files", options.to_vec(), chosen),
-            about("settings-note-files"),
+            "settings-files-new",
+            choice("settings-files-new", options.to_vec(), chosen),
+            about("settings-note-files-new"),
         )
     }
 
-    /// The View tab's row of [`Session::files_inside`], right under [`Session::files_row`].
-    fn files_inside_row(&self) -> Content {
-        let options = FilesInside::ALL.map(|files_inside| {
-            let text = key(&format!("settings-files-inside-{}", files_inside.name()));
+    /// The View tab's row of [`Session::files_outside`], right under [`Session::files_new_row`].
+    /// Its words follow that row's value, its own stays.
+    fn files_outside_row(&self) -> Content {
+        let new = self.files_new().name();
+        let options = FilesOutside::ALL.map(|outside| {
+            let text = format!("settings-files-outside-{}-{new}", outside.name());
             (
-                text,
-                invocation(APP_FILES_INSIDE, json!({ "in": files_inside })),
+                key(&text),
+                invocation(APP_FILES_OUTSIDE, json!({ "in": outside })),
             )
         });
-        let chosen = FilesInside::ALL
+        let chosen = FilesOutside::ALL
             .iter()
-            .position(|one| *one == self.files_inside());
+            .position(|one| *one == self.files_outside());
         setting(
-            "settings-files-inside",
-            choice("settings-files-inside", options.to_vec(), chosen),
-            about("settings-note-files-inside"),
+            "settings-files-outside",
+            choice("settings-files-outside", options.to_vec(), chosen),
+            about(&format!("settings-note-files-outside-{new}")),
         )
     }
 
-    /// The View tab's row of [`Session::file_changed`], right under [`Session::files_inside_row`].
+    /// The View tab's row of [`Session::file_changed`], right under [`Session::files_outside_row`].
     fn changed_row(&self) -> Content {
         let options = FileChanged::ALL.map(|does| {
             let text = key(&format!("settings-changed-{}", does.name()));
@@ -1090,7 +1057,7 @@ impl Session {
         let (mib, memory) = (self.start.tile_memory_mib, self.machine_memory);
         let bound = memory_bound(mib, memory);
         self.unlimited = (memory_choice(mib, memory) == UNLIMITED).then_some(bound);
-        let bound = self.shared_bound(self.engine_held()).unwrap_or(bound);
+        let bound = self.shared_bound(self.beside_tiles()).unwrap_or(bound);
         let dropped = self.cache.set_bound_later(bound);
         if !dropped.is_empty() {
             let off = dropped.len() > FREED_AT_ONCE;
@@ -1098,7 +1065,12 @@ impl Session {
         }
     }
 
-    /// Under Unlimited, the tiles' bound beside the engine's stores holding `held`: they share
+    /// What Unlimited does not leave the tiles: the engine's stores, and the files beside a long one.
+    pub(crate) fn beside_tiles(&self) -> u64 {
+        self.engine_held() + self.long_bytes()
+    }
+
+    /// Under Unlimited, the tiles' bound beside `held` ([`Session::beside_tiles`]): they share
     /// the half of the memory, the tiles never under [`TILES_LEAST`].
     fn shared_bound(&self, held: u64) -> Option<u64> {
         let half = self.unlimited?;
@@ -1401,7 +1373,7 @@ impl Session {
     /// was searched in vain is searched ([`Session::searched_anew`]).
     fn switch_reader(&mut self, id: &str) {
         let on = self.extension_on(id);
-        let off = |error: &Error| error.of_one_off() && error.get("id") == Some(id);
+        let off = |error: &Error| crate::error::of_one_off(error) && error.get("id") == Some(id);
         for window in self.windows.clone() {
             let Some(view) = self.views.get_mut(&window) else {
                 continue;
@@ -2135,44 +2107,44 @@ impl Command for Wheel {
     }
 }
 
-/// `app.files`.
-struct OpenFilesIn;
+/// `app.files.new`.
+struct OpenNew;
 
-impl Command for OpenFilesIn {
-    type Settings = FilesSettings;
+impl Command for OpenNew {
+    type Settings = FilesNewSettings;
     type Output = NoOutput;
 
     fn spec(&self) -> Spec {
-        Spec::new(APP_FILES)
+        Spec::new(APP_FILES_NEW)
     }
 
-    fn run(&self, cx: &mut RunContext<'_>, settings: FilesSettings) -> Result<NoOutput, Error> {
-        let word = settings.files_in.name().to_string();
+    fn run(&self, cx: &mut RunContext<'_>, settings: FilesNewSettings) -> Result<NoOutput, Error> {
+        let word = settings.new.name().to_string();
         cx.session()
-            .set_application(|arrangement| arrangement.files_in.clone_from(&word));
+            .set_application(|arrangement| arrangement.files_new.clone_from(&word));
         Ok(NoOutput {})
     }
 }
 
-/// `app.files.inside`.
-struct OpenFilesInside;
+/// `app.files.outside`.
+struct OpenFromOutside;
 
-impl Command for OpenFilesInside {
-    type Settings = FilesInsideSettings;
+impl Command for OpenFromOutside {
+    type Settings = FilesOutsideSettings;
     type Output = NoOutput;
 
     fn spec(&self) -> Spec {
-        Spec::new(APP_FILES_INSIDE)
+        Spec::new(APP_FILES_OUTSIDE)
     }
 
     fn run(
         &self,
         cx: &mut RunContext<'_>,
-        settings: FilesInsideSettings,
+        settings: FilesOutsideSettings,
     ) -> Result<NoOutput, Error> {
-        let word = settings.files_inside.name().to_string();
+        let word = settings.outside.name().to_string();
         cx.session()
-            .set_application(|arrangement| arrangement.files_inside.clone_from(&word));
+            .set_application(|arrangement| arrangement.files_outside.clone_from(&word));
         Ok(NoOutput {})
     }
 }
@@ -2364,8 +2336,8 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(CacheFree)?;
     r.command(CacheFreeDisk)?;
     r.command(Wheel)?;
-    r.command(OpenFilesIn)?;
-    r.command(OpenFilesInside)?;
+    r.command(OpenNew)?;
+    r.command(OpenFromOutside)?;
     r.command(WhenFileChanges)?;
     r.command(CacheClear)
 }
@@ -2758,7 +2730,7 @@ impl Session {
             .into_iter()
             .find(|mm| mm * ppi / 25.4 <= LINE_MOST)
             .unwrap_or(LINE_MM[2]);
-        let ruler = Content::Ruler {
+        let ruler = ViewKind::Ruler {
             length: mm * ppi / 25.4,
             room: LINE_MM[0] * ppi / 25.4,
             caption: Text::Message {
@@ -2766,6 +2738,7 @@ impl Session {
                 args: vec![("length", format!("{mm}"))],
             },
         };
+        let ruler = Content::from(ruler);
         // The field adds the length typed and its unit; the button runs it as it is.
         let size = invocation(
             crate::display::APP_DISPLAY_SIZE,
@@ -2890,8 +2863,8 @@ impl Session {
                         choice("settings-units", units.to_vec(), unit),
                         None,
                     ),
-                    self.files_row(),
-                    self.files_inside_row(),
+                    self.files_new_row(),
+                    self.files_outside_row(),
                     self.changed_row(),
                 ];
                 rows.extend(self.display_rows(display));

@@ -702,6 +702,13 @@ impl View {
     }
 }
 
+/// The corner an own frame is kept from, in the page's default user space: its origin, but of a page
+/// that a reader describes the one its anchor names, which stays on the artwork as the page grows.
+fn frame_corner(view: &View) -> [f64; 2] {
+    let of = view.anchor().zip(view.size);
+    of.map_or([0.0; 2], |([x, y], [_, height])| [x, height - y])
+}
+
 impl Session {
     /// The box the frame is taken from where the page has it, one for the application.
     pub fn repeat_by(&self) -> RepeatBox {
@@ -832,8 +839,9 @@ impl Session {
         let kept = (self.start.own_frames.iter().rev())
             .find(|one| one.document == artwork && one.page + 1 == view.page)?;
         let [width, height] = view.size?;
-        let a = view.shown_point(kept.left, kept.top)?;
-        let b = view.shown_point(kept.right, kept.bottom)?;
+        let [x, y] = frame_corner(view);
+        let a = view.shown_point(kept.left + x, kept.top + y)?;
+        let b = view.shown_point(kept.right + x, kept.bottom + y)?;
         Some([
             a[0].min(b[0]).max(0.0),
             a[1].min(b[1]).max(0.0),
@@ -1319,13 +1327,14 @@ impl Session {
         if !(inside && large && [left, top, right, bottom].iter().all(|v| v.is_finite())) {
             return Err(refused());
         }
+        let [x, y] = frame_corner(view);
         let kept = OwnFrame {
             document: artwork,
             page: rect.page.saturating_sub(1),
-            left: rect.left.min(rect.right),
-            bottom: rect.bottom.min(rect.top),
-            right: rect.left.max(rect.right),
-            top: rect.bottom.max(rect.top),
+            left: rect.left.min(rect.right) - x,
+            bottom: rect.bottom.min(rect.top) - y,
+            right: rect.left.max(rect.right) - x,
+            top: rect.bottom.max(rect.top) - y,
         };
         self.set_marks(|a| {
             let same = |one: &OwnFrame| one.document == kept.document && one.page == kept.page;

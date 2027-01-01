@@ -1,0 +1,26 @@
+[package]
+name = "ifpdf-window"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# What the tests of a crate above ask of the widgets here.
+testing = ["dep:masonry_testing", "ifpdf-program/testing", "ifpdf-ui/testing"]
+
+[dependencies]
+ifpdf-program = { path = "../ifpdf-program" }
+ifpdf-ui = { path = "../ifpdf-ui" }
+ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+masonry = { workspace = true }
+masonry_testing = { workspace = true, optional = true }
+masonry_winit = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+ifpdf-program = { path = "../ifpdf-program", features = ["testing"] }
+ifpdf-ui = { path = "../ifpdf-ui", features = ["testing"] }
+masonry_testing = { workspace = true }

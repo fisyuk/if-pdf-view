@@ -1,56 +1,32 @@
-//! View's own widgets of the frame: an icon button painted
-//! from an [`ifpdf_view_commands::Icon`] path, the draggable boundary of a panel, the header
-//! of a section, a box clipping a row wider than it, a label ending in "…" when short of
-//! width, the in-window menu bar and the inks section's row, the values of the ink meter's pop-up,
-//! the kind's mark and the sortable rows, the toolbar with its zoom field, the
-//! palette of tools and the line of a setting with its number field, two settings on a
-//! line, the mark of a note and the navigator, the scrolling box of the drawer and the
-//! side panel with its own bar, a strip of icon buttons and the focus's ring, the
-//! graph of a tool's numbers, the text typed into, the lines of a tool's box. Masonry's `CollapsePanel`
-//! and `Split` cannot tell View of a click, so these are ours.
+//! The widgets View's windows are built of. Those that know no command and no document are of the crate
+//! `ifpdf-ui`, the base of every program of the family, and have their names here for the rest of View.
+//! What is left here knows the document or the commands: the comparison bar, the tabs over a
+//! column of panels, the color picker, the mark of an ink's kind, the value of
+//! the ink meter and the list of the Timing Log. What draws the page is of the crate
+//! `ifpdf-page`.
 
-pub(crate) mod amount;
-pub(crate) mod braille;
-pub(crate) mod chain;
-pub(crate) mod choice;
+// What draws the page and what stands on it.
+#[cfg(test)]
+pub(crate) use ifpdf_page::{chain, page_sign};
+pub(crate) use ifpdf_page::{navigator, panes, thumbnails};
+
+// Those that hang on nothing of View.
+pub(crate) use ifpdf_ui::{
+    amount, braille, choice, combo_box, detail, elided, explain, graph, handle, icon, line, link,
+    list_row, listing, menu_bar, notice, options, places, ring, rows, ruler, scroll, section,
+    slider, sortable, strip, swatch, tab_row, text_edit, tip, tool_menu, toolbar,
+};
+
+// The picture an extension draws.
+pub(crate) use ifpdf_window::inner::picture;
+
 pub(crate) mod compare_bar;
-pub(crate) mod detail;
-pub(crate) mod elided;
-pub(crate) mod explain;
-pub(crate) mod graph;
-pub(crate) mod handle;
-pub(crate) mod icon;
-pub(crate) mod ink_row;
-pub(crate) mod line;
-pub(crate) mod link;
-pub(crate) mod listing;
 pub(crate) mod log_list;
 pub(crate) mod mark;
-pub(crate) mod menu_bar;
-pub(crate) mod navigator;
-pub(crate) mod notice;
-pub(crate) mod options;
-pub(crate) mod page_sign;
-pub(crate) mod pair;
-pub(crate) mod palette;
 pub(crate) mod picker;
-pub(crate) mod picture;
-pub(crate) mod places;
-pub(crate) mod popup_box;
-pub(crate) mod ring;
-pub(crate) mod rows;
-pub(crate) mod ruler;
-pub(crate) mod scroll;
-pub(crate) mod section;
-pub(crate) mod sortable;
-pub(crate) mod strip;
-pub(crate) mod swatch;
-pub(crate) mod tab_row;
-pub(crate) mod text_edit;
-pub(crate) mod thumbnails;
-pub(crate) mod tip;
-pub(crate) mod told;
-pub(crate) mod tool_menu;
-pub(crate) mod toolbar;
-pub(crate) mod tree;
-pub(crate) mod zoom_field;
+pub(crate) mod values;
+pub(crate) mod word_tabs;
+
+/// The commands count rows by a number of their own, for a program without a window.
+const _: () = assert!(ifpdf_ui::look::size::ROW == ifpdf_view_commands::ROW_HEIGHT);
+const _: () = assert!(ifpdf_ui::facts::CELL_ORIGINAL == ifpdf_view_commands::CELL_ORIGINAL);

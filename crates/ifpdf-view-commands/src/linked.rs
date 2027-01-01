@@ -7,6 +7,11 @@
 //! scale. While followers are moved, and while one step goes on by several moves
 //! ([`Session::in_one_step`]), nothing leads.
 //!
+//! Linked files side by side in one window have one Fit: each
+//! has a bound, the scale at which the page of every one of them fits its pane
+//! ([`Session::write_bounds`]), and Fit gives no more. The bounds come first, and what follows moves
+//! after them.
+//!
 //! Linked windows show the same inks too: a command that changes which inks a window shows
 //! changes them in the others ([`Session::lead_inks`]). It moves nothing and makes no leader. What an
 //! ink is in its file, its color, kind and place, stays each window's own, as layers do.
@@ -15,7 +20,7 @@ use ifpdf_view_extension as wire;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{RunContext, Session, WindowId};
+use super::{RunContext, Session, WindowId, guarded};
 use crate::Error;
 use crate::extension::{Registrar, Text};
 use crate::history::Spot;
@@ -23,7 +28,7 @@ use crate::inks::Inks;
 use crate::link::{Follow, Links, Place, Stand, follow};
 use crate::registry::{Command, CommandId, NoOutput, NoSettings, Spec};
 use crate::texts::TextKey;
-use crate::view::{Orientation, View, Zoom};
+use crate::view::{Keep, Orientation, View, Zoom};
 use crate::viewing::{LINK, LINK_ALONE, UNLINK};
 
 /// The largest difference of two scales that are one kind of zoom's, a part of the scale: beside
@@ -203,11 +208,13 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
 /// The session's linked windows.
 #[derive(Default)]
 pub(crate) struct Linked {
-    links: Links<WindowId>,
+    pub(super) links: Links<WindowId>,
     /// The steps going on: above 0 no move leads.
     steps: usize,
     /// A change goes on that ends by telling of the links ([`Session::telling_links`]).
     telling: bool,
+    /// The tabs that came into a pane beside others and are not linked there yet.
+    pub(super) joins: Vec<WindowId>,
     /// The window whose inks the others took last, until it has composed them itself or a window
     /// leads.
     pub(super) inked: Option<WindowId>,
@@ -216,7 +223,7 @@ pub(crate) struct Linked {
 /// `shift` of a pair turned by `turn`, from the crop boxes' corners to the shown pages' (`way` 1) or
 /// back (`way` −1): the crop boxes stand at `own` and `other` on their pages, and the pair turns and
 /// mirrors the other page about its corner before it moves it.
-fn shift_between(
+pub(super) fn shift_between(
     shift: [f64; 2],
     turn: Orientation,
     own: [f64; 2],
@@ -227,6 +234,9 @@ fn shift_between(
     let [x, y] = [own[0] - turned[0], own[1] - turned[1]];
     [shift[0] + way * x, shift[1] + way * y]
 }
+
+/// A pixel of the comparison of two pages, at 300 ppi, in points.
+const PIXEL: f64 = 0.24;
 
 /// `stand` as the interface of extensions has it: by the corners of the shown pages, on which the
 /// crop boxes stand at `own` and `other`.
@@ -292,6 +302,11 @@ impl View {
         Some(kinds.find(gives).unwrap_or(Zoom::Scale(plain)))
     }
 
+    /// Whether the view stands at Fit, which gives it another scale now.
+    fn fits_anew(&self) -> bool {
+        self.zoom == Zoom::Fit && self.zoom_scale().is_some_and(|scale| scale != self.scale)
+    }
+
     /// Whether `zoom` would leave the view as it is.
     fn stands_at(&self, zoom: Zoom) -> bool {
         match (self.zoom, zoom) {
@@ -322,8 +337,7 @@ impl Session {
 
     /// Whether what `window` does moves other windows now.
     fn may_lead(&self, window: WindowId) -> bool {
-        let links = &self.linked.links;
-        self.linked.steps == 0 && links.linked(window) && !links.alone(window)
+        self.linked.steps == 0 && !self.linked.links.led_by(window).is_empty()
     }
 
     /// The window that led last where `window` follows it, and neither moves alone.
@@ -345,7 +359,7 @@ impl Session {
     /// name, after it did `first`. None that moves alone, waits for its level or has no document.
     /// Only one whose inks shown differ then composes again.
     pub(crate) fn lead_inks(&mut self, window: WindowId, first: fn(&mut Inks)) {
-        if !self.may_lead(window) {
+        if !self.may_lead(window) || self.linked.links.alone(window) {
             return;
         }
         let Some(led) = self.views.get(&window).map(|view| view.inks.clone()) else {
@@ -388,20 +402,138 @@ impl Session {
             self.linked.links.lead(window);
             self.linked.inked = None;
             self.move_by(window, person);
+            // Of the pages they stand at now, not of those they left.
+            self.fit_panes(Some(window));
         }
     }
 
     /// Moves the windows that follow `window` to where it asks them to be.
     fn move_by(&mut self, window: WindowId, person: bool) {
         for (follower, stand) in self.linked.links.led_by(window) {
-            self.move_follower(follower, window, &stand, person);
+            self.move_follower(follower, window, &stand, person, false);
+        }
+    }
+
+    /// The most Fit may give `window` (P.5): the least scale at which the page of any pane of its group
+    /// fits its area, by how the two stand to each other. A group is the panes of a row linked with
+    /// each other that do not move alone; which of them is active has no part in it.
+    fn bound(&self, window: WindowId) -> Option<f64> {
+        let links = &self.linked.links;
+        if links.alone(window) || !self.is_seen(window) {
+            return None;
+        }
+        let mut group = Vec::new();
+        for pane in self.panes(window) {
+            if !links.alone(*pane)
+                && let Some(stand) = links.between(*pane, window)
+            {
+                group.push((*pane, stand.zoom));
+            }
+        }
+        if group.len() < 2 {
+            return None;
+        }
+        let fits = group.into_iter().filter_map(|(pane, zoom)| {
+            let own = self.views.get(&pane)?.own_fit()?;
+            Some(if pane == window { own } else { own / zoom })
+        });
+        fits.reduce(f64::min)
+    }
+
+    /// Gives each view its bound ([`Session::bound`]). Whose is another one now: nothing is laid out
+    /// by it yet, and no later call tells of it.
+    fn write_bounds(&mut self) -> Vec<WindowId> {
+        let bounds = self.windows.iter();
+        let bounds: Vec<_> = bounds
+            .map(|window| (*window, self.bound(*window)))
+            .collect();
+        let mut others = Vec::new();
+        for (window, bound) in bounds {
+            if let Some(view) = self.views.get_mut(&window)
+                && view.fit_most != bound
+            {
+                view.fit_most = bound;
+                others.push(window);
+            }
+        }
+        others
+    }
+
+    /// Lays out each of `windows` at Fit to which Fit gives another scale now.
+    fn fit_again(&mut self, windows: &[WindowId]) {
+        for window in windows {
+            self.with_view(*window, |view| {
+                if view.fits_anew() {
+                    view.relayout(Keep::Place);
+                }
+            });
+        }
+    }
+
+    /// The bounds; where one is another, the views at Fit are laid out by them, and `by` moves all
+    /// that follow it once more, in no history: hidden tabs and other windows too, which would keep
+    /// the former scale.
+    pub(super) fn fit_panes(&mut self, by: Option<WindowId>) {
+        let others = self.write_bounds();
+        self.fit_again(&others);
+        self.fit_moves(&others, by);
+    }
+
+    /// Moves what is linked with `others`, whose bounds changed: by `by`, else by the one that leads
+    /// there ([`Session::fit_leader`]).
+    fn fit_moves(&mut self, others: &[WindowId], by: Option<WindowId>) {
+        let mut moved = Vec::new();
+        for window in others {
+            if moved.contains(window) || !self.linked(*window) {
+                continue;
+            }
+            let mut set = self.linked_with(*window);
+            set.push(*window);
+            let leader = by.filter(|by| set.contains(by));
+            if let Some(leader) = leader.or_else(|| self.fit_leader(*window, &set)) {
+                self.move_by(leader, false);
+            }
+            moved.extend(set);
+        }
+    }
+
+    /// Who leads a change of the bounds no window asked for, among `set`, the windows linked with
+    /// `window`: the last leader where it stands in a pane, else the active one of them, where that
+    /// takes no window off its page.
+    fn fit_leader(&self, window: WindowId, set: &[WindowId]) -> Option<WindowId> {
+        let last = self.linked.links.leader(window);
+        last.filter(|last| self.is_seen(*last)).or_else(|| {
+            let panes = self.shown_tab(window).into_iter();
+            let mut panes = panes.chain(self.panes(window).iter().copied());
+            let first = panes.find(|pane| set.contains(pane) && !self.linked_alone(*pane))?;
+            (!self.pulls_off(first)).then_some(first)
+        })
+    }
+
+    /// The bounds where nothing is to move: a view at Fit to which Fit gives another scale
+    /// now keeps its scale as a plain one.
+    fn hold_scales(&mut self) {
+        for window in self.write_bounds() {
+            self.with_view(window, |view| {
+                if view.fits_anew() {
+                    view.zoom = Zoom::Scale(view.scale);
+                }
+            });
         }
     }
 
     /// Moves `window` to where `leader` asks it to be, by how it stands to it; each of its moves
     /// only where it changes something. With no page for the leader's it stays. One of no
     /// area waits: it takes the leader's place once it has one again ([`Session::sized_anew`]).
-    fn move_follower(&mut self, window: WindowId, leader: WindowId, stand: &Stand, person: bool) {
+    /// `whole`: the leader leads also along an axis on which its own page fits.
+    pub(super) fn move_follower(
+        &mut self,
+        window: WindowId,
+        leader: WindowId,
+        stand: &Stand,
+        person: bool,
+        whole: bool,
+    ) {
         // A window that waits for its level refuses moves, with a message over it.
         if self.waiting(window) {
             return;
@@ -410,9 +542,12 @@ impl Session {
         let Some((own, lead)) = views.filter(|(own, _)| own.has_area()) else {
             return;
         };
-        let Some((mut at, place)) = own.place().zip(lead.place()) else {
+        let Some((mut at, mut place)) = own.place().zip(lead.place()) else {
             return;
         };
+        if whole {
+            place.moves = [true, true];
+        }
         if own.size.is_none() {
             at.center = place.center;
         }
@@ -473,11 +608,20 @@ impl Session {
         if !self.may_lead(window) {
             return;
         }
+        let others = self.write_bounds();
+        self.sized_by(window, scale, &others);
+    }
+
+    /// [`Session::sized_anew`] with the bounds written, which are other ones for `others`: these are
+    /// laid out first, for a bound can hold the scale or change it.
+    fn sized_by(&mut self, window: WindowId, scale: f64, others: &[WindowId]) {
+        self.fit_again(others);
         let zoomed = (self.views.get(&window)).is_some_and(|view| view.scale != scale);
         let led_last = self.linked.links.leader(window) == Some(window);
         if zoomed && (led_last || !self.pulls_off(window)) {
             self.lead(window, false);
         } else {
+            self.fit_moves(others, None);
             self.follow_last(window);
         }
     }
@@ -515,19 +659,21 @@ impl Session {
         if let Some(leader) = leader
             && let Some(stand) = links.between(window, leader)
         {
-            self.move_follower(window, leader, &stand, false);
+            self.move_follower(window, leader, &stand, false, false);
         }
     }
 
     /// [`Session::treat`] of a window that stands: a new frame of the repeat is another stage, and
-    /// at Fit another scale.
+    /// at Fit another scale. Another bound counts as another spot: while a bound holds the scale,
+    /// a stage that gets smaller changes none.
     pub(crate) fn treat_and_lead(&mut self, window: WindowId) {
         let before = self.spot(window).filter(|_| self.may_lead(window));
         self.treat(window);
-        if let Some(before) = before
-            && self.spot(window).as_ref() != Some(&before)
-        {
-            self.sized_anew(window, before.scale);
+        if let Some(before) = before {
+            let others = self.write_bounds();
+            if !others.is_empty() || self.spot(window).as_ref() != Some(&before) {
+                self.sized_by(window, before.scale, &others);
+            }
         }
     }
 
@@ -543,11 +689,12 @@ impl Session {
         } else {
             self.follow_last(window);
         }
+        self.fit_panes(None);
     }
 
     /// Whether `window` shows a document and can be linked now: one that waits for its level
     /// refuses moves.
-    pub(crate) fn can_link(&self, window: WindowId) -> bool {
+    pub fn can_link(&self, window: WindowId) -> bool {
         self.has_document(window) && !self.waiting(window)
     }
 
@@ -567,11 +714,40 @@ impl Session {
         Some(Stand::read(&place(own)?, &place(other)?, one))
     }
 
+    /// Whether a person has set `own` otherwise to `other` than it stood: in another turn, or by over
+    /// a pixel of the comparison along the axes on which both pages move.
+    fn moved_by_hand(&self, own: WindowId, other: WindowId, was: &Stand, now: &Stand) -> bool {
+        let place = |window| self.views.get(&window)?.place();
+        let Some((own, other)) = place(own).zip(place(other)) else {
+            return false;
+        };
+        let [across, down] = Stand::moving(&own, &other, now.turn);
+        let far = |moves: bool, now: f64, was: f64| if moves { now - was } else { 0.0 };
+        let x = far(across, now.shift[0], was.shift[0]);
+        let y = far(down, now.shift[1], was.shift[1]);
+        now.turn != was.turn || x.hypot(y) > PIXEL
+    }
+
     /// Links a window that moves alone again, as it stands now.
     fn link_again(&mut self, window: WindowId) {
         if self.linked.links.alone(window) {
             let mut links = std::mem::take(&mut self.linked.links);
-            links.again(window, |near| self.stand_read(window, near));
+            let stands = |links: &Links<WindowId>, near| Some((near, links.between(window, near)?));
+            let others = links.others(window).into_iter();
+            let before: Vec<_> = others.filter_map(|near| stands(&links, near)).collect();
+            let mut near = None;
+            links.again(window, |by| {
+                near = Some(by);
+                self.stand_read(window, by)
+            });
+            let was = before.iter().find(|(other, _)| near == Some(*other));
+            let set = was.is_some_and(|(near, was)| {
+                let now = links.between(window, *near);
+                now.is_some_and(|now| self.moved_by_hand(window, *near, was, &now))
+            });
+            if set {
+                links.set_by_hand(window);
+            }
             self.linked.links = links;
         }
     }
@@ -583,19 +759,21 @@ impl Session {
             Some(!self.link_partners(window).is_empty())
         } else {
             let of_link = [UNLINK, LINK_ALONE].iter().any(|of| of.as_str() == id);
-            of_link.then(|| self.linked(window))
+            of_link.then(|| self.linked(window) && !self.is_differences(window))
         }
     }
 
     /// The windows `window` can be linked with, and those it is linked with, in the order they were
-    /// opened; none where it cannot be linked itself.
+    /// opened; none where it cannot be linked itself. A tab Differences is no file: it has none and
+    /// is none.
     pub fn link_partners(&self, window: WindowId) -> Vec<WindowId> {
-        if !self.can_link(window) {
+        let file = |window| self.can_link(window) && !self.is_differences(window);
+        if !file(window) {
             return Vec::new();
         }
         let others = self.windows.iter().copied();
         others
-            .filter(|other| *other != window && self.can_link(*other))
+            .filter(|other| *other != window && file(*other))
             .collect()
     }
 
@@ -606,9 +784,15 @@ impl Session {
             let corners = (self.crop_corner(window), self.crop_corner(other));
             let pair = settings.pair.as_ref();
             let pair = pair.map(|pair| pair.stand(corners.0, corners.1));
-            return self.link_windows(window, other, pair);
+            let by_hand = pair.is_some();
+            let linked = self.link_windows(window, other, pair);
+            if linked && by_hand {
+                self.linked.links.set_by_hand(window);
+            }
+            return linked;
         }
-        let both = window != other && self.can_link(window) && self.can_link(other);
+        let differences = self.is_differences(window) || self.is_differences(other);
+        let both = window != other && !differences && self.can_link(window) && self.can_link(other);
         if both && self.linked.links.between(window, other).is_some() {
             self.unlink(other);
         }
@@ -651,7 +835,26 @@ impl Session {
         other: WindowId,
         pair: Option<Stand>,
     ) -> bool {
-        if window == other || !self.can_link(window) || !self.can_link(other) {
+        self.link_led(window, other, pair, false)
+    }
+
+    /// Links `window` with `other` as `stand` says and takes it to that one's whole place, also along
+    /// an axis on which the page of `other` fits: else a tab left zoomed in at a corner
+    /// would stay there. From then on such an axis leads nothing, as in every link. No other window
+    /// linked with `other` moves.
+    pub(super) fn link_whole(&mut self, window: WindowId, other: WindowId, stand: Stand) -> bool {
+        self.link_led(window, other, Some(stand), true)
+    }
+
+    fn link_led(
+        &mut self,
+        window: WindowId,
+        other: WindowId,
+        pair: Option<Stand>,
+        whole: bool,
+    ) -> bool {
+        let differences = self.is_differences(window) || self.is_differences(other);
+        if window == other || differences || !self.can_link(window) || !self.can_link(other) {
             return false;
         }
         self.telling_links(|session| {
@@ -669,13 +872,21 @@ impl Session {
             if let Some(stand) = stand {
                 session.linked.links.link(window, other, stand);
             }
-            if pair.is_some() {
+            if let Some(stand) = pair.filter(|_| whole) {
+                session.move_follower(window, other, &stand, true, true);
+            } else if pair.is_some() {
                 session.move_by(other, true);
             } else {
                 session.note_missing(window);
                 session.note_missing(other);
             }
         });
+        self.end_differences_unlinked();
+        if pair.is_some() {
+            self.fit_panes(Some(other));
+        } else {
+            self.hold_scales();
+        }
         true
     }
 
@@ -697,13 +908,63 @@ impl Session {
 
     /// Takes `window` out of the linked ones; nothing where it is not linked.
     pub(crate) fn unlink(&mut self, window: WindowId) {
+        if self.is_differences(window) {
+            return;
+        }
+        self.end_differences_of(window);
         self.stop_blinking_of(window);
+        // The person's word holds: a tab that waits to join is not linked in the next round.
+        self.linked.joins.retain(|joins| *joins != window);
         self.telling_links(|session| session.linked.links.leave(window));
+        self.fit_panes(None);
+    }
+
+    /// Links `comer`, a tab that came into a pane, with `partner`, which stands in another one (P.4):
+    /// it takes the same place of the finished sheet and shows the same inks, while the partner and
+    /// all others stay. It leaves a link of its own first, for linking it would else take the partner
+    /// out of its own. Two linked already stay so, unless one of them moves alone: coming into a pane
+    /// ends that.
+    pub(super) fn pair(&mut self, comer: WindowId, partner: WindowId) {
+        let links = &self.linked.links;
+        let alone = links.alone(comer) || links.alone(partner);
+        if !alone && links.between(comer, partner).is_some() {
+            self.fit_panes(Some(partner));
+            return;
+        }
+        let stand = self.pair_at(comer, partner);
+        self.stop_blinking_of(comer);
+        self.telling_links(|session| {
+            session.linked.links.leave(comer);
+            session.link_whole(comer, partner, stand);
+        });
+        self.lead_inks(partner, |_| {});
+    }
+
+    /// How `comer` is to stand to `partner`: upright on the same page at the same scale, the corners of
+    /// their trim boxes on each other on the page shown, each counted from its own crop box's
+    /// corner, as [`View::told`] counts. With no such page or no boxes, corner on corner.
+    fn pair_at(&self, comer: WindowId, partner: WindowId) -> Stand {
+        let trim = |window: WindowId, page: usize| {
+            let open = self.documents.get(&self.shown_document(window)?)?;
+            let boxes = guarded(|| self.render.boxes(&open.document, page)).ok()?;
+            let ([x, y], trim) = (boxes.corner(), boxes.trim.rect);
+            Some([trim.left - x, trim.top - y])
+        };
+        let page = self.views.get(&partner).map(|view| view.page);
+        let corners = page.and_then(|page| trim(comer, page).zip(trim(partner, page)));
+        let shift = corners.map_or([0.0, 0.0], |([x, y], [to_x, to_y])| [x - to_x, y - to_y]);
+        Stand {
+            shift,
+            ..Stand::SAME
+        }
     }
 
     /// `window` moves alone from now on, or with the others again; the other of the two where
     /// `on` is not given.
     pub(crate) fn link_alone(&mut self, window: WindowId, on: Option<bool>) {
+        if self.is_differences(window) {
+            return;
+        }
         let alone = self.linked.links.alone(window);
         let on = on.unwrap_or(!alone);
         self.telling_links(|session| match (alone, on) {
@@ -711,6 +972,7 @@ impl Session {
             (true, false) => session.link_again(window),
             _ => {}
         });
+        self.hold_scales();
     }
 
     /// Whether `window` is linked with another.
@@ -734,13 +996,16 @@ impl Session {
     }
 
     /// Where the crop box's corner lies on the page `window` shows ([`View::corner`]).
-    fn crop_corner(&self, window: WindowId) -> [f64; 2] {
+    pub(super) fn crop_corner(&self, window: WindowId) -> [f64; 2] {
         (self.views.get(&window)).map_or([0.0, 0.0], View::corner)
     }
 
     /// `window`'s link as an extension reads it, and as far as it is told of a change; none where it
     /// is not linked.
     pub(crate) fn wire_link(&self, window: WindowId) -> Option<wire::Linked> {
+        if self.is_differences(window) {
+            return None;
+        }
         let links = &self.linked.links;
         let others = links.others(window).into_iter();
         let own = self.crop_corner(window);

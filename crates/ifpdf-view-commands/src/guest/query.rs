@@ -142,6 +142,13 @@ pub(super) fn look(
         wire::Query::Canceled => {
             return Err(failure(id, "only a job asks whether it is canceled"));
         }
+        // Asked by a format's own calls alone (`guest/neighbors.rs`).
+        wire::Query::FilesBeside | wire::Query::FileOf { .. } | wire::Query::FileNamed { .. } => {
+            return Err(failure(
+                id,
+                "only a format asks of the files beside its own",
+            ));
+        }
         wire::Query::Meter { window } => wire::Answer::Meter(meter(session, of(window))),
         wire::Query::Boxes { window } => wire::Answer::Boxes(boxes(session, of(window))),
         wire::Query::Name { window } => wire::Answer::Name(
@@ -330,15 +337,18 @@ fn simulation_profile(
     use crate::session::simulation::hex;
     let view = session.view(window)?;
     let document = session.document(view.document()?)?;
+    let picture = session.picture_profile(view.document()?);
     Some(wire::SimulationProfile {
-        simulation: simulation(session.picture_profile(view.document()?)),
-        sha256: hex(&ifpdf_view_drawing::simulation_sha256(document)),
+        simulation: simulation(picture),
+        picture_alone: picture.is_some_and(|picture| picture.of_plates() != picture),
+        sha256: hex(&ifpdf_view_drawing::picture_sha256(document)),
         file_sha256: hex(&ifpdf_view_drawing::file_sha256(document)),
         given: view.given().map(|gift| match gift.by == id {
             true => wire::Giver::Asking,
             false => wire::Giver::Another,
         }),
         reading: session.reads_gift(window, id),
+        object_profiles: view.profiles() == ifpdf_view_drawing::ObjectProfiles::Used,
     })
 }
 
@@ -793,7 +803,7 @@ fn simulation(picture: Option<&PictureProfile>) -> wire::Simulation {
                 description: description.clone(),
             };
         }
-        Some(PictureProfile::Given { name, file }) => {
+        Some(PictureProfile::Given { name, file, .. }) => {
             return wire::Simulation::Given {
                 name: name.clone(),
                 file: Box::new(simulation(Some(file))),
@@ -808,6 +818,7 @@ fn simulation(picture: Option<&PictureProfile>) -> wire::Simulation {
             NotUsed::NoProfile => Some(wire::IntentUnused::NoProfile),
             NotUsed::External => Some(wire::IntentUnused::External),
             NotUsed::Space(space) => Some(wire::IntentUnused::Space(space.clone())),
+            NotUsed::Class(class) => Some(wire::IntentUnused::Class(class.clone())),
             NotUsed::TooLarge => Some(wire::IntentUnused::TooLarge),
             NotUsed::Damaged => Some(wire::IntentUnused::Damaged),
             // The entry of the intent says "too many profiles".

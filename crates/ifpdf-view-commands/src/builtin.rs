@@ -13,11 +13,17 @@ use crate::extension::{Extension, Registrar};
 use crate::keys::{Chord, Key, Mods};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
 use crate::session::{AppWindow, RunContext, WindowId, WindowRequest};
-use crate::texts::Language;
+use crate::texts::{Language, TextKey, Texts};
 
-/// View's text tables, compiled in.
-pub const ENGLISH_TEXTS: &str = include_str!("../texts/en.ftl");
-pub const RUSSIAN_TEXTS: &str = include_str!("../texts/ru.ftl");
+/// View's text tables, compiled in, those of `ifpdf-program` among them.
+pub const ENGLISH_TEXTS: &str = concat!(
+    include_str!("../texts/en.ftl"),
+    include_str!("../../ifpdf-program/texts/en.ftl")
+);
+pub const RUSSIAN_TEXTS: &str = concat!(
+    include_str!("../texts/ru.ftl"),
+    include_str!("../../ifpdf-program/texts/ru.ftl")
+);
 
 /// The ids of the built-in commands.
 pub const QUIT: CommandId = CommandId::new("app.quit");
@@ -33,8 +39,15 @@ pub const TAB_PREVIOUS: CommandId = CommandId::new("window.tab.previous");
 /// The other of two documents of the window at the same place.
 pub const TAB_SWAP: CommandId = CommandId::new("window.tab.swap");
 pub const TAB_BLINK: CommandId = CommandId::new("window.tab.blink");
+/// The places where two linked files of a window differ, on a tab of their own.
+pub const TAB_DIFFERENCES: CommandId = CommandId::new("window.tab.differences");
+/// One, two or three documents of the window side by side, and one of them out of its pane.
+pub const PANES: CommandId = CommandId::new("window.panes");
+pub const PANE_CLOSE: CommandId = CommandId::new("window.pane.close");
 /// A document to a window of its own, to another window, to another place in its row.
 pub const TAB_MOVE: CommandId = CommandId::new("window.tab.move");
+/// An empty tab beside the one shown.
+pub const TAB_NEW: CommandId = CommandId::new("window.tab.new");
 /// Every document of the window but the one it runs in closes.
 pub const TAB_CLOSE_OTHERS: CommandId = CommandId::new("window.tab.close.others");
 /// The documents of all windows in one.
@@ -110,6 +123,7 @@ impl Extension for ViewWithout {
                 .chord(Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::N)),
             request: |_| Ok(WindowRequest::NewWindow),
         })?;
+        r.command(NewTab)?;
         // Their rows are a submenu, which the Window makes. No MCP tool: a window means nothing
         // to an MCP client.
         r.command(Request {
@@ -143,6 +157,8 @@ impl Extension for ViewWithout {
         r.command(StepTab { back: false })?;
         r.command(StepTab { back: true })?;
         crate::session::swap::register(r)?;
+        crate::session::differences::register(r)?;
+        crate::session::panes::register(r)?;
         r.command(MoveTab)?;
         r.command(MergeWindows)?;
         r.command(Request {
@@ -415,6 +431,20 @@ pub const BUILT_IN: [BuiltIn; 17] = [
     },
 ];
 
+/// The name a message is told under where no program has given its own.
+const VIEW: &str = "ifPDF View";
+
+/// The texts a registrar begins with: no table yet, View's name and the titles of the built-in
+/// extensions. What the program or an extension gives later wins.
+pub(crate) fn first_texts() -> Texts {
+    let mut texts = Texts::new();
+    texts.name_program(VIEW);
+    for extension in &BUILT_IN {
+        texts.name_extension(extension.id, TextKey::message(extension.title));
+    }
+    texts
+}
+
 /// A built-in command: one request to the Window, made from the window it runs in.
 /// The settings of `help.show` and `help.site`: the page, or a reference covered by one; left out,
 /// `help.show` takes the page of what the window works with and `help.site` the start page.
@@ -549,6 +579,26 @@ impl Command for StepTab {
     }
 }
 
+/// `window.tab.new`: an empty tab right of the one shown, or the one the window has already.
+struct NewTab;
+
+impl Command for NewTab {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(TAB_NEW)
+            .menu(MenuPlace::new(MenuId::Window, 0, 2))
+            .chord(Chord::new(Mods::PRIMARY, Key::T))
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
+        let window = cx.window().ok_or_else(|| no_window(TAB_NEW))?;
+        cx.session().new_tab(window);
+        Ok(NoOutput {})
+    }
+}
+
 /// The settings of `window.tab.move`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -597,7 +647,7 @@ impl Command for MergeWindows {
     type Output = NoOutput;
 
     fn spec(&self) -> Spec {
-        Spec::new(MERGE_WINDOWS).menu(MenuPlace::new(MenuId::Window, 1, 7))
+        Spec::new(MERGE_WINDOWS).menu(MenuPlace::new(MenuId::Window, 1, 9))
     }
 
     fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {

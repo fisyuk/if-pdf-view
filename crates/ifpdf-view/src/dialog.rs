@@ -77,6 +77,43 @@ pub(crate) fn open(
     answer(dialog, proxy, to, run, (key, false));
 }
 
+/// Asks for one more file for `document`, which `asked` shows, of the `format` named with its
+/// extensions; the path picked comes back as [`Signal::AddFile`], for the session alone.
+pub(crate) fn add(
+    proxy: EventLoopProxy,
+    (window, asked): (WindowId, SessionId),
+    over: &Window,
+    document: Source,
+    (format, extensions): (&str, &[String]),
+) {
+    let (name, patterns) = openable_alone(format, extensions, cfg!(target_os = "linux"));
+    let dialog = over_window(over).add_filter(name, &patterns).pick_file();
+    let unnamed = proxy.clone();
+    let spawned = std::thread::Builder::new()
+        .name("file dialog".to_string())
+        .spawn(move || {
+            let signal = match pollster::block_on(dialog) {
+                Some(file) => Signal::AddFile {
+                    asked,
+                    document,
+                    path: file.path().to_path_buf(),
+                },
+                None => Signal::Unnamed(asked),
+            };
+            send(&proxy, window, signal);
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "the file dialog's thread did not start");
+        send(&unnamed, window, Signal::Unnamed(asked));
+    }
+}
+
+/// The filter of a format's own files.
+fn openable_alone(name: &str, extensions: &[String], linux: bool) -> (String, Vec<String>) {
+    let extensions: Vec<_> = extensions.iter().map(String::as_str).collect();
+    filter(&[name], &extensions, linux)
+}
+
 /// A dialog's filter: its name of `names`, and a pattern of each extension, for `linux` or not. The
 /// filter is case-sensitive on Linux alone: a pattern of both cases there, the
 /// plain extension elsewhere. Every dialog that opens a file takes its filter here, and on macOS and

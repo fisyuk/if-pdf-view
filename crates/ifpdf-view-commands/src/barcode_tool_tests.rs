@@ -316,7 +316,7 @@ impl wire::Guest for Shelf {
                 aim: false,
                 twice: None,
                 reads: Vec::new(),
-                frame: None,
+                ..wire::ToolDecl::default()
             }],
             checks: vec![wire::CheckDecl {
                 id: SHELF.to_string(),
@@ -524,9 +524,9 @@ fn a_section_holds_its_tool() {
         );
         pick(&mut bench, check, true);
         let arrangement = bench.session.arrangement(w).unwrap();
-        let section = arrangement.sections.iter().find(|x| x.id == QUALITY);
+        let section = arrangement.layout.sections.iter().find(|x| x.id == QUALITY);
         let shown = section.is_some_and(|x| x.open && !x.folded);
-        assert!(arrangement.side && shown, "{check}");
+        assert!(arrangement.layout.side && shown, "{check}");
     }
 
     assert_eq!(hand(&bench, other), s(HAND, None), "window 2 unchanged");

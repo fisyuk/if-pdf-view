@@ -10,9 +10,9 @@
 use std::sync::Arc;
 
 use ifpdf_view_extension::{
-    Answer, Content, Declaration, Fact, Failure, FileFacts, Font, Guest, Icon, Info, Intent,
-    IntentUnused, Invocation, Lead, Native, PanelDecl, PanelPlace, Part, Profile, ProfileUse,
-    Query, Reach, Request, Response, Simulation, Text, UseContext, Whole,
+    Answer, Content, Declaration, Fact, Failure, FileFacts, Font, Guest, Info, Intent,
+    IntentUnused, Invocation, Native, PanelDecl, PanelFace, PanelPlace, Part, Profile, ProfileUse,
+    Query, Reach, Request, Response, Simulation, Text, UseContext, Whole, kinds,
 };
 use ifpdf_view_guests::units;
 use serde_json::json;
@@ -121,16 +121,12 @@ fn dotted(parts: Vec<Text>) -> Text {
 
 /// A row of an entry; `whole` is its text where the drawer cuts it.
 fn row(items: Vec<Content>, whole: Option<Text>) -> Content {
-    Content::Row {
+    kinds::Row {
         items,
-        selected: false,
-        dimmed: false,
         tooltip: whole,
-        run: None,
-        context: None,
-        tree: None,
-        hover: None,
+        ..Default::default()
     }
+    .into()
 }
 
 /// An entry of a list: its name, then `rows` under it, all
@@ -477,6 +473,7 @@ fn simulation_rows(simulation: &Simulation, rows: &mut Vec<Content>) {
                 let space = vec![("space", space.clone())];
                 Some(Text::message("info-unused-space", space))
             }
+            IntentUnused::Class(_) => Some(key("info-unused-class")),
             IntentUnused::TooLarge => Some(key("info-unused-large")),
             IntentUnused::Damaged => Some(key("info-unused-damaged")),
         },
@@ -747,13 +744,12 @@ fn font_facts(font: &Font) -> Content {
         let pages = units::page_numbers(&font.pages);
         lines.push(line(key("font-pages"), pages, false));
     }
-    Content::Facts {
-        lead: Lead::Bare,
-        name: font_name(font),
+    kinds::Facts {
         warn: !font.embedded,
-        right: None,
         lines,
+        ..kinds::Facts::new(font_name(font))
     }
+    .into()
 }
 
 /// Fonts: the file information's states, the sum, then a block a
@@ -805,14 +801,7 @@ fn fonts(reach: &mut dyn Reach, window: u64) -> Result<Content, Failure> {
 
 /// A drawer of this extension.
 fn drawer(id: &str, icon: &str) -> PanelDecl {
-    PanelDecl {
-        id: id.to_string(),
-        place: PanelPlace::Drawer(Icon(icon.to_string())),
-        contexts: Vec::new(),
-        full_mode: false,
-        title: format!("panel-{}", id.replace('.', "-")),
-        window: None,
-    }
+    PanelDecl::new(id, PanelPlace::Source(PanelFace::new(icon)))
 }
 
 impl Guest for Document {

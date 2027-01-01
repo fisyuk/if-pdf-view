@@ -9,14 +9,17 @@ license.workspace = true
 [features]
 # A document window with no display (`testing::Bench`), for a program's tests of its extensions.
 #
-testing = ["dep:masonry_testing", "ifpdf-view-drawing/testing"]
+testing = ["dep:masonry_testing", "ifpdf-page/testing", "ifpdf-ui/testing", "ifpdf-view-drawing/testing", "ifpdf-window/testing"]
 
 [dependencies]
+ifpdf-page = { path = "../ifpdf-page" }
+ifpdf-ui = { path = "../ifpdf-ui" }
 ifpdf-view-commands = { path = "../ifpdf-view-commands" }
 ifpdf-view-extension = { path = "../ifpdf-view-extension" }
 ifpdf-view-drawing = { path = "../ifpdf-view-drawing" }
 ifpdf-view-help = { path = "../ifpdf-view-help" }
 ifpdf-view-updates = { path = "../ifpdf-view-updates" }
+ifpdf-window = { path = "../ifpdf-window" }
 image-webp = { workspace = true }
 imaging_vello = { workspace = true }
 imaging_vello_cpu = { workspace = true }

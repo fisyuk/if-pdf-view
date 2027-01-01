@@ -701,7 +701,7 @@ mod tests {
         let defaults = shell(&store).session().start_arrangement().clone();
         let mut changed = defaults.clone();
         changed.toolbar = false;
-        changed.side_width = 333.0;
+        changed.layout.side_width = 333.0;
         store.write(&changed).expect("the arrangement is written");
         assert_eq!(store.read(), Read::Kept(Box::new(changed)));
         let text = std::fs::read_to_string(store.path()).expect("the file is read");

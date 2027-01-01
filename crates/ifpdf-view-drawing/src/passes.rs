@@ -6,7 +6,7 @@
 use ifpdf_content::{Inks, Outcome};
 use ifpdf_model::Name;
 
-use crate::colors::colors;
+use crate::colors::plates;
 use crate::{
     Document, DrawError, EngineRender, PlatesRequest, REFUSED, Region, Render, asked_region,
     engine_error, engine_of, has_walk, page_of, refused, request_options, tile_region, tried_spots,
@@ -60,7 +60,7 @@ fn passes(
         height: times(asked.height)?,
     };
     // The plan does not depend on the threads.
-    let mut options = request_options(document, &drawn, window, &colors(document)?.profiles, 2)?;
+    let mut options = request_options(document, &drawn, window, &plates(document)?, 2)?;
     // The result, a byte a pixel of every plate, is reserved whole before the render (the engine's
     // guide, "Windows of a page").
     let planes = 4 + options.render.color.spots as u64;
@@ -148,7 +148,7 @@ fn around(low: (u32, u32), high: (u32, u32), raster: (u32, u32)) -> Region {
 mod tests {
     use std::cell::RefCell;
 
-    use ifpdf_view_document::testing::{pages_pdf, separation};
+    use ifpdf_view_document::testing::{objects_pages_pdf, pages_pdf, separation, stream};
 
     use super::*;
     use crate::{CUT_PAGE_BYTES, KEPT_BYTES, Kept, TILE_SIDE, Tile, center_out, tile_cells};
@@ -396,5 +396,43 @@ mod tests {
             assert!(sorted(tiles) == wanted, "the same tiles, again {again}");
         }
         assert!(windows > 1, "the call is cut");
+    }
+
+    /// A window of one row of tiles, served by the page a taller one prepared, has the tiles of a fresh
+    /// store: an area that is no rectangle, painted by a tiling cell taller than the window, on a page
+    /// with transparency. Defects: an engine that loses parts of that area, or
+    /// paints beside it; one that prepares no such page.
+    #[test]
+    fn a_short_window_after_a_tall_one_keeps_a_tall_cell() {
+        let cell = stream(
+            "/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 12 36] \
+             /XStep 12 /YStep 36 /Resources << >>",
+            b"1 0 0 0 k 0 0 12 30 re f 0 1 0 0 k 3 6 4 18 re f",
+        );
+        let page = [
+            "/Group << /S /Transparency /CS /DeviceCMYK >>",
+            "<< /Pattern << /T 3 0 R >> /ExtGState << /G << /ca 0.5 >> >> >>",
+            "/Pattern cs /T scn 4 4 60 92 re 70 4 10 92 re f /G gs 0 0 1 0 k 20 40 30 20 re f",
+        ];
+        let pdf = objects_pages_pdf("", vec![cell], &[page.map(String::from)]);
+        let document = Document::open(pdf).expect("the page opens");
+        // 1000 rows of pixels, 360 of them a cell's.
+        let draw = |kept: &Kept, row, rows| {
+            let request = PlatesRequest {
+                ppi: 720,
+                max_k: 1,
+                kept: Some(kept.clone()),
+                ..crate::tiles::tests::need(0, row, 4, rows)
+            };
+            EngineRender.plates(&document, &request).expect("tiles")
+        };
+        for row in 0..3 {
+            let kept = store(&document);
+            draw(&kept, 0, 3);
+            let served = draw(&kept, row, 1);
+            assert_eq!(kept.prepared_hits(), 1, "row {row}: by the prepared page");
+            // The samples stay out of a failure's message.
+            assert!(served == draw(&store(&document), row, 1), "row {row}");
+        }
     }
 }

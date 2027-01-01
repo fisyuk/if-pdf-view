@@ -33,7 +33,7 @@ use crate::view::DrawState;
 use crate::{
     Content, Error, Invocation, Language, Mark, Mods, Overlay, PanelView, PointerEvent,
     PointerKind, PointerShape, Registrar, RunContext, Shape, Space, Style, SurfacePoint, Text,
-    TextKey, ViewExtension,
+    TextKey, ViewExtension, ViewKind,
 };
 
 /// The sides of the stub's pages in points.
@@ -328,7 +328,7 @@ impl Bench {
             other => panic!("not in a row: {other:?}"),
         };
         (self.content(crate::MESSAGES).iter())
-            .filter(|content| !matches!(content, Content::Places { .. }))
+            .filter(|content| !is_places(content))
             .map(Content::told)
             .map(|content| match content {
                 Content::Label(text) | Content::Whole(text) => self.say(text),
@@ -355,22 +355,31 @@ impl Bench {
             .collect()
     }
 
+    /// [`Bench::messages`] of `omissions_pdf` without [`KEPT_OFF`], which stand there once.
+    fn lists(&self) -> Vec<String> {
+        let mut lines = self.messages();
+        let stands = |lines: &[String]| lines.windows(KEPT_OFF.len()).position(|of| of == KEPT_OFF);
+        let at = stands(&lines).unwrap_or_else(|| panic!("the layer kept off: {lines:?}"));
+        lines.drain(at..at + KEPT_OFF.len());
+        assert_eq!(stands(&lines), None);
+        lines
+    }
+
     /// The buttons of a place in Messages, those of the open row alone, and the line over them.
-    fn place_buttons(&self) -> Option<(String, Content)> {
+    fn place_buttons(&self) -> Option<(String, ViewKind)> {
         let content = self.content(crate::MESSAGES);
-        let is = |content: &Content| matches!(content, Content::Places { .. });
-        assert!(content.iter().filter(|content| is(content)).count() <= 1);
-        let at = content.iter().position(is)?;
+        assert!(content.iter().filter(|content| is_places(content)).count() <= 1);
+        let at = content.iter().position(is_places)?;
         let over = match content[at - 1].told() {
             Content::Note(text) | Content::Whole(text) => self.say(text),
             other => panic!("over the buttons: {other:?}"),
         };
-        Some((over, content[at].clone()))
+        Some((over, own(&content[at])?.clone()))
     }
 
     /// Presses Next, or Previous, of the open row; the row then.
     fn turn(&mut self, next: bool) -> String {
-        let Some((_, Content::Places { turn, .. })) = self.place_buttons() else {
+        let Some((_, ViewKind::Places { turn, .. })) = self.place_buttons() else {
             panic!("the buttons of the open row");
         };
         let turn = turn.expect("several places");
@@ -382,6 +391,26 @@ impl Bench {
         assert_eq!(open.len(), 1, "{open:?}");
         open.concat()
     }
+}
+
+/// What Messages says of the file of `omissions_pdf` itself, whose layer "Hidden" is off.
+const KEPT_OFF: [&str; 4] = [
+    "# About This File",
+    "! Warning",
+    "This layer does not print: Hidden (page 5). The file itself says so, and it is not shown here.",
+    "[Open Objects]",
+];
+
+/// The kind of View's own that a content is.
+fn own(content: &Content) -> Option<&ViewKind> {
+    match content {
+        Content::Own(own) => ViewKind::of(own),
+        _ => None,
+    }
+}
+
+fn is_places(content: &Content) -> bool {
+    matches!(own(content), Some(ViewKind::Places { .. }))
 }
 
 const LOST: &str = "test.lost";
@@ -502,7 +531,7 @@ fn the_window_tells_what_was_left_out() {
         .session
         .refuse(window, Error::new("barcodes.page").arg("page", 9));
     assert_eq!(
-        bench.messages(),
+        bench.lists(),
         [
             "This document has no page 9.",
             "# Not Drawn | 2 objects",
@@ -513,7 +542,8 @@ fn the_window_tells_what_was_left_out() {
             "+ Engine notes (2)",
         ]
     );
-    let rows = bench.content(crate::MESSAGES);
+    let mut rows = bench.content(crate::MESSAGES);
+    rows.drain(..KEPT_OFF.len());
     let show = rows.iter().find_map(|content| match content {
         Content::Row { items, run, .. } if !matches!(items[0], Content::Fold { .. }) => {
             Some(run.clone().unwrap()).filter(|run| run.settings["page"] == 3)
@@ -527,7 +557,7 @@ fn the_window_tells_what_was_left_out() {
     );
 
     bench.run("omitted.others", json!({}));
-    let messages = bench.messages();
+    let messages = bench.lists();
     assert_eq!(
         messages[6..],
         [
@@ -541,8 +571,8 @@ fn the_window_tells_what_was_left_out() {
 
     let pages = bench.content(crate::PAGES);
     let marked: Vec<(String, bool)> = (pages.iter())
-        .filter_map(|content| match content {
-            Content::Thumbnails(pages) => Some(pages),
+        .filter_map(|content| match own(content) {
+            Some(ViewKind::Thumbnails(pages)) => Some(pages),
             _ => None,
         })
         .flat_map(|pages| {
@@ -604,7 +634,7 @@ fn the_window_tells_what_was_left_out() {
     );
     // Its notes: one with a mark and an object, one with a mark alone, one with neither.
     assert_eq!(
-        bench.messages()[6..],
+        bench.lists()[6..],
         [
             "- Engine notes (3)",
             ">! Object 12 0",
@@ -639,7 +669,7 @@ fn the_window_tells_what_was_left_out() {
         view.area().width
     );
     // Its row alone of the objects' is selected.
-    let messages = bench.messages();
+    let messages = bench.lists();
     let rows: Vec<&String> = (messages.iter())
         .take_while(|line| !line.ends_with("Engine notes (2)"))
         .filter(|line| line.trim_start_matches('>').starts_with('!'))
@@ -733,12 +763,12 @@ fn a_list_past_its_bound_has_the_button_for_all() {
         json!({ "id": crate::MESSAGES, "open": true }),
     );
     let count = |messages: &[String]| messages.iter().filter(|line| line.starts_with('!')).count();
-    let messages = bench.messages();
+    let messages = bench.lists();
     assert_eq!(count(&messages), 25);
     assert!(messages.contains(&"[All 27]".to_string()), "{messages:#?}");
     assert_eq!(frames(&bench.overlay()).len(), 25);
     bench.run("omitted.rows", json!({ "all": true }));
-    let messages = bench.messages();
+    let messages = bench.lists();
     assert_eq!(count(&messages), 27);
     let last = messages.iter().rfind(|line| line.starts_with('!'));
     assert_eq!(last.map(String::as_str), Some("! There may be more"));
@@ -798,7 +828,7 @@ fn past_the_engines_list_the_number_has_a_plus() {
                 to_corner(&mut bench.session, bench.window, corner);
             }
             bench.settle();
-            let heading = bench.messages().remove(0);
+            let heading = bench.lists().remove(0);
             let right = heading.split(" | ").nth(1).expect("the right part");
             assert_eq!(
                 (triangles(&bench.overlay()), marked_pages(&bench)),
@@ -893,8 +923,8 @@ fn a_row_the_engine_does_not_draw_yet_says_so_under_it() {
 /// The pages Pages marks drawn with omissions.
 fn marked_pages(bench: &Bench) -> Vec<u64> {
     (bench.content(crate::PAGES).iter())
-        .filter_map(|content| match content {
-            Content::Thumbnails(pages) => pages.signs.as_ref().map(|_| pages.page as u64),
+        .filter_map(|content| match own(content) {
+            Some(ViewKind::Thumbnails(pages)) => pages.signs.as_ref().map(|_| pages.page as u64),
             _ => None,
         })
         .collect()
@@ -977,7 +1007,7 @@ fn the_notice_follows_the_window() {
     }
     assert!(drawing(&bench), "the window draws after the move");
     assert_eq!(
-        bench.messages(),
+        bench.lists(),
         [
             "# Not Drawn | Waiting…",
             "(What the window shows is being drawn.)",
@@ -989,7 +1019,7 @@ fn the_notice_follows_the_window() {
     assert_eq!(status(&bench), None);
     assert_eq!(marked_pages(&bench), [0_u64; 0]);
     assert_eq!(
-        bench.messages(),
+        bench.lists(),
         [
             "# Not Drawn | None",
             "(Everything the window shows is drawn.)",
@@ -1004,7 +1034,7 @@ fn the_notice_follows_the_window() {
     assert_eq!(status(&bench), one);
     assert_eq!(marked_pages(&bench), [1]);
     assert_eq!(
-        bench.messages(),
+        bench.lists(),
         [
             "# Not Drawn | 1 object",
             image_row[0],
@@ -1018,7 +1048,7 @@ fn the_notice_follows_the_window() {
     bottom_right(&mut bench);
     bench.settle();
     assert_eq!(
-        bench.messages(),
+        bench.lists(),
         [
             "# Not Drawn | 1 object",
             "! Annotation (Place unknown)",
@@ -1505,7 +1535,7 @@ fn the_window_tells_what_was_repaired() {
     // Page 1: repairs alone. The text of `A` has two records and is one object.
     assert_eq!(status(&bench), drawn("repairs (2 defects)"));
     assert_eq!(
-        bench.messages(),
+        bench.lists(),
         [
             "# Not Drawn | None",
             "(Everything the window shows is drawn.)",
@@ -1525,7 +1555,7 @@ fn the_window_tells_what_was_repaired() {
         status(&bench),
         drawn("omissions (objects: 2) and repairs (defects: 4)")
     );
-    let messages = bench.messages();
+    let messages = bench.lists();
     let rows: Vec<&str> = messages.iter().map(String::as_str).collect();
     assert_eq!(
         rows,
@@ -1581,7 +1611,7 @@ fn the_window_tells_what_was_repaired() {
             .count()
     };
     let open = |bench: &Bench| {
-        let lines = bench.messages().into_iter();
+        let lines = bench.lists().into_iter();
         lines
             .filter(|line| line.starts_with('>'))
             .collect::<Vec<_>>()
@@ -1602,7 +1632,7 @@ fn the_window_tells_what_was_repaired() {
     bench.settle();
     let frames = all_frames(&bench.overlay());
     assert_eq!((frames.len(), of_c(&bench, thin)), (10, 10), "{frames:?}");
-    let messages = bench.messages();
+    let messages = bench.lists();
     for row in ["~ Text (10 objects)", "~ Image (10+ objects)"] {
         assert!(messages.contains(&row.to_string()), "{messages:#?}");
     }
@@ -1612,7 +1642,7 @@ fn the_window_tells_what_was_repaired() {
     bench.settle();
     assert_eq!(status(&bench), drawn("repairs (1 defect)"));
     assert_eq!(
-        bench.messages(),
+        bench.lists(),
         [
             "# Not Drawn | None",
             "(Everything the window shows is drawn.)",
@@ -1687,7 +1717,7 @@ fn the_window_tells_what_was_repaired() {
     bench.run("view.zoom.set", json!({ "scale": 1 }));
     bench.go(3);
     assert_eq!(status(&bench), drawn("omissions (128 objects)"));
-    let messages = bench.messages();
+    let messages = bench.lists();
     assert!(
         !(messages.iter()).any(|line| line.contains("Repaired") || line.contains('~')),
         "{messages:#?}"
@@ -1706,7 +1736,7 @@ fn the_window_tells_what_was_repaired() {
     bench.settle();
     assert_eq!(open(&bench), [">~ Text (1 of 30)"]);
     assert_eq!(
-        bench.messages()[..2],
+        bench.lists()[..2],
         [
             "# Not Drawn | None",
             "(Everything the window shows is drawn.)"
@@ -1727,6 +1757,7 @@ fn remark(bench: &mut Bench, remarks: &[Placed<'_>]) {
             places: (places.iter().map(|(page, rect)| page_rect(*page, *rect))).collect(),
             more: false,
             asks: false,
+            layers: false,
         })
         .collect();
 }
@@ -1842,13 +1873,13 @@ fn the_row_clicked_stays_where_it_is() {
     bench.go(2);
     let line = |bench: &Bench| {
         let reason = |line: &String| line.starts_with("(The font");
-        let under = bench.messages().iter().position(reason);
+        let under = bench.lists().iter().position(reason);
         under.expect("the reason under the row of C")
     };
     // The rows of "Not Drawn", each dimmed or not.
     let dimmed = |bench: &Bench| {
         let rows = bench.content(crate::MESSAGES).into_iter();
-        rows.skip(1)
+        rows.skip(KEPT_OFF.len() + 1)
             .take_while(|content| !matches!(content, Content::Heading { .. }))
             .filter_map(|content| match content {
                 Content::Row { dimmed, .. } => Some(dimmed),
@@ -1879,12 +1910,12 @@ fn the_row_clicked_stays_where_it_is() {
         assert_eq!(line(&bench), stands, "click {turn}, drawing");
         if turn == 1 {
             assert!(drawing(&bench), "the window draws after the zoom");
-            assert_eq!(bench.messages()[0], "# Not Drawn | Waiting…");
+            assert_eq!(bench.lists()[0], "# Not Drawn | Waiting…");
         }
         bench.settle();
         assert_eq!(line(&bench), stands, "click {turn}, at rest");
         assert_eq!(dimmed(&bench), [true, true]);
-        assert_eq!(bench.messages()[0], "# Not Drawn | None");
+        assert_eq!(bench.lists()[0], "# Not Drawn | None");
         let told = status(&bench).expect("the defects in the window");
         assert!(!told.contains("omissions"), "{told}");
     }
@@ -1902,7 +1933,7 @@ fn the_row_clicked_stays_where_it_is() {
     let scale = |bench: &Bench| bench.session.view(bench.window).unwrap().scale();
     let whole = scale(&bench);
     for back in [false, true] {
-        let Some((_, Content::Places { zoom, near, .. })) = bench.place_buttons() else {
+        let Some((_, ViewKind::Places { zoom, near, .. })) = bench.place_buttons() else {
             panic!("the buttons of the open row");
         };
         assert_eq!(near, back);
@@ -1921,10 +1952,7 @@ fn the_row_clicked_stays_where_it_is() {
     bench.session.pan(bench.window, 5.0, 5.0);
     bench.settle();
     assert_eq!(dimmed(&bench), [false; 0]);
-    assert_eq!(
-        bench.messages()[1],
-        "(Everything the window shows is drawn.)"
-    );
+    assert_eq!(bench.lists()[1], "(Everything the window shows is drawn.)");
 }
 
 /// the move that brings a place, on a page turned by `/Rotate 90`
@@ -2110,7 +2138,7 @@ fn the_open_row_has_the_buttons_of_its_place() {
         bench.session.take_copy()
     };
     let zoom_to = |bench: &Bench| match bench.place_buttons() {
-        Some((over, Content::Places { turn, zoom, .. })) => {
+        Some((over, ViewKind::Places { turn, zoom, .. })) => {
             assert_eq!(zoom.id, "view.zoom.place");
             let sides = ["left", "bottom", "right", "top"];
             let sides = sides.map(|side| zoom.settings[side].as_f64().expect("a side"));
@@ -2218,10 +2246,10 @@ fn the_open_row_has_the_buttons_of_its_place() {
     let own = bench.place_buttons();
     bench.run("notes.show", json!({ "page": 1, "note": 1 }));
     let of_note = bench.place_buttons();
-    let runs = |shown: Option<(String, Content)>| match shown {
+    let runs = |shown: Option<(String, ViewKind)>| match shown {
         Some((
             over,
-            Content::Places {
+            ViewKind::Places {
                 turn: Some(turn), ..
             },
         )) => (over, turn.next),
@@ -2368,7 +2396,7 @@ fn a_repair_with_no_place_is_told_of() {
     bench.run("omitted.others", json!({ "shown": true }));
     let data = "(The image data is broken; it was completed or read another way, and a part of the \
                 image may be wrong.)";
-    let messages = bench.messages();
+    let messages = bench.lists();
     assert_eq!(
         messages[2..],
         [
@@ -2396,7 +2424,7 @@ fn a_repair_with_no_place_is_told_of() {
     );
 
     bench.go(2);
-    let messages = bench.messages();
+    let messages = bench.lists();
     assert!(
         messages.contains(&"# Repaired | 2+ defects".to_string()),
         "{messages:#?}"
@@ -2468,8 +2496,8 @@ fn the_wrench_stands_where_repaired_has_a_row() {
     // The rows of Pages with a mark: the page, its marks and its tooltip.
     let marked = |bench: &Bench| {
         let rows = bench.content(crate::PAGES).into_iter();
-        rows.filter_map(|content| match content {
-            Content::Thumbnails(pages) => {
+        rows.filter_map(|content| match own(&content) {
+            Some(ViewKind::Thumbnails(pages)) => {
                 let signs = pages.signs.as_ref()?;
                 let marks: Vec<&str> = (signs.marks.iter())
                     .filter_map(|(icon, _, _)| match *icon {
@@ -2610,7 +2638,7 @@ fn fold(bench: &mut Bench, shown: bool) {
 fn note_rows(bench: &Bench) -> Vec<(String, Option<String>, Option<Value>)> {
     let lines = bench.messages();
     (bench.content(crate::MESSAGES).iter())
-        .filter(|content| !matches!(content, Content::Places { .. }))
+        .filter(|content| !is_places(content))
         .zip(lines)
         .skip_while(|(_, line)| !line.starts_with("- Engine notes"))
         .skip(1)

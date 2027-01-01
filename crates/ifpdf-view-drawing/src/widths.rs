@@ -185,6 +185,8 @@ impl Sink for Walk {
         match scope {
             // No object of the geometry lies in either.
             Scope::SoftMask { .. } | Scope::Pattern { .. } => Flow::Skip,
+            // A glyph procedure shown in mode 3 or 7 is not rendered (ISO 32000-2, 9.3.6, Table 104).
+            Scope::Glyph { render: 3 | 7, .. } => Flow::Skip,
             // Left out of the geometry: its place hangs on the sheet.
             Scope::Annotation { annotation, .. } if annotation.pending().fixed_print => Flow::Skip,
             _ => Flow::Continue,
@@ -299,10 +301,15 @@ mod tests {
                 "<< >>",
                 "1 g 0 0 200 100 re f 9 w 0 50 m 200 50 l S",
             ),
+            stream("", b"1000 0 d0 100 w 0 0 m 1000 0 l S"),
         ];
         let resources = "<< /XObject << /F 3 0 R >> /Pattern << /P 4 0 R >> /Font << /T << /Type \
-                         /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /ExtGState << /M << \
-                         /SMask << /Type /Mask /S /Luminosity /G 5 0 R >> >> >> >>";
+                         /Font /Subtype /Type1 /BaseFont /Helvetica >> /D << /Type /Font \
+                         /Subtype /Type3 /FontBBox [0 0 0 0] /FontMatrix [.001 0 0 .001 0 0] \
+                         /CharProcs << /line 6 0 R >> /Encoding << /Differences [97 /line] >> \
+                         /FirstChar 97 /LastChar 97 /Widths [1000] /Resources << >> >> >> \
+                         /ExtGState << /M << /SMask << /Type /Mask /S /Luminosity /G 5 0 R >> \
+                         >> >> >>";
         // What a stroke is painted by, and the width it has.
         let rows: &[(&str, &[Option<f64>])] = &[
             ("1 w 10 10 m 60 10 l S", &[Some(1.0)]),
@@ -313,6 +320,9 @@ mod tests {
             ("/F Do 1 0 0 1 60 30 cm /F Do", &[Some(5.0), Some(5.0)]),
             ("/Pattern cs /P scn 100 0 50 50 re f", &[]),
             ("/M gs 2 w 10 80 m 60 80 l S", &[Some(2.0)]),
+            // The procedures of a Type 3 font in mode 3 are not rendered: no stroke of theirs.
+            ("BT /D 20 Tf 3 Tr 10 20 Td (a) Tj ET", &[]),
+            ("3 w 10 90 m 60 90 l S", &[Some(3.0)]),
         ];
         let content: String = (rows.iter())
             .map(|(content, _)| format!("q {content} Q\n"))

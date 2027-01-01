@@ -469,8 +469,9 @@ impl Values<'_, '_> {
         // The page of each object taken and its place there, and those that refer to one.
         let mut placed: BTreeMap<ObjId, Option<(usize, usize)>> = BTreeMap::new();
         let mut parents: Vec<((usize, usize), ObjId)> = Vec::new();
-        for item in annots {
+        for (index, item) in annots.iter().enumerate() {
             go_on(cancel)?;
+            let nth = index + 1;
             let id = match item {
                 Object::Ref(id) => {
                     let end = self.end(*id).unwrap_or(*id);
@@ -514,7 +515,7 @@ impl Values<'_, '_> {
                 }
                 _ => {}
             }
-            let Some(index) = making.put(page, slim) else {
+            let Some(index) = making.put(page, slim, nth) else {
                 break;
             };
             if let Some(id) = id {

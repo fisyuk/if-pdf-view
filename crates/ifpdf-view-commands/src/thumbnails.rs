@@ -1,7 +1,7 @@
 //! The pages of a document in small, the grid of the Pages drawer:
 //! what it shows ([`Thumbnails`]), as data alone, what the grid tells back ([`Near`]).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ops::RangeInclusive;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -106,7 +106,7 @@ pub struct Signs {
     pub tip: Text,
 }
 
-/// The content of the grid ([`crate::Content::Thumbnails`]), compared by the frame at every refresh
+/// The content of the grid ([`crate::ViewKind::Thumbnails`]), compared by the frame at every refresh
 /// and set in place. The frame tells by a blank one, without shapes and a page, whether the widget
 /// stays: another document's is another grid, the same one's with other shapes is not.
 #[derive(Clone, Debug)]
@@ -171,7 +171,8 @@ impl Session {
             let repaired = self.repaired(window);
             let file = crate::remarks::worst(self.remarks(window));
             let converted = self.converted_on(window, view.page());
-            omitted::marked_page(file, &omitted, repaired.as_deref(), converted)
+            let kept_off = self.kept_off_here(window);
+            omitted::marked_page(file, &omitted, repaired.as_deref(), converted, kept_off)
         });
         Some(Thumbnails {
             document,
@@ -227,8 +228,9 @@ fn filed(document: &Document) -> Drawn {
 #[derive(Default)]
 pub(super) struct Small {
     pub(super) at_hand: BTreeMap<usize, Picture>,
-    /// The pages refused, asked no more.
-    pub(super) refused: HashSet<usize>,
+    /// The pages refused, and whether each was under pressure, with no store and so under the
+    /// engine's own limits: such a one is asked again once the pressure is over, another no more.
+    pub(super) refused: HashMap<usize, bool>,
     /// The engine's store of these calls alone, never the view's.
     store: Option<Kept>,
 }
@@ -258,6 +260,8 @@ struct Flying {
     bytes: usize,
     overlay: Overlay,
     early: bool,
+    /// Whether it was asked under pressure.
+    pressed: bool,
     /// The [`output_key`] it is drawn under: one of another than the document's present one is no
     /// picture of it.
     output: Option<[u8; 32]>,
@@ -460,9 +464,8 @@ impl Session {
     }
 
     /// Whether the window's open drawer is Pages.
-    fn pages_open(&self, window: WindowId) -> bool {
-        let arrangement = self.arrangement(window);
-        arrangement.is_some_and(|a| a.drawer.as_deref() == Some(PAGES))
+    pub(super) fn pages_open(&self, window: WindowId) -> bool {
+        self.open_drawer(window) == Some(PAGES)
     }
 
     fn pictures_near(
@@ -511,6 +514,7 @@ impl Session {
     /// The pictures lacking, in the order they are to be drawn; not those in flight.
     fn thumbnails_wanted(&self, now: Instant) -> Vec<Wanted> {
         let mut wanted: Vec<Wanted> = Vec::new();
+        let pressed = self.pressure != Pressure::Normal;
         for (window, id, near) in self.nears() {
             let (Some(open), Some(shapes), Some(arrangement), Some(view)) = (
                 self.documents.get(&id),
@@ -530,7 +534,8 @@ impl Session {
             let mut pages: Vec<usize> = near.pages.clone().collect();
             pages.sort_by_key(|page| ((2 * page).abs_diff(middle), *page));
             for page in pages {
-                let taken = open.small.refused.contains(&page)
+                let refused = open.small.refused.get(&page);
+                let taken = refused.is_some_and(|under| pressed || !under)
                     || !open.sides.knows(page)
                     || (self.thumbnailing.flying.iter())
                         .any(|one| !one.stopped && (one.document, one.page) == (id, page))
@@ -714,7 +719,7 @@ impl Session {
                 }
                 Err(JobError::Stopped) => {}
                 Ok(Err(_)) | Err(_) => {
-                    open.small.refused.insert(one.page);
+                    open.small.refused.insert(one.page, one.pressed);
                 }
             }
         }
@@ -868,10 +873,11 @@ impl Session {
         let drawn = filed(&document);
         let output = drawn.output;
         let kept = (!pressed).then(|| {
-            // The walk of a page of lines alone is the window's.
+            // The walk of a page of lines alone is the window's, and so is the limit on an image.
             let made = || {
                 Kept::with_cut_pages(&document, STORE_BYTES, CUT_PAGE_BYTES)
                     .with_walks_of(&open.kept)
+                    .with_image_limit_of(&open.kept)
             };
             open.small.store.get_or_insert_with(made).clone()
         });
@@ -910,6 +916,7 @@ impl Session {
             bytes: raster_bytes(one.raster),
             overlay,
             early,
+            pressed,
             output,
             handle,
             log,

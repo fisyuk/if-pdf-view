@@ -11,12 +11,14 @@ use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::jobs::{Job, JobError, JobResult, Jobs, Wake};
 use ifpdf_view_commands::{
-    AbsentRow, Answer, Attendant, Attending, Availability, Button, Command, CommandId, Content,
-    DocumentId, Error, HAND, Icon, Invocation, JobId, JobOf, JobWhen, MarkColor, MarkPick, Mods,
-    News, NoOutput, NoSettings, Overlay, OwnPart, Panel, PanelSpec, PanelView, PictureAct,
-    PictureDo, PointerEvent, PointerKind, PointerShape, Pressure, Registrar, Reply, RunContext,
-    Session, SettingsTab, Source, Spec, Start, SurfacePoint, Text, TextKey, Tool, ToolContext,
-    ToolGate, ToolSpec, ToolView, Turn, Unavailable, Values, ViewWithout, WindowId, WindowRequest,
+    AbsentRow, Answer, Arrangement, Attendant, Attending, Availability, Button, COLUMN_WIDTH,
+    Command, CommandId, Content, DRAWER_SHOWN, DRAWER_WIDTH, DocumentId, Error, HAND, INKS, Icon,
+    Invocation, JobId, JobOf, JobWhen, MESSAGES, MarkColor, MarkPick, Mods, NAVIGATOR, NamedLayout,
+    News, NoOutput, NoSettings, Overlay, OwnPart, PAGES, Panel, PanelLayout, PanelSpec, PanelView,
+    PictureAct, PictureDo, PointerEvent, PointerKind, PointerShape, Pressure, Registrar, Reply,
+    RunContext, Session, SettingsTab, Source, Spec, Start, SurfacePoint, Text, TextKey, Tool,
+    ToolContext, ToolGate, ToolSpec, ToolView, Turn, Unavailable, Values, ViewWithout, WindowId,
+    WindowRequest,
 };
 use ifpdf_view_extension as wire;
 use serde_json::{Value, json};
@@ -38,6 +40,14 @@ struct Book {
     counted: usize,
     /// Its tool can be taken.
     offered: bool,
+    /// The one window its drawer `tally.ask` is offered in, with its tool in hand.
+    asked_in: Option<WindowId>,
+    /// The questions whether a panel is offered, each by the panel and the window, in order.
+    offers: Vec<(String, u64)>,
+    /// The windows its panel was asked for.
+    panels: Vec<u64>,
+    /// The windows an attendant finds `second.tray` in sight in, as it was called last.
+    sees: Vec<WindowId>,
     /// The calls of the extension, in order.
     calls: Vec<&'static str>,
     /// The call that panics.
@@ -63,6 +73,8 @@ struct Book {
     /// place, told at its next turn.
     unsaved: Option<&'static str>,
     stays: Vec<WindowId>,
+    /// The arrangement of the panels its next turn says of a window.
+    arranges: Vec<(WindowId, Option<&'static str>)>,
     /// The way to wake the loop, from its last turn.
     waker: Option<Wake>,
     /// The extensions that cannot be used.
@@ -149,11 +161,19 @@ impl wire::Guest for Sheet {
 
     fn handle(
         &mut self,
-        _: &mut dyn wire::Reach,
+        reach: &mut dyn wire::Reach,
         request: wire::Request,
     ) -> Result<wire::Response, wire::Failure> {
         Ok(match request {
+            wire::Request::Offered { window, panel } => {
+                open(&self.1).offers.push((panel, window));
+                let hand = reach.ask(wire::Query::Tool { window })?;
+                let own = hand == wire::Answer::Tool(Some("tally.mark".to_string()));
+                let here = open(&self.1).asked_in == Some(WindowId(window));
+                wire::Response::Offered(own && here)
+            }
             wire::Request::Panel { window, .. } => {
+                open(&self.1).panels.push(window);
                 let counted = *enter(&self.1, "guest.panel").count(WindowId(window));
                 wire::Response::Content(Some(wire::Content::Label(wire::Text::Message {
                     key: "tally-counted".to_string(),
@@ -302,6 +322,8 @@ impl Attendant for Watch {
         let waker = cx.waker();
         let mut book = enter(&self.0, "attendant.turn");
         book.turns += 1;
+        let windows = cx.session().windows().iter().copied();
+        book.sees = (windows.filter(|w| cx.session().in_sight(*w, "second.tray"))).collect();
         for (name, of, when, job) in std::mem::take(&mut book.starts) {
             let job = cx.start(name, of, when, job);
             book.jobs.push((job, of));
@@ -327,6 +349,9 @@ impl Attendant for Watch {
         }
         for window in std::mem::take(&mut book.stays) {
             cx.stay(window);
+        }
+        for (window, arrangement) in std::mem::take(&mut book.arranges) {
+            cx.arrange(window, arrangement);
         }
         book.turn
     }
@@ -550,6 +575,7 @@ impl wire::Guest for Slow {
                     bleed: None,
                     trim: None,
                     inks: vec![0],
+                    anchor: [0.0; 2],
                 };
                 let ink = wire::SheetInk {
                     name: "Black".to_string(),
@@ -558,6 +584,7 @@ impl wire::Guest for Slow {
                 let sheets = wire::Sheets {
                     pages: vec![sheet],
                     inks: vec![ink],
+                    about: None,
                 };
                 Ok(wire::Response::Described(wire::Described::Pages(sheets)))
             }
@@ -2847,4 +2874,811 @@ fn the_answers_about_unsaved_work() {
     bench.open(window, &one);
     open(&book).fault = Some("attendant.unsaved");
     assert_eq!(bench.asks(&two), None);
+}
+
+/// What the tally's arrangement hides: a drawer and a section of View's.
+const HIDES: [&str; 2] = [PAGES, INKS];
+
+/// The tally with an arrangement of the panels, a section and three drawers of its own, one of them
+/// standing by its tool and one by its guest's answer, and behind it a second extension with an arrangement and a drawer.
+fn arranged(book: &Shared, other: &Shared) -> Bench {
+    // The last is no panel of anybody's.
+    let hidden = [HIDES[0], HIDES[1], "view.nowhere"];
+    bench(arranged_as(book, other, &hidden, &|_| {
+        wire::PanelPlace::Drawer(wire::Icon::default())
+    }))
+}
+
+/// [`arranged`] by what its arrangement hides and by the place of each of the four drawers.
+fn arranged_as(
+    book: &Shared,
+    other: &Shared,
+    hidden: &[&str],
+    place: &dyn Fn(&str) -> wire::PanelPlace,
+) -> Registrar {
+    let drawer = |id: &str, title: &str, contexts| wire::PanelDecl {
+        id: id.to_string(),
+        place: place(id),
+        contexts,
+        full_mode: false,
+        title: title.to_string(),
+        window: None,
+    };
+    let arrangement = |id: &str, hidden: &[&str]| wire::ArrangementDecl {
+        id: id.to_string(),
+        hidden: hidden.iter().map(|id| id.to_string()).collect(),
+    };
+    let mut tally = declaration("tally");
+    tally.texts[0].ftl +=
+        "panel-tally-tray = Tray\npanel-tally-well = Well\npanel-tally-ask = Ask\n";
+    let by_tool = vec![wire::PanelContext::Tool("tally.mark".to_string())];
+    tally
+        .panels
+        .push(drawer("tally.tray", "panel-tally-tray", Vec::new()));
+    tally
+        .panels
+        .push(drawer("tally.well", "panel-tally-well", by_tool));
+    let asked = vec![wire::PanelContext::Asked];
+    tally
+        .panels
+        .push(drawer("tally.ask", "panel-tally-ask", asked));
+    tally.arrangements = vec![arrangement("tally.view", hidden)];
+    let own = Arc::clone(book);
+    let own: OwnPart = Box::new(move |r| {
+        r.attendant(Box::new(Watch(own.clone())))?;
+        r.tool(Box::new(move || Box::new(Mark("tally.mark", own.clone()))))
+    });
+    let mut r = register_as(&[], tally, book, own).expect("the module registers");
+    let mut beside = declaration("second");
+    beside.panels = vec![drawer("second.tray", "panel-second-tray", Vec::new())];
+    beside.texts[0].ftl = "second-name = Second\npanel-second-tray = Tray\n".to_string();
+    beside.about.name = "second-name".to_string();
+    beside.about.about = "second-name".to_string();
+    beside.arrangements = vec![arrangement("second.view", &["tally.tray"])];
+    let (guest, own) = (Arc::clone(other), Arc::clone(other));
+    r.guest_module_with(
+        Arc::new(move || Box::new(Sheet(beside.clone(), Arc::clone(&guest)))),
+        Box::new(move |r| r.attendant(Box::new(Watch(own)))),
+    )
+    .expect("the second registers");
+    open(book).offered = true;
+    r
+}
+
+impl Bench {
+    /// The attendant of `book` says the arrangement of `window`; whether the poll has news of it.
+    fn says(&mut self, book: &Shared, window: WindowId, word: Option<&'static str>) -> bool {
+        open(book).arranges.push((window, word));
+        self.poll()
+    }
+
+    /// A turn to another tab, its picture on the screen: no poll works before.
+    fn turn(&mut self, tab: WindowId) {
+        self.session.turn(tab);
+        self.session.refreshed();
+    }
+
+    fn layout(&self, window: WindowId) -> PanelLayout {
+        self.session.layout(window).expect("its layout").clone()
+    }
+
+    /// Of the drawer and the section the tally hides and of the other extension's drawer, which are
+    /// shown in `window`.
+    fn shows(&self, window: WindowId) -> [bool; 3] {
+        let section = self.layout(window).section(HIDES[1]).expect("it").open;
+        let drawer = |id| self.session.drawer_shown(window, id);
+        [drawer(HIDES[0]), section, drawer("second.tray")]
+    }
+
+    /// Whether the panels of `window` are in the tally's arrangement.
+    fn of_tally(&self, window: WindowId) -> bool {
+        !self.shows(window)[0]
+    }
+
+    /// Changes each part of the layout in effect for `window` by its commands.
+    fn changes(&mut self, window: WindowId, width: f64, closes: &str, drawer: &str) {
+        for (id, settings) in [
+            ("window.width", json!({ "place": "side", "width": width })),
+            ("window.section.move", json!({ "id": NAVIGATOR, "by": 1 })),
+            ("window.section", json!({ "id": closes, "open": false })),
+            ("window.drawer", json!({ "id": drawer, "open": true })),
+        ] {
+            self.run_in(window, id, settings)
+                .expect("the panels change");
+        }
+    }
+}
+
+/// An arrangement of the panels by name is of the tab it was said of, and apart from the usual one
+/// whatever a person changes in either.
+#[test]
+fn an_arrangement_by_name_is_apart_from_the_usual_one() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let mut bench = arranged(&book, &other);
+    let (one, two) = (file("arranged-one", 1), file("arranged-two", 1));
+    let a = bench.window;
+    let b = bench.session.open_tab(a);
+    bench.open(a, &one);
+    bench.open(b, &two);
+    let usual = bench.layout(a);
+    assert!(
+        bench.says(&book, a, Some("tally.view")),
+        "the window is drawn"
+    );
+    assert_eq!(bench.shows(a), [false, false, true]);
+    bench.turn(b);
+    assert_eq!(
+        (bench.layout(b), bench.shows(b)),
+        (usual.clone(), [true; 3])
+    );
+
+    // Each is changed on its own, the one not shown too.
+    bench.changes(a, 300.0, "view.quality", "tally.tray");
+    let named = bench.layout(a);
+    assert_eq!(bench.layout(b), usual);
+    bench.changes(b, 350.0, INKS, MESSAGES);
+    let usual = bench.layout(b);
+    assert_eq!(bench.layout(a), named);
+    bench.turn(a);
+    assert_eq!(bench.layout(a), named);
+    assert!(named.drawer != usual.drawer && named.side_width != usual.side_width);
+
+    // The word said last stands, and only its own extension takes it back.
+    bench.says(&other, a, Some("second.view"));
+    let second = |bench: &Bench| !bench.session.drawer_shown(a, "tally.tray");
+    assert!(second(&bench));
+    bench.says(&book, a, None);
+    assert!(second(&bench), "a word of another is taken back");
+    bench.says(&other, a, None);
+    assert_eq!(bench.layout(a), usual);
+
+    // No word at all: a name of another or of nobody's, the tab Differences.
+    bench.says(&book, a, Some("second.view"));
+    bench.says(&book, a, Some("tally.none"));
+    assert_eq!(bench.layout(a), usual);
+    bench.says(&book, a, Some("tally.view"));
+    (bench.run_in(a, "view.link", json!({ "window": b.0 }))).expect("linked");
+    (bench.run_in(a, "window.tab.differences", json!({}))).expect("compared");
+    let tab = bench.session.shown_tab(a).expect("its tab");
+    assert!(bench.session.is_differences(tab));
+    bench.says(&book, tab, Some("tally.view"));
+    assert_eq!(bench.layout(tab), usual);
+    bench.turn(a);
+
+    // Another document in the tab.
+    bench.open(a, &two);
+    assert_eq!(bench.layout(a), named);
+
+    // The drawer by the tool, open in the tab hidden now, does not open by itself with the tool.
+    let pick = |bench: &mut Bench, tab, id: &str| {
+        (bench.run_in(tab, "tool.pick", json!({ "id": id }))).expect("its tool");
+    };
+    pick(&mut bench, a, "tally.mark");
+    // One its guest offers in that tab alone is asked about there, not in the tab of the pick.
+    open(&book).asked_in = Some(a);
+    for drawer in ["tally.well", "tally.ask"] {
+        bench.turn(a);
+        let opens = json!({ "id": drawer, "open": true });
+        (bench.run_in(a, "window.drawer", opens)).expect("open");
+        bench.turn(b);
+        pick(&mut bench, b, HAND);
+        pick(&mut bench, b, "tally.mark");
+        assert_eq!(bench.layout(a).drawer, None, "{drawer}");
+        let start = &bench.session.start_arrangement().arrangements["tally.view"];
+        let again = &start.layout.drawer;
+        assert_eq!(*again, None, "a new window would open {drawer}");
+    }
+}
+
+/// What a new window starts with is the last form of each arrangement, whichever window it came from.
+#[test]
+fn two_windows_hand_on_each_arrangement_alone() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let mut bench = arranged(&book, &other);
+    let (first, second) = (bench.window, bench.session.open_window());
+    bench.says(&book, first, Some("tally.view"));
+    bench.changes(first, 300.0, "view.quality", "tally.tray");
+    bench.changes(second, 350.0, INKS, MESSAGES);
+    let (named, usual) = (bench.layout(first), bench.layout(second));
+    let starts = |bench: &Bench| {
+        let start = bench.session.start_arrangement();
+        let entry = start.arrangements["tally.view"].layout.clone();
+        (start.toolbar, start.layout.clone(), entry)
+    };
+    assert_eq!(starts(&bench), (true, usual.clone(), named.clone()));
+    let third = bench.session.open_window();
+    assert_eq!(bench.layout(third), usual);
+    bench.says(&book, third, Some("tally.view"));
+    assert_eq!(bench.layout(third), named);
+
+    (bench.run_in(first, "window.toolbar", json!({ "shown": false }))).expect("put away");
+    assert_eq!(starts(&bench), (false, usual, named));
+}
+
+/// An extension that is off or stopped leaves the window View's own panels.
+#[test]
+fn an_arrangement_goes_with_its_extension() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let mut bench = arranged(&book, &other);
+    let window = bench.window;
+    let usual = bench.layout(window);
+    // With no arrangement declared the help does not list a command that could never run.
+    let lists = |bench: &Bench| bench.session.offer().lists(DRAWER_SHOWN.as_str());
+    let alone = crate::bench(attended(&Shared::default()));
+    assert_eq!((lists(&bench), lists(&alone)), (true, false));
+    bench.says(&book, window, Some("tally.view"));
+    bench.changes(window, 300.0, "view.quality", "tally.tray");
+    let named = bench.layout(window);
+    let switch = |bench: &mut Bench, on: bool| {
+        (bench.run("app.extension", json!({ "id": "tally", "on": on }))).expect("its switch");
+    };
+    switch(&mut bench, false);
+    assert_eq!(bench.layout(window), usual, "before any poll");
+    switch(&mut bench, true);
+    bench.poll();
+    assert_eq!(bench.layout(window), usual, "a word from before");
+    bench.says(&book, window, Some("tally.view"));
+    assert_eq!(bench.layout(window), named);
+
+    open(&book).fault = Some("attendant.turn");
+    bench.poll();
+    assert!(bench.session.extension_stopped("tally"));
+    assert_eq!(bench.layout(window), usual);
+}
+
+/// The stored forms of the arrangements by name, each read alone and brought to today's panels and
+/// declarations.
+#[test]
+fn a_stored_arrangement_is_brought_to_its_declaration() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let mut bench = arranged(&book, &other);
+    let untouched = serde_json::to_value(bench.session.start_arrangement()).expect("JSON");
+    assert_eq!(untouched.get("arrangements"), None, "an entry nobody made");
+
+    // The layout in effect in a window opened after the store was read with `entry` in it.
+    let window = bench.window;
+    bench.says(&book, window, Some("tally.view"));
+    let declared = serde_json::to_value(bench.layout(window)).expect("JSON");
+    let strange = json!({ "side": false, "drawer": "shop.shelf", "drawer_width": 9000.0,
+        "side_width": 250.0, "sections": [], "chosen": { "shop.shelf": true } });
+    let mut read = |change: &dyn Fn(&mut Value)| {
+        let mut entry = declared.clone();
+        change(&mut entry);
+        let mut stored = untouched.clone();
+        stored["drawer"] = json!(MESSAGES);
+        stored["debug_panel"] = json!(true);
+        stored["arrangements"] =
+            json!({ "broken": [1], "shop.view": strange, "tally.view": entry });
+        let stored = serde_json::from_value(stored).expect("one bad entry spoils no other");
+        bench.session.set_start_arrangement(stored);
+        let start = bench.session.start_arrangement();
+        assert_eq!(start.layout.drawer.as_deref(), Some(MESSAGES));
+        assert!(start.debug_panel, "a setting of the application");
+        let written = serde_json::to_value(start).expect("JSON");
+        assert_eq!(written["arrangements"].get("broken"), None);
+        assert_eq!(written["arrangements"]["shop.view"], strange);
+        let window = bench.session.open_window();
+        bench.says(&book, window, Some("tally.view"));
+        bench.layout(window)
+    };
+    let open = |layout: &PanelLayout, id: &str| layout.section(id).expect("its section").open;
+    fn sections(entry: &mut Value) -> &mut Vec<Value> {
+        entry["sections"].as_array_mut().expect("its sections")
+    }
+    fn hidden(entry: &mut Value) {
+        entry["drawer"] = json!(PAGES);
+        let inks = sections(entry).iter_mut().find(|s| s["id"] == INKS);
+        inks.expect("its section")["open"] = json!(true);
+    }
+
+    let fewer = read(&|entry| {
+        sections(entry).retain(|s| s["id"] != INKS && s["id"] != "view.quality");
+    });
+    let new = [INKS, "view.quality"].map(|id| open(&fewer, id));
+    assert_eq!(new, [false, true], "sections new since");
+    let newer = read(&hidden);
+    assert_eq!((newer.drawer.as_deref(), open(&newer, INKS)), (None, false));
+    let chosen = read(&|entry| {
+        hidden(entry);
+        entry["chosen"] = json!({ PAGES: true, INKS: true });
+    });
+    let kept = (chosen.drawer.as_deref(), open(&chosen, INKS));
+    assert_eq!(kept, (Some(PAGES), true), "the person's choice");
+    let wide = read(&|entry| entry["side_width"] = json!(9000.0));
+    let bounds = |side_width| PanelLayout {
+        side_width,
+        ..wide.clone()
+    };
+    assert!(bounds(9000.0) != wide && wide.side_width > 300.0);
+}
+
+/// Which tab the panels of a window go by, on each path that changes its panes.
+#[test]
+fn the_panels_follow_the_tab_they_are_of() {
+    let (book, other) = (Shared::default(), Shared::default());
+    // The tabs of one window: the first is in the arrangement and shown.
+    let begin = |tabs: usize| {
+        let mut bench = arranged(&book, &other);
+        let mut all = vec![bench.window];
+        for _ in 1..tabs {
+            let last = all.last().copied().expect("a tab");
+            all.push(bench.session.open_tab(last));
+        }
+        bench.says(&book, all[0], Some("tally.view"));
+        (bench, all)
+    };
+    let panes = |bench: &mut Bench, count: usize| {
+        let shown = bench.session.shown_tab(bench.window).expect("a tab");
+        (bench.run_in(shown, "window.panes", json!({ "count": count }))).expect("its panes");
+    };
+    type Way<'a> = &'a dyn Fn(&mut Bench, WindowId, WindowId);
+    let ways: [(&str, Way<'_>); 4] = [
+        ("its tab closes", &|bench, a, _| {
+            _ = bench.session.close_window(a)
+        }),
+        ("its pane closes", &|bench, a, _| {
+            (bench.run_in(a, "window.pane.close", json!({ "tab": a.0 }))).expect("closed");
+        }),
+        ("one pane", &|bench, _, b| {
+            (bench.run_in(b, "window.panes", json!({ "count": 1 }))).expect("one");
+        }),
+        ("it moves out", &|bench, a, _| {
+            assert!(bench.session.move_tab(a, None, None));
+        }),
+    ];
+    for (way, goes) in ways {
+        let (mut bench, tabs) = begin(2);
+        let (a, b) = (tabs[0], tabs[1]);
+        // With a word of its own: the word of a tab that closed goes with it, so without one the
+        // panels would be the usual ones whomever they go by.
+        bench.says(&other, b, Some("second.view"));
+        let own = |bench: &Bench| !bench.session.drawer_shown(b, "tally.tray");
+        panes(&mut bench, 2);
+        bench.turn(b);
+        assert!(
+            bench.of_tally(b),
+            "{way}: a press in the other pane moves the panels"
+        );
+        goes(&mut bench, a, b);
+        assert!(own(&bench), "{way}: the panels of a tab nobody sees");
+        if bench.session.view(a).is_some() {
+            assert!(bench.of_tally(a), "{way}: its own word is lost");
+        }
+    }
+
+    let (mut bench, tabs) = begin(1);
+    let comes = bench.session.open_window();
+    bench.says(&other, comes, Some("second.view"));
+    assert!(bench.session.move_tab(comes, Some(tabs[0]), None));
+    assert!(
+        !bench.session.drawer_shown(comes, "tally.tray"),
+        "a tab from another window comes without its panels"
+    );
+
+    let (mut bench, tabs) = begin(2);
+    let (a, b) = (tabs[0], tabs[1]);
+    let (one, two) = (file("panels-one", 1), file("panels-two", 1));
+    bench.open(a, &one);
+    bench.open(b, &two);
+    bench.says(&book, b, Some("tally.view"));
+    (bench.run_in(a, "view.link", json!({ "window": b.0 }))).expect("linked");
+    bench.turn(b);
+    bench.turn(a);
+    (bench.run_in(a, "window.tab.differences", json!({}))).expect("compared");
+    let tab = bench.session.shown_tab(a).expect("its tab");
+    assert!(bench.session.is_differences(tab) && !bench.of_tally(tab));
+    (bench.run_in(tab, "window.tab.differences", json!({}))).expect("back");
+    assert_eq!(bench.session.shown_tab(a), Some(a));
+    assert!(bench.of_tally(a));
+
+    // The tab Differences in a pane beside the active one.
+    panes(&mut bench, 2);
+    (bench.run_in(a, "window.tab.differences", json!({}))).expect("compared");
+    let tab = bench.session.shown_tab(a).expect("its tab");
+    let beside = bench.session.panes(tab).iter().find(|pane| **pane != tab);
+    let beside = *beside.expect("its other pane");
+    bench.turn(beside);
+    assert!(!bench.of_tally(beside), "the panels of the case");
+    (bench.run_in(beside, "window.tab.differences", json!({ "on": false }))).expect("put away");
+    assert!(bench.session.hidden(tab) && bench.session.shown_tab(a) == Some(beside));
+    assert!(
+        bench.of_tally(beside),
+        "the panels of a comparison put away"
+    );
+
+    let (mut bench, tabs) = begin(4);
+    let (a, b, c, d) = (tabs[0], tabs[1], tabs[2], tabs[3]);
+    panes(&mut bench, 2);
+    let beside = bench.session.panes(a)[1];
+    bench.turn(beside);
+    bench.session.glance(c);
+    bench.session.glance(a);
+    bench.session.glance(b);
+    assert_eq!(bench.session.panes(b), [b, c], "the panes of the case");
+    assert!(bench.of_tally(b), "a glance moves the panels");
+    bench.turn(c);
+    assert!(bench.of_tally(c), "a turn to a pane does");
+    bench.session.close_window(d);
+    assert!(bench.of_tally(c), "a hidden tab that closes does");
+}
+
+/// Every drawer of View's own.
+fn drawers_of_view() -> Vec<&'static str> {
+    let bench = bench(attended(&Shared::default()));
+    let drawers = (bench.session.panels().iter()).filter(|panel| panel.is_drawer());
+    drawers.map(|panel| panel.id).collect()
+}
+
+/// A panel to work in for those of `works`, a list to pick from for the others; `wide` is read in a
+/// wide column.
+fn faces(works: &'static [&'static str], wide: &'static str) -> impl Fn(&str) -> wire::PanelPlace {
+    move |id| {
+        let face = wire::PanelFace {
+            wide: id == wide,
+            ..Default::default()
+        };
+        match works.contains(&id) {
+            true => wire::PanelPlace::Work(face),
+            false => wire::PanelPlace::Source(face),
+        }
+    }
+}
+
+const TRAY: &str = "tally.tray";
+const WELL: &str = "tally.well";
+const ASK: &str = "tally.ask";
+
+/// where the column is, by the arrangement and what belongs to it alone.
+#[test]
+fn the_column_is_in_an_arrangement_with_a_panel_to_work_in() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let arranged = |works, hidden: &[&str]| {
+        let mut bench = bench(arranged_as(&book, &other, hidden, &faces(works, "")));
+        bench.says(&book, bench.window, Some("tally.view"));
+        bench
+    };
+    let column = |bench: &Bench| bench.session.column(bench.window);
+    assert!(!column(&arranged(&[], &[])), "lists to pick from alone");
+    assert!(
+        !column(&arranged(&["second.tray"], &["second.tray"])),
+        "hidden by the declaration"
+    );
+    let asked = arranged(&[ASK], &[]);
+    let offered = asked.session.drawers_offered(asked.window);
+    assert!(offered.iter().all(|panel| panel.id != ASK));
+    assert!(column(&asked), "its guest offers it nowhere");
+
+    // Of the other extension.
+    let mut bench = arranged(&["second.tray"], &[]);
+    assert!(column(&bench));
+    for on in [false, true] {
+        (bench.run("app.extension", json!({ "id": "second", "on": on }))).expect("its switch");
+        assert_eq!(column(&bench), on);
+    }
+    let away = json!({ "id": "second.tray", "shown": false });
+    (bench.run("window.drawer.shown", away)).expect("put away");
+    assert!(column(&bench), "by the person");
+    bench.says(&book, bench.window, None);
+    assert!(!column(&bench), "the usual arrangement");
+}
+
+/// which drawer stands in the column, and that only what somebody opened is stored.
+#[test]
+fn one_drawer_always_stands_in_the_column() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let view = drawers_of_view();
+    let all = || {
+        bench(arranged_as(
+            &book,
+            &other,
+            &view,
+            &faces(&[TRAY, WELL, ASK], ""),
+        ))
+    };
+    let (one, two) = (file("stands-one", 1), file("stands-two", 1));
+    let mut bench = all();
+    let a = bench.window;
+    let b = bench.session.open_tab(a);
+    bench.open(a, &one);
+    bench.open(b, &two);
+    bench.says(&book, a, Some("tally.view"));
+    let stands = |bench: &Bench| bench.session.open_drawer(a).map(str::to_string);
+    let stored = |bench: &Bench| {
+        let entries = &bench.session.start_arrangement().arrangements;
+        (entries.get("tally.view")).map(|entry| entry.layout.drawer.clone())
+    };
+    let run = |bench: &mut Bench, tab, id: &str, settings| {
+        bench.run_in(tab, id, settings).expect("it runs");
+        bench.poll();
+    };
+    let opens = |bench: &mut Bench, id: &str| {
+        run(bench, a, "window.drawer", json!({ "id": id, "open": true }));
+    };
+    let pick = |bench: &mut Bench, tab, id: &str| run(bench, tab, "tool.pick", json!({ "id": id }));
+    let some = |id: &str| Some(id.to_string());
+
+    // Nobody chose: the first, and nothing is written for it, nor by what asks to shut it.
+    assert_eq!((stands(&bench), stored(&bench)), (some(TRAY), None));
+    for (id, settings) in [
+        ("window.drawer", json!({ "id": TRAY })),
+        ("window.drawer", json!({ "id": TRAY, "open": false })),
+        ("panel.show", json!({ "id": TRAY, "shown": false })),
+    ] {
+        run(&mut bench, a, id, settings);
+        assert_eq!((stands(&bench), stored(&bench)), (some(TRAY), None), "{id}");
+    }
+
+    // One its guest offers, then no more, then again.
+    pick(&mut bench, a, "tally.mark");
+    open(&book).asked_in = Some(a);
+    bench.poll();
+    opens(&mut bench, ASK);
+    assert_eq!(
+        (stands(&bench), stored(&bench)),
+        (some(ASK), Some(some(ASK)))
+    );
+    for (offers, now) in [(None, TRAY), (Some(a), ASK)] {
+        open(&book).asked_in = offers;
+        bench.poll();
+        assert_eq!(
+            (stands(&bench), stored(&bench)),
+            (some(now), Some(some(ASK)))
+        );
+    }
+
+    // One by a tool, which is put down in this tab, then in the other one, in the usual arrangement.
+    for drawer in [WELL, ASK] {
+        opens(&mut bench, drawer);
+        for by in [a, b] {
+            bench.turn(by);
+            pick(&mut bench, by, HAND);
+            bench.turn(a);
+            bench.poll();
+            assert_eq!(
+                (stands(&bench), stored(&bench)),
+                (some(TRAY), Some(some(drawer)))
+            );
+            bench.turn(by);
+            pick(&mut bench, by, "tally.mark");
+            bench.turn(a);
+            bench.poll();
+            assert_eq!(stands(&bench), some(drawer), "back with its tool");
+        }
+    }
+    // Put away while another one stands for it, it is stored no more.
+    pick(&mut bench, a, HAND);
+    run(
+        &mut bench,
+        a,
+        "panel.show",
+        json!({ "id": ASK, "shown": false }),
+    );
+    assert_eq!((stands(&bench), stored(&bench)), (some(TRAY), None));
+
+    // View's Pages ticked takes no place, whether nothing is stored or what is stored waits.
+    pick(&mut bench, a, "tally.mark");
+    for waits in [None, Some(WELL)] {
+        if let Some(waits) = waits {
+            opens(&mut bench, waits);
+            pick(&mut bench, a, HAND);
+        }
+        let ticks = |on: bool| json!({ "id": PAGES, "shown": on });
+        run(&mut bench, a, "window.drawer.shown", ticks(true));
+        let at_hand = bench.session.drawers_at_hand(a);
+        assert_eq!(at_hand[0].id, PAGES, "its tab is the first");
+        assert_eq!(
+            (stands(&bench), stored(&bench)),
+            (some(TRAY), Some(waits.map(str::to_string)))
+        );
+        run(&mut bench, a, "window.drawer.shown", ticks(false));
+    }
+    // The one that stands taken away: the first of the rest.
+    run(
+        &mut bench,
+        a,
+        "window.drawer.shown",
+        json!({ "id": TRAY, "shown": false }),
+    );
+    assert_eq!(stands(&bench), some("second.tray"));
+
+    // A hidden one goes with its tab once another is opened.
+    let at_hand = |bench: &Bench| {
+        let drawers = bench.session.drawers_at_hand(a).into_iter();
+        drawers.map(|drawer| drawer.id).collect::<Vec<_>>()
+    };
+    opens(&mut bench, PAGES);
+    assert_eq!(
+        (stands(&bench), at_hand(&bench)),
+        (some(PAGES), vec![PAGES, "second.tray"])
+    );
+    opens(&mut bench, "second.tray");
+    assert_eq!(at_hand(&bench), ["second.tray"]);
+
+    // A command said in the very turn that says the arrangement.
+    let mut bench = all();
+    let window = bench.window;
+    let run = Invocation {
+        id: "window.drawer".to_string(),
+        settings: json!({ "id": "second.tray", "open": true }),
+    };
+    let run = WindowRequest::Run {
+        window: Some(window),
+        run,
+    };
+    open(&book).asks.push(run);
+    bench.says(&book, window, Some("tally.view"));
+    let mut cx = RunContext::new(&mut bench.session, None, &bench.jobs);
+    assert!(bench.r.registry().run_asked(&mut cx));
+    bench.poll();
+    assert_eq!(bench.session.open_drawer(window), Some("second.tray"));
+}
+
+/// on the tab Differences a drawer of an extension that waits for nothing stays open
+/// as a tool is taken; and the first drawer is one with something for the kind of the file.
+#[test]
+fn a_drawer_stays_on_the_differences_and_goes_by_the_kind() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let mut bench = arranged(&book, &other);
+    let (one, two) = (file("compares-one", 1), file("compares-two", 1));
+    let a = bench.window;
+    let b = bench.session.open_tab(a);
+    bench.open(a, &one);
+    bench.open(b, &two);
+    (bench.run_in(a, "window.drawer", json!({ "id": "second.tray" }))).expect("open");
+    (bench.run_in(a, "view.link", json!({ "window": b.0 }))).expect("linked");
+    (bench.run_in(a, "window.tab.differences", json!({}))).expect("compared");
+    let tab = bench.session.shown_tab(a).expect("its tab");
+    assert_eq!(bench.session.panes(tab), [tab], "the only pane");
+    for tool in [ifpdf_view_commands::METER, HAND] {
+        (bench.run_in(tab, "tool.pick", json!({ "id": tool }))).expect("its tool");
+        let drawers = [
+            bench.layout(tab).drawer,
+            bench.session.start_arrangement().layout.drawer.clone(),
+        ];
+        assert_eq!(drawers, ["second.tray"; 2].map(|id| Some(id.to_string())));
+    }
+
+    let mut r = arranged_as(&book, &other, &[], &faces(&[TRAY], ""));
+    let gate = Gate::opened();
+    let sheet = slow(&mut r, "kind", &gate, &gate);
+    let mut bench = crate::bench(r);
+    let window = bench.window;
+    bench.says(&book, window, Some("tally.view"));
+    let first = bench.session.open_drawer(window).map(str::to_string);
+    let first = first.expect("with no document the first of all");
+    bench.open(window, &sheet);
+    let now = bench.session.open_drawer(window).expect("one stands");
+    assert!(now != first && !bench.session.drawer_has(window, &first));
+}
+
+/// what an attendant goes by is the drawer that stands, and it is called once more
+/// after another one does.
+#[test]
+fn an_attendant_hears_which_drawer_stands() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let mut hidden = drawers_of_view();
+    hidden.extend([TRAY, WELL]);
+    let places = faces(&[ASK, "second.tray"], "");
+    let mut bench = bench(arranged_as(&book, &other, &hidden, &places));
+    let window = bench.window;
+    bench.session.settle(&bench.jobs);
+    bench.says(&book, window, Some("tally.view"));
+    let sees = |bench: &Bench, id| bench.session.in_sight(window, id);
+    assert_eq!(
+        [ASK, "second.tray"].map(|id| sees(&bench, id)),
+        [false, true]
+    );
+    assert_eq!(open(&book).sees, [], "called before it was settled");
+    let due = bench.session.wake_at_but_map();
+    assert!(due.is_some_and(|at| at <= Instant::now()), "one round more");
+    bench.session.settle(&bench.jobs);
+    assert_eq!(open(&book).sees, [window]);
+    let due = bench.session.wake_at_but_map();
+    assert!(due.is_none_or(|at| at > Instant::now()), "and no more");
+
+    // The one stored is asked once a round, and no other.
+    let opens = json!({ "id": ASK, "open": true });
+    bench
+        .run("tool.pick", json!({ "id": "tally.mark" }))
+        .expect("its tool");
+    bench.run("window.drawer", opens).expect("open");
+    open(&book).asked_in = Some(window);
+    bench.session.settle(&bench.jobs);
+    open(&book).offers.clear();
+    bench.poll();
+    assert_eq!(open(&book).offers, [(ASK.to_string(), window.0)]);
+
+    // Offered no more and then put away, it takes nothing from the one that stands.
+    open(&book).asked_in = None;
+    bench.session.settle(&bench.jobs);
+    assert_eq!(open(&book).sees, [window]);
+    let away = json!({ "id": ASK, "shown": false });
+    bench.run("panel.show", away).expect("put away");
+    bench.poll();
+    assert_eq!(open(&book).sees, [window], "it never left");
+
+    // Settled in one go, the round more is in it.
+    let (book, other) = (Shared::default(), Shared::default());
+    let mut bench = crate::bench(arranged_as(&book, &other, &hidden, &places));
+    bench.session.settle(&bench.jobs);
+    let said = (bench.window, Some("tally.view"));
+    open(&book).arranges.push(said);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(open(&book).sees, [bench.window]);
+}
+
+/// the column has a width of its own, the first by its panels, then the person's.
+#[test]
+fn the_column_has_a_width_of_its_own() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let places = faces(&[TRAY], "second.tray");
+    let mut bench = bench(arranged_as(&book, &other, &[], &places));
+    let declared = serde_json::to_value(bench.session.start_arrangement()).expect("JSON");
+    let window = bench.window;
+    bench.says(&book, window, Some("tally.view"));
+    // An entry a person's change left before the column had a width.
+    let entry = serde_json::to_value(NamedLayout {
+        layout: PanelLayout {
+            side_width: 300.0,
+            ..bench.layout(window)
+        },
+        column_width: None,
+        chosen: Default::default(),
+    });
+    let entry = entry.expect("JSON");
+    assert_eq!(
+        (entry["drawer_width"].as_f64(), entry.get("column_width")),
+        (Some(240.0), None)
+    );
+    let mut stored = declared;
+    stored["arrangements"] = json!({ "tally.view": entry });
+    let stored = serde_json::from_value(stored).expect("the stored form");
+    bench.session.set_start_arrangement(stored);
+    let window = bench.session.open_window();
+    bench.window = window;
+    bench.says(&book, window, Some("tally.view"));
+    assert_eq!(bench.layout(window).side_width, 300.0, "the entry");
+
+    let width = |bench: &Bench| bench.session.drawer_width(window);
+    assert_eq!(width(&bench), 360.0, "a panel is read in a wide column");
+    for (on, now) in [(false, 240.0), (true, 360.0)] {
+        (bench.run("app.extension", json!({ "id": "second", "on": on }))).expect("its switch");
+        assert_eq!(width(&bench), now);
+    }
+    let sets = |bench: &mut Bench, width: f64| {
+        let settings = json!({ "place": "drawer", "width": width });
+        bench.run("window.width", settings).expect("a width");
+    };
+    let [_, _, most] = COLUMN_WIDTH;
+    for (asked, now) in [(400.0, 400.0), (9000.0, most)] {
+        sets(&mut bench, asked);
+        assert_eq!(
+            (width(&bench), bench.layout(window).drawer_width),
+            (now, 240.0)
+        );
+    }
+    let start = bench.session.start_arrangement();
+    let written = serde_json::to_string(start).expect("JSON");
+    assert_eq!(
+        serde_json::from_str::<Arrangement>(&written).expect("read"),
+        *start
+    );
+    assert_eq!(start.arrangements["tally.view"].column_width, Some(most));
+
+    (bench.run("window.arrangement.reset", json!({}))).expect("back");
+    let entries = |bench: &Bench| bench.session.start_arrangement().arrangements.len();
+    assert_eq!((width(&bench), entries(&bench)), (360.0, 0));
+    sets(&mut bench, 400.0);
+    assert_eq!(
+        (width(&bench), entries(&bench)),
+        (400.0, 1),
+        "this width alone"
+    );
+
+    bench.says(&book, window, None);
+    let [_, _, most] = DRAWER_WIDTH;
+    for (asked, now) in [(400.0, 400.0), (9000.0, most)] {
+        sets(&mut bench, asked);
+        assert_eq!(width(&bench), now, "at the left");
+    }
 }

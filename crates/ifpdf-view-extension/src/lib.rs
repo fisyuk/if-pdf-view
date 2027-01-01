@@ -15,6 +15,26 @@
 //! A *window* here is a document's, told by its number: several may stand as tabs in one window of
 //! the system ([`Query::Tabs`]), one of them shown, and a document keeps its number as it moves.
 //!
+//! # What a thing is, not where it stands
+//!
+//! An extension says what a thing is; where it stands and how it looks is View's, and a new look asks
+//! nothing of the extension. The older names say a side, a width in pixels, an order number or
+//! paleness. They go on working and mean what they meant; each leads to the one that says the
+//! meaning: the roles of a panel in [`PanelPlace`], the functions `new` of the structures, [`MenuPlace::mine`], the places of
+//! [`ToolbarPlace`] with [`Importance`], [`Popup::short`] and [`Popup::long`], the constants of
+//! [`SettingsPlace`], and for the kinds of [`Content`] the module [`kinds`]. Old and new may stand
+//! side by side in one file.
+//!
+//! - A name that stands goes on standing and means what it meant.
+//! - [`Declaration`], [`CommandDecl`], [`ToolDecl`] and the structures of [`kinds`] and [`canvas`] may
+//!   get fields: write them with `..`. No other structure gets one while somebody writes it in full, and no kind of
+//!   [`Content`] does; a new property comes as a new kind or a new structure.
+//! - An enum that is `#[non_exhaustive]` may get values, and [`Content`] new kinds: end a `match` on
+//!   one with `_`.
+//! - A change that cannot be avoided is told beforehand, the old and the new name stand together for
+//!   at least one release, and [`INTERFACE`] is raised. `CHANGES.md` beside this crate's `Cargo.toml`
+//!   says for each number what was, what is and what to write instead.
+//!
 //! # The files of a format
 //!
 //! An extension that declares a file format ([`FormatDecl`]) says by [`Gives`] what View does with
@@ -66,14 +86,19 @@
 //!
 //! ## What a call may do
 //!
-//! | | `TakesPdf` | `Make` |
-//! |---|---|---|
-//! | [`Reach::read`] of the file 0, at most 16 MiB a call | yes | yes |
-//! | [`Query::Settings`], as they stood when the opening began, `null` where none are saved | yes | yes |
-//! | what the person answered about this document ([`Request::Make`]'s `answer`) | no | yes |
-//! | [`Query::Canceled`], [`Reach::stopped`] | yes | yes |
-//! | [`Reach::give`] | no | yes |
-//! | any other query | no | no |
+//! | | `TakesPdf` | `Make` | `Describe` | `Draw` |
+//! |---|---|---|---|---|
+//! | [`Reach::read`] of the file 0, at most 16 MiB a call | yes | yes | yes | yes |
+//! | [`Query::Settings`], as they stood when the opening began, `null` where none are saved | yes | yes | no | no |
+//! | what the person answered about this document ([`Request::Make`]'s and [`Request::Describe`]'s `answer`) | no | yes | yes | no |
+//! | [`Query::Canceled`] | yes | yes | yes | yes |
+//! | [`Reach::stopped`] | yes | yes | no | no |
+//! | [`Reach::give`] | no | yes | no | no |
+//! | [`Reach::plate`] | no | no | no | yes |
+//! | (0.48) [`Query::FileNamed`]: one file beside the opened one, by its exact name | no | yes | no | no |
+//! | (0.48) [`Query::FilesBeside`], [`Query::FileOf`]: the files of the format beside the opened one | no | no | yes | of what `Describe` asked |
+//! | (0.48) [`Reach::read`] of a file beside the opened one, by its number | no | yes | yes | of what `Describe` looked at |
+//! | any other query | no | no | no | no |
 //!
 //! Each call gets an instance of its own from the extension's maker, dropped as the call returns, on
 //! a thread apart from those that draw, with a stack of 8 MiB. A panic breaks the file alone, but an
@@ -89,6 +114,29 @@
 //! any of its threads, and returns: once the stop is set every call of [`Reach`] fails with [`ENDED`]
 //! and whatever is returned is dropped. It is also set as the call returns or panics, so a thread of
 //! the extension that still computes then sees it and ends.
+//!
+//! ## The files beside the opened one
+//!
+//! (0.48) The names come first, lengths and times by request: [`Query::FilesBeside`] lists at most 1,024
+//! files of the folder that have the format's endings, those nearest to the opened one by name, and the
+//! files the person added ([`Effect::AddFile`]). [`Query::FileOf`] tells the length and the time of one,
+//! before a byte of it is read; at most 128 files are looked at for one open document. A maker of a PDF
+//! has neither: it asks for a file whose exact name it knows ([`Query::FileNamed`]), at most 16 names a
+//! call, and reads at most 4 GiB of such files. A question over a bound, or one the call may not ask, is
+//! a failure of that question alone.
+//!
+//! - **Every link is refused,** one that stays in the folder too; no folder but that of the opened file
+//!   is looked into, no path is told. The disk decides whether another case of a letter finds the file.
+//! - **A question of the system or a dead server** may hold a call for long: there is no time limit, and
+//!   the person's Stop ends it.
+//! - **All instances describe one document.** What the first `Describe` of an opening asked is written
+//!   down, and every later one is answered by it, without the disk. So a reader asks the same in every
+//!   `Describe`: what the first did not ask is refused.
+//! - **The pictures are kept** by what was described (pages and inks, not [`Sheets::about`]), by the
+//!   answer, and by the name, length and time of each file looked at. What the list alone tells and the
+//!   picture shows must stand in the pages and inks.
+//! - View reads every piece anew from the disk, by a handle let go at once, and keeps none: who reads a
+//!   file whole takes 16 MiB a call, and its memory is the reader's.
 //!
 //! ## The PDF
 //!
@@ -165,7 +213,9 @@
 //! | Any other failure: a refusal of [`Reach`] passed on with `?`, a code of View's, an own code with an argument name the tables do not hold | the file cannot be read as the format, with the failure's argument `reason` |
 //! | A panic, an answer of another kind, a part over 16 MiB, a remark with an argument name the tables do not hold, the extension switched off and on again during the call | the same, with View's reason |
 //! | A number of a [`Remark`]'s place that is not finite, from an outside extension: JSON has none (RFC 8259, section 6) | the same, with View's reason |
-//! | An `about` of [`Response::Made`] over [`ABOUT_MAX`] | the same, with View's reason |
+//! | An `about` of [`Response::Made`] over [`ABOUT_MAX`], one of [`Sheets::about`] over [`SHEETS_ABOUT_MAX`] | the same, with View's reason |
+//! | (0.48) A file beside the opened one is gone, changed or refused ([`GONE`], [`CHANGED`], [`REFUSED`]) as the first `Describe` or `Make` reads it | nothing: the call goes on, and the reader tells of it as it likes |
+//! | (0.48) The same in a later `Describe` or in `Draw`, or a later `Describe` with other pages or inks by the same answer | that drawing is refused with the words to reload the document; the reader is not broken |
 //! | Over 2 GiB, nothing given, no PDF, cut off, encrypted | the PDF made of the file cannot be opened, with the reason |
 //! | A place on a page the made PDF has not, or wholly outside that page's crop box | the document, and the remark without that place |
 //! | A page that breaks a rule of "A page of lines" | the document, that page as the PDF it is, without View's own lines; the log says why |
@@ -244,7 +294,8 @@
 //!
 //! Every row given to View is a widget, and a move of the pointer costs more with each. A tree or a
 //! list in a drawer that may have thousands of rows is [`Content::Rows`]: the extension says how many
-//! rows there are and how high each is, and View asks for those in view as the person scrolls.
+//! rows there are and how high each is, and View asks for those in view as the person scrolls. What is
+//! said of a drawer here holds for a panel at [`PanelPlace::Source`] and at [`PanelPlace::Work`] too.
 //!
 //! ## Who asks what and when
 //!
@@ -278,9 +329,10 @@
 //! | a list too deep | a drawer's content that is neither the list nor a [`Content::List`] with the list among its items |
 //! | a second list | one panel |
 //! | more rows than asked | [`Response::Rows`] |
-//! | a row that is no [`Content::Row`] | [`Response::Rows`] |
+//! | a row that is no [`Content::Row`], nor, in the place Structure, a [`Content::LayerRow`] | [`Response::Rows`] |
 //! | more rows with keys than asked | [`Response::KeyedRows`] |
-//! | a row with a key that is no [`Content::Row`] | [`Response::KeyedRows`] |
+//! | a row with a key that is none of these | [`Response::KeyedRows`] |
+//! | a [`Content::LayerRow`] | anywhere but in the rows of the place Structure |
 //! | more indexes than keys, or another answer | [`Response::RowsAt`] |
 //! | a list, a picture, the Navigator or the buttons of a place ([`Content::Places`]) | in a row |
 //!
@@ -305,6 +357,25 @@
 //! indent and runs the extension's command; the state after it gives another `count`. In a list without
 //! keys a row put in or taken out above the view moves what is seen, for the scroll keeps its distance
 //! from the top; in one with keys the row being read stays where it is on the screen.
+//!
+//! ## The list of Structure
+//!
+//! A panel in the place [`PanelPlace::Structure`] is asked while the drawer Objects is open on its view
+//! Structure, and answers with a [`Content::List`]:
+//!
+//! - **With a list in it**, that list stands in place of View's. What is before it stands over the list
+//!   and scrolls with it; what is after it is the foot, which stays under the list, in place of View's
+//!   facts.
+//! - **Without one**, View's own list and facts stand, and the items of the answer over the list. For
+//!   200 ms after a page turn the place of the list is left empty, so that an extension that reads the
+//!   page has its list shown first.
+//!
+//! The head of the drawer and the controls of the layers stay View's. View asks the rows in sight alone
+//! and cannot tell whether a layer is left out, so the list has every layer of the file, each by a
+//! [`Content::LayerRow`]: also one that is not on the page, is locked or lies outside the file's order.
+//! In a document that keeps its layers in the side panel it has none. View's list stands, and the panel
+//! is not asked, while the extension is off or its [`PanelContext`] does not hold, and on the tab
+//! Differences; also where the request fails.
 //!
 //! ## Lasting keys
 //!
@@ -422,10 +493,13 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod canvas;
+pub mod kinds;
+
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 40);
+pub const INTERFACE: (u16, u16) = (0, 52);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -450,13 +524,23 @@ pub trait Guest: Send {
     fn handle(&mut self, reach: &mut dyn Reach, request: Request) -> Result<Response, Failure>;
 }
 
+/// (0.48) The codes [`Reach::read`] fails with for a file beside the opened one; the call goes on. It is
+/// no longer there.
+pub const GONE: &str = "beside.gone";
+/// (0.48) It is not the version that was looked at: another length or another time.
+pub const CHANGED: &str = "beside.changed";
+/// (0.48) It is there and cannot be read; the argument `reason`.
+pub const REFUSED: &str = "beside.refused";
+
 /// What an extension may ask View during a call.
 pub trait Reach {
     fn ask(&mut self, query: Query) -> Result<Answer, Failure>;
 
     /// `length` bytes at `at` of the file a format's reader reads ([`Request::Describe`],
     /// [`Request::Draw`], [`Request::TakesPdf`], [`Request::Make`]), at most 16 MiB: `file` is 0, the
-    /// file opened. Past its end is a failure, as is any other call.
+    /// file opened, or (0.48) the number of one beside it ([`Query::FileOf`], [`Query::FileNamed`]), which
+    /// fails with [`GONE`], [`CHANGED`] or [`REFUSED`] where it is not to be read. Past its end is a
+    /// failure, as is any other call.
     fn read(&mut self, file: u32, at: u64, length: u32) -> Result<Vec<u8>, Failure> {
         let _ = (file, at, length);
         Err(Failure::new("extension.failed").arg("reason", "no file in this call"))
@@ -676,6 +760,57 @@ pub struct Declaration {
     /// [`Field::Outlines`], which it then declares too ([`Declaration::treats`]).
     #[serde(default)]
     pub modes: Vec<ModeDecl>,
+    /// It has buttons for the comment chosen in Comments ([`Request::CommentButtons`], 0.42); refused of
+    /// an outside extension.
+    #[serde(default)]
+    pub comment_buttons: bool,
+    /// Its arrangements of the panels (0.44), each shown in a tab while the extension's attendant says
+    /// so; refused of an outside extension, which has none. An id outside the form or taken is refused
+    /// at registration.
+    #[serde(default)]
+    pub arrangements: Vec<ArrangementDecl>,
+}
+
+/// An arrangement of the panels, apart from the usual one (0.44): the side panel, the open drawer, the
+/// widths, and each section's place, closed, folded or in full mode. A person's changes in one leave
+/// the others as they are.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArrangementDecl {
+    /// In the form of a command's id. A person's changes are stored by it: once out, it stays.
+    pub id: String,
+    /// The drawers and sections not shown until the person shows them. What is not named is shown; an
+    /// id with no panel behind it is passed by.
+    #[serde(default)]
+    pub hidden: Vec<String>,
+}
+
+/// The comment chosen in Comments (0.42).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChosenComment {
+    /// From 1.
+    pub page: usize,
+    /// `/NM`, where it has one.
+    pub name: Option<String>,
+    /// The object's number and generation in the PDF as it is open; a save may change them. None: it
+    /// is written straight into the page's list, or lies in a file beside the PDF.
+    #[serde(default)]
+    pub object: Option<[u32; 2]>,
+    /// The file beside the PDF it lies in; none: it is in the PDF.
+    #[serde(default)]
+    pub beside: Option<CommentFile>,
+}
+
+/// Where a comment of a file beside the PDF lies (0.42).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommentFile {
+    /// None: the path is not Unicode.
+    pub path: Option<String>,
+    /// Its place among the annotations of that file, from 1, all of them counted: the elements in
+    /// `annots` of an XFDF file, the items of `/Annots` of an FDF file.
+    pub place: usize,
 }
 
 /// A mode of the window beside Preview: how it shows its page while the mode is on, one mode a
@@ -706,19 +841,32 @@ pub struct SettingsTabDecl {
     pub place: SettingsPlace,
 }
 
+impl SettingsTabDecl {
+    /// At [`SettingsPlace::OF_EXTENSION`].
+    pub fn new(id: impl Into<String>, title: impl Into<String>) -> SettingsTabDecl {
+        SettingsTabDecl {
+            id: id.into(),
+            title: title.into(),
+            place: SettingsPlace::OF_EXTENSION,
+        }
+    }
+}
+
 /// (0.36) Where a page of an extension's settings stands in the Settings window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettingsPlace {
-    /// A page of its own, opened by a button in the extension's row of the Extensions tab.
+    /// A page of its own, opened by a button in the extension's row of the Extensions tab. By its
+    /// meaning: [`SettingsPlace::OF_EXTENSION`].
     #[default]
     Page,
     /// A tab in the window's row of tabs, behind View's own and those of the extensions registered
-    /// before it: for settings of the whole program, not of one tool.
+    /// before it: for settings of the whole program, not of one tool. By its meaning:
+    /// [`SettingsPlace::OF_PROGRAM`].
     Tab,
     /// Rows on View's Color tab, under View's own and those of the extensions registered before it,
     /// in the same list: for settings of how colors are shown. An extension has at most one page
-    /// here.
+    /// here. By its meaning: [`SettingsPlace::OF_COLORS`].
     ///
     /// The answer to [`Request::SettingsTab`] is a [`Content::List`] of [`Content::Setting`] alone,
     /// of any number; anything else in it stops the extension. The rows come and go as a whole:
@@ -733,6 +881,15 @@ pub enum SettingsPlace {
     /// The extension's row of the Extensions tab has a button that opens the Color tab, by the
     /// declaration alone: it stands also while the extension answers none.
     Color,
+}
+
+impl SettingsPlace {
+    /// Settings of the extension alone.
+    pub const OF_EXTENSION: SettingsPlace = SettingsPlace::Page;
+    /// Settings of the whole program.
+    pub const OF_PROGRAM: SettingsPlace = SettingsPlace::Tab;
+    /// Settings of how colors are shown.
+    pub const OF_COLORS: SettingsPlace = SettingsPlace::Color;
 }
 
 /// The sizes an extension gives the Size Gauge: the tabs of its list, `chosen` the one shown.
@@ -797,8 +954,20 @@ pub struct Place {
     pub after: String,
 }
 
+impl Place {
+    /// A tool, a check or a panel right behind another.
+    pub fn behind(point: PlacePoint, id: impl Into<String>, after: impl Into<String>) -> Place {
+        Place {
+            point,
+            id: id.into(),
+            after: after.into(),
+        }
+    }
+}
+
 /// What a [`Place`] is of: a tool and its quality control tool may share an id and stand by
 /// different ones.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacePoint {
@@ -853,7 +1022,8 @@ pub enum Menu {
     Help,
 }
 
-/// A place in a menu: the menu, a group (separators between groups) and an order in it.
+/// A place in a menu: the menu, a group (separators between groups) and an order in it. One that says
+/// no number: [`MenuPlace::mine`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MenuPlace {
@@ -862,9 +1032,32 @@ pub struct MenuPlace {
     pub order: u16,
 }
 
+impl MenuPlace {
+    /// In `menu`, in the group of what the programs above add: behind View's own groups, in
+    /// Application and File before the last one. There the commands stand in the order they are
+    /// declared.
+    pub const fn mine(menu: Menu) -> MenuPlace {
+        MenuPlace {
+            menu,
+            group: match menu {
+                // The last group of these two holds Quit.
+                Menu::Application | Menu::File => 8,
+                _ => 20,
+            },
+            // Behind the commands that say a number in this group.
+            order: 100,
+        }
+    }
+}
+
 /// A place on the toolbar: a group, an order in it, apart from the group's others, and how soon
-/// it gives way when the bar is narrow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// it gives way when the bar is narrow. By what the button is for: [`ToolbarPlace::navigate`],
+/// [`ToolbarPlace::measure`], [`ToolbarPlace::view`], [`ToolbarPlace::mine`], each with
+/// [`ToolbarPlace::importance`].
+///
+/// Where several have the same place, the buttons of commands stand first, then the tools, each in the
+/// order they are registered; View's own are registered before an extension's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolbarPlace {
     pub group: u16,
@@ -873,12 +1066,89 @@ pub struct ToolbarPlace {
     pub yields: u8,
 }
 
+impl ToolbarPlace {
+    /// With the tools that move the page or bring it near.
+    pub const fn navigate() -> ToolbarPlace {
+        ToolbarPlace::at(1, 1, false)
+    }
+
+    /// With the tools that measure.
+    pub const fn measure() -> ToolbarPlace {
+        ToolbarPlace::at(2, 2, false)
+    }
+
+    /// What the window shows, apart from View's ways to look at a page.
+    pub const fn view() -> ToolbarPlace {
+        ToolbarPlace::at(1, 20, true)
+    }
+
+    /// In a group of the programs above, behind View's.
+    pub const fn mine() -> ToolbarPlace {
+        ToolbarPlace::at(9, 100, false)
+    }
+
+    /// Without it a button is [`Importance::Needed`].
+    pub const fn importance(self, importance: Importance) -> ToolbarPlace {
+        ToolbarPlace {
+            yields: match importance {
+                Importance::Needed => 0,
+                Importance::Usual => 2,
+                Importance::Extra => 1,
+            },
+            ..self
+        }
+    }
+
+    const fn at(group: u16, order: u16, apart: bool) -> ToolbarPlace {
+        ToolbarPlace {
+            group,
+            order,
+            apart,
+            yields: 0,
+        }
+    }
+}
+
+/// What becomes of a button in a window too narrow for all.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Importance {
+    /// It stays.
+    #[default]
+    Needed,
+    /// It goes after the extra ones. Its command has a menu item.
+    Usual,
+    /// It goes first. Its command has a menu item.
+    Extra,
+}
+
 /// A command's button on the toolbar.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Button {
     pub place: ToolbarPlace,
     pub icon: Icon,
+    /// The command's title stands in place of the icon; where the window has no room, the icon.
+    #[serde(default)]
+    pub words: bool,
+    /// The button is one of a switch's: exactly one of them is pressed.
+    #[serde(default)]
+    pub switch: Option<SwitchPlace>,
+}
+
+/// A button's place in a switch. All its buttons have the same [`ToolbarPlace`], their commands are
+/// in [`Declaration::checked`] and take `on: bool`; the extension is refused otherwise. A click runs
+/// the command with `{"on": true}`, the menu and the keys run it bare. One button of a switch alone is
+/// not shown. If more than one says that it is on, the first by `rank` is pressed; if none does, none
+/// is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchPlace {
+    /// A message of the extension's own texts: a screen reader names the switch by it. The
+    /// buttons with one `name` are one switch.
+    pub name: String,
+    /// The button's place in the switch, from 0; no two alike.
+    pub rank: u8,
 }
 
 /// An icon: a path of View's icons' form (24 by 24); an empty one shows the generic icon.
@@ -907,6 +1177,10 @@ pub struct ToolDecl {
     /// the tool, the extension giving its options.
     #[serde(default)]
     pub frame: Option<String>,
+    /// (0.52) It answers [`Request::Claims`]. One that does not is read by its pointer: a hand, the
+    /// arrows of a move and those of an edge say that a press takes hold of something.
+    #[serde(default)]
+    pub claims: bool,
 }
 
 /// Modifier keys: Primary is Command on macOS and Control elsewhere; Control apart from it on
@@ -936,6 +1210,15 @@ pub struct Chord {
 pub struct Invocation {
     pub id: String,
     pub settings: Value,
+}
+
+impl Invocation {
+    pub fn new(id: impl Into<String>, settings: Value) -> Invocation {
+        Invocation {
+            id: id.into(),
+            settings,
+        }
+    }
 }
 
 /// A point of a page in its default user space, in points; the page from 1.
@@ -1467,8 +1750,19 @@ pub struct Mark {
     pub style: Style,
 }
 
+impl Mark {
+    pub fn new(space: Space, shape: Shape, style: Style) -> Mark {
+        Mark {
+            space,
+            shape,
+            style,
+        }
+    }
+}
+
 /// What a tool shows in the tool options bar, a check under its icon, a panel, a tag or a pop-up:
-/// the variants the moved functions use, each the form of View's own of the same name.
+/// the variants the moved functions use, each the form of View's own of the same name. Those that
+/// name a side, a width or paleness have a structure in [`kinds`] that says the meaning.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Content {
@@ -1509,7 +1803,7 @@ pub enum Content {
         label: Text,
         run: Option<Invocation>,
     },
-    /// A row of a list.
+    /// A row of a list. By its meaning, a state in place of `dimmed`: [`kinds::Row`].
     Row {
         items: Vec<Content>,
         selected: bool,
@@ -1520,13 +1814,15 @@ pub enum Content {
         tree: Option<TreeItem>,
         hover: Option<Hover>,
     },
+    /// By its meaning: [`kinds::Heading`].
     Heading {
         text: Text,
         tip: Option<Text>,
         right: Option<Text>,
         button: Option<(Text, Invocation)>,
     },
-    /// A line in the middle of its place, gray.
+    /// A text of one line, cut in its middle where it does not fit, and whole under a resting pointer.
+    /// By its meaning: [`kinds::nothing`], [`kinds::coded`].
     Middle(Text),
     Tipped {
         label: Text,
@@ -1539,20 +1835,23 @@ pub enum Content {
         value: Text,
         wrong: bool,
     },
+    /// One or two buttons under an open row; `depth` is how many levels in their line stands: that of
+    /// the row, 0 for one at the top of its list, or one more where it stands under the row's text.
     Buttons {
         depth: u8,
         first: (Text, Invocation),
         second: Option<(Text, Invocation)>,
     },
-    /// The buttons under an open row that leads to places (0.31), the same in every list, `depth`
-    /// steps of 16 in: Previous, "2 of 5" and Next, a zoom button, then the worded ones of `right` at
-    /// the right edge, under the others where the line is short, and at the right edge of the first
-    /// line an icon button that copies (`copy`, 0.33). The guest gives numbers, a place and
+    /// The buttons under an open row that leads to places (0.31), the same in every list, `depth` how
+    /// many levels in their line stands: that of the row, 0 for one at the top of its list, or one more
+    /// where it stands under the row's text. They are Previous, "2 of 5" and Next, a zoom button,
+    /// then the worded ones of `right` at the right edge, under the others where the line is short, and
+    /// at the right edge of the first line an icon button that copies (`copy`, 0.33). The guest gives numbers, a place and
     /// commands; the order, the icons and their words are View's. So is the zoom button's work: it
     /// brings the place to the middle, half the window large, and at the next press gives the zoom
     /// back that there was; it runs no command of the guest. In a panel, its own window and a check's
     /// settings alone; elsewhere it stops the guest, and so do a turn that is none of its count and a
-    /// side that is no number.
+    /// side that is no number. By its meaning: [`kinds::Places`].
     Places {
         depth: u8,
         /// `None` where the row has one place.
@@ -1571,11 +1870,32 @@ pub enum Content {
         run: Invocation,
         enabled: bool,
     },
+    /// The triangle that opens and closes a row, first among its items; `depth` is the level of the
+    /// row, 0 for one at the top of its list.
     Fold {
         depth: u32,
         folded: Option<bool>,
         run: Option<Invocation>,
         label: Text,
+    },
+    /// (0.49) The row of a layer of the file as View's own list has it, good in the rows of a panel in the
+    /// place [`PanelPlace::Structure`] alone. View fills in the eye, the printer, the name, the marks, the
+    /// tooltip, the right click and the dimming. A layer the file does not have: an empty row.
+    LayerRow {
+        /// The layer's object: its number and generation.
+        layer: [u32; 2],
+        /// A [`Content::Fold`]; another kind stops the extension.
+        fold: Box<Content>,
+        #[serde(default)]
+        count: Option<Text>,
+        #[serde(default)]
+        selected: bool,
+        #[serde(default)]
+        run: Option<Invocation>,
+        #[serde(default)]
+        hover: Option<Hover>,
+        #[serde(default)]
+        tree: Option<TreeItem>,
     },
     Mark {
         icon: Icon,
@@ -1605,6 +1925,7 @@ pub enum Content {
         run: Invocation,
     },
     Warning(Text),
+    /// By its meaning: [`kinds::Facts`].
     Facts {
         lead: Lead,
         name: Text,
@@ -1612,6 +1933,7 @@ pub enum Content {
         right: Option<Text>,
         lines: Vec<Fact>,
     },
+    /// By its meaning: [`kinds::Group`].
     Group {
         title: Text,
         folded: bool,
@@ -1676,6 +1998,7 @@ pub enum Content {
         options: Vec<PickOption>,
         chosen: usize,
     },
+    /// By its meaning, what it holds in place of `wide`: [`kinds::Entry`].
     Entry {
         label: Text,
         list: Text,
@@ -1688,7 +2011,8 @@ pub enum Content {
         wide: bool,
         /// The key its settings carry `true` under when Enter ended the input; Enter then runs it
         /// with the text already shown too. None: the settings do not tell, and Enter runs it with
-        /// another text alone.
+        /// another text alone. With one a text half typed is not run as the window closes or the program
+        /// ends: nobody confirmed it.
         #[serde(default)]
         entered: Option<String>,
         /// In a tab of the Settings window ([`Request::SettingsTab`]) the field takes the focus once,
@@ -1703,6 +2027,37 @@ pub enum Content {
         #[serde(default)]
         focus: bool,
     },
+    /// A field for a text of several lines (0.42), in a panel's section, its drawer or its own window,
+    /// as an item of the panel's list, not of a row; elsewhere it stops the extension. Three lines high
+    /// to eight by its text, then scrolled. Enter makes a new line; the focus leaving with a changed
+    /// text, or Enter with Command, on Windows and Linux with Ctrl, runs `run` with the text at `key`;
+    /// Escape shows `value` again.
+    ///
+    /// Two answers give the same field where the panel, `key` and `run` without what it has at `key` are
+    /// the same. So `value` may change, and the text being typed stays; the new value shows when that
+    /// ends.
+    ///
+    /// A text half typed runs in the window of the document it was typed for: as another tab is shown,
+    /// the panel closes, the language changes, the window closes or the person reloads the file by a
+    /// button, by its key or from the system's menu bar. It is dropped where the extension is switched
+    /// off or stops, and where another document takes the place of that one in any other way: a reload
+    /// chosen in the menu bar inside the window, on Linux, is one.
+    Lines {
+        label: Text,
+        value: String,
+        run: Invocation,
+        key: String,
+        /// The field takes the focus once, the caret behind the text, in the first answer that has it: the
+        /// one before, of the same document and language, showed the window without it. Only for a field
+        /// that the person's own act has just called up: View cannot tell. It may stay `true` in later
+        /// answers, which take nothing. No focus where the person is busy at that moment, with a button
+        /// held, a menu open or a text half typed anywhere in the window, nor for a field that came
+        /// along with the window, a tab, another document or another language; that wish is spent. Of
+        /// several at once the first takes it.
+        #[serde(default)]
+        focus: bool,
+    },
+    /// By its meaning: [`kinds::Bar`].
     Bar {
         needed: Vec<Content>,
         last: Option<Box<Content>>,
@@ -1718,9 +2073,11 @@ pub enum Content {
     Tree(Vec<TreeNode>),
     /// A list, or a tree with its open nodes' rows in it, whose rows View asks for as it scrolls
     /// ([`Request::Rows`]; the crate's document, "A long list"): `count` rows, each `height` logical
-    /// pixels high, taken into [`ROW_HEIGHTS`] (one not finite: 24, as View's own rows). In a panel's
-    /// drawer alone, as its whole content or an item of its top [`Content::List`], one a panel;
-    /// elsewhere it stops the guest. Another `id` is another list and begins at its top.
+    /// pixels high, taken into [`ROW_HEIGHTS`] (one not finite: 24, as View's own rows). In a panel
+    /// at [`PanelPlace::Drawer`], [`PanelPlace::Source`] or [`PanelPlace::Work`] alone, as its whole
+    /// content or an item of its top [`Content::List`], one a panel;
+    /// elsewhere it stops the guest. Another `id` is another list and begins at its top. With rows as
+    /// high as View's own, in place of a number: [`kinds::Rows`].
     Rows {
         id: String,
         count: u32,
@@ -1728,6 +2085,10 @@ pub enum Content {
         #[serde(default)]
         show: Option<ShowRow>,
     },
+    /// In the drawer of Comments: here stand the buttons of other extensions for the comment `n`, from
+    /// 1. Of that built-in extension alone: any other that gives it is stopped.
+    #[serde(skip)]
+    CommentButtons(usize),
     /// A picture a native extension draws, in a panel's section, drawer or own window alone;
     /// elsewhere, or from an outside extension, it stops the guest. A new `image`, `ratio` or
     /// `name` is set in place, so a drag goes on; `id` is the picture's own, once a panel. What the
@@ -1741,6 +2102,19 @@ pub enum Content {
         /// 0.75); a window of its own gives the picture what is free.
         ratio: f64,
         /// What a screen reader says.
+        name: Text,
+    },
+    /// A place in which a native extension draws its own and takes the pointer and the keys: the
+    /// module [`canvas`], where the part registered for it is. It stands where a [`Content::Picture`]
+    /// may, as large; elsewhere, from an outside extension, or with no part registered for its panel and
+    /// `id`, it stops the guest. A new `ratio` or `name` is set in place, so a drag goes on; `id` is its
+    /// own among the pictures and canvases of its panel.
+    #[serde(skip)]
+    Canvas {
+        id: String,
+        /// The place's height over its width in a section, as a picture's.
+        ratio: f64,
+        /// What a screen reader calls it.
         name: Text,
     },
     /// A slider: at its ends two buttons with their words, its knob at `at`, 0 to 1, `text` at the
@@ -1788,6 +2162,17 @@ pub struct Turn {
     pub next: Invocation,
 }
 
+impl Turn {
+    pub fn new(at: u32, count: u32, previous: Invocation, next: Invocation) -> Turn {
+        Turn {
+            at,
+            count,
+            previous,
+            next,
+        }
+    }
+}
+
 /// A row of [`Content::Rows`] to be brought into view, once for each `request`: View scrolls when it
 /// differs from the last one it obeyed for this list. A `row` at or past `count` is the last one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1797,6 +2182,17 @@ pub struct ShowRow {
     pub request: u32,
     #[serde(default)]
     pub place: Option<RowPlace>,
+}
+
+impl ShowRow {
+    /// To the middle of the view.
+    pub fn new(row: u32, request: u32) -> ShowRow {
+        ShowRow {
+            row,
+            request,
+            place: None,
+        }
+    }
 }
 
 /// Where a row is brought to (0.40); without it the middle, and nowhere if it is whole in view.
@@ -1844,12 +2240,29 @@ pub struct TreeItem {
     pub parent: Option<u32>,
 }
 
+impl TreeItem {
+    /// A row without children.
+    pub fn new(level: u32) -> TreeItem {
+        TreeItem {
+            level,
+            expanded: None,
+            parent: None,
+        }
+    }
+}
+
 /// What a row runs as the pointer comes over it and leaves it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hover {
     pub enter: Invocation,
     pub leave: Invocation,
+}
+
+impl Hover {
+    pub fn new(enter: Invocation, leave: Invocation) -> Hover {
+        Hover { enter, leave }
+    }
 }
 
 /// An amount that is a length: the unit it is shown in, the decimals by unit (mm, in, pt) and the
@@ -1860,6 +2273,16 @@ pub struct LengthField {
     pub shown: Unit,
     pub decimals: [u8; 3],
     pub key: String,
+}
+
+impl LengthField {
+    pub fn new(shown: Unit, decimals: [u8; 3], key: impl Into<String>) -> LengthField {
+        LengthField {
+            shown,
+            decimals,
+            key: key.into(),
+        }
+    }
 }
 
 /// What an entry takes as typed.
@@ -1879,6 +2302,17 @@ pub struct EntryRow {
     pub note: Option<Text>,
     pub chosen: bool,
     pub run: Invocation,
+}
+
+impl EntryRow {
+    pub fn new(label: Text, run: Invocation) -> EntryRow {
+        EntryRow {
+            label,
+            note: None,
+            chosen: false,
+            run,
+        }
+    }
 }
 
 /// An entry's tabs over its list.
@@ -1912,6 +2346,20 @@ pub struct Graph {
     pub lines: Vec<GraphLine>,
 }
 
+impl Graph {
+    pub fn new(label: Text, axes: [Text; 2], most: f64) -> Graph {
+        Graph {
+            label,
+            axes,
+            most,
+            line: Vec::new(),
+            marks: Vec::new(),
+            dots: Vec::new(),
+            lines: Vec::new(),
+        }
+    }
+}
+
 /// A line of a graph with a name: its color (sRGB) and its points.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1919,6 +2367,12 @@ pub struct GraphLine {
     pub name: Text,
     pub color: [u8; 3],
     pub at: Vec<[f64; 2]>,
+}
+
+impl GraphLine {
+    pub fn new(name: Text, color: [u8; 3], at: Vec<[f64; 2]>) -> GraphLine {
+        GraphLine { name, color, at }
+    }
 }
 
 /// A mark of a graph a drag moves, within `least` and `most`.
@@ -1942,6 +2396,18 @@ pub struct PickOption {
     pub note: Text,
     pub enabled: bool,
     pub run: Invocation,
+}
+
+impl PickOption {
+    /// An enabled one, its note empty.
+    pub fn new(name: Text, run: Invocation) -> PickOption {
+        PickOption {
+            name,
+            note: Text::Plain(String::new()),
+            enabled: true,
+            run,
+        }
+    }
 }
 
 /// What leads a facts' block.
@@ -2001,11 +2467,25 @@ pub struct Tag {
     pub first: bool,
 }
 
+impl Tag {
+    /// Of a thing that is not wrong and not the first of its page.
+    pub fn new(corners: [[f64; 2]; 4], page: usize, rows: Content, color: [u8; 3]) -> Tag {
+        Tag {
+            corners,
+            page,
+            rows,
+            color,
+            wrong: false,
+            first: false,
+        }
+    }
+}
+
 /// The box a tool keeps over the document: its rows, its width, the place it points at and the
 /// places it must leave clear (left, top, right, bottom, logical pixels).
 /// The first list of rows within its rows gives way: where the box is higher than the room the
 /// Window has for it, that list's rows are left out from its end and the Window says how many;
-/// any other list stays whole.
+/// any other list stays whole. By what it holds, in place of a width: [`Popup::short`], [`Popup::long`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Popup {
@@ -2013,6 +2493,27 @@ pub struct Popup {
     pub width: f64,
     pub target: [f64; 4],
     pub clear: Vec<[f64; 4]>,
+}
+
+impl Popup {
+    /// A name and a few values. It keeps `target` clear.
+    pub fn short(rows: Content, target: [f64; 4]) -> Popup {
+        Popup::beside(rows, 260.0, target)
+    }
+
+    /// Names with several values each. It keeps `target` clear.
+    pub fn long(rows: Content, target: [f64; 4]) -> Popup {
+        Popup::beside(rows, 352.0, target)
+    }
+
+    fn beside(rows: Content, width: f64, target: [f64; 4]) -> Popup {
+        Popup {
+            rows,
+            width,
+            target,
+            clear: vec![target],
+        }
+    }
 }
 
 /// (0.35) The menu of the thing a tool holds on the page, asked by the keyboard's menu key
@@ -2234,14 +2735,24 @@ pub enum Request {
     Options { window: u64, tool: String },
     /// The tool's exact point now; answered by [`Response::Aim`].
     Aim { window: u64, tool: String },
+    /// (0.52) Whether a press where the pointer is now is the tool's, whatever else lies there: it would
+    /// take hold of a thing small and seen, as the end of a line, or something begun goes on at every
+    /// place, as a line between its two clicks. Answered by [`Response::Claims`]. Asked of a tool that
+    /// declares [`ToolDecl::claims`], while an extension has the mouse in areas over the page
+    /// ([`canvas::Canvas::areas`]): yes, and the area under the pointer gives way. It changes nothing.
+    Claims { window: u64, tool: String },
     /// The window shows a new document; answered by [`Response::Done`]. `again`: it is the same file
-    /// made anew ([`Effect::Remake`], [`Effect::RemakeFile`]), with as many pages and the page shown
+    /// made anew ([`Effect::Remake`], [`Effect::RemakeFile`], [`Effect::AddFile`], [`Effect::RemoveFile`]),
+    /// with as many pages and the page shown
     /// of the same size, or the same file with the other area of its pages shown, the whole media box
     /// or the crop box, where the page shown has another size as shown and [`Request::Frame`] comes
     /// next; or a version of the file that this program wrote itself, with as many pages and the page
     /// shown of the same size, whose bytes differ. Either way what the extension holds in the page's
     /// default user space still holds; what it holds in points of the page as shown, and what it read
-    /// from the content of a page, is read again.
+    /// from the content of a page, is read again. (0.48) Of a document of pages the anchor of the page
+    /// shown ([`Sheet::anchor`]) is the same too. Whatever `again` says, [`Query::About`] tells by now what
+    /// the document shown from here on was described or made with. [`Request::Closed`] comes with the
+    /// window alone, not where another document takes the place of one.
     Opened { window: u64, again: bool },
     /// The window shows another page; answered by [`Response::Done`].
     Page { window: u64 },
@@ -2259,8 +2770,12 @@ pub enum Request {
     /// (Simulate Seamless Print), or the other area of the page, the whole media box or the crop box;
     /// answered by [`Response::Done`].
     Frame { window: u64 },
-    /// Another profile given by an extension stands for the window's document, or none any more
-    /// ([`Effect::SimulationProfile`]); what it is now is told by [`Query::SimulationProfile`].
+    /// The profiles the window's pictures go through are others: another one given by an extension
+    /// stands for its document, or none any more ([`Effect::SimulationProfile`]); or (0.41) the
+    /// person took or left the profiles embedded in objects
+    /// ([`SimulationProfile::object_profiles`]). What they are now is told by
+    /// [`Query::SimulationProfile`]. The news alone is no answer to a gift, for the second cause may
+    /// come while one is being read: `given` and `reading` of the query tell that.
     /// Answered by [`Response::Done`]. Not sent for a profile carried over to the document made anew,
     /// read again or shown by the other area of its pages, nor for one laid on as a file opens
     /// ([`Effect::SimulationOnOpen`]): after [`Request::Opened`] it is asked anew.
@@ -2310,7 +2825,57 @@ pub enum Request {
     /// The marks it shows whatever the tool ([`Declaration::marks`]); answered by
     /// [`Response::Marks`].
     Marks { window: u64 },
-    /// A panel's content; answered by [`Response::Content`].
+    /// Its buttons for the comment chosen in the panel Comments ([`Declaration::comment_buttons`], 0.42);
+    /// answered by [`Response::Contents`], each a [`Content::Button`]: anything else stops the
+    /// extension. An empty list takes no room.
+    ///
+    /// Asked at every refresh while the panel shows a chosen comment, and never without one. So the
+    /// answer is what is at hand: no file is read and no lock waited for in it. The buttons stand under
+    /// the comment, before its replies, each on a line of its own, those of the extension registered
+    /// first on top. A chosen reply is its comment.
+    ///
+    /// The request tells of the choice before any press: what a button needs of the comment goes into
+    /// the settings of its `run`. A button that cannot act now is not `enabled` and says why in its
+    /// `tip`.
+    ///
+    /// ```
+    /// use ifpdf_view_extension::{Content, Invocation, Request, Response, Text};
+    ///
+    /// fn answer(request: Request) -> Response {
+    ///     let Request::CommentButtons { comment, .. } = request else {
+    ///         return Response::Done;
+    ///     };
+    ///     let beside = comment.beside.is_some();
+    ///     Response::Contents(vec![Content::Button {
+    ///         label: Text::Key("example-answer".to_string()),
+    ///         run: Invocation {
+    ///             id: "example.answer".to_string(),
+    ///             settings: serde_json::json!({ "page": comment.page, "object": comment.object }),
+    ///         },
+    ///         enabled: !beside,
+    ///         tip: beside.then(|| Text::Key("example-answer-beside".to_string())),
+    ///     }])
+    /// }
+    /// # use ifpdf_view_extension::{ChosenComment, CommentFile};
+    /// # let of = |object, beside| {
+    /// #     let comment = ChosenComment { page: 3, name: None, object, beside };
+    /// #     answer(Request::CommentButtons { window: 1, comment })
+    /// # };
+    /// # let enabled = |response| match response {
+    /// #     Response::Contents(items) => match &items[..] {
+    /// #         [Content::Button { enabled, tip, .. }] => (*enabled, tip.is_some()),
+    /// #         other => panic!("{other:?}"),
+    /// #     },
+    /// #     other => panic!("{other:?}"),
+    /// # };
+    /// # assert_eq!(enabled(of(Some([412, 0]), None)), (true, false));
+    /// # let file = CommentFile { path: Some("/jobs/box.xfdf".to_string()), place: 5 };
+    /// # assert_eq!(enabled(of(None, Some(file))), (false, true));
+    /// ```
+    CommentButtons { window: u64, comment: ChosenComment },
+    /// A panel's content; answered by [`Response::Content`]. (0.51) Where a window shows several files,
+    /// a panel offered for one of them stays while another is in front, so this may be asked for a file
+    /// whose own answer to [`Request::Offered`] is no: give what there is to say of it, or nothing.
     Panel { window: u64, panel: String },
     /// The rows `from` to `to` of the list `id` its panel just showed ([`Content::Rows`]), `to` not
     /// among them, `from` under `to` and both within the `count` just given; answered by
@@ -2446,8 +3011,16 @@ pub enum Request {
     MethodOpacity { method: String, percent: u8 },
     /// What the file of `length` bytes holds, `format` one the extension declared
     /// ([`Declaration::formats`]): the first request to an instance made for one open file, once,
-    /// its bytes by [`Reach::read`]; answered by [`Response::Described`].
-    Describe { format: String, length: u64 },
+    /// its bytes by [`Reach::read`]; answered by [`Response::Described`]. (0.48) It comes again to an
+    /// instance that stands, where the document is described anew by another answer, or with a file
+    /// added or taken away; what the instance holds of the files it may keep.
+    Describe {
+        format: String,
+        length: u64,
+        /// (0.48) What the last [`Effect::RemakeFile`] of the document gave, after a reload and a file
+        /// added or taken away too; none at an opening.
+        answer: Option<Value>,
+    },
     /// Draw `region` (left, top, right, bottom, pixels from the page's top left corner, y down) of
     /// the page `page` (from 1) of the file described, at `ppi`: the page's raster is each side ×
     /// ppi / 72, rounded, at least 1, and a sample the mean ink over its pixel, 0 none, 255 full.
@@ -2501,6 +3074,8 @@ pub enum Response {
     /// Of [`Request::RowsAt`]: the index of each key now, in their order; none: the row is gone.
     RowsAt(Vec<Option<u32>>),
     Aim(Aim),
+    /// Of [`Request::Claims`].
+    Claims(bool),
     Done,
     /// Of [`Request::Found`]: taken, and the frame held has something to show already. Of a
     /// piece of a page's search it means [`Response::Done`].
@@ -2584,6 +3159,9 @@ pub enum Response {
 /// The most bytes of JSON an `about` of [`Response::Made`] and an answer of [`Effect::RemakeFile`]
 /// have.
 pub const ABOUT_MAX: usize = 4 << 10;
+/// (0.48) The same of [`Sheets::about`] and of an answer about a document of pages: many files, each
+/// with its place and its numbers.
+pub const SHEETS_ABOUT_MAX: usize = 64 << 10;
 
 /// The most choices of a [`FileQuestion`].
 pub const CHOICES_MAX: usize = 20;
@@ -2768,16 +3346,34 @@ pub enum Effect {
     /// Make the document of the window the command ran in anew from its file, by `answer`, and no
     /// other, the same file in another window neither: [`Request::Make`] has it from then on, as long
     /// as the document is open. At most [`ABOUT_MAX`]. Nothing where the window opens another file.
-    /// Of an extension that declares a format with [`Gives::Pdf`] alone; any other that asks is
-    /// stopped, and so is one that gives a longer answer.
+    /// Of an extension that declares a format with [`Gives::Pdf`] or, (0.48), [`Gives::Pages`] alone; any
+    /// other that asks is stopped, and so is one that gives a longer answer.
+    ///
+    /// (0.48) A document of pages is described anew by `answer` ([`Request::Describe`]), at most
+    /// [`SHEETS_ABOUT_MAX`]: no file is read, and the instances that stand are asked. The picture shown
+    /// stays until the new one is whole, its anchor ([`Sheet::anchor`]) where it was on the screen; the
+    /// size of the pages may change.
+    /// While the window shows a PDF the extension made, [`ABOUT_MAX`] holds, though another file opens.
     RemakeFile { answer: Value },
+    /// (0.48) Ask the person for one more file for the window's document, by the system's dialog, of the
+    /// format's endings, from any folder. View adds what was picked ([`Neighbor::added`]) and describes
+    /// the document anew; the extension is told its name and no path. Of an extension that declares a
+    /// format with [`Gives::Pages`] alone; any other that asks is stopped. Nothing where the window's
+    /// document is not of it.
+    AddFile,
+    /// (0.48) Take an added file away, by its number, and describe the document anew. As
+    /// [`Effect::AddFile`]; nothing where no added file has the number.
+    RemoveFile { file: u32 },
     /// Show the document of the window the command ran in through the CMYK profile `given`, as if
     /// its output intent had it, in place of the file's own; none: the file's again, not the one
     /// given for the files opened ([`Effect::SimulationOnOpen`]). The file is not changed, and the
-    /// ink values of its `DeviceCMYK` and spot colors are not. View reads it in a job, the page
-    /// unmoved, and tells it by [`Request::Simulation`] or [`Request::SimulationRefused`]. The one
-    /// in force given again by the same extension, with the same bytes and name, brings no news:
-    /// that it is read is told by `reading` of [`Query::SimulationProfile`]. One given while
+    /// ink values of its `DeviceCMYK` and spot colors are not. (0.43) One of five to seven inks is
+    /// taken too, for the picture alone ([`SimulationProfile::picture_alone`]): every ink value stays
+    /// that by the file's own. View reads it in a job, the page unmoved; in force, it brings
+    /// [`Request::Simulation`], not taken, [`Request::SimulationRefused`]. The first has another
+    /// cause too, so it alone is no answer: `given` and `reading` of [`Query::SimulationProfile`] tell
+    /// whether the profile is in force or still being read. The one in force given again by the same extension, with the same bytes and
+    /// name, brings no news: that it is read is told by `reading`. One given while
     /// another is read takes its place, and that one is told no more. It stands while the document
     /// is in the window, the document made anew, read again after a change of its file or shown by
     /// the other area of its pages among them, and until any extension gives another: only the one
@@ -2787,7 +3383,8 @@ pub enum Effect {
     #[serde(skip)]
     SimulationProfile { given: Option<ProfileFile> },
     /// (0.37) Show the files opened from then on, those of `files`, through the CMYK profile `given`,
-    /// each from its first picture on; none: take it back. Of no window: a command run in none gives
+    /// or (0.43) one of five to seven inks, as [`Effect::SimulationProfile`] takes it, each from its
+    /// first picture on; none: take it back. Of no window: a command run in none gives
     /// it too.
     ///
     /// Opened is what a person opens in any window: a file, the one already shown opened again, a
@@ -2913,7 +3510,20 @@ pub enum Query {
     /// What the extension asks about the window's document, as [`Response::Made`] gave it, where the
     /// document is one it made; answered by [`Answer::About`]. None for a document it asks nothing
     /// about, and while the window opens another file: a command learns by it what it runs for.
+    /// (0.48) Of a document of pages its reader described, [`Sheets::about`]; while it is described anew
+    /// or reloaded, that of the document still shown. It is there when [`Request::Opened`] is heard.
     About { window: u64 },
+    /// (0.48) The files beside the opened one that have the format's endings, and those the person
+    /// added; the opened one is always among them. In [`Request::Describe`], and in [`Request::Draw`] as
+    /// it was answered there. Answered by [`Answer::FilesBeside`].
+    FilesBeside,
+    /// (0.48) The file of exactly this name in the folder of the opened one, whatever its ending; a plain
+    /// name alone. In [`Request::Make`] alone. Answered by [`Answer::FileBeside`].
+    FileNamed { name: String },
+    /// (0.48) What stands under a number of [`Query::FilesBeside`]; of 0 the version that was read. In
+    /// [`Request::Describe`], and in [`Request::Draw`] as it was answered there. Answered by
+    /// [`Answer::FileBeside`].
+    FileOf { file: u32 },
     /// The extension's own settings; answered by [`Answer::Settings`], `null` when none. In
     /// [`Request::TakesPdf`] and [`Request::Make`] as they stood when the opening began.
     Settings,
@@ -3042,6 +3652,8 @@ pub enum Answer {
     Text(Text),
     Settings(Value),
     About(Option<Value>),
+    FilesBeside(FilesBeside),
+    FileBeside(FileBeside),
     Done,
     Inks(Option<Inks>),
     Reading(Reading),
@@ -3160,6 +3772,18 @@ pub struct CheckDecl {
     pub tool: Option<String>,
 }
 
+impl CheckDecl {
+    /// One whose section holds no tool.
+    pub fn new(id: impl Into<String>, group: CheckGroup, icon: Icon) -> CheckDecl {
+        CheckDecl {
+            id: id.into(),
+            group,
+            icon,
+            tool: None,
+        }
+    }
+}
+
 /// A switch that stands beside any quality control tool (Simulate Seamless Print): its id (the
 /// form of a command id), the palette's group its entry joins, its icon.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3168,6 +3792,16 @@ pub struct SwitchDecl {
     pub id: String,
     pub group: CheckGroup,
     pub icon: Icon,
+}
+
+impl SwitchDecl {
+    pub fn new(id: impl Into<String>, group: CheckGroup, icon: Icon) -> SwitchDecl {
+        SwitchDecl {
+            id: id.into(),
+            group,
+            icon,
+        }
+    }
 }
 
 /// A switch's palette entry in a window: its label, whether it is on, what a click runs and its
@@ -3180,6 +3814,19 @@ pub struct SwitchPart {
     pub run: Invocation,
     pub note: Option<Text>,
     pub rows: Vec<Content>,
+}
+
+impl SwitchPart {
+    /// Without a note and rows.
+    pub fn new(label: Text, on: bool, run: Invocation) -> SwitchPart {
+        SwitchPart {
+            label,
+            on,
+            run,
+            note: None,
+            rows: Vec::new(),
+        }
+    }
 }
 
 /// A field of the composite an extension may fill.
@@ -3601,16 +4248,64 @@ pub enum Output {
     Again,
 }
 
-/// Where a panel stands: a section of the side panel, or a drawer with its icon.
+/// What a panel is. Where it stands and in which form is View's, but for [`PanelPlace::Structure`].
+///
+/// A [`PanelPlace::Detail`] never takes the place of a [`PanelPlace::Source`] or a
+/// [`PanelPlace::Work`]: it stands beside them, and only in a window too narrow for all does View take
+/// the details away first. In View's window a `Source` and a `Work` take turns.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum PanelPlace {
+    /// A section of the side panel. By its meaning: [`PanelPlace::Detail`].
     Side,
+    /// A drawer with its icon. By its meaning: [`PanelPlace::Source`] or [`PanelPlace::Work`].
     Drawer(Icon),
+    /// A list one picks from: the pages, the fonts, the objects. What is picked there shows in the
+    /// working area, in View on the page. A list one works in, deciding and mending, is a
+    /// [`PanelPlace::Work`].
+    Source(PanelFace),
+    /// What there is to say of the thing chosen or of what the working area shows, and what one
+    /// sets of it. Several are in sight together, and the person orders and folds them.
+    Detail(PanelFace),
+    /// Where the person works for a while: it stays open beside the working area, one at a time.
+    Work(PanelFace),
+    /// (0.49) The content of the view Structure of the drawer `view.objects`, in place of View's own list
+    /// (the crate's document, "The list of Structure"). A built-in extension's or a module's alone, one
+    /// panel in the program.
+    Structure,
+}
+
+/// What a panel shows of itself where it is not open, and the form it is read in. Made by
+/// [`PanelFace::new`], for it may get fields. A [`PanelPlace::Detail`] has no form today for any of the
+/// three: neither the icon nor the word is shown, and `wide` changes nothing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PanelFace {
+    /// Empty: the generic icon. Not every form of a panel shows one.
+    pub icon: Icon,
+    /// (0.51) A message of the extension's own texts: one short word for the panel where the panels are
+    /// told apart by words. None: its title.
+    #[serde(default)]
+    pub word: Option<String>,
+    /// (0.51) The panel is read in a wide column: a table, a picture. How wide that is is View's.
+    #[serde(default)]
+    pub wide: bool,
+}
+
+impl PanelFace {
+    /// `icon` in the form of an [`Icon`]. The rest is written over it with `..`.
+    pub fn new(icon: impl Into<String>) -> PanelFace {
+        PanelFace {
+            icon: Icon(icon.into()),
+            ..PanelFace::default()
+        }
+    }
 }
 
 /// When a panel is offered: while a tool is in hand, or while the extension says so, asked by
 /// [`Request::Offered`].
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum PanelContext {
@@ -3619,7 +4314,7 @@ pub enum PanelContext {
 }
 
 /// A panel: its id, its place, when it is offered (always, with none), whether it has a full
-/// mode, and its title's text key.
+/// mode, and its title's text key. One that says only what differs: [`PanelDecl::new`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PanelDecl {
@@ -3633,6 +4328,22 @@ pub struct PanelDecl {
     pub window: Option<OwnWindow>,
 }
 
+impl PanelDecl {
+    /// A panel always offered, without a full mode and a window of its own. Its title is the message
+    /// `panel-<id, '.' replaced by '-'>`, the only one View takes.
+    pub fn new(id: impl Into<String>, place: PanelPlace) -> PanelDecl {
+        let id = id.into();
+        PanelDecl {
+            title: format!("panel-{}", id.replace('.', "-")),
+            id,
+            place,
+            contexts: Vec::new(),
+            full_mode: false,
+            window: None,
+        }
+    }
+}
+
 /// A panel's own window ([`PanelDecl::window`]): the extension's command that opens and closes it. What
 /// it shows is asked by [`Request::Window`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -3641,13 +4352,22 @@ pub struct OwnWindow {
     pub command: String,
 }
 
+impl OwnWindow {
+    pub fn new(command: impl Into<String>) -> OwnWindow {
+        OwnWindow {
+            command: command.into(),
+        }
+    }
+}
+
 /// What a panel's own window shows. A part left out leaves its place to the others; the kinds in
-/// `above` and `beside` are those of a panel.
+/// `above` and `beside` are those of a panel. By what each part is, not where it stands:
+/// [`WindowContent::new`] and what follows it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowContent {
     pub title: Text,
-    /// A [`Content::Picture`]: it takes what the others leave.
+    /// A [`Content::Picture`] or a [`Content::Canvas`]: it takes what the others leave.
     pub picture: Option<Content>,
     /// A row across the top.
     pub above: Option<Content>,
@@ -3655,6 +4375,52 @@ pub struct WindowContent {
     pub beside: Option<Content>,
     /// The line at the bottom.
     pub status: Option<Text>,
+}
+
+impl WindowContent {
+    /// Nothing but its title, for the methods to fill.
+    pub fn new(title: Text) -> WindowContent {
+        WindowContent {
+            title,
+            picture: None,
+            above: None,
+            beside: None,
+            status: None,
+        }
+    }
+
+    /// The main thing, a [`Content::Picture`] or a [`Content::Canvas`]: it takes what the others
+    /// leave.
+    pub fn picture(self, picture: impl Into<Option<Content>>) -> WindowContent {
+        WindowContent {
+            picture: picture.into(),
+            ..self
+        }
+    }
+
+    /// What one sets: today the row across the top (`above`).
+    pub fn controls(self, controls: impl Into<Option<Content>>) -> WindowContent {
+        WindowContent {
+            above: controls.into(),
+            ..self
+        }
+    }
+
+    /// What there is to say of the thing shown: today the column at the right (`beside`).
+    pub fn details(self, details: impl Into<Option<Content>>) -> WindowContent {
+        WindowContent {
+            beside: details.into(),
+            ..self
+        }
+    }
+
+    /// How it stands now: today the line at the bottom (`status`).
+    pub fn state(self, state: impl Into<Option<Text>>) -> WindowContent {
+        WindowContent {
+            status: state.into(),
+            ..self
+        }
+    }
 }
 
 /// What View keeps ready while a tool is in hand.
@@ -4159,6 +4925,8 @@ pub struct FileFacts {
 /// a PDF, and where the intent's own entry tells it: more profiles in the file than are read); or one
 /// an extension gave ([`Effect::SimulationProfile`]), with what is shown without it, never another
 /// `Given`. One given with the very bytes of the file's changes nothing: it is told as the file's.
+/// (0.43) Of a given one of five to seven inks the picture alone is by it, and the ink values are by
+/// `file` ([`SimulationProfile::picture_alone`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Simulation {
@@ -4172,7 +4940,7 @@ pub enum Simulation {
 #[serde(deny_unknown_fields)]
 pub struct SimulationProfile {
     pub simulation: Simulation,
-    /// The SHA-256 of the profile in force, 64 lower-case digits.
+    /// The SHA-256 of the profile in force, by which the picture is made, 64 lower-case digits.
     pub sha256: String,
     /// That of the file's: the same where nothing is given, or what is given has the same bytes.
     pub file_sha256: String,
@@ -4180,6 +4948,17 @@ pub struct SimulationProfile {
     pub given: Option<Giver>,
     /// A profile of the asking extension is being read.
     pub reading: bool,
+    /// (0.41) Whether the window's pictures use the profiles embedded in objects: the window's own
+    /// choice, told so for a document without such an object too. Off, a CMYK object with a profile
+    /// is drawn by its numbers. A change brings [`Request::Simulation`].
+    pub object_profiles: bool,
+    /// (0.43) Whether the profile in force is of the picture alone: one given of five to seven inks.
+    /// The plates and every ink value stay those by the file's own profile, and the picture is these
+    /// inks shown through the given one. Which of its inks are cyan, magenta, yellow and black its
+    /// tag `clrt` tells by their names, or else their colors. A spot ink with the name of one of the
+    /// others (the case of ASCII letters aside) is shown as that ink of the profile; any other by the
+    /// color the file gives it, one given in CMYK through the profile.
+    pub picture_alone: bool,
 }
 
 /// Whose the given profile is.
@@ -4191,9 +4970,9 @@ pub enum Giver {
 }
 
 /// Why a given profile is not taken: larger than View or its engine takes; no ICC profile; not
-/// whole, or not to be read; of 5 to 15 inks (how many); of another color space than CMYK (its ICC
-/// signature); of another class than an output device's, `prtr` (its signature); or no conversion to
-/// its inks or from them can be built.
+/// whole, or not to be read; of too many inks, from 0.43 on 8 to 15 (how many); of another color space
+/// than CMYK or 5 to 7 inks (its ICC signature); of another class than an output device's, `prtr` (its
+/// signature); or no conversion to its inks or from them can be built.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProfileRefused {
@@ -4204,10 +4983,14 @@ pub enum ProfileRefused {
     NotCmyk(String),
     NotPrint(String),
     NoConversion,
+    /// (0.43) Which of its inks (how many) are cyan, magenta, yellow and black is clear neither by
+    /// their names nor by their colors.
+    UnknownInks(u8),
 }
 
 /// Why no profile of the output intents is used: there is no intent; it embeds no profile; its
 /// profile lies outside the file; it is of another color space than CMYK (the space's ICC
+/// signature); it is a CMYK profile of another class than an output device's, `prtr` (the class's ICC
 /// signature); it is larger than View takes; or it is damaged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -4216,6 +4999,8 @@ pub enum IntentUnused {
     NoProfile,
     External,
     Space(String),
+    /// (0.41)
+    Class(String),
     TooLarge,
     Damaged,
 }
@@ -4516,6 +5301,62 @@ pub const REMARKS_MAX: usize = 100;
 /// The longest name of a page, an ink or a format, bytes of UTF-8.
 pub const NAME_MAX: usize = 255;
 
+/// (0.48) The files of a format beside the opened one ([`Query::FilesBeside`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesBeside {
+    /// By name, those added last.
+    pub files: Vec<Neighbor>,
+    /// There are more than are listed.
+    pub more: bool,
+    /// Why the folder was not listed: then `files` is the opened one and those added.
+    pub closed: Option<Closed>,
+}
+
+/// (0.48) A file listed. A number belongs to one file as long as the document is open, over a reload
+/// and a description anew; that of a file gone is given to no other.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Neighbor {
+    /// For [`Reach::read`]; 0 is the opened file.
+    pub file: u32,
+    /// As the system writes it.
+    pub name: String,
+    /// The person picked it, of any folder.
+    pub added: bool,
+}
+
+/// (0.48) What stands under a name or a number ([`Query::FileNamed`], [`Query::FileOf`]). None of it is a
+/// failure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum FileBeside {
+    There {
+        file: u32,
+        length: u64,
+        /// When it was last changed, nanoseconds since 1970; none where the system tells none or an
+        /// earlier time.
+        modified: Option<u64>,
+    },
+    /// No such file.
+    Absent,
+    /// It is there, but over what this call may still read: by [`Query::FileNamed`] alone.
+    Large { length: u64 },
+    /// It is there and is no plain file, or the system does not let it be read; or the folder is not to
+    /// be looked into.
+    Closed(Closed),
+}
+
+/// (0.48) Why a file or a folder is not looked into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Closed {
+    /// The system hands over the opened file alone, so nobody can tell what else is there.
+    Portal,
+    /// The person or the system refused, or it is a link, a folder, a pipe, a device.
+    Refused,
+}
+
 /// The pages of a file and the inks they hold, at least one page and one ink; at most
 /// [`PAGES_MAX`] and [`INKS_MAX`], and no name over [`NAME_MAX`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -4523,6 +5364,10 @@ pub const NAME_MAX: usize = 255;
 pub struct Sheets {
     pub pages: Vec<Sheet>,
     pub inks: Vec<SheetInk>,
+    /// (0.48) The extension's own JSON about this document, which View does not read and gives back by
+    /// [`Query::About`]; at most [`SHEETS_ABOUT_MAX`]. No question is asked by it.
+    #[serde(default)]
+    pub about: Option<Value>,
 }
 
 /// A page: its name, its size in points, and its bleed and trim boxes in points from its top left
@@ -4538,6 +5383,11 @@ pub struct Sheet {
     #[serde(default)]
     pub trim: Option<[f64; 4]>,
     pub inks: Vec<u32>,
+    /// (0.48) Where the top left corner of the opened file's own page lies on this one, points from the
+    /// top left corner, y down: what stays at its place on the screen where the page is described anew
+    /// with another size.
+    #[serde(default)]
+    pub anchor: [f64; 2],
 }
 
 /// An ink: `Cyan`, `Magenta`, `Yellow` and `Black` are the process inks, any other name a spot

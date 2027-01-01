@@ -4,7 +4,7 @@
 use super::{Session, WindowId, WindowRequest};
 use crate::guest::{Browses, browsable};
 use crate::tabs::RowId;
-use crate::{Content, PanelPicture, Text};
+use crate::{Content, PanelCanvas, PanelPicture, Text};
 
 /// What a panel's own window shows; a part left out leaves its place to the others.
 #[derive(Clone, Debug, PartialEq)]
@@ -12,6 +12,8 @@ pub struct WindowContent {
     pub title: Text,
     /// Takes what the others leave.
     pub picture: Option<PanelPicture>,
+    /// In the picture's place, where it is a canvas: at most one of the two.
+    pub canvas: Option<PanelCanvas>,
     /// A row across the top.
     pub above: Option<Content>,
     /// A column at the right.
@@ -25,6 +27,7 @@ impl Default for WindowContent {
         WindowContent {
             title: Text::Plain(String::new()),
             picture: None,
+            canvas: None,
             above: None,
             beside: None,
             status: None,

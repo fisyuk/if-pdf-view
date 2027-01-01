@@ -1,0 +1,9 @@
+# The Objects drawer on Imposition: the repeat of the label chosen, its grid, step and gap at the foot.
+sample sheet
+window 640 800
+run window.side {"shown":false}
+run objects.view {"view":"imposition"}
+run objects.select {"form":[8,0],"placement":9,"repeat":true}
+crop drawer view.objects
+alt en The Objects drawer on Imposition: the repeat of 12 copies is selected, and under the list stand its grid, step, gap and copy size.
+alt ru Панель «Объекты», «Раскладка»: выбран повтор из 12 копий, под списком — его сетка, шаг, просвет и размер копии.

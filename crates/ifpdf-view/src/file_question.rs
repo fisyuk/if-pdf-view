@@ -9,6 +9,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use ifpdf_ui::look;
+use ifpdf_ui::look::color::LABEL;
+use ifpdf_ui::look::size::{FIELD, ROW, by_service};
 use ifpdf_view_commands::{
     Error, FileQuestion, Language, Text, TextKey, Texts, WindowId as SessionId,
 };
@@ -28,7 +31,6 @@ use masonry::parley::FontWeight;
 use masonry::peniko::Color;
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{ContentColor, Gap, Padding};
-use masonry::theme::TEXT_COLOR;
 use masonry::widgets::{Button, ButtonPress, Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
@@ -40,19 +42,23 @@ use crate::widgets::amount::{Amount, AmountAct, number, shown};
 use crate::widgets::elided::Elided;
 use crate::widgets::explain::{Explain, ExplainAct, Explained};
 use crate::widgets::icon::CURRENT;
-use crate::widgets::ink_row::{InkRow, RowAct, hold_click};
+use crate::widgets::list_row::{ListRow, RowAct, hold_click};
 use crate::widgets::ring;
 use crate::widgets::scroll::Scroll;
 
 /// The window's size in logical pixels, all of it in sight in both languages with the line of what
-/// cannot be, and its least.
-pub(crate) const SIZE: (f64, f64) = (430.0, 356.0);
-pub(crate) const MIN_SIZE: (f64, f64) = (430.0, 240.0);
+/// cannot be, and its least. The height is the margins, the five units, the scale, the gaps
+/// between the six blocks and, by the type, the rest: the heads, the line of two and OK.
+pub(crate) const SIZE: (f64, f64) = (
+    by_service(430.0),
+    2.0 * MARGIN + 5.0 * ROW + FIELD + 5.0 * GAP + by_service(124.0),
+);
+pub(crate) const MIN_SIZE: (f64, f64) = (by_service(430.0), by_service(240.0));
 
 /// Beside the words of a row.
-const SIDE: f64 = 8.0;
+const SIDE: f64 = look::size::GAP;
 /// The room of the number, its longest in it.
-const NUMBER: f64 = 96.0;
+const NUMBER: f64 = by_service(96.0);
 
 const SCROLL: WidgetTag<Scroll<Flex>> = WidgetTag::named("file question scroll");
 const BODY: WidgetTag<Flex> = WidgetTag::named("file question body");
@@ -103,7 +109,7 @@ pub(crate) fn root(window: SessionId) -> (NewWidget<Root>, State) {
     let body = NewWidget::new(body)
         .with_tag(BODY)
         .with_props(Gap::new(GAP.px()));
-    let text = Label::new("").with_style(StyleProperty::FontSize(TEXT_SIZE));
+    let text = look::label("").with_style(StyleProperty::FontSize(TEXT_SIZE));
     let ok = NewWidget::new(Button::new(NewWidget::new(text).with_tag(OK)));
     let ok_id = ok.id();
     let inner = Flex::column()
@@ -171,7 +177,7 @@ fn build(tree: &mut impl Tree, state: &mut State, question: &FileQuestion, texts
     let say = |text: &Text| content::text(texts, text);
     let head = say(&question.title);
     let title = (HEAD_SIZE, FontWeight::SEMI_BOLD);
-    let mut body = vec![label(&head, title, TEXT_COLOR).erased()];
+    let mut body = vec![label(&head, title, LABEL).erased()];
     let mut spoken = vec![head];
     if let Some(note) = &question.note {
         spoken.push(say(note));
@@ -193,7 +199,7 @@ fn build(tree: &mut impl Tree, state: &mut State, question: &FileQuestion, texts
             Gap::new(SIDE.px()),
             Padding::from_vh(Length::ZERO, SIDE.px()),
         ));
-        let row = NewWidget::new(InkRow::new(line.erased(), false, false, false, None));
+        let row = NewWidget::new(ListRow::new(line.erased(), false, false, false, None));
         let row_id = row.id();
         let choice = NewWidget::new(Choice {
             row: row.to_pod(),
@@ -235,7 +241,7 @@ fn build(tree: &mut impl Tree, state: &mut State, question: &FileQuestion, texts
             }
             None => field.erased(),
         };
-        let name = Label::new(name).with_style(StyleProperty::FontSize(TEXT_SIZE));
+        let name = look::label(name).with_style(StyleProperty::FontSize(TEXT_SIZE));
         let line = Flex::row()
             .cross_axis_alignment(CrossAxisAlignment::Center)
             .with_fixed(NewWidget::new(name))
@@ -314,7 +320,7 @@ fn change(tree: &mut impl Tree, state: &mut State, question: &FileQuestion, text
 
 /// The color of a choice's size: gray is hard to read on the blue of what stands chosen.
 fn size_color(chosen: bool) -> Color {
-    if chosen { TEXT_COLOR } else { SECONDARY }
+    if chosen { LABEL } else { SECONDARY }
 }
 
 fn gray(text: &str) -> NewWidget<Label> {
@@ -322,7 +328,7 @@ fn gray(text: &str) -> NewWidget<Label> {
 }
 
 fn refusal(text: &str) -> NewWidget<Label> {
-    label(text, (TEXT_SIZE, FontWeight::NORMAL), TEXT_COLOR)
+    label(text, (TEXT_SIZE, FontWeight::NORMAL), LABEL)
 }
 
 /// What a control's action asks for, by the question shown.
@@ -466,7 +472,7 @@ impl Widget for Root {
 /// A choice: the row of its name and size, and what of it changes while the row stands, whether it
 /// is chosen. It is a stop of Tab; Enter, Space and a screen reader's press choose it.
 struct Choice {
-    row: WidgetPod<InkRow>,
+    row: WidgetPod<ListRow>,
     chosen: bool,
     name: String,
     size: String,
@@ -605,48 +611,16 @@ mod tests {
     use std::path::PathBuf;
 
     use ifpdf_view_commands::{FileQuestion, Invocation};
-    use masonry::accesskit::Action;
-    use masonry::core::{FromDynWidget, PointerButton, Widget, WidgetId, WidgetMut, WidgetTag};
+
+    use masonry::core::{PointerButton, WidgetId};
     use masonry_testing::{TestHarness, TestHarnessParams};
     use serde_json::json;
 
     use super::{Asked, Root, SIZE, State, act, root, round};
-    use crate::frame::{self, Focus};
+
     use crate::testing::{Bench, default_property_set, texts_named};
-    use crate::view::Tree;
     use crate::widgets::amount::Amount;
     use crate::{App, Identity};
-
-    impl Tree for TestHarness<Root> {
-        fn edit<W: Widget + FromDynWidget + ?Sized, R>(
-            &mut self,
-            tag: WidgetTag<W>,
-            f: impl FnOnce(WidgetMut<'_, W>) -> R,
-        ) -> R {
-            self.edit_widget(tag, f)
-        }
-
-        fn edit_id<R>(
-            &mut self,
-            id: WidgetId,
-            f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
-        ) -> Option<R> {
-            self.try_get_widget_with_id(id)?;
-            Some(self.edit_widget_with_id(id, f))
-        }
-    }
-
-    impl Focus for TestHarness<Root> {
-        fn focus(&mut self, id: WidgetId) -> bool {
-            self.render_root().focus(id)
-        }
-
-        fn open_list(&mut self, _: WidgetId) {}
-
-        fn show_widget(&mut self, id: WidgetId) {
-            self.process_access_event(frame::asked(Action::ScrollIntoView, id));
-        }
-    }
 
     /// The window of the question about a drawing of 400 by 316 with no unit, beside the document
     /// window's bench.

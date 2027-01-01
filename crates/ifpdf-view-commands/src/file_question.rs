@@ -123,7 +123,9 @@ impl Session {
         let Some(open) = self.shown(window) else {
             return;
         };
-        let (about, answered) = (open.about.is_some(), open.answer.is_some());
+        // A document of pages has an `about` by which nothing is asked.
+        let made = open.document.made().is_some();
+        let (about, answered) = (made && open.about.is_some(), open.answer.is_some());
         let opens = match before {
             None => true,
             Some(before) => !before.asked && !answered,

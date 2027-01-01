@@ -41,6 +41,11 @@ pub trait FormatFile: Send + Sync {
     fn extension(&self) -> &str {
         ""
     }
+    /// Whether the files it read beside the opened one are on the disk as it read them: asked by a
+    /// reload whose opened file is as it was. Gives up as `stop` is set.
+    fn stands(&self, _stop: &Cancel) -> bool {
+        true
+    }
     /// Lets go of what it keeps between draws where nothing may be asked of its reader now.
     fn release(&self) {}
 }
@@ -55,6 +60,8 @@ pub struct FormatPage {
     pub trim: Option<[f64; 4]>,
     /// The page's inks, places in [`FormatFile::inks`].
     pub inks: Vec<usize>,
+    /// Where the top left corner of the opened file's own page lies on it, points.
+    pub anchor: [f64; 2],
 }
 
 /// An ink of such a file.
@@ -103,6 +110,16 @@ pub fn format_hash(file: [u8; 32], reader: [u8; 32], format: &str, version: &str
     hash.update(format.as_bytes());
     hash.update([0]);
     hash.update(version.as_bytes());
+    hash.finalize().into()
+}
+
+/// [`Document::hash`] of a file whose pages a reader describes: `by_reader` ([`format_hash`]) and
+/// `described`, one text of all else the pictures hang on: the pages and inks, the person's answer, the
+/// files beside.
+pub fn pages_hash(by_reader: [u8; 32], described: &str) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(by_reader);
+    hash.update(described.as_bytes());
     hash.finalize().into()
 }
 

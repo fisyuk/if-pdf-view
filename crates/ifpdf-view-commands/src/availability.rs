@@ -374,11 +374,17 @@ impl Session {
     /// Whether `id` is a command a program may leave out: one of an extension, not of View's own,
     /// which are the core and the guests of [`Origin::BuiltIn`].
     fn withholdable(&self, id: &str) -> bool {
-        let own = |owner: &str| {
-            owner == VIEW
-                || (self.guest(owner)).is_some_and(|guest| guest.origin() == Origin::BuiltIn)
-        };
-        self.commands.contains(id) && self.owner(id).is_some_and(|owner| !own(owner))
+        self.commands.contains(id) && self.of_another(id)
+    }
+
+    /// Whether `id`, of a command, a tool or a panel, is of an extension not of View's own.
+    pub(crate) fn of_another(&self, id: &str) -> bool {
+        self.owner(id).is_some_and(|owner| !self.owns(owner))
+    }
+
+    /// Whether the extension `owner` is View's own: the core, or a guest of [`Origin::BuiltIn`].
+    pub(crate) fn owns(&self, owner: &str) -> bool {
+        owner == VIEW || (self.guest(owner)).is_some_and(|guest| guest.origin() == Origin::BuiltIn)
     }
 
     /// Whether `id` is a format a program may leave out: a registered one, but not of View's own,

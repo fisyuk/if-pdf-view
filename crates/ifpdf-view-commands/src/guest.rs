@@ -29,6 +29,7 @@ use crate::session::held_frame::Finder;
 use crate::session::{RunContext, Session, WindowId};
 use crate::texts::{Language, TextKey};
 use crate::units::Units;
+use crate::view_kinds::ViewKind;
 use crate::{ENGLISH_TEXTS, ERROR_CODES, Error, LANGUAGES, RUSSIAN_TEXTS, TOOL_PICK};
 
 mod border;
@@ -37,6 +38,7 @@ mod finder;
 mod fits;
 mod format;
 mod native;
+pub(crate) mod neighbors;
 mod panel;
 mod query;
 pub(crate) use query::values as reading_values;
@@ -46,7 +48,8 @@ pub(crate) use border::Border;
 use border::Stop;
 use check::{GuestCheck, GuestField, GuestMode, own_field};
 use finder::GuestFinder;
-pub(crate) use format::{Format, QUESTION_MOST, asked, claims, command_alone};
+pub(crate) use fits::{CanvasRead, canvas as canvas_fits};
+pub(crate) use format::{Again, Format, QUESTION_MOST, ReaderFile, asked, claims, command_alone};
 use panel::GuestPanel;
 pub use query::Before;
 #[cfg(test)]
@@ -176,6 +179,8 @@ pub struct Hosted {
     marks: bool,
     /// It gives the Size Gauge sizes ([`wire::Declaration::sizes`]).
     sizes: bool,
+    /// It has buttons for the comment chosen in Comments ([`wire::Declaration::comment_buttons`]).
+    comment_buttons: bool,
     /// It lets an opacity be set, an ink's and a printing method's ([`wire::Declaration::opacity`]).
     opacity: bool,
     /// The ids of its commands.
@@ -360,6 +365,7 @@ impl Hosted {
         let mut brought = Vec::new();
         let mut remakes = false;
         let mut answers = Vec::new();
+        let (mut removed, mut adds, mut own_window) = (Vec::new(), false, None);
         let mut profiles = Vec::new();
         let mut on_open = Vec::new();
         let mut left_out = Vec::new();
@@ -532,14 +538,38 @@ impl Hosted {
                     remakes = true;
                 }
                 wire::Effect::RemakeFile { answer } => {
-                    self.makes_pdfs(cx.session())?;
-                    if answer.to_string().len() > wire::ABOUT_MAX {
-                        self.stop("an answer about a file over 4 KiB".to_string());
+                    // One about a document of pages may be longer, and it is judged by what the
+                    // extension gives: it need not know that its document went meanwhile.
+                    let pages = self.gives_pages(cx.session());
+                    if !pages {
+                        self.makes_pdfs(cx.session())?;
+                    }
+                    let made = window.is_some_and(|window| cx.session().made_by(window, self.id));
+                    let (most, told) = match pages && !made {
+                        true => (wire::SHEETS_ABOUT_MAX, "64 KiB"),
+                        false => (wire::ABOUT_MAX, "4 KiB"),
+                    };
+                    if answer.to_string().len() > most {
+                        self.stop(format!("an answer about a file over {told}"));
                         return Err(self.stopped_error());
                     }
                     let window =
                         window.ok_or_else(|| Error::new("command.window").arg("id", id))?;
                     answers.push((window, answer));
+                }
+                effect @ (wire::Effect::AddFile | wire::Effect::RemoveFile { .. }) => {
+                    if !self.gives_pages(cx.session()) {
+                        let reason = "files of a document of pages, and it has no format of them";
+                        self.stop(reason.to_string());
+                        return Err(self.stopped_error());
+                    }
+                    let window =
+                        window.ok_or_else(|| Error::new("command.window").arg("id", id))?;
+                    match effect {
+                        wire::Effect::RemoveFile { file } => removed.push(file),
+                        _ => adds = true,
+                    }
+                    own_window = Some(window);
                 }
                 wire::Effect::Browse { address } => {
                     let refused = match (self.origin, browsable(&address, Browses::Guest)) {
@@ -607,6 +637,19 @@ impl Hosted {
             let (session, jobs) = cx.session_and_jobs();
             session.remake(self.id, jobs);
         }
+        if let Some(window) = own_window {
+            // What was taken away and the answer make one document.
+            if !removed.is_empty() && cx.session().describes(window, self.id) {
+                let answer = answers.pop().map(|(_, answer)| answer);
+                answers.clear();
+                let (session, jobs) = cx.session_and_jobs();
+                session.remove_files(window, self.id, (&removed, answer), jobs);
+            }
+            let asks = adds.then(|| cx.session().wants_file(window, self.id));
+            if let Some(request) = asks.flatten() {
+                cx.request(request);
+            }
+        }
         for (window, answer) in answers {
             let (session, jobs) = cx.session_and_jobs();
             session.remake_file(window, self.id, answer, jobs);
@@ -665,6 +708,12 @@ impl Hosted {
             })
         });
         (shown.map_err(|reason| self.stop(reason))).ok()
+    }
+
+    /// Whether a format of its own gives pages.
+    fn gives_pages(&self, session: &Session) -> bool {
+        let mut own = (session.formats.iter()).filter(|format| format.extension() == self.id);
+        own.any(|format| !format.gives_pdf())
     }
 
     /// Stops the extension unless a format of its own gives PDFs: it asked for documents made anew.
@@ -935,6 +984,15 @@ impl Hosted {
         self.fill(content, Stands::default())
     }
 
+    /// What a row runs as the pointer comes over it and leaves it.
+    fn hover(&self, hover: wire::Hover) -> Result<crate::Hover, String> {
+        let run = |run| self.invocation(run).map_err(|error| error.to_string());
+        Ok(crate::Hover {
+            enter: run(hover.enter)?,
+            leave: run(hover.leave)?,
+        })
+    }
+
     /// A guest's content as View draws it, where it stands: a [`wire::Content::Navigator`] is filled
     /// by the core's overview, and refused where there is none.
     fn fill(&self, content: wire::Content, stands: Stands<'_>) -> Result<Content, String> {
@@ -942,7 +1000,8 @@ impl Hosted {
         let text = |text| self.text(text);
         let run = |run| self.invocation(run).map_err(|error| error.to_string());
         let maybe = |text: Option<wire::Text>| text.map(|text| self.text(text)).transpose();
-        let boxed = |content: Box<wire::Content>| self.fill(*content, stands).map(Box::new);
+        let boxed =
+            |content: Box<wire::Content>| self.fill(*content, stands.deeper()).map(Box::new);
         let pair = |(label, invocation): (wire::Text, wire::Invocation)| -> Result<_, String> {
             Ok((self.text(label)?, run(invocation)?))
         };
@@ -982,7 +1041,8 @@ impl Hosted {
             // The core's overview: its panel fills it.
             W::Navigator => {
                 let panel = stands.in_panel().ok_or("a picture of the core's")?;
-                (panel.navigator)().map_or_else(|| Content::List(Vec::new()), Content::Navigator)
+                let own = |page| ViewKind::Navigator(page).into();
+                (panel.navigator)().map_or_else(|| Content::List(Vec::new()), own)
             }
             W::Picture {
                 id,
@@ -1005,6 +1065,46 @@ impl Hosted {
                     ratio: fits::ratio(ratio),
                     name: text(name)?,
                 })
+            }
+            W::Canvas { id, ratio, name } => {
+                let panel = stands.in_panel().ok_or("a canvas out of a panel")?;
+                if self.origin == Origin::Outside {
+                    return Err("a canvas of an outside extension".to_string());
+                }
+                if panel.pictures.borrow().contains(&id) {
+                    return Err(format!("two pictures or canvases `{id}` in one panel"));
+                }
+                panel.pictures.borrow_mut().push(id.clone());
+                let canvas = crate::PanelCanvas {
+                    panel: panel.id.to_string(),
+                    key: (panel.canvas)(&id)?,
+                    id,
+                    ratio: fits::ratio(ratio),
+                    name: text(name)?,
+                };
+                ViewKind::Canvas(canvas).into()
+            }
+            W::Lines {
+                label,
+                value,
+                run: invocation,
+                key,
+                focus,
+            } => {
+                if !matches!(stands.panel, Some(Within::Panel(_))) {
+                    return Err("a field of several lines out of a panel's list".to_string());
+                }
+                Content::Lines {
+                    label: text(label)?,
+                    value,
+                    run: run(invocation)?,
+                    key,
+                    focus,
+                }
+            }
+            // Of the drawer of Comments, [`Hosted::shown`] takes it before it comes here.
+            W::CommentButtons(_) => {
+                return Err("the place of a comment's buttons out of Comments".to_string());
             }
             // Where one may stand, [`Hosted::panel`] takes it before it comes here.
             W::Rows { id, .. } => {
@@ -1036,10 +1136,10 @@ impl Hosted {
                 amount: boxed(amount)?,
                 step,
             },
-            W::ZoomRow { at, text: label } => Content::ZoomRow {
-                at,
-                text: text(label)?,
-            },
+            W::ZoomRow { at, text: label } => {
+                let text = text(label)?;
+                ViewKind::ZoomRow { at, text }.into()
+            }
             W::Swatch {
                 color,
                 label,
@@ -1059,26 +1159,20 @@ impl Hosted {
                 tree,
                 hover,
             } => Content::Row {
-                items: self.contents(items, stands)?,
+                items: self.contents(items, stands.deeper())?,
                 selected,
                 dimmed,
                 tooltip: maybe(tooltip)?,
                 run: invocation.map(run).transpose()?,
                 context: context.map(run).transpose()?,
-                tree: tree.map(|tree| crate::TreeItem {
-                    level: tree.level,
-                    expanded: tree.expanded,
-                    parent: tree.parent,
-                }),
-                hover: match hover {
-                    Some(hover) => Some(crate::Hover {
-                        enter: run(hover.enter)?,
-                        leave: run(hover.leave)?,
-                    }),
-                    None => None,
-                },
+                tree: tree.map(tree_item),
+                hover: hover.map(|hover| self.hover(hover)).transpose()?,
                 stop: None,
             },
+            // Where one may stand, [`Hosted::list_row`] takes it before it comes here.
+            W::LayerRow { .. } => {
+                return Err("a layer's row out of the list of Structure".to_string());
+            }
             W::Heading {
                 text: heading,
                 tip,
@@ -1137,7 +1231,7 @@ impl Hosted {
                         next: run(of.next)?,
                     })
                 };
-                Content::Places {
+                ViewKind::Places {
                     depth,
                     turn: turn.map(turn_of).transpose()?,
                     zoom: crate::viewing::zoom_place_run(page, rect),
@@ -1145,6 +1239,7 @@ impl Hosted {
                     right: right.into_iter().map(pair).collect::<Result<_, _>>()?,
                     copy: copy.map(run).transpose()?,
                 }
+                .into()
             }
             W::Eye {
                 label,
@@ -1176,10 +1271,11 @@ impl Hosted {
             W::Meter {
                 text: reading,
                 area,
-            } => Content::Meter {
+            } => ViewKind::Meter {
                 text: text(reading)?,
                 area: maybe(area)?,
-            },
+            }
+            .into(),
             W::Cells(cells) => Content::Cells {
                 texts: self.texts(cells)?,
                 original: false,
@@ -1192,10 +1288,11 @@ impl Hosted {
                     None => None,
                 },
             },
-            W::Braille { label, cells } => Content::Braille {
+            W::Braille { label, cells } => ViewKind::Braille {
                 label: text(label)?,
                 cells: cells.into_iter().map(braille_cell).collect(),
-            },
+            }
+            .into(),
             W::Note(note) => Content::Note(text(note)?),
             W::Under {
                 text: under,
@@ -1442,9 +1539,9 @@ impl Hosted {
                 last,
                 under,
             } => Content::Bar {
-                needed: self.contents(needed, stands)?,
+                needed: self.contents(needed, stands.deeper())?,
                 last: last.map(boxed).transpose()?,
-                under: self.contents(under, stands)?,
+                under: self.contents(under, stands.deeper())?,
             },
             W::Link {
                 label,
@@ -1457,7 +1554,7 @@ impl Hosted {
             },
             W::Tree(nodes) => {
                 fits::tree(&nodes)?;
-                Content::Tree(self.nodes(nodes, stands)?)
+                Content::Tree(self.nodes(nodes, stands.deeper())?)
             }
         })
     }
@@ -2006,6 +2103,9 @@ struct Stands<'a> {
 #[derive(Clone, Copy)]
 enum Within<'a> {
     Panel(&'a InPanel<'a>),
+    /// Something in a panel that is no list: a row, a tree, a group. No field of several lines
+    /// stands there.
+    Part(&'a InPanel<'a>),
     /// A tab of View's in the Settings window: a field takes no focus by itself there.
     ViewTab,
 }
@@ -2013,9 +2113,26 @@ enum Within<'a> {
 impl<'a> Stands<'a> {
     fn in_panel(&self) -> Option<&'a InPanel<'a>> {
         match self.panel {
-            Some(Within::Panel(panel)) => Some(panel),
+            Some(Within::Panel(panel) | Within::Part(panel)) => Some(panel),
             Some(Within::ViewTab) | None => None,
         }
+    }
+
+    /// Where the content of one that is no list stands.
+    fn deeper(self) -> Stands<'a> {
+        let panel = match self.panel {
+            Some(Within::Panel(panel)) => Some(Within::Part(panel)),
+            other => other,
+        };
+        Stands { panel, ..self }
+    }
+}
+
+fn tree_item(tree: wire::TreeItem) -> crate::TreeItem {
+    crate::TreeItem {
+        level: tree.level,
+        expanded: tree.expanded,
+        parent: tree.parent,
     }
 }
 
@@ -2023,9 +2140,13 @@ struct InPanel<'a> {
     id: &'a str,
     /// Whether the content is a drawer's.
     drawer: bool,
+    /// Whether it stands in the place of the list of Structure.
+    structure: bool,
     /// What fills [`wire::Content::Navigator`]; none with no page.
     navigator: &'a dyn Fn() -> Option<crate::Navigator>,
-    /// The guest's own pictures met so far: an id names one.
+    /// The place of a canvas here, by its id; or why it has none.
+    canvas: &'a dyn Fn(&str) -> Result<crate::CanvasKey, String>,
+    /// The guest's own pictures and canvases met so far: an id names one.
     pictures: std::cell::RefCell<Vec<String>>,
 }
 
@@ -2217,6 +2338,8 @@ struct GuestTool {
     hosted: Arc<Hosted>,
     spec: ToolSpec,
     aim: bool,
+    /// It answers what it claims; one that does not is read by its shape.
+    claims: bool,
     twice: Option<Invocation>,
     /// The drag of its finder's frames, when its declaration names one: View's frame tool.
     drag: Option<FrameDrag>,
@@ -2418,6 +2541,24 @@ impl Tool for GuestTool {
 
     fn twice(&self) -> Option<Invocation> {
         self.twice.clone()
+    }
+
+    fn claims(&self, cx: &ToolView<'_>) -> bool {
+        if !self.claims {
+            return self.shape(cx).takes_hold();
+        }
+        let response = self.ask(cx.session(), cx.window(), |window, tool| {
+            wire::Request::Claims { window, tool }
+        });
+        match response {
+            Some(wire::Response::Claims(claims)) => claims,
+            Some(_) => {
+                self.hosted
+                    .stop("an answer out of place to `claims`".to_string());
+                false
+            }
+            None => false,
+        }
     }
 
     fn aim(&self, cx: &ToolView<'_>) -> Aim {
@@ -2630,9 +2771,10 @@ struct Proxies {
 }
 
 /// What an extension registers beside its guest, under the guest's id: commands, tools, color picks,
-/// the gates of the tools the guest declares ([`Registrar::gate`]) and one attendant.
-/// It shares
-/// its state with the guest by an `Arc` of its own.
+/// the gates of the tools the guest declares ([`Registrar::gate`]) and one attendant,
+/// and the
+/// parts of the canvases in the guest's panels ([`Registrar::canvas`]) and over the page
+/// ([`Registrar::page_canvas`]). It shares its state with the guest by an `Arc` of its own.
 pub type OwnPart = Box<dyn FnOnce(&mut Registrar) -> Result<(), Error>>;
 
 /// The switches a guest declares, as View asks them ([`switch::GuestSwitch`]).
@@ -2741,6 +2883,7 @@ fn built_in_hosted(guest: Box<dyn Guest>) -> (Arc<Hosted>, wire::Declaration) {
         read: Mutex::default(),
         marks: false,
         sizes: false,
+        comment_buttons: false,
         opacity: false,
         commands: Vec::new(),
         tabs: Vec::new(),
@@ -2810,6 +2953,65 @@ impl Proxies {
         Ok(())
     }
 
+    /// Refuses a word the person would read as a key: of a switch of the toolbar, of a panel's tab.
+    fn words_told(&self) -> Result<(), Error> {
+        let mut words = crate::Texts::new();
+        for (language, ftl) in &self.texts {
+            words.add(self.name, language, ftl)?;
+        }
+        self.toolbar_switches(&words)?;
+        for panel in &self.declaration.panels {
+            let (wire::PanelPlace::Source(face)
+            | wire::PanelPlace::Detail(face)
+            | wire::PanelPlace::Work(face)) = &panel.place
+            else {
+                continue;
+            };
+            if let Some(word) = &face.word
+                && !words.has(&Language::ENGLISH, &TextKey::message(word))
+            {
+                let reason = format!(
+                    "no message `{word}` in its English table, the word of its panel `{}`",
+                    panel.id
+                );
+                return Err(self.refused(reason));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses a switch of the toolbar that would come apart there or turn itself off at a second
+    /// press.
+    fn toolbar_switches(&self, words: &crate::Texts) -> Result<(), Error> {
+        let mut before: Vec<(&wire::SwitchPlace, wire::ToolbarPlace)> = Vec::new();
+        for command in &self.declaration.commands {
+            let Some(button) = &command.toolbar else {
+                continue;
+            };
+            let Some(at) = &button.switch else {
+                continue;
+            };
+            let (id, name) = (&command.id, &at.name);
+            let fellows = || before.iter().filter(|(of, _)| of.name == *name);
+            let reason = if fellows().any(|(_, place)| *place != button.place) {
+                format!("the button of `{id}` is at another place than its switch `{name}`")
+            } else if fellows().any(|(of, _)| of.rank == at.rank) {
+                format!("the button of `{id}` has a rank taken in its switch `{name}`")
+            } else if !self.declaration.checked.contains(id) {
+                format!("`{id}` is a switch's button and not in `checked`")
+            } else if !crate::registry::settings_keys(&command.settings).contains("on") {
+                format!("`{id}` is a switch's button and takes no setting `on`")
+            } else if !words.has(&Language::ENGLISH, &TextKey::message(name)) {
+                format!("no message `{name}` in its English table")
+            } else {
+                before.push((at, button.place));
+                continue;
+            };
+            return Err(self.refused(reason));
+        }
+        Ok(())
+    }
+
     fn command(&self, r: &mut Registrar, decl: &wire::CommandDecl) -> Result<(), Error> {
         let id = keep(decl.id.clone());
         let mut spec = Spec::new(CommandId::new(id));
@@ -2824,6 +3026,14 @@ impl Proxies {
         }
         if let Some(button) = &decl.toolbar {
             spec = spec.toolbar(toolbar(button.place), Icon(keep(button.icon.0.clone())));
+            spec.words = button.words;
+            if let Some(at) = &button.switch {
+                let of = crate::registry::SwitchOf {
+                    owner: self.name,
+                    name: keep(at.name.clone()),
+                };
+                spec = spec.one_of(of, at.rank);
+            }
         }
         spec.refused_waiting = decl.refused_waiting;
         if let Some(title) = &decl.title {
@@ -2915,7 +3125,7 @@ impl Proxies {
         let twice = (decl.twice.clone())
             .map(|run| self.hosted.invocation(run))
             .transpose()?;
-        let (hosted, aim) = (Arc::clone(&self.hosted), decl.aim);
+        let (hosted, aim, claims) = (Arc::clone(&self.hosted), decl.aim, decl.claims);
         let finder = (decl.frame.as_ref())
             .filter(|id| self.declaration.finders.iter().any(|f| &f.id == *id))
             .map(|id| Finder(keep(id.clone())));
@@ -2932,6 +3142,7 @@ impl Proxies {
                 hosted: Arc::clone(&hosted),
                 spec,
                 aim,
+                claims,
                 twice: twice.clone(),
                 drag: finder.map(FrameDrag::new),
             })
@@ -3035,6 +3246,7 @@ impl Extension for Proxies {
         if self.hosted.origin != Origin::BuiltIn {
             r.name_extension(TextKey::message(&self.hosted.about().name));
         }
+        self.words_told()?;
         for command in &self.declaration.commands {
             self.command(r, command)?;
         }
@@ -3069,7 +3281,8 @@ impl Extension for Proxies {
             }))?;
         }
         for decl in &self.declaration.panels {
-            r.panel(Box::new(GuestPanel::new(Arc::clone(&self.hosted), decl)))?;
+            let panel = GuestPanel::new(Arc::clone(&self.hosted), decl);
+            r.panel(Box::new(panel.map_err(|reason| self.refused(reason))?))?;
         }
         for &field in &self.declaration.treats {
             if let Some(own) = own_field(field) {
@@ -3079,6 +3292,9 @@ impl Extension for Proxies {
         }
         for switch in switches_of(&self.hosted, &self.declaration) {
             r.switch(switch)?;
+        }
+        for decl in &self.declaration.arrangements {
+            r.arrangement(keep(decl.id.clone()), decl.hidden.clone())?;
         }
         if let Some(make) = &self.make {
             for format in formats_of(&self.hosted, &self.declaration, make) {
@@ -3255,8 +3471,15 @@ impl Registrar {
             if declaration.sizes {
                 return Err(outside("sizes"));
             }
+            if declaration.comment_buttons {
+                return Err(outside("comment_buttons"));
+            }
             if declaration.opacity {
                 return Err(outside("opacity"));
+            }
+            // It has no attendant, so nobody could ever ask for one.
+            if !declaration.arrangements.is_empty() {
+                return Err(outside("arrangements"));
             }
         }
         // The names of its own tables, and the codes it may fail with.
@@ -3317,6 +3540,7 @@ impl Registrar {
             read: Mutex::default(),
             marks: declaration.marks,
             sizes: declaration.sizes,
+            comment_buttons: declaration.comment_buttons,
             opacity: declaration.opacity,
             commands: (declaration.commands.iter())
                 .map(|c| c.id.clone())
@@ -3556,6 +3780,26 @@ impl Registrar {
             }
             switches.push(id);
         }
+        let mut arrangements: Vec<&str> = Vec::new();
+        for decl in &declaration.arrangements {
+            let id = decl.id.as_str();
+            if !is_id(id) {
+                return Err(Error::new("point.name")
+                    .arg("point", "arrangement")
+                    .arg("name", id)
+                    .arg("source", name));
+            }
+            let first = (self.arrangement_source(id))
+                .or_else(|| arrangements.contains(&id).then_some(name));
+            if let Some(first) = first {
+                return Err(Error::new("point.taken")
+                    .arg("point", "arrangement")
+                    .arg("name", id)
+                    .arg("first", first)
+                    .arg("second", name));
+            }
+            arrangements.push(id);
+        }
         let mut panels: Vec<&str> = Vec::new();
         for decl in &declaration.panels {
             let id = decl.id.as_str();
@@ -3575,6 +3819,14 @@ impl Registrar {
                     .arg("name", id)
                     .arg("first", first)
                     .arg("second", name));
+            }
+            if decl.place == wire::PanelPlace::Structure {
+                let two = (declaration.panels.iter().take(panels.len()))
+                    .any(|before| before.place == decl.place);
+                if two || !origin.native() {
+                    return Err(crate::extension::no_place(id, name));
+                }
+                self.structure_free(id, name)?;
             }
             panel::check_title(name, decl)?;
             for context in &decl.contexts {
@@ -3645,6 +3897,12 @@ impl Registrar {
                 wire::PlacePoint::Tool => ("tool", &tools),
                 wire::PlacePoint::Check => ("check", &checks),
                 wire::PlacePoint::Panel => ("panel", &panels),
+                _ => {
+                    return Err(Error::new("extension.failed").arg("id", name).arg(
+                        "reason",
+                        format!("a point this View does not know, of `{}`", place.id),
+                    ));
+                }
             };
             let id = place.id.as_str();
             let again = (declaration.places.iter().take(at))
@@ -3822,6 +4080,10 @@ impl Session {
     pub(crate) fn tell_guests(&self, window: WindowId, news: fn(u64) -> wire::Request) {
         for hosted in &self.listing.guests {
             if hosted.origin == Origin::Outside && !self.extension_on(hosted.id) {
+                continue;
+            }
+            // Of the tab Differences only View's own extensions are told.
+            if hosted.origin != Origin::BuiltIn && self.is_differences(window) {
                 continue;
             }
             let mut reach = Look {

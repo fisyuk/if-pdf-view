@@ -24,7 +24,7 @@ use crate::keys::{Key, Mods};
 use crate::session::Kind;
 use crate::session::meter::{Live, METER, MeterMark, MeterMode};
 use crate::units::{Units, length};
-use crate::{Arrangement, Error, MISREGISTRATION, View};
+use crate::{Arrangement, Error, MISREGISTRATION, View, ViewKind};
 use ifpdf_view_extension as wire;
 use ifpdf_view_meter::{area_block, points_block};
 
@@ -67,10 +67,11 @@ fn of_guest(rows: Vec<wire::Content>) -> Vec<Content> {
             label: text(label),
             run: None,
         },
-        wire::Content::Meter { text: value, area } => Content::Meter {
+        wire::Content::Meter { text: value, area } => ViewKind::Meter {
             text: text(value),
             area: area.map(text),
-        },
+        }
+        .into(),
         wire::Content::Rule => Content::Rule,
         wire::Content::List(rows) => Content::List(of_guest(rows)),
         other => panic!("not the pop-up's: {other:?}"),

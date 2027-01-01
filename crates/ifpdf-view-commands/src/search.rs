@@ -48,6 +48,7 @@ fn busy(kind: Kind) -> bool {
         | Kind::Meter
         | Kind::Original
         | Kind::Coverage
+        | Kind::Differences
         | Kind::Search
         | Kind::Frame
         | Kind::Geometry
@@ -105,6 +106,7 @@ impl Session {
     /// coverage goes with them, by the same rule.
     pub(crate) fn stop_searches(&mut self) {
         self.stop_check();
+        self.stop_differences();
         for window in self.windows.clone() {
             self.stop_blocks(window);
         }
@@ -164,7 +166,7 @@ impl Session {
     /// What a window's searches and its frame could not read while the extension that reads its
     /// file was off is asked anew, now that it is on.
     pub(crate) fn searched_anew(&mut self, window: WindowId) {
-        let off = crate::Error::of_one_off;
+        let off = crate::error::of_one_off;
         let Some(view) = self.views.get_mut(&window) else {
             return;
         };
@@ -189,7 +191,8 @@ impl Session {
     /// reads its file was off and taken once it is on again counts as stopped, so the piece is asked
     /// anew: [`Session::searched_anew`] came before it.
     pub(super) fn in_time(&self, window: WindowId, result: JobResult) -> JobResult {
-        let off = matches!(&result, Err(JobError::Failed(error)) if error.of_one_off());
+        let off =
+            matches!(&result, Err(JobError::Failed(error)) if crate::error::of_one_off(error));
         let document = self.views.get(&window).and_then(|view| view.document);
         let on = (document.and_then(|id| self.documents.get(&id)))
             .and_then(|open| open.document.format())

@@ -12,7 +12,8 @@
 //! page's painted edges (`edge.rs`). And the tree of the forms placed on a page with their layout
 //! data, which the Objects drawer shows (`layout.rs`). And the total coverage of a whole page at
 //! the measurement resolution, by which the places over the limit are marked at any zoom
-//! (`sums.rs`).
+//! (`sums.rs`). And the places where two pages differ, which `ifpdf-view-compare` finds, as a mask of a
+//! tile.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -29,6 +30,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ifpdf_host::Cancel;
+use ifpdf_view_compare::{Side, Unlike};
 use ifpdf_view_drawing::{Region, Tile, tile_cells, tile_region};
 
 mod curve;
@@ -395,6 +397,51 @@ pub fn overlap(tile: &Tile, what: &Overlap) -> Vec<u8> {
     counts
 }
 
+/// What a marking of the places where two pages differ is made with.
+///
+#[derive(Clone, Debug)]
+pub struct Differ {
+    /// What the comparison found of the two pages, by pair of inks.
+    pub unlike: Arc<Unlike>,
+    /// Which of the two pages is marked.
+    pub side: Side,
+    /// The pairs of inks shown, in the order of the comparison.
+    pub shown: Vec<bool>,
+    /// The resolution of the comparison.
+    pub ppi: u32,
+    /// How many pixels further the marks reach in a picture coarser than the comparison, so that a
+    /// small one is seen.
+    pub grow: u32,
+}
+
+/// Of one comparison, by its address: its pixels are too many to compare.
+impl PartialEq for Differ {
+    fn eq(&self, other: &Differ) -> bool {
+        Arc::ptr_eq(&self.unlike, &other.unlike)
+            && (self.side, self.ppi, self.grow) == (other.side, other.ppi, other.grow)
+            && self.shown == other.shown
+    }
+}
+
+impl Eq for Differ {}
+
+/// The pixels of `tile` where the two pages differ, a byte a pixel of its region: 1 where the first
+/// page alone has an ink, 2 where the second has, 0 elsewhere. Its plates are not read.
+pub fn differ(tile: &Tile, what: &Differ) -> Vec<u8> {
+    let Region {
+        x,
+        y,
+        width,
+        height,
+    } = tile.region;
+    let grow = match tile.key.ppi < what.ppi {
+        true => what.grow,
+        false => 0,
+    };
+    let region = [x, y, x + width, y + height];
+    (what.unlike).mask(what.side, region, tile.key.ppi, &what.shown, grow)
+}
+
 /// What a picture is marked by: the one tool that is on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Marks {
@@ -404,17 +451,20 @@ pub enum Marks {
     Weak(Weak),
     /// The places where inks lie over each other.
     Overlap(Overlap),
+    /// The places where two pages differ.
+    Differ(Differ),
 }
 
 impl Marks {
     /// The mask of `tile`, a byte a pixel of its region: [`over`]'s or [`weak`]'s, 255 at a
-    /// marked pixel and 0 elsewhere, or [`overlap`]'s, the pixel's number of inks. Which bytes take
-    /// a color, the look says (`ifpdf_view_drawing::Look`).
+    /// marked pixel and 0 elsewhere, or [`overlap`]'s, the pixel's number of inks, or [`differ`]'s,
+    /// the page that has more. Which bytes take a color, the look says (`ifpdf_view_drawing::Look`).
     pub fn mask(&self, tile: &Tile) -> Vec<u8> {
         match self {
             Marks::Over(what) => over(tile, what),
             Marks::Weak(what) => weak(tile, what),
             Marks::Overlap(what) => overlap(tile, what),
+            Marks::Differ(what) => differ(tile, what),
         }
     }
 }

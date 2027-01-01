@@ -16,9 +16,11 @@
 //! while open. What a setting does is under an icon after its control,
 //! a state in a line under it; Escape closes the open box first ([`hears`]).
 
-use std::mem::{Discriminant, discriminant};
+use std::mem::Discriminant;
 use std::time::Instant;
 
+use ifpdf_ui::look;
+use ifpdf_ui::look::size::{BUTTON, CORNERS_CELL, GAP, GAP_LARGE, GAP_SMALL, LINE, by_text};
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::{
     APP_EXTENSION, APP_EXTENSIONS, APP_SETTINGS, Chord, Content, DISPLAY_CALIBRATE, DisplayShown,
@@ -43,7 +45,7 @@ use masonry::properties::{ContentColor, Gap, Padding};
 use masonry::widgets::{Checkbox, Flex, Label};
 use tracing::{Span, trace_span};
 
-use crate::content::{self, Bound, ROW_GAP, Read};
+use crate::content::{self, Bound, ROW_GAP, Read, run_of};
 #[cfg(target_os = "macos")]
 use crate::frame::typed_into;
 use crate::frame::{
@@ -56,24 +58,24 @@ use crate::shortcuts_page::{self, KeysFocus, Page};
 use crate::view::Tree;
 use crate::widgets::amount::{Amount, AmountAct, Typed};
 use crate::widgets::choice::{Choice, Fill};
+use crate::widgets::combo_box::{ComboAct, ComboBox};
 use crate::widgets::elided::Elided;
 use crate::widgets::explain::{Explain, ExplainAct};
-use crate::widgets::ink_row::RowAct;
+use crate::widgets::list_row::RowAct;
 use crate::widgets::listing::{Lay, Listing};
 use crate::widgets::menu_bar::Row;
 use crate::widgets::ring;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::tool_menu::Closed;
-use crate::widgets::zoom_field::{ZoomAct, ZoomField, opens_list};
 
 /// The window's first inner size and its least: as wide as the row of View's own tabs in
 /// Russian with the updates, in one line, with a reserve for the systems' fonts; a
 /// program whose extensions have tabs in the row is as wide as [`size`] says.
 ///
 ///
-pub(crate) const SIZE: (f64, f64) = (760.0, 670.0);
+pub(crate) const SIZE: (f64, f64) = (by_text(760.0), 670.0);
 /// The width with an extension's tab in the row.
-pub(crate) const WIDER: f64 = 860.0;
+pub(crate) const WIDER: f64 = by_text(860.0);
 
 /// The window's first inner size and its least, by the tabs in its row.
 pub(crate) fn size(session: &Session) -> (f64, f64) {
@@ -83,26 +85,26 @@ pub(crate) fn size(session: &Session) -> (f64, f64) {
 }
 
 /// The layout's colors.
-pub(crate) const WINDOW: Color = Color::from_rgb8(0x2a, 0x2a, 0x2a);
-const TEXT: Color = Color::from_rgb8(0xdd, 0xdd, 0xdd);
-const CURRENT: Color = Color::from_rgb8(0x3d, 0x5f, 0x9e);
-const CURRENT_TEXT: Color = Color::WHITE;
-const RULE: Color = Color::from_rgb8(0x3d, 0x3d, 0x3d);
-const HOVER: Color = Color::from_rgb8(0x35, 0x35, 0x35);
+pub(crate) const WINDOW: Color = look::color::WINDOW;
+const TEXT: Color = look::color::TEXT;
+const CURRENT: Color = look::color::CHOSEN;
+const CURRENT_TEXT: Color = look::color::ON_CHOSEN;
+const RULE: Color = look::color::RULE;
+const HOVER: Color = look::color::settings::HOVER;
 
 /// The tab row's room around the tabs, a tab's height, its text's room on each side and the gap
 /// between tabs; the row's height with its rule (the layout's).
-const ROW_PAD_X: f64 = 12.0;
-const ROW_PAD_Y: f64 = 8.0;
-const TAB: f64 = 24.0;
-const TAB_PAD: f64 = 8.0;
-const TAB_GAP: f64 = 4.0;
-const ROW: f64 = 2.0 * ROW_PAD_Y + TAB + 1.0;
+const ROW_PAD_X: f64 = GAP_LARGE;
+const ROW_PAD_Y: f64 = GAP;
+const TAB: f64 = BUTTON;
+const TAB_PAD: f64 = GAP;
+const TAB_GAP: f64 = GAP_SMALL;
+const ROW: f64 = 2.0 * ROW_PAD_Y + TAB + LINE.get();
 /// The body's room.
 const BODY_PAD_X: f64 = 18.0;
 const BODY_PAD_Y: f64 = 14.0;
 /// Between the head's button back and the extension's name.
-const HEAD_GAP: f64 = 12.0;
+const HEAD_GAP: f64 = GAP_LARGE;
 
 pub(crate) const ROOT: WidgetTag<SettingsRoot> = WidgetTag::named("settings root");
 pub(crate) const TABS: WidgetTag<TabRow> = WidgetTag::named("settings tabs");
@@ -110,7 +112,7 @@ pub(crate) const TABS: WidgetTag<TabRow> = WidgetTag::named("settings tabs");
 pub(crate) const HEAD: WidgetTag<Flex> = WidgetTag::named("settings head");
 pub(crate) const BODY: WidgetTag<Flex> = WidgetTag::named("settings body");
 /// The room over and under the switch.
-const PART_PAD_Y: f64 = 8.0;
+const PART_PAD_Y: f64 = GAP;
 /// The box the body scrolls in.
 pub(crate) const SCROLL: WidgetTag<Scroll<Flex>> = WidgetTag::named("settings scroll");
 
@@ -130,7 +132,7 @@ pub(crate) struct Tab {
 impl Tab {
     fn new(tab: SettingsTab, text: String, current: bool) -> Tab {
         let color = if current { CURRENT_TEXT } else { TEXT };
-        let label = NewWidget::new(Label::new(text.clone())).with_props(ContentColor::new(color));
+        let label = NewWidget::new(look::label(text.clone())).with_props(ContentColor::new(color));
         Tab {
             label: label.to_pod(),
             tab,
@@ -261,7 +263,7 @@ impl Widget for Tab {
         painter: &mut Painter<'_>,
     ) {
         let area = ctx.content_box();
-        let shape = RoundedRect::from_rect(area, 5.0);
+        let shape = RoundedRect::from_rect(area, CORNERS_CELL);
         if self.current {
             painter.fill(shape, CURRENT).draw();
         } else if ctx.is_hovered() {
@@ -413,7 +415,7 @@ impl Widget for TabRow {
         painter: &mut Painter<'_>,
     ) {
         let size = ctx.content_box().size();
-        let rule = Rect::new(0.0, size.height - 1.0, size.width, size.height);
+        let rule = Rect::new(0.0, size.height - LINE.get(), size.width, size.height);
         painter.fill_rect(rule, RULE);
     }
 
@@ -1070,7 +1072,7 @@ fn in_hand(tree: &mut impl Tree, bound: &[(WidgetId, Bound)]) -> InHand {
             Bound::Amount { .. } => (false, field.downcast::<Amount>().widget.typing()),
             Bound::Field { .. } => (false, field.downcast::<Typed>().widget.typing()),
             Bound::Entry { .. } | Bound::Pick => {
-                let field = field.downcast::<ZoomField>();
+                let field = field.downcast::<ComboBox>();
                 (field.widget.list().is_some(), field.widget.typing())
             }
             _ => (false, false),
@@ -1085,7 +1087,7 @@ fn in_hand(tree: &mut impl Tree, bound: &[(WidgetId, Bound)]) -> InHand {
 /// What tells a control of the body from the others when the body is built anew: the kind of its
 /// binding and the command it runs, for a choice from a list that of the first row that runs one, for a
 /// segmented choice that of its first segment, whose binding is right after its own.
-type Control = (Discriminant<Bound>, Option<String>);
+type Control = ((Discriminant<Bound>, &'static str), Option<String>);
 
 /// The controls of `bound`, the bindings of `content`, in their order.
 fn controls(texts: &Texts, content: &Content, bound: &[(WidgetId, Bound)]) -> Vec<Control> {
@@ -1093,7 +1095,7 @@ fn controls(texts: &Texts, content: &Content, bound: &[(WidgetId, Bound)]) -> Ve
     slots(texts, content, &mut all);
     let mut picks = all.iter().filter_map(|slot| match slot {
         Slot::Pick(_, rows) => Some(rows.iter().find_map(|row| match row {
-            Row::Run { run, .. } => Some(run.id.clone()),
+            Row::Run { run, .. } => run_of(run).map(|run| run.id.clone()),
             _ => None,
         })),
         _ => None,
@@ -1113,7 +1115,7 @@ fn controls(texts: &Texts, content: &Content, bound: &[(WidgetId, Bound)]) -> Ve
                 | Bound::Entry { run, .. } => Some(run.id.clone()),
                 _ => None,
             };
-            (discriminant(bound), command)
+            (bound.kind(), command)
         })
         .collect()
 }
@@ -1252,7 +1254,7 @@ pub(crate) fn act(
         if let Some(row) = state.menu.closed() {
             tree.focus(row);
         }
-        return run.clone().map(Input::Run);
+        return run.as_ref().and_then(run_of).cloned().map(Input::Run);
     }
     let part =
         (state.switch.as_ref()).and_then(|switch| switch.ids.iter().position(|id| *id == widget));
@@ -1284,24 +1286,24 @@ pub(crate) fn act(
             None
         }
         Bound::Run(run) => Some(Input::Run(run)),
-        Bound::Pick => match *action.downcast::<ZoomAct>().ok()? {
-            ZoomAct::List(run) => Some(Input::Run(run)),
+        Bound::Pick => match *action.downcast::<ComboAct>().ok()? {
+            ComboAct::List(run) => run_of(&run).cloned().map(Input::Run),
             _ => None,
         },
         Bound::Entry { .. } => {
-            let (text, left) = match *action.downcast::<ZoomAct>().ok()? {
-                ZoomAct::Entered(text) => (text, false),
-                ZoomAct::Left(text) => {
+            let (text, left) = match *action.downcast::<ComboAct>().ok()? {
+                ComboAct::Entered(text) => (text, false),
+                ComboAct::Left(text) => {
                     state.field = state.field.filter(|field| *field != widget);
                     (text?, true)
                 }
-                ZoomAct::List(run) => return Some(Input::Run(run)),
-                ZoomAct::Focused => {
+                ComboAct::List(run) => return run_of(&run).cloned().map(Input::Run),
+                ComboAct::Focused => {
                     state.field = Some(widget);
                     state.focused = Some(widget);
                     return None;
                 }
-                ZoomAct::Escape | ZoomAct::Pressed => return None,
+                ComboAct::Escape | ComboAct::Pressed => return None,
             };
             asked_by(typed_run(bound, &text, left))
         }
@@ -1338,7 +1340,7 @@ pub(crate) fn act(
                 let secondary = click.secondary || (click.control && cfg!(target_os = "macos"));
                 match context.filter(|_| secondary) {
                     Some(context) => Some(Input::Run(context)),
-                    None => content::clicked(click, run, branch, (eye, fold)),
+                    None => content::clicked(click, run, branch, (eye, fold)).map(Input::from),
                 }
             }
             RowAct::Focused => {
@@ -1394,7 +1396,10 @@ pub(crate) fn takes_key(state: &State, chord: Chord) -> Option<WidgetId> {
         let mut bound = state.bound.iter();
         bound.any(|(id, bound)| id == field && matches!(bound, Bound::Entry { .. }))
     };
-    state.field.filter(|_| opens_list(chord)).filter(entry)
+    state
+        .field
+        .filter(|_| crate::keys::opens_list(chord))
+        .filter(entry)
 }
 
 /// A key the window's field in use gives away before the window's widgets see it: the one that opens
@@ -1406,12 +1411,12 @@ pub(crate) fn gives_key(
     bound: impl Fn(Chord) -> bool,
 ) -> Option<(Chord, KeyEvent)> {
     if state.page.as_ref().is_some_and(Page::is_naming) {
-        return field_chord(event, bound, ifpdf_view_commands::Platform::current());
+        return field_chord(event, bound, ifpdf_ui::press::Platform::current());
     }
     state.field?;
     (crate::keys::of(event).filter(|(chord, _)| takes_key(state, *chord).is_some()))
         .or_else(|| stepped(of_field(state.bound(), state.field), event))
-        .or_else(|| field_chord(event, bound, ifpdf_view_commands::Platform::current()))
+        .or_else(|| field_chord(event, bound, ifpdf_ui::press::Platform::current()))
 }
 
 /// What the window does with a key before its widgets.
@@ -1727,7 +1732,7 @@ fn set_in_place(
                 Slot::Pick(given, rows) => {
                     let (given, rows) = (given.clone(), rows.clone());
                     tree.edit_id(id, |mut widget| {
-                        ZoomField::set_chosen(&mut widget.downcast(), given, rows);
+                        ComboBox::set_chosen(&mut widget.downcast(), given, rows);
                     });
                 }
                 Slot::Toggle(on, _) => {
@@ -1742,7 +1747,7 @@ fn set_in_place(
                 }
                 Slot::Entry(text, ..) => {
                     tree.edit_id(id, |mut widget| {
-                        ZoomField::set_given(&mut widget.downcast::<ZoomField>(), text);
+                        ComboBox::set_given(&mut widget.downcast::<ComboBox>(), text);
                     });
                 }
                 Slot::Stepped(text, _) => {
@@ -1785,7 +1790,7 @@ mod tests {
         WindowEvent,
     };
     use masonry::dpi::PhysicalSize;
-    use masonry::kurbo::{Point, Vec2};
+    use masonry::kurbo::{Point, Rect, Vec2};
     use masonry::widgets::{Checkbox, Label};
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::json;
@@ -1798,14 +1803,15 @@ mod tests {
     use crate::frame::tests::{Dye, kept_methods};
     use crate::shell::Shell;
     use crate::shortcuts_page::Page;
-    use crate::testing::{default_property_set, options, reader};
+    use crate::testing::{SettingsBench, default_property_set, options, reader};
     use crate::view::tests::{File, Stub};
     use crate::widgets::amount::{Amount, Typed};
     use crate::widgets::choice::Segment;
     use crate::widgets::elided::Elided;
-    use crate::widgets::pair::GAP;
     use crate::widgets::ruler::Ruler;
-    use crate::widgets::tree::IconMark;
+    use crate::widgets::text_edit::TextBox;
+    use ifpdf_ui::pair::GAP;
+    use ifpdf_ui::tree::IconMark;
 
     /// A shell with one empty window (English, the defaults, no disk store) and the Settings
     /// window at its first size, made at `made`, refreshed once; the harness has no display.
@@ -2910,9 +2916,9 @@ mod tests {
     /// The text `area` focused, its text selected, `text` typed, the edit left open.
     fn typed_open(bench: &mut Bench, area: WidgetId, text: &str) {
         assert!(bench.harness.render_root().focus_on(Some(area)));
-        bench
-            .harness
-            .edit_widget_with_id(area, |mut area| crate::view::select_all(area.downcast()));
+        bench.harness.edit_widget_with_id(area, |mut area| {
+            crate::widgets::text_edit::select_all(area.downcast())
+        });
         bench.harness.keyboard_type_chars(text);
     }
 
@@ -3660,7 +3666,7 @@ mod tests {
         let field = bench
             .harness
             .get_widget_with_id(found.expect("the field").0);
-        let field = field.downcast::<crate::widgets::zoom_field::ZoomField>();
+        let field = field.downcast::<crate::widgets::combo_box::ComboBox>();
         let area = field.expect("a field").inner().text_area();
         area.expect("its text area")
     }
@@ -3914,6 +3920,202 @@ mod tests {
         assert_eq!(bench.ran(), [run(SET, brings(35))]);
     }
 
+    /// The box of the text field `area` in `widget`, itself or one inside it, in the window.
+    fn box_around(widget: WidgetRef<'_, dyn Widget>, area: WidgetId) -> Option<Rect> {
+        let children = widget.children();
+        if widget.downcast::<TextBox>().is_some() && children.iter().any(|one| one.id() == area) {
+            let ctx = widget.ctx();
+            return Some((ctx.window_transform()).transform_rect_bbox(ctx.border_box()));
+        }
+        children.iter().find_map(|child| box_around(*child, area))
+    }
+
+    /// The part of the form in view and the box of `widget`: of a text area the field around it.
+    fn in_form(settings: &mut SettingsBench<'_>, widget: WidgetId) -> (Rect, Rect) {
+        let (harness, _) = settings.parts();
+        let view = harness.get_widget(SCROLL).id();
+        let view = crate::testing::rect_in(harness, view);
+        let field = box_around(harness.root_widget().as_dyn(), widget);
+        (
+            view,
+            field.unwrap_or_else(|| crate::testing::rect_in(harness, widget)),
+        )
+    }
+
+    /// The window made so low, and the form so scrolled, that the upper edge of the part in view,
+    /// or the lower, runs through the middle of the box of `widget`.
+    fn cut(settings: &mut SettingsBench<'_>, widget: WidgetId, upper: bool) {
+        let high = |settings: &mut SettingsBench<'_>, high: f64| {
+            let size = PhysicalSize::new(SIZE.0 as u32, high.round() as u32);
+            let (harness, _) = settings.parts();
+            (harness.render_root()).handle_window_event(WindowEvent::Resize(size));
+            settings.settle_all();
+        };
+        let turn = |settings: &mut SettingsBench<'_>, by: f64| {
+            let (view, _) = in_form(settings, widget);
+            let (harness, _) = settings.parts();
+            harness.mouse_move(view.center());
+            harness.mouse_wheel(Vec2::new(0.0, by));
+            settings.settle_all();
+        };
+        high(settings, SIZE.1);
+        turn(settings, 10_000.0);
+        let (view, field) = in_form(settings, widget);
+        let around = SIZE.1 - view.height();
+        if upper {
+            high(settings, around + 80.0);
+            let (view, field) = in_form(settings, widget);
+            turn(settings, view.y0 - field.center().y);
+        } else {
+            high(settings, around + field.center().y - view.y0);
+        }
+        let (view, field) = in_form(settings, widget);
+        let edge = if upper { view.y0 } else { view.y1 };
+        assert!(
+            field.y0 + 4.0 < edge && edge < field.y1 - 4.0,
+            "cut: {field:?} in {view:?}"
+        );
+    }
+
+    #[track_caller]
+    fn whole(settings: &mut SettingsBench<'_>, widget: WidgetId) {
+        let (view, field) = in_form(settings, widget);
+        assert!(
+            view.y0 <= field.y0 + 0.5 && field.y1 <= view.y1 + 0.5,
+            "{field:?} in {view:?}"
+        );
+    }
+
+    /// the control whose value an arrow changes comes into view though the focus stays on
+    /// it: a stepped field cut by the upper edge and by the lower one, at the end of its range too.
+    /// A text that has lent its keys to its menu stays where it is, and so does what is under an
+    /// open list.
+    #[test]
+    fn a_stepped_field_cut_by_the_edge_comes_into_view() {
+        use ifpdf_view_commands::Key;
+
+        use crate::testing::{Found, bench_at};
+
+        const SET: &str = Dye::SET;
+        let mut registrar = Registrar::new();
+        let view = ViewWithout(&["view.opacity"]);
+        registrar.add(&view).expect("View registers");
+        (registrar.guest_module(Dye::made().0)).expect("the dye");
+        let mut bench = bench_at("View", registrar, Arc::new(Stub), (900, 600), 1.0, None);
+        bench.run("app.settings", json!({ "tab": "methods" }));
+        bench.ran();
+        let brings = |percent: u8| json!({ "method": "flexo", "percent": percent });
+        let number = |settings: &SettingsBench<'_>| -> Vec<Found> {
+            settings.find(SET, &json!({ "method": "flexo" }))
+        };
+        let shows = |settings: &mut SettingsBench<'_>, field: Found| -> String {
+            let (harness, _) = settings.parts();
+            let area = harness.get_widget_with_id(field.widget());
+            assert!(area.ctx().is_focus_target(), "the focus stays");
+            let area = area.downcast::<crate::widgets::text_edit::TextEdit>();
+            area.expect("a text area").inner().text()
+        };
+
+        let mut settings = bench.settings().expect("it is open");
+        let list = settings.with_list(SET, &brings(50))[0];
+        settings.open_list(list);
+        let row = settings.find(SET, &brings(50))[0];
+        settings.click(row);
+        let field = number(&settings)[0];
+        settings.click(field);
+
+        for (upper, stepped) in [(true, "49"), (false, "48")] {
+            cut(&mut settings, field.widget(), upper);
+            settings.key(Key::Down);
+            assert_eq!(shows(&mut settings, field), stepped);
+            whole(&mut settings, field.widget());
+        }
+
+        // The end of the range: the number stays, and the field comes all the same.
+        cut(&mut settings, field.widget(), false);
+        settings.key_by(Key::Up, true);
+        for _ in 0..5 {
+            settings.key_by(Key::Up, true);
+        }
+        assert_eq!(shows(&mut settings, field), "99");
+        cut(&mut settings, field.widget(), true);
+        settings.key(Key::Up);
+        assert_eq!(shows(&mut settings, field), "99");
+        whole(&mut settings, field.widget());
+
+        // The text's menu, opened by a press on what is in view of the field.
+        cut(&mut settings, field.widget(), false);
+        let (view, was) = in_form(&mut settings, field.widget());
+        let (harness, _) = settings.parts();
+        harness.mouse_move((was.center().x, (was.y0 + view.y1) / 2.0));
+        harness.mouse_button_press(Some(PointerButton::Secondary));
+        harness.mouse_button_release(Some(PointerButton::Secondary));
+        settings.settle_all();
+        let lent = |settings: &mut SettingsBench<'_>| {
+            let (harness, _) = settings.parts();
+            crate::keys::lent(&*harness)
+        };
+        assert!(lent(&mut settings).is_some(), "its menu is open");
+        settings.key(Key::Down);
+        assert_eq!(in_form(&mut settings, field.widget()).1, was, "the menu's");
+        settings.key(Key::Escape);
+        assert!(lent(&mut settings).is_none(), "closed");
+
+        // The list of the choice beside it, opened by a press on its arrow.
+        let list = settings.with_list(SET, &brings(99))[0];
+        cut(&mut settings, list.widget(), false);
+        let (view, was) = in_form(&mut settings, list.widget());
+        let (harness, _) = settings.parts();
+        harness.mouse_move((was.x1 - 8.0, (was.y0 + view.y1) / 2.0));
+        harness.mouse_button_press(Some(PointerButton::Primary));
+        harness.mouse_button_release(Some(PointerButton::Primary));
+        settings.settle_all();
+        assert!(
+            !settings.find(SET, &brings(50)).is_empty(),
+            "the list is open"
+        );
+        settings.key(Key::Down);
+        assert_eq!(in_form(&mut settings, list.widget()).1, was, "the list's");
+    }
+
+    /// a choice of segments as well, whose segment an arrow chooses.
+    #[test]
+    fn a_choice_cut_by_the_edge_comes_into_view() {
+        use ifpdf_view_commands::Key;
+
+        use crate::testing::bench_at;
+        use crate::widgets::choice::Choice;
+
+        fn choice(widget: WidgetRef<'_, dyn Widget>) -> Option<WidgetId> {
+            if widget.downcast::<Choice>().is_some() {
+                return Some(widget.id());
+            }
+            widget.children().into_iter().find_map(choice)
+        }
+
+        let mut registrar = Registrar::new();
+        (registrar.add(&ViewExtension)).expect("View registers");
+        registrar
+            .guest_module(Arc::new(|| Box::new(Colored(Own("sample", "Sample Dots")))))
+            .expect("the module's registers");
+        let mut bench = bench_at("View", registrar, Arc::new(Stub), (900, 600), 1.0, None);
+        // The form with no row above the choice, on every system.
+        bench.shell.session_mut().set_platform(Platform::Linux);
+        bench.run("app.settings", json!({ "tab": "color" }));
+        bench.ran();
+        let mut settings = bench.settings().expect("it is open");
+        let (harness, _) = settings.parts();
+        let scroll = harness.get_widget(SCROLL);
+        let choice = choice(scroll.as_dyn()).expect("the module's choice");
+        assert!(crate::frame::Focus::focus(harness, choice), "it takes it");
+        // By the upper edge: with no row above it, a part in view that ends in its middle is lower
+        // than it is with its ring. The pointer stands on an explanation's icon here, and the note
+        // finds no room beside it: it must not take the pointer from the icon.
+        cut(&mut settings, choice, true);
+        settings.key(Key::Right);
+        whole(&mut settings, choice);
+    }
+
     /// The tabs of extensions: two of the tests' own, `first` and `second`, what each keeps
     /// in the test's hand.
     mod offered {
@@ -3930,8 +4132,8 @@ mod tests {
         use super::super::BODY;
         use super::*;
         use crate::view::Tree;
+        use crate::widgets::combo_box::ComboBox;
         use crate::widgets::text_edit::TextBox;
-        use crate::widgets::zoom_field::ZoomField;
 
         type Kept = Arc<Mutex<Value>>;
 
@@ -4224,7 +4426,7 @@ mod tests {
         /// The text area of the field that runs `command`.
         fn area(bench: &Bench, command: &str) -> WidgetId {
             let field = bench.harness.get_widget_with_id(control(bench, command));
-            let field = field.downcast::<ZoomField>().expect("a field");
+            let field = field.downcast::<ComboBox>().expect("a field");
             field.inner().text_area().expect("its text area")
         }
 
@@ -5279,6 +5481,77 @@ mod tests {
             let node = node.expect("an accessibility node");
             let label = node.data().label().unwrap_or_default().to_string();
             (node.data().role(), label, node.data().toggled())
+        }
+
+        /// the two rows of where files go, as the window shows them and a screen reader hears
+        /// them: the words of the second follow the first at once, its chosen place does not change.
+        #[test]
+        fn the_words_of_the_second_row_of_files_follow_the_first() {
+            /// The options of the two rows, and what each says: its words, whether it is chosen.
+            type Rows = Vec<(Vec<WidgetId>, Vec<(String, bool)>)>;
+            fn rows(bench: &mut Bench) -> Rows {
+                let bound = bench.state.bound.iter();
+                let choices = bound.filter(|(_, bound)| *bound == Bound::Choice);
+                let choices: Vec<WidgetId> = choices.map(|(widget, _)| *widget).collect();
+                let mut rows = Vec::new();
+                for row in choices {
+                    let label = heard(bench, row).1;
+                    if !NAMES.iter().any(|name| label.starts_with(name)) {
+                        continue;
+                    }
+                    let widget = bench.harness.get_widget_with_id(row);
+                    let options: Vec<_> = widget.children().iter().map(|one| one.id()).collect();
+                    let told = options.iter().map(|one| {
+                        let (_, label, toggled) = heard(bench, *one);
+                        (label, toggled == Some(Toggled::True))
+                    });
+                    let told = told.collect();
+                    rows.push((options, told));
+                }
+                rows
+            }
+            const NAMES: [&str; 4] = [
+                "Open Files",
+                "Open Files from Other Programs",
+                "Открывать файлы",
+                "Открывать файлы из других программ",
+            ];
+            let mut bench = bench();
+            open(&mut bench, json!({ "tab": "view" }));
+            for (language, first, [same_tab, same_window]) in [
+                (
+                    "en",
+                    ["In a New Tab", "In a New Window"],
+                    ["In the Same Tab", "In the Same Window"],
+                ),
+                (
+                    "ru",
+                    ["В новой вкладке", "В новом окне"],
+                    ["В той же вкладке", "В том же окне"],
+                ),
+            ] {
+                let speaks = run("app.language", json!({ "language": language }));
+                bench.shell.run(bench.window, speaks);
+                for (outside, is_same) in [("new", false), ("same", true)] {
+                    let goes = run("app.files.outside", json!({ "in": outside }));
+                    bench.shell.run(bench.window, goes);
+                    round(&mut bench);
+                    for (at, same) in [(1, same_window), (0, same_tab)] {
+                        let option = rows(&mut bench)[0].0[at];
+                        click(&mut bench, option);
+                        round(&mut bench);
+                        let told: Vec<_> = rows(&mut bench).into_iter().map(|row| row.1).collect();
+                        let named = |name: &str, on| (name.to_string(), on);
+                        let meant = [
+                            vec![named(first[0], at == 0), named(first[1], at == 1)],
+                            vec![named(same, is_same), named(first[at], !is_same)],
+                        ];
+                        assert_eq!(told, meant, "{language}, {outside}, {at}");
+                        let stored = bench.shell.session().files_outside().name();
+                        assert_eq!(stored, outside);
+                    }
+                }
+            }
         }
 
         /// The tab opens with Keyboard; each half takes the pointer, an arrow goes to the other, the

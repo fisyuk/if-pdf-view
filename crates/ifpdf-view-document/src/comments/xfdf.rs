@@ -94,6 +94,8 @@ struct Walk {
     root: bool,
     /// Within `annots`.
     annots: bool,
+    /// The elements met in it.
+    met: usize,
     annotation: Option<Annotation>,
 }
 
@@ -104,6 +106,8 @@ const CONTENTS: usize = 4;
 
 /// An annotation while its element is open.
 struct Annotation {
+    /// Its place among the elements in `annots`, from 1.
+    nth: usize,
     /// None of a kind that is no comment.
     dict: Option<Dict>,
     page: Option<usize>,
@@ -143,7 +147,8 @@ impl Walk {
                 if !making.another() {
                     return false;
                 }
-                self.annotation = Some(annotation(local, tag));
+                self.met += 1;
+                self.annotation = Some(annotation(local, tag, self.met));
             }
             depth => {
                 let Some(annotation) = &mut self.annotation else {
@@ -219,7 +224,7 @@ impl Annotation {
         if !text.is_empty() {
             dict.insert(Name::new(&b"Contents"[..]), string(&text));
         }
-        making.put(page, dict).is_some()
+        making.put(page, dict, self.nth).is_some()
     }
 }
 
@@ -283,8 +288,9 @@ fn push(text: &mut String, more: &str) {
 }
 
 /// The annotation whose element `tag` begins.
-fn annotation(local: &[u8], tag: &BytesStart<'_>) -> Annotation {
+fn annotation(local: &[u8], tag: &BytesStart<'_>, nth: usize) -> Annotation {
     let mut annotation = Annotation {
+        nth,
         dict: None,
         page: None,
         bad: false,

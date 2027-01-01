@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use ifpdf_view_document::{Document, GivenProfile, ProfileRefused};
-use ifpdf_view_drawing::{PictureProfile, file_sha256, output_key, prepare, simulation_sha256};
+use ifpdf_view_drawing::{PictureProfile, file_sha256, output_key, picture_sha256, prepare};
 use ifpdf_view_extension as wire;
 
 use super::{
@@ -215,7 +215,7 @@ impl Session {
     /// extension gave, and in place of which.
     pub fn simulation_status(&self, window: WindowId) -> Option<Text> {
         let id = self.views.get(&window)?.document?;
-        let Some(PictureProfile::Given { name, file }) = self.picture_profile(id) else {
+        let Some(PictureProfile::Given { name, file, .. }) = self.picture_profile(id) else {
             return None;
         };
         let id = match **file {
@@ -457,7 +457,7 @@ pub(super) fn log_in_force(window: WindowId, by: Option<&str>, document: &Docume
     tracing::info!(
         window = window.0,
         extension = by,
-        in_force = %hex(&simulation_sha256(document)),
+        in_force = %hex(&picture_sha256(document)),
         file = %hex(&file_sha256(document)),
         "the simulation profile"
     );
@@ -472,6 +472,7 @@ fn wire_reason(reason: &ProfileRefused) -> wire::ProfileRefused {
         ProfileRefused::NotCmyk(space) => wire::ProfileRefused::NotCmyk(space.clone()),
         ProfileRefused::NotPrint(class) => wire::ProfileRefused::NotPrint(class.clone()),
         ProfileRefused::NoConversion => wire::ProfileRefused::NoConversion,
+        ProfileRefused::UnknownInks(inks) => wire::ProfileRefused::UnknownInks(*inks),
         // Not whole, and what a later version of the crate may add.
         _ => wire::ProfileRefused::Damaged,
     }

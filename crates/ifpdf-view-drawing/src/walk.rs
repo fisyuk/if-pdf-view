@@ -15,9 +15,9 @@ use crate::{DrawError, LayerChoice, PaintsOut, canceled};
 /// How often a call that waits looks at its own flag.
 const LOOK: Duration = Duration::from_millis(5);
 
-/// What a walk is of: the page, from 1, its layers, the given profile's SHA-256
-/// ([`crate::output_key`]) where the walk depends on it: that of a page of lines alone, whose colors
-/// it turns into samples of the inks, and whether the page is
+/// What a walk is of: the page, from 1, its layers, the SHA-256 of the given profile its plates are
+/// made by ([`crate::plates_key`]) where the walk depends on it: that of a page of lines alone, whose
+/// colors it turns into samples of the inks, and whether the page is
 /// shown by its media box (`Document::by_media`), by which the places of its layers go, and what is
 /// left out of the page. Any other than a page of lines
 /// holds shapes alone, and one serves under every profile.

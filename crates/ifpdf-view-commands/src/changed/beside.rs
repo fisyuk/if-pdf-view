@@ -21,6 +21,8 @@ use crate::jobs::Jobs;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::session) struct BesideFile {
     pub form: BesideForm,
+    /// As it was opened; none: not Unicode.
+    pub path: Option<String>,
     pub name: String,
     pub length: u64,
     pub bytes: Result<Vec<u8>, Closed>,
@@ -156,6 +158,7 @@ impl Neighbors {
             };
             files.push(BesideFile {
                 form: slot.form,
+                path: path.to_str().map(str::to_owned),
                 name: (path.file_name().unwrap_or_default())
                     .to_string_lossy()
                     .into_owned(),

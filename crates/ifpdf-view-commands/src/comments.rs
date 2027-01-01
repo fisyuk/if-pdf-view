@@ -18,6 +18,7 @@ use ifpdf_view_document::comments::{
     Reply, State, Status, VersionOf,
 };
 use ifpdf_view_drawing::CommentArea;
+use ifpdf_view_extension::{ChosenComment, CommentFile};
 
 use super::changed::beside::{BesideFile, Closed};
 use super::timing::{CallLog, JobLog};
@@ -139,6 +140,26 @@ impl Session {
         })
     }
 
+    /// The comment `n`, from 1, of [`Session::comments_told`], as it is told to the extensions with
+    /// buttons for it.
+    pub(crate) fn chosen_comment(&self, window: WindowId, n: usize) -> Option<ChosenComment> {
+        let CommentsTold::Ready { comments, .. } = self.comments_told(window)? else {
+            return None;
+        };
+        let index = n.checked_sub(1)?;
+        let comment = comments.items.get(index)?;
+        let beside = comments.file_of(index).zip(comment.nth);
+        Some(ChosenComment {
+            page: comment.page,
+            name: comment.name.clone(),
+            object: comment.object.filter(|_| beside.is_none()),
+            beside: beside.map(|(file, place)| CommentFile {
+                path: file.path.clone(),
+                place,
+            }),
+        })
+    }
+
     /// The status line's part on the comments of the PDF `window` shows and of the files beside it:
     /// how many there are, with a "+" where a file has more, or that they could not be read; none
     /// while they are read, where there are none and while the extension is off.
@@ -213,7 +234,7 @@ impl Session {
             },
             Err(JobError::Stopped) => return true,
             Err(JobError::Panicked(message)) => failed(message),
-            Err(JobError::Failed(error)) => CommentsState::Failed(error),
+            Err(error) => CommentsState::Failed(error.to_error()),
         };
         self.comments.set(id, state);
         true
@@ -406,12 +427,13 @@ fn beside(
     result: Result<Beside, FileRefused>,
     items: &mut Vec<FileComment>,
 ) -> FileBeside {
-    let name = file.name.clone();
+    let (name, path) = (file.name.clone(), file.path.clone());
     let read = match result {
         Ok(read) => read,
         Err(refused) => {
             return FileBeside {
                 name,
+                path,
                 refused: Some(refused),
                 ..FileBeside::default()
             };
@@ -425,6 +447,7 @@ fn beside(
     });
     let told = FileBeside {
         name,
+        path,
         comments: read.items.len(),
         refused: None,
         version: match read.version {
@@ -445,6 +468,7 @@ fn beside(
         // Nothing of the file prints: it is in no page.
         prints: false,
         reply_to: item.reply_to,
+        nth: Some(item.nth),
         ..comment(&item.comment)
     }));
     told
@@ -475,6 +499,7 @@ fn comment(comment: &Comment) -> FileComment {
         status: comment.status.as_ref().map(status),
         replies: comment.replies.iter().map(reply).collect(),
         reply_to: None,
+        nth: None,
         name: comment.name.clone(),
         object: comment.object,
     }

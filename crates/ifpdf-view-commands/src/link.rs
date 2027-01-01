@@ -75,6 +75,13 @@ impl Stand {
         look: Orientation::UPRIGHT,
     };
 
+    /// The own axes along which both pages move in their windows, `other` standing in `turn` to `own`:
+    /// along another the window has put the page, not the person.
+    pub(crate) fn moving(own: &Place, other: &Place, turn: Orientation) -> [bool; 2] {
+        let [x, y] = across(turn, other.moves);
+        [own.moves[0] && x, own.moves[1] && y]
+    }
+
     /// How `own` stands to `other` now. In one document a place is the same place however each
     /// view is turned; in two they correspond as they stand on the screen. The points in the
     /// middle of the two windows correspond, and along an own axis on which either page fits, the
@@ -88,18 +95,17 @@ impl Stand {
         };
         let [cx, cy] = turn.way(other.center);
         let [mx, my] = turn.way(other.middle);
-        let [other_x, other_y] = across(turn, other.moves);
         let along = |moves: bool, centers: [f64; 2], middles: [f64; 2]| {
             let [own, other] = if moves { centers } else { middles };
             own - other
         };
-        let [own_x, own_y] = own.moves;
+        let [x, y] = Stand::moving(own, other, turn);
         Stand {
             page: number(own.page).saturating_sub(number(other.page)),
             turn,
             shift: [
-                along(own_x && other_x, [own.center[0], cx], [own.middle[0], mx]),
-                along(own_y && other_y, [own.center[1], cy], [own.middle[1], my]),
+                along(x, [own.center[0], cx], [own.middle[0], mx]),
+                along(y, [own.center[1], cy], [own.middle[1], my]),
             ],
             zoom: zoomed(own.scale / other.scale),
             look,
@@ -169,6 +175,8 @@ struct Member<K> {
     alone: bool,
     /// The page the leader's asks of it and it has not.
     missing: Option<i64>,
+    /// A person has set how it stands.
+    hand: bool,
 }
 
 impl<K> Member<K> {
@@ -178,6 +186,7 @@ impl<K> Member<K> {
             stand,
             alone: false,
             missing: None,
+            hand: false,
         }
     }
 }
@@ -219,29 +228,60 @@ impl<K: Copy + Eq> Set<K> {
 #[derive(Clone, Debug)]
 pub(crate) struct Links<K> {
     sets: Vec<Set<K>>,
+    /// Views tied to a member, each with it: no members themselves. Such a one stands
+    /// where its member stands, moves alone where that does, and the two lead each other always.
+    ties: Vec<(K, K)>,
 }
 
 impl<K> Default for Links<K> {
     fn default() -> Links<K> {
-        Links { sets: Vec::new() }
+        Links {
+            sets: Vec::new(),
+            ties: Vec::new(),
+        }
     }
 }
 
 impl<K: Copy + Eq> Links<K> {
+    /// The member `key` stands for: that one it is tied to, else itself.
+    fn of(&self, key: K) -> K {
+        let tie = self.ties.iter().find(|(tied, _)| *tied == key);
+        tie.map_or(key, |(_, to)| *to)
+    }
+
+    /// The views tied to the member `key`.
+    fn tied_to(&self, key: K) -> impl Iterator<Item = K> {
+        let ties = self.ties.iter().filter(move |(_, to)| *to == key);
+        ties.map(|(tied, _)| *tied)
+    }
+
+    /// Ties `key`, a member of no set, to the member `to`.
+    pub(crate) fn tie(&mut self, key: K, to: K) {
+        self.untie(key);
+        self.ties.push((key, to));
+    }
+
+    pub(crate) fn untie(&mut self, key: K) {
+        self.ties.retain(|(tied, _)| *tied != key);
+    }
+
     fn set(&self, key: K) -> Option<&Set<K>> {
+        let key = self.of(key);
         self.sets.iter().find(|set| set.member(key).is_some())
     }
 
     fn set_mut(&mut self, key: K) -> Option<&mut Set<K>> {
+        let key = self.of(key);
         self.sets.iter_mut().find(|set| set.member(key).is_some())
     }
 
     fn member(&self, key: K) -> Option<&Member<K>> {
-        self.set(key)?.member(key)
+        self.set(key)?.member(self.of(key))
     }
 
     fn member_mut(&mut self, key: K) -> Option<&mut Member<K>> {
-        self.set_mut(key)?.member_mut(key)
+        let of = self.of(key);
+        self.set_mut(key)?.member_mut(of)
     }
 
     pub(crate) fn linked(&self, key: K) -> bool {
@@ -264,8 +304,10 @@ impl<K: Copy + Eq> Links<K> {
             .is_some_and(|member| std::mem::replace(&mut member.missing, page) != page)
     }
 
-    /// The views linked with this one, in the order they were linked in.
+    /// The views linked with this one, in the order they were linked in; of one tied, those of its
+    /// member. No tied one is among them.
     pub(crate) fn others(&self, key: K) -> Vec<K> {
+        let key = self.of(key);
         let members = self.set(key).map_or(&[][..], |set| &set.members);
         let keys = members.iter().map(|member| member.key);
         keys.filter(|other| *other != key).collect()
@@ -273,33 +315,48 @@ impl<K: Copy + Eq> Links<K> {
 
     /// How `own` stands to `other`, both of one set.
     pub(crate) fn between(&self, own: K, other: K) -> Option<Stand> {
+        let (own, other) = (self.of(own), self.of(other));
+        if own == other {
+            return Some(Stand::SAME);
+        }
         let set = self.set(own)?;
         let (own, other) = (set.member(own)?, set.member(other)?);
         Some(other.stand.inverse().then(own.stand))
     }
 
-    /// Whom the view leads, each with how it stands to it; nobody where it moves alone.
+    /// Whom the view leads, each with how it stands to it: nobody of the set where it moves alone, a
+    /// view tied to it, or that it is tied to, always.
     pub(crate) fn led_by(&self, key: K) -> Vec<(K, Stand)> {
-        let Some((set, leader)) = self
-            .set(key)
-            .and_then(|set| Some((set, set.member(key)?)))
+        let own = self.of(key);
+        let mut led = vec![(own, Stand::SAME)];
+        if let Some((set, leader)) = (self.set(own))
+            .and_then(|set| Some((set, set.member(own)?)))
             .filter(|(_, leader)| !leader.alone)
-        else {
-            return Vec::new();
-        };
-        let back = leader.stand.inverse();
-        let led = (set.members.iter()).filter(|member| member.key != key && !member.alone);
-        led.map(|member| (member.key, back.then(member.stand)))
-            .collect()
+        {
+            let back = leader.stand.inverse();
+            let others = (set.members.iter()).filter(|member| member.key != own && !member.alone);
+            led.extend(others.map(|member| (member.key, back.then(member.stand))));
+        }
+        let whole = led.iter().flat_map(|(member, stand)| {
+            let tied = self.tied_to(*member).map(|tied| (tied, *stand));
+            std::iter::once((*member, *stand)).chain(tied)
+        });
+        whole.filter(|(led, _)| *led != key).collect()
     }
 
-    /// The view that led this one's set last.
+    /// The view that led this one's set last. Of one that moves alone and a view tied to it, that
+    /// member.
     pub(crate) fn leader(&self, key: K) -> Option<K> {
-        self.set(key)?.leader
+        let own = self.of(key);
+        if self.alone(own) {
+            return (self.tied_to(own).next()).map(|_| own);
+        }
+        self.set(own)?.leader
     }
 
     /// The view leads its set now; not one that moves alone.
     pub(crate) fn lead(&mut self, key: K) {
+        let key = self.of(key);
         if let Some(set) = self.set_mut(key)
             && let Some(member) = set.member_mut(key)
             && !member.alone
@@ -366,6 +423,19 @@ impl<K: Copy + Eq> Links<K> {
             member.missing = None;
             set.led_no_more(key);
         }
+    }
+
+    /// A person has set how the member `key` stands.
+    pub(crate) fn set_by_hand(&mut self, key: K) {
+        if let Some(member) = self.member_mut(key) {
+            member.hand = true;
+        }
+    }
+
+    /// How `own` stands to `other` where a person has set the place of either.
+    pub(crate) fn by_hand(&self, own: K, other: K) -> Option<Stand> {
+        let set = |key| self.member(key).is_some_and(|member| member.hand);
+        (self.between(own, other)).filter(|_| set(own) || set(other))
     }
 
     /// A view that moved alone is linked again as `read` says it stands now to the view it is given:

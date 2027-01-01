@@ -157,6 +157,7 @@ impl wire::Guest for Uses {
                     bleed: None,
                     trim: None,
                     inks: vec![0],
+                    anchor: [0.0; 2],
                 };
                 let ink = wire::SheetInk {
                     name: "Black".to_string(),
@@ -166,6 +167,7 @@ impl wire::Guest for Uses {
                     wire::Sheets {
                         pages: vec![page],
                         inks: vec![ink],
+                        about: None,
                     },
                 )))
             }

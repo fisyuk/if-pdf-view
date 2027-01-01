@@ -14,6 +14,11 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ifpdf_ui::given::Given;
+use ifpdf_ui::look;
+use ifpdf_ui::look::color::{FOCUS, LABEL};
+use ifpdf_ui::look::size::{self, LINE_HEIGHT, RING_CORNERS, by_service, middle};
+use ifpdf_ui::press::right_press;
 use ifpdf_view_commands::{
     Chord, HELP_COPY, HELP_SELECT_ALL, HELP_TEXT, HELP_TEXT_SIZE, HelpTextStep, Icon, Invocation,
     Language, Offer, Platform, Registrar, Session, Shortcuts, TextKey, Texts,
@@ -39,7 +44,6 @@ use masonry::parley::{
 };
 use masonry::peniko::{Brush, Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
 use masonry::properties::{ContentColor, Padding};
-use masonry::theme::{self, FOCUS_COLOR, TEXT_COLOR};
 use masonry::widgets::{Button, ButtonPress, Label, TextAction};
 use masonry::{TextAlign, TextAlignOptions};
 use tracing::{Span, trace_span};
@@ -53,7 +57,6 @@ use crate::help_select::{self, Measure, Selection, Spot, Taken, Words};
 use crate::scene::Picture;
 use crate::settings_window::WINDOW;
 use crate::view::Tree;
-use crate::widgets::chain::right_press;
 use crate::widgets::icon::{CURRENT, IconButton, Pressed};
 use crate::widgets::menu_bar::{Picked, Row};
 use crate::widgets::scroll::{PULL, PULL_MORE, PULL_STEP, ROOM, Scroll};
@@ -68,18 +71,26 @@ pub(crate) const SIZE: (f64, f64) = (1000.0, 700.0);
 pub(crate) const MIN_SIZE: (f64, f64) = (720.0, 480.0);
 
 /// The bar on top, its buttons, the gaps between them, the search field's widest.
-const BAR: f64 = 44.0;
-const BUTTON: f64 = 28.0;
-const GAP: f64 = 8.0;
+const BAR: f64 = BUTTON + 2.0 * GAP;
+const BUTTON: f64 = size::SERVICE_BUTTON;
+const GAP: f64 = size::GAP;
 const SEARCH: f64 = 320.0;
+/// The room over and beside the text of the search field: a line of it in the middle of a button's
+/// height.
+const SEARCH_PAD: (f64, f64) = (
+    middle(BUTTON, (TEXT_SIZE * LINE_HEIGHT) as f64) - RULE,
+    size::GAP,
+);
+/// The width of a line: the dividers', a frame's.
+const RULE: f64 = size::LINE.get();
 /// The gap between the buttons of a pair: smaller and larger, EN and RU.
 const PAIR: f64 = 2.0;
 /// The buttons of the text's size: their icons' side, a letter A with a minus and with a plus.
-const ICON: f64 = 20.0;
+const ICON: f64 = size::ICON_BAR;
 const SMALLER_ICON: Icon = Icon("M3 20L9 5L15 20M5 15H13M16 8H22");
 const LARGER_ICON: Icon = Icon("M3 20L9 5L15 20M5 15H13M16 8H22M19 5V11");
 /// The contents' column at the text's usual size; [`column`] at any.
-const CONTENTS: f64 = 240.0;
+const CONTENTS: f64 = by_service(240.0);
 /// The margin inside the contents and the page; a level of the contents; a list's indent.
 const MARGIN: f64 = 20.0;
 const LEVEL: f64 = 14.0;
@@ -88,10 +99,18 @@ const INDENT: f64 = 22.0;
 const PAD: f64 = 6.0;
 const CELL: (f64, f64) = (8.0, 5.0);
 /// The texts' sizes at 100 %: the page's title, a heading, the rest.
-const TITLE_SIZE: f32 = 22.0;
-const HEADING_SIZE: f32 = 16.0;
-const TEXT_SIZE: f32 = 13.0;
-const BADGE_SIZE: f32 = 11.0;
+const TITLE_SIZE: f32 = look::size::TITLE;
+const HEADING_SIZE: f32 = look::size::HEAD;
+const TEXT_SIZE: f32 = look::size::TEXT_SERVICE;
+const BADGE_SIZE: f32 = by_service(11.0) as f32;
+/// Over a block of the page: a text or a table, a heading, a picture; over each next line of a list.
+const BLOCK_OVER: f64 = 10.0;
+const HEADING_OVER: f64 = 18.0;
+const PICTURE_OVER: f64 = 12.0;
+const NEXT_OVER: f64 = 4.0;
+/// Over each next hit of the search; over its text, and over a line of the contents.
+const HIT_OVER: f64 = 12.0;
+const UNDER_TITLE: f64 = 2.0;
 /// The line height of the page's texts, of their size (report 1018). The contents, the bar and a
 /// callout's number keep the toolkit's.
 const PAGE_LINE: f32 = 1.5;
@@ -115,10 +134,10 @@ pub(crate) const LEAST_COLUMN: f64 = MIN_SIZE.0 - CONTENTS - 2.0 * MARGIN - ROOM
 const POLL: Duration = Duration::from_millis(100);
 
 /// The links' blue (the About window's); the dividers' and a note's ground.
-const LINK: Color = Color::from_rgb8(0x8f, 0xb4, 0xf0);
-const DIVIDER: Color = Color::from_rgb8(0x3c, 0x3c, 0x3c);
-const NOTE: Color = Color::from_rgb8(0x33, 0x39, 0x42);
-const FRAME: Color = Color::from_rgb8(0x55, 0x55, 0x55);
+const LINK: Color = look::color::LINK;
+const DIVIDER: Color = look::color::help::RULE;
+const NOTE: Color = look::color::help::NOTE;
+const FRAME: Color = look::color::BORDER;
 
 /// The texts' brushes, by index: text, link, secondary, the badges' white.
 const TEXT_BRUSH: usize = 0;
@@ -475,7 +494,11 @@ impl Badge {
         let circle = Circle::new(Point::ZERO, BADGE);
         painter.fill(circle, CURRENT).transform(place).draw();
         painter
-            .stroke(circle, &Stroke::new(BADGE_LINE), Color::WHITE)
+            .stroke(
+                circle,
+                &Stroke::new(BADGE_LINE),
+                look::color::help::BADGE_EDGE,
+            )
             .transform(place)
             .draw();
         let half = |side: f32| -f64::from(side) / 2.0;
@@ -497,7 +520,11 @@ pub(crate) fn paint_badges<B: Borrow<(Beside, Badge)>>(
         let places = badges().map(|(place, _)| place);
         places.filter(|place| place.center != place.end)
     };
-    for ((wide, dot), color) in POINTER.into_iter().zip(DOT).zip([Color::WHITE, CURRENT]) {
+    for ((wide, dot), color) in POINTER
+        .into_iter()
+        .zip(DOT)
+        .zip([look::color::help::BADGE_EDGE, CURRENT])
+    {
         for place in lines() {
             let line = masonry::kurbo::Line::new(place.center, place.end);
             (painter
@@ -734,8 +761,8 @@ impl Widget for Part {
     fn paint(&mut self, ctx: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, painter: &mut Painter<'_>) {
         if ctx.is_focus_target() && matches!(self.what, What::Link { .. }) {
             for line in &self.boxes {
-                let edge = line.inset(-0.5).to_rounded_rect(3.0);
-                painter.stroke(edge, &Stroke::new(1.0), FOCUS_COLOR).draw();
+                let edge = line.inset(-RULE / 2.0).to_rounded_rect(RING_CORNERS);
+                painter.stroke(edge, &Stroke::new(RULE), FOCUS).draw();
             }
         }
     }
@@ -1363,14 +1390,16 @@ impl Sheet {
         at: Point,
         back: Option<WidgetId>,
     ) {
-        let menu = ToolMenu::of_page(rows, at, this.ctx.widget_id(), back);
+        let menu = ToolMenu::of_page(rows, at, this.ctx.widget_id(), back, |mut page, run| {
+            Sheet::menu_over(&mut page.downcast(), run);
+        });
         let menu = menu.named(this.widget.name.clone());
         let menu = NewWidget::new(menu);
         (this.ctx).create_attached_subwindow(SubwindowType::Other, menu, Point::ZERO);
     }
 
     /// The menu is over, with the row picked or none.
-    pub(crate) fn menu_over(this: &mut WidgetMut<'_, Self>, run: Option<Invocation>) {
+    pub(crate) fn menu_over(this: &mut WidgetMut<'_, Self>, run: Option<Given>) {
         if let Some(id) = this.ctx.get_attached_subwindow::<ToolMenu>() {
             this.ctx.remove_subwindow(id);
         }
@@ -1502,12 +1531,13 @@ impl Sheet {
         }
         let rules = laid.rules.iter();
         for (from, to) in rules.filter(|(from, to)| meets(Rect::from_points(*from, *to))) {
-            let line = masonry::kurbo::Line::new(*from + (0.0, 0.5), *to + (0.0, 0.5));
-            painter.stroke(line, &Stroke::new(1.0), DIVIDER).draw();
+            let line =
+                masonry::kurbo::Line::new(*from + (0.0, RULE / 2.0), *to + (0.0, RULE / 2.0));
+            painter.stroke(line, &Stroke::new(RULE), DIVIDER).draw();
         }
         for frame in laid.frames.iter().filter(|frame| meets(**frame)) {
             painter
-                .stroke(frame.inset(-0.5), &Stroke::new(1.0), FRAME)
+                .stroke(frame.inset(-RULE / 2.0), &Stroke::new(RULE), FRAME)
                 .draw();
         }
         for (image, at) in &laid.images {
@@ -1588,7 +1618,7 @@ fn rich(
 ) -> (Layout<BrushIndex>, Vec<(Range<usize>, String)>) {
     let text: String = runs.iter().map(|run| run.text.as_str()).collect();
     let mut styles = StyleSet::new(style.size);
-    theme::default_text_styles(&mut styles);
+    look::text_styles(&mut styles);
     let mut builder = cx.ranged_builder(font, &text, 1.0, true);
     for property in styles.inner().values() {
         builder.push_default(property.to_owned());
@@ -1628,10 +1658,10 @@ fn rich(
 
 fn brushes() -> [Brush; 4] {
     [
-        TEXT_COLOR.into(),
+        LABEL.into(),
         LINK.into(),
         SECONDARY.into(),
-        Color::WHITE.into(),
+        look::color::ON_CURRENT.into(),
     ]
 }
 
@@ -1999,9 +2029,9 @@ impl Widget for HelpRoot {
         let column = column(self.size, size.width);
         ctx.run_layout(&mut self.contents, Size::new(column, height));
         ctx.place_child(&mut self.contents, Point::new(0.0, BAR));
-        let page = Size::new((size.width - column - 1.0).max(0.0), height);
+        let page = Size::new((size.width - column - RULE).max(0.0), height);
         ctx.run_layout(&mut self.page, page);
-        ctx.place_child(&mut self.page, Point::new(column + 1.0, BAR));
+        ctx.place_child(&mut self.page, Point::new(column + RULE, BAR));
     }
 
     fn paint(
@@ -2012,10 +2042,10 @@ impl Widget for HelpRoot {
     ) {
         let size = ctx.content_box().size();
         painter.fill_rect(ctx.content_box(), WINDOW);
-        let under_bar = Rect::new(0.0, BAR - 1.0, size.width, BAR);
+        let under_bar = Rect::new(0.0, BAR - RULE, size.width, BAR);
         painter.fill_rect(under_bar, DIVIDER);
         let column = column(self.size, size.width);
-        let between = Rect::new(column, BAR, column + 1.0, size.height);
+        let between = Rect::new(column, BAR, column + RULE, size.height);
         painter.fill_rect(between, DIVIDER);
     }
 
@@ -2114,8 +2144,8 @@ fn text(texts: &Texts, language: &Language, id: &str) -> String {
 }
 
 fn button(words: String, tag: WidgetTag<Button>) -> WidgetPod<Button> {
-    let label = Label::new(words).with_style(StyleProperty::FontSize(TEXT_SIZE));
-    let button = Button::new(NewWidget::new(label).with_props(ContentColor::new(TEXT_COLOR)));
+    let label = look::label(words).with_style(StyleProperty::FontSize(TEXT_SIZE));
+    let button = Button::new(NewWidget::new(label).with_props(ContentColor::new(LABEL)));
     NewWidget::new(button).with_tag(tag).to_pod()
 }
 
@@ -2161,10 +2191,10 @@ pub(crate) fn root(
         .with_placeholder(find)
         .with_clip(true);
     let search = search.padded(Padding {
-        top: 5.0.px(),
-        bottom: 5.0.px(),
-        left: 8.0.px(),
-        right: 8.0.px(),
+        top: SEARCH_PAD.0.px(),
+        bottom: SEARCH_PAD.0.px(),
+        left: SEARCH_PAD.1.px(),
+        right: SEARCH_PAD.1.px(),
     });
     // Titled and enabled by [`show`]; made enabled, as [`IconButton::set`] says.
     let icon = |icon, tag| {
@@ -2488,7 +2518,7 @@ fn show(
     let russian = language.tag() == "ru";
     for (tag, current) in [(ENGLISH, !russian), (RUSSIAN, russian)] {
         tree.edit(tag, |mut button| {
-            let color = if current { Color::WHITE } else { SECONDARY };
+            let color = if current { look::color::LIT } else { SECONDARY };
             let mut label = Button::child_mut(&mut button);
             label.insert_prop(ContentColor::new(color));
         });
@@ -2568,7 +2598,7 @@ fn page_items(
 ) -> Vec<Item> {
     let title = Item::text(vec![Run::plain(page.title.clone())], TITLE_SIZE, 0.0);
     let mut items = vec![title.bold().title()];
-    let note = |runs: Vec<Run>| Item::text(runs, TEXT_SIZE, 10.0).ground(Some(NOTE));
+    let note = |runs: Vec<Run>| Item::text(runs, TEXT_SIZE, BLOCK_OVER).ground(Some(NOTE));
     if page.fallback {
         items.push(note(vec![Run::plain(text(
             texts,
@@ -2579,8 +2609,10 @@ fn page_items(
     let unavailable = text(texts, language, "help-picture-unavailable");
     for block in &page.blocks {
         match block {
-            Block::Heading(runs) => items.push(Item::text(runs.clone(), HEADING_SIZE, 18.0).bold()),
-            Block::Paragraph(runs) => items.push(Item::text(runs.clone(), TEXT_SIZE, 10.0)),
+            Block::Heading(runs) => {
+                items.push(Item::text(runs.clone(), HEADING_SIZE, HEADING_OVER).bold())
+            }
+            Block::Paragraph(runs) => items.push(Item::text(runs.clone(), TEXT_SIZE, BLOCK_OVER)),
             Block::List {
                 ordered,
                 items: lines,
@@ -2592,9 +2624,13 @@ fn page_items(
                         "•".to_string()
                     };
                     items.push(
-                        Item::text(runs.clone(), TEXT_SIZE, if n == 0 { 10.0 } else { 4.0 })
-                            .indent(INDENT)
-                            .marker(Some(marker)),
+                        Item::text(
+                            runs.clone(),
+                            TEXT_SIZE,
+                            if n == 0 { BLOCK_OVER } else { NEXT_OVER },
+                        )
+                        .indent(INDENT)
+                        .marker(Some(marker)),
                     );
                 }
             }
@@ -2602,7 +2638,7 @@ fn page_items(
                 items.push(Item::Row {
                     cells: heads.clone(),
                     head: true,
-                    before: 10.0,
+                    before: BLOCK_OVER,
                 });
                 for row in rows {
                     items.push(Item::Row {
@@ -2618,7 +2654,7 @@ fn page_items(
                 alt: alt(help, scene, language, &unavailable),
                 shown: pictures.get(scene).cloned().unwrap_or(Shown::Unavailable),
                 unavailable: unavailable.clone(),
-                before: 12.0,
+                before: PICTURE_OVER,
             }),
         }
     }
@@ -2628,20 +2664,23 @@ fn page_items(
                 Item::text(
                     vec![Run::link(title.clone(), id.clone())],
                     TEXT_SIZE,
-                    if n == 0 { 10.0 } else { 4.0 },
+                    if n == 0 { BLOCK_OVER } else { NEXT_OVER },
                 )
                 .indent(INDENT)
                 .marker(Some("•".to_string())),
             );
         }
     };
-    links(&mut items, &page.children);
+    // The pages under it that are all among the related are told there, once.
+    if !(page.children.iter()).all(|under| page.related.contains(under)) {
+        links(&mut items, &page.children);
+    }
     if !page.related.is_empty() {
         items.push(
             Item::text(
                 vec![Run::plain(text(texts, language, "help-related"))],
                 HEADING_SIZE,
-                18.0,
+                HEADING_OVER,
             )
             .bold(),
         );
@@ -2668,10 +2707,11 @@ fn hit_items(hits: &[ifpdf_view_help::Hit], texts: &Texts, language: &Language) 
         items.push(Item::text(
             title,
             TEXT_SIZE,
-            if n == 0 { 0.0 } else { 12.0 },
+            if n == 0 { 0.0 } else { HIT_OVER },
         ));
         items.push(
-            Item::text(vec![Run::plain(hit.text.clone())], TEXT_SIZE, 2.0).brush(SECONDARY_BRUSH),
+            Item::text(vec![Run::plain(hit.text.clone())], TEXT_SIZE, UNDER_TITLE)
+                .brush(SECONDARY_BRUSH),
         );
     }
     items
@@ -2684,7 +2724,7 @@ fn contents_items(help: &Help, cx: &Context<'_>, current: &str) -> Vec<Item> {
             Item::text(
                 vec![Run::link(help.title(id, cx), id.clone())],
                 TEXT_SIZE,
-                2.0,
+                UNDER_TITLE,
             )
             .indent(*depth as f64 * LEVEL)
             .ground((id == current).then_some(CURRENT))
@@ -2956,8 +2996,8 @@ mod tests {
     use masonry::app::VisualLayerKind;
     use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
     use masonry::core::{
-        BrushIndex, ErasedAction, FromDynWidget, KeyboardEvent, Modifiers, NewWidget,
-        PointerButton, TextEvent, Widget, WidgetId, WidgetMut, WidgetTag, WindowEvent,
+        BrushIndex, ErasedAction, KeyboardEvent, Modifiers, NewWidget, PointerButton, TextEvent,
+        Widget, WidgetMut, WidgetTag, WindowEvent,
     };
     use masonry::dpi::PhysicalSize;
     use masonry::imaging::record::{Command, Draw, Scene};
@@ -2988,32 +3028,6 @@ mod tests {
     use crate::widgets::icon::{IconButton, Pressed};
     use crate::widgets::scroll::Scroll;
     use crate::widgets::tool_menu::ToolMenu;
-
-    impl crate::view::Tree for TestHarness<HelpRoot> {
-        fn edit<W: Widget + FromDynWidget + ?Sized, R>(
-            &mut self,
-            tag: WidgetTag<W>,
-            f: impl FnOnce(WidgetMut<'_, W>) -> R,
-        ) -> R {
-            self.edit_widget(tag, f)
-        }
-
-        fn focused(&self) -> Option<WidgetId> {
-            self.focused_widget_id()
-        }
-    }
-
-    impl crate::frame::Focus for TestHarness<HelpRoot> {
-        fn focus(&mut self, id: WidgetId) -> bool {
-            self.render_root().focus(id)
-        }
-
-        fn open_list(&mut self, _: WidgetId) {}
-
-        fn show_widget(&mut self, id: WidgetId) {
-            self.render_root().show_widget(id);
-        }
-    }
 
     /// The site the test windows have.
     const SITE: &str = "https://ifpdf.app";

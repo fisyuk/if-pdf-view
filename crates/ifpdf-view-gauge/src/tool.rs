@@ -6,7 +6,9 @@ use ifpdf_view_extension::{
     Aim, Answer, Content, Estimate, Failure, GivenSize, Icon, Invocation, KeyEvent, Letter, Mark,
     MenuEntry, Mods, PagePoint, PointerButton, PointerEvent, PointerKind, PointerShape, Popup,
     Query, Reach, Reply, Shape, Shows, SizeTable, SnapKind, Space, Style, Takes, Text, ThingMenu,
-    Unit, apply, invert, length,
+    Unit, apply, invert,
+    kinds::{self, Holds},
+    length,
 };
 use ifpdf_view_guests::look::look_line;
 use ifpdf_view_guests::signs;
@@ -240,9 +242,6 @@ pub const STAR_ICON: &str =
     "M12 3.3L14.4 9.6L21 9.9L15.8 14L17.6 20.5L12 16.8L6.4 20.5L8.2 14L3 9.9L9.6 9.6Z";
 /// A release at most this far from a place (logical pixels) is a click there.
 pub(crate) const CLICK: f64 = 3.0;
-/// The outer width of the box over live text, logical pixels, fixed as the meter's.
-///
-pub(crate) const LETTER_POPUP: f64 = 260.0;
 /// How far a line is taken from on its outer side, logical pixels.
 const REACH: f64 = 6.0;
 /// How far from its middle the handle is taken, logical pixels.
@@ -1519,22 +1518,16 @@ fn changing(
     }
     match known(kept, state.angle.unwrap_or_default(), mm) {
         Some((place, one)) => {
-            let entry =
-                |label: &str, value: &str, command: &str, key: &str, wide: bool| Content::Entry {
-                    label: self::key(label),
-                    list: self::key(label),
+            let entry = |label: &str, value: &str, command: &str, name: &str, holds: Holds| {
+                let run = run(command, json!({ "place": place }));
+                Content::from(kinds::Entry {
                     value: Text::Plain(value.to_string()),
-                    takes: Takes::Words,
-                    rows: Vec::new(),
-                    tabs: None,
-                    run: run(command, json!({ "place": place })),
-                    key: key.to_string(),
-                    wide,
-                    entered: None,
-                    focus: false,
-                };
-            let name = entry("gauge-name", &one.name, GAUGE_NAME, "name", false);
-            let note = entry("gauge-note", &one.note, GAUGE_NOTE, "note", true);
+                    holds,
+                    ..kinds::Entry::new(key(label), Takes::Words, name, run)
+                })
+            };
+            let name = entry("gauge-name", &one.name, GAUGE_NAME, "name", Holds::Short);
+            let note = entry("gauge-note", &one.note, GAUGE_NOTE, "note", Holds::Long);
             let remove = Content::Button {
                 label: key("gauge-remove"),
                 run: run(GAUGE_DROP, json!({ "place": place })),
@@ -1691,6 +1684,18 @@ impl SizeGauge {
             (Some(Moving::Again), _) => edge(self.angle),
             _ => PointerShape::Cross,
         }
+    }
+
+    /// Whether a press at the pointer is the gauge's, whatever else lies there: over a line or the
+    /// handle of the held band, and at every place while something is in progress. The band's inside,
+    /// which a press would carry, yields: it goes across the whole page.
+    pub(crate) fn claims(&self, view: Option<&Sight>) -> bool {
+        let Some(view) = view else {
+            return false;
+        };
+        let under = |band: Band| hit(view, &band, view.pointer_at()?.0, true);
+        self.current(view).is_some()
+            || (held(view).and_then(under)).is_some_and(|hit| hit != Hit::Inside)
     }
 
     pub(crate) fn pointer(
@@ -1915,9 +1920,9 @@ impl SizeGauge {
             enabled: true,
         };
         // the angle in effect as seen, empty with none.
-        let degrees = Content::Entry {
-            label: key("gauge-degrees"),
-            list: key("gauge-degrees"),
+        let empty = run(GAUGE_SHOW, json!({ "take": true }));
+        let asked = run(GAUGE_SHOW, json!({}));
+        let degrees = kinds::Entry {
             value: state.angle.map_or_else(
                 || Text::Plain(String::new()),
                 |angle| {
@@ -1925,33 +1930,19 @@ impl SizeGauge {
                     Text::message("number-degrees", vec![("value", value)])
                 },
             ),
-            takes: Takes::Angle {
-                empty: run(GAUGE_SHOW, json!({ "take": true })),
-            },
-            rows: Vec::new(),
-            tabs: None,
-            run: run(GAUGE_SHOW, json!({})),
-            key: "angle".to_string(),
-            wide: false,
-            entered: None,
-            focus: false,
+            ..kinds::Entry::new(key("gauge-degrees"), Takes::Angle { empty }, "angle", asked)
         };
-        let size = Content::Entry {
-            label: key("gauge-size"),
+        let asked = run(GAUGE_SHOW, json!({ "unit": Units::from(unit) }));
+        let size = kinds::Entry {
             list: key("gauge-sizes"),
             value: match (&state.rule, state.size) {
                 (Some(rule), _) => rule_value(rule.size, unit),
                 (None, Some(mm)) => in_unit("gauge-size", unit, vec![("d", shown(mm, unit))]),
                 (None, None) => key("gauge-free"),
             },
-            takes: Takes::Length { unit },
             rows: rows(&kept.sizes, state, unit),
             tabs: given_tabs(tables, state, unit),
-            run: run(GAUGE_SHOW, json!({ "unit": Units::from(unit) })),
-            key: "size".to_string(),
-            wide: false,
-            entered: None,
-            focus: false,
+            ..kinds::Entry::new(key("gauge-size"), Takes::Length { unit }, "size", asked)
         };
         let hint_key = match (state.angle, state.held) {
             (None, None) => "gauge-hint-angle",
@@ -1978,16 +1969,17 @@ impl SizeGauge {
         // the look line last of the needed items, so it takes its short form
         // before a checkbox goes bare.
         let look = look_line(kept.look, GAUGE_COLOR, GAUGE_FADING);
-        let needed = [direction, angled, degrees, size]
+        let needed = [direction, angled, degrees.into(), size.into()]
             .into_iter()
             .chain(beside)
             .chain([snap, estimate, look])
             .collect();
-        Some(Content::Bar {
+        let bar = kinds::Bar {
             needed,
-            last: None,
-            under,
-        })
+            more: under,
+            ..Default::default()
+        };
+        Some(bar.into())
     }
 
     /// The box over live text: with the gauge in hand,
@@ -2031,27 +2023,18 @@ impl SizeGauge {
             ]),
             false => message(id, vec![("font", font), ("size", size)]),
         };
-        Some(Popup {
-            rows: Content::List([letter_row(text)].into_iter().chain(heights).collect()),
-            width: LETTER_POPUP,
-            target,
-            clear: vec![target],
-        })
+        let rows = [letter_row(text)].into_iter().chain(heights).collect();
+        Some(Popup::short(Content::List(rows), target))
     }
 }
 
 /// A row of the box over live text.
 fn letter_row(text: Text) -> Content {
-    Content::Row {
+    kinds::Row {
         items: vec![Content::Label(text)],
-        selected: false,
-        dimmed: false,
-        tooltip: None,
-        run: None,
-        context: None,
-        tree: None,
-        hover: None,
+        ..Default::default()
     }
+    .into()
 }
 
 /// A row for each height of the letters there is, the x-height first, in the unit in effect, as the

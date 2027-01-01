@@ -67,19 +67,26 @@ fn profile(description: &str, version: [u8; 4]) -> Vec<u8> {
 
 /// A `lut8Type` (ICC.1:2001-04, 6.5.7) of `inputs` channels to the channels of `nodes`, on a grid of
 /// 2 whose nodes stand with the last channel changing first; its matrix and curves are the identity.
-fn lut8<const N: usize>(inputs: u8, nodes: &[[u8; N]]) -> Vec<u8> {
+fn lut8(inputs: u8, nodes: &[impl AsRef<[u8]>]) -> Vec<u8> {
     assert_eq!(nodes.len(), 1 << inputs, "a node for each corner");
+    let outputs = nodes.first().map_or(0, |node| node.as_ref().len());
     let mut out = b"mft1".to_vec();
-    out.extend_from_slice(&[0, 0, 0, 0, inputs, N as u8, 2, 0]);
+    out.extend_from_slice(&[0, 0, 0, 0, inputs, outputs as u8, 2, 0]);
     for at in 0..9 {
         let one = if at % 4 == 0 { 1u32 << 16 } else { 0 };
         out.extend_from_slice(&one.to_be_bytes());
     }
     let curves = |channels: usize| (0..channels).flat_map(|_| 0..=255u8);
     out.extend(curves(usize::from(inputs)));
-    out.extend(nodes.iter().flatten());
-    out.extend(curves(N));
+    out.extend(nodes.iter().flat_map(AsRef::as_ref));
+    out.extend(curves(outputs));
     out
+}
+
+/// The data of a tag `XYZType` (ICC.1:2001-04, 6.5.26) of one color.
+fn white_point(white: [f64; 3]) -> Vec<u8> {
+    let words = white.map(|v| ((v * 65536.0) as u32).to_be_bytes());
+    [b"XYZ \0\0\0\0", words.as_flattened()].concat()
 }
 
 /// A small CMYK profile a picture can be made by, both ways: a yellowish gray paper with pale inks,
@@ -113,21 +120,79 @@ pub fn profile_of_black(description: &str, black: f32) -> Vec<u8> {
             [!red, red, yellow, !light].map(|on| if on { 255 } else { 0 })
         })
         .collect();
-    let white: Vec<u8> = [0.62f64, 0.66, 0.44]
-        .iter()
-        .flat_map(|v| ((v * 65536.0) as u32).to_be_bytes())
-        .collect();
-    let white = [b"XYZ \0\0\0\0".to_vec(), white].concat();
     icc(
         description,
         [0x02, 0x40, 0x00, 0x00],
         b"CMYK",
         vec![
-            (b"wtpt", white),
+            (b"wtpt", white_point([0.62, 0.66, 0.44])),
             (b"A2B0", lut8(4, &paper)),
             (b"B2A0", lut8(3, &inks)),
         ],
     )
+}
+
+/// The inks of the wide profile the tests share, in the order of its channels, each by its name and
+/// the Lab of its solid: no two of the four of process stand where they do in CMYK, and Varnish has
+/// the hue of no ink of a press.
+pub const WIDE_INKS: [(&str, [f32; 3]); 6] = [
+    ("Violet", [40.0, 45.0, -55.0]),
+    ("Black", [16.0, 0.0, 0.0]),
+    ("Cyan", [55.0, -37.0, -50.0]),
+    ("Yellow", [89.0, -5.0, 93.0]),
+    ("Magenta", [48.0, 74.0, -3.0]),
+    ("Varnish", [70.0, -30.0, 30.0]),
+];
+
+/// A print profile of the inks `inks`, five to seven, in the order of its channels: each its name and
+/// the Lab of its solid, the names in the tag `clrt` (ICC.1:2022, 10.5) where `named`. Its paper is
+/// L* 100, and inks over one another darken and color it by the sum of what each does alone.
+pub fn wide_profile(description: &str, inks: &[(&str, [f32; 3])], named: bool) -> Vec<u8> {
+    let count = inks.len() as u8;
+    // The channel `at` of a node: the last one changes first.
+    let on = |node: usize, at: usize| (node >> (inks.len() - 1 - at)) & 1 == 1;
+    let nodes: Vec<[u8; 3]> = (0..1usize << inks.len())
+        .map(|node| {
+            let laid = (inks.iter().enumerate()).filter(|(at, _)| on(node, *at));
+            let [l, a, b] = laid.fold([100.0f32, 0.0, 0.0], |[l, a, b], (_, (_, ink))| {
+                [l + ink[0] - 100.0, a + ink[1], b + ink[2]]
+            });
+            let [a, b] = [a, b].map(|v| v.clamp(-120.0, 120.0) + 128.0);
+            // The engine refuses a last node of the code 0, 0, 0.
+            [l.max(5.0) * 2.55, a, b].map(|v| v.round() as u8)
+        })
+        .collect();
+    // From Lab the darkest ink alone, by lightness: it serves the black point.
+    let darkest = (inks.iter().enumerate()).min_by(|(_, a), (_, b)| a.1[0].total_cmp(&b.1[0]));
+    let black = darkest.map(|(at, _)| at);
+    let back: Vec<Vec<u8>> = (0..8u8)
+        .map(|corner| {
+            let dark = corner & 4 == 0;
+            let ink = |at| if dark && Some(at) == black { 255 } else { 0 };
+            (0..inks.len()).map(ink).collect()
+        })
+        .collect();
+    let mut names = b"clrt\0\0\0\0".to_vec();
+    names.extend_from_slice(&u32::from(count).to_be_bytes());
+    for (name, [l, a, b]) in inks {
+        let mut field = name.as_bytes().to_vec();
+        field.resize(32, 0);
+        names.extend_from_slice(&field);
+        // 16 bits of a version 2 profile: L* 100 is FF00, a* and b* of 0 are 8000.
+        for word in [l * 652.8, (a + 128.0) * 256.0, (b + 128.0) * 256.0] {
+            names.extend_from_slice(&(word.round() as u16).to_be_bytes());
+        }
+    }
+    let mut tags = vec![
+        (b"wtpt", white_point([0.9642, 1.0, 0.8249])),
+        (b"A2B0", lut8(count, &nodes)),
+        (b"B2A0", lut8(3, &back)),
+    ];
+    if named {
+        tags.push((b"clrt", names));
+    }
+    let space = [b'0' + count, b'C', b'L', b'R'];
+    icc(description, [0x02, 0x40, 0x00, 0x00], &space, tags)
 }
 
 /// A profile of a header and a description alone, of the space `space` (its ICC signature).
@@ -3060,8 +3125,8 @@ pub const STRAY_NAME: &str = "Βερνίκι 1";
 /// layers and of a form. The layers, the "Dieline" 5, the
 /// "Empty" 6 and [`STRAY_NAME`] 10 missing from the catalog's `/OCGs`, the "Off" 7 with an intent of
 /// no meaning and the "Listed off" 9 off; the membership dictionary 8 over 5; 12 of no type; and the
-/// form 11 with an operand too many on its `re`, a warning on its stream that concerns no object the
-/// engine records. Page 1, black fills: under 5 the rectangles
+/// form 11 with an operand too many on a `re` that paints nothing, a warning on its stream that concerns
+/// no object the engine records. Page 1, black fills: under 5 the rectangles
 /// `[20 20 50 50]`, `[170 150 230 170]` past the crop box, `[400 400 420 420]` off the page, and a line
 /// of width 0 from (20, 180) to (100, 180); under 6 nothing; under 7 `[60 60 80 80]`; under 8
 /// `[100 20 120 40]`; under 9 and in it 10 `[140 20 160 40]`; under 12 `[20 100 30 110]` and the form
@@ -3112,7 +3177,7 @@ q 1 0 0 1 60 120 cm /F Do Q q 1 0 0 1 120 120 cm /F Do Q q 1 0 0 1 300 300 cm /F
         b"<< /Type /OCMD /OCGs 5 0 R /P /Bogus >>".to_vec(),
         b"<< /Type /OCG /Name (Listed off) >>".to_vec(),
         named,
-        stream(&spot, b"/S cs 1 scn 9 0 0 40 30 re f"),
+        stream(&spot, b"/S cs 1 scn 9 0 0 40 30 re n 0 0 40 30 re f"),
         b"<< /Name (No type) >>".to_vec(),
         stream(
             "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << >>",

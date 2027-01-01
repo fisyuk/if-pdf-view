@@ -194,7 +194,14 @@ fn the_way_back_of_the_zoom_button() {
         let generation = view.opening_generation;
         let anew = view.document.is_some() && view.zoomed_in.is_some();
         if anew {
-            bench.session.remaking.insert(w, (generation, None));
+            bench.session.remaking.insert(
+                w,
+                crate::session::Remaking {
+                    generation,
+                    answer: None,
+                    again: crate::guest::Again::default(),
+                },
+            );
         }
         let opened = Box::new(super::Opened {
             document,

@@ -16,12 +16,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use ifpdf_ui::look;
 #[cfg(target_os = "windows")]
 use imaging_wgpu::wgpu;
 use imaging_wgpu::wgpu::{DeviceType, PresentMode};
 use masonry::app::{RenderRoot, RenderRootOptions, WindowSizePolicy};
 use masonry::core::{ErasedAction, NewWidget, TextEvent, WidgetId, WindowEvent as RootEvent};
-use masonry::theme::default_property_set;
 use masonry::widgets::SizedBox;
 use masonry_winit::app::{
     AppDriver, DriverCtx, MasonryState, MasonryUserEvent, NewWindow, WgpuContext, Window, WindowId,
@@ -374,7 +374,7 @@ fn within(
 /// A widgets' tree of no size whose signals nobody hears.
 fn empty_root() -> RenderRoot {
     let options = RenderRootOptions {
-        default_properties: Arc::new(default_property_set()),
+        default_properties: Arc::new(look::properties()),
         use_system_fonts: false,
         size_policy: WindowSizePolicy::User,
         size: PhysicalSize::new(0, 0),
@@ -477,7 +477,7 @@ impl Second {
                     driver.proxy.clone(),
                     event_loop.owned_display_handle(),
                     vec![stand_in(first)],
-                    default_property_set(),
+                    look::properties(),
                 )
             };
             let state = half.insert(state);

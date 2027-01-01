@@ -11,9 +11,10 @@ use ifpdf_view_commands::timing::{Atlas, Event, Parts};
 use ifpdf_view_commands::{
     Around, Attendant, Attending, Content, DrawState, Error, FrameState, GuestMaker, Language,
     Live, News, Opening, Origin, Overlay, PagePoint, PanelView, PictureOf, Pressure, Registrar,
-    RunContext, Session, Sign, Text, TextKey, ToolView, Turn, ViewExtension, WindowId, Zoom,
+    RunContext, Session, Sign, Text, TextKey, ToolView, Turn, ViewExtension, ViewKind, WindowId,
+    Zoom, visible_sections,
 };
-use ifpdf_view_document::testing::{marked_sheet_pdf, pages_pdf, separation};
+use ifpdf_view_document::testing::{layers_pdf, marked_sheet_pdf, pages_pdf, separation};
 use ifpdf_view_drawing::{
     Drawn, EngineRender, LayerChoice, LineWeight, Painted, PlatesRequest, ROUGH_K, Region, Render,
     Strokes, TILE_SIDE, Tile,
@@ -242,6 +243,7 @@ fn sheet_file() -> Vec<u8> {
         bleed: None,
         trim: None,
         inks: inks.to_vec(),
+        anchor: [0.0; 2],
     };
     let sheets = wire::Sheets {
         pages: vec![page("Front", &[0, 1]), page("Back", &[1])],
@@ -249,6 +251,7 @@ fn sheet_file() -> Vec<u8> {
             ink("Magenta", None),
             ink("Varnish", Some([0, 500, 1000, 0])),
         ],
+        about: None,
     };
     let mut plates = Vec::new();
     for (page, rects) in sheets.pages.iter().zip(PAGES) {
@@ -457,8 +460,10 @@ fn small() -> wire::Sheets {
             bleed: None,
             trim: None,
             inks: vec![0, 1],
+            anchor: [0.0; 2],
         }],
         inks: vec![ink("Black"), ink("White")],
+        about: None,
     }
 }
 
@@ -1073,7 +1078,7 @@ fn what_a_reader_does_not_give_is_gray() {
     for window in [of_sheet, of_pdf] {
         let all = 0..u32::MAX;
         let near = ifpdf_view_commands::RowsNear {
-            panel: "view.layers".to_string(),
+            panel: "view.objects".to_string(),
             id: "tree".to_string(),
             ranges: vec![all],
         };
@@ -1084,7 +1089,7 @@ fn what_a_reader_does_not_give_is_gray() {
         let panel = bench.registrar.find_panel(panel).expect("the section");
         format!("{:?}", panel.content(&PanelView::new(session, window)))
     };
-    for panel in ["view.layers", "view.fonts"] {
+    for panel in ["view.objects", "view.fonts"] {
         assert_eq!(content(of_sheet, panel), content(of_pdf, panel), "{panel}");
     }
     let document = content(of_sheet, "view.document");
@@ -1131,6 +1136,7 @@ fn a_formats_page_repeats_by_its_own_rows() {
             bleed: None,
             trim: Some([0.0, 10.7, 100.0, 110.7]),
             inks: vec![0, 1],
+            anchor: [0.0; 2],
         }],
         inks: vec![
             wire::SheetInk {
@@ -1142,6 +1148,7 @@ fn a_formats_page_repeats_by_its_own_rows() {
                 cmyk: Some([0, 500, 1000, 0]),
             },
         ],
+        about: None,
     };
     let plates = [11, 109].map(|row| {
         let mut plate = vec![0u8; (size[0] * size[1]) as usize];
@@ -1203,8 +1210,10 @@ fn an_ink_without_a_color_is_named_as_not_drawn() {
                 bleed: None,
                 trim: None,
                 inks: vec![0, 1],
+                anchor: [0.0; 2],
             }],
             inks: vec![ink("Magenta", None), ink("Varnish", cmyk)],
+            about: None,
         };
         let plates = [vec![0; 1600], vec![255; 1600]];
         sheet::write(&sheets, &[[40; 2]], &plates)
@@ -2225,8 +2234,8 @@ fn remarks_stand_in_messages() {
     let rows = |bench: &Bench, window| rows_of(bench.section(window, "view.messages"));
     let (told, left_out) = (rows(&bench, w), rows(&bench, plain));
     assert!(!left_out.is_empty());
-    // The heading and the two texts.
-    assert_eq!(told[3..], left_out);
+    // The heading and the two texts, then, as of the PDF itself, the layer the file keeps off.
+    assert_eq!((&told[0], &told[3..]), (&left_out[0], &left_out[1..]));
     bench.open(w, "b.pdf", &pdf);
     bench.settle();
     assert_eq!(rows(&bench, w), left_out);
@@ -2320,6 +2329,10 @@ fn a_place_that_leads_nowhere_is_dropped() {
             }
             Content::Under { run, .. } => (number(run), None),
             Content::Whole(_) => (None, None),
+            Content::Button { run, .. } => {
+                assert_eq!(run.id, "objects.view");
+                (None, None)
+            }
             other => panic!("{other:?}"),
         })
         .collect();
@@ -2331,6 +2344,10 @@ fn a_place_that_leads_nowhere_is_dropped() {
             (Some(1), None),
             (Some(2), None),
             (Some(2), None),
+            (None, None),
+            // The layer the file keeps off, its text and its button.
+            (None, None),
+            (None, None),
             (None, None),
         ]
     );
@@ -2507,7 +2524,10 @@ fn in_pages(bench: &Bench, window: WindowId) -> Option<(Vec<(Text, wire::Level)>
         content => vec![content],
     };
     let signs = all.into_iter().find_map(|item| match item {
-        Content::Thumbnails(pages) => Some(pages.signs),
+        Content::Own(own) => match ViewKind::of(&own) {
+            Some(ViewKind::Thumbnails(pages)) => Some(pages.signs.clone()),
+            _ => None,
+        },
         _ => None,
     });
     let signs = signs.expect("the pages in small")?;
@@ -2680,7 +2700,7 @@ fn an_error_stays_at_the_page() {
     };
     let stands = |bench: &Bench, window: WindowId| -> [f64; 4] {
         let drawer = bench.session.arrangement(window).expect("a window");
-        assert_eq!(drawer.drawer, None, "every panel closed");
+        assert_eq!(drawer.layout.drawer, None, "every panel closed");
         let [triangle, wrench] = bench.session.signs(window);
         assert_eq!(wrench, None);
         let triangle = triangle.expect("the triangle");
@@ -3509,6 +3529,61 @@ fn a_drawing_and_its_pdf_share_no_tile() {
     }
 }
 
+/// the section Layers is a drawing's alone: not a PDF's, nor that of a PDF an extension
+/// makes of another file; its fold is kept meanwhile. Each document has its layers in one place.
+#[test]
+fn the_layers_of_a_drawing_have_a_section() {
+    let drawing = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n200\n21\n100\n\
+                   0\nENDSEC\n0\nEOF\n";
+    let mut bench = Bench::wrapped("drawing-section", &Arc::default());
+    let w = bench.window;
+    let pdf = layers_pdf();
+    let wrapped = wrapped::wrap(&pdf);
+    let section = |bench: &Bench| {
+        let layout = &bench.session.arrangement(w).expect("its frame").layout;
+        let panels = bench.session.panels();
+        let shown = visible_sections(layout, panels, bench.session.holding(w));
+        let spec = panels.iter().find(|spec| spec.id == "view.layers");
+        let counted = bench.session.has_section(spec.expect("the section"), w);
+        let shown = shown.iter().any(|spec| spec.id == "view.layers");
+        assert_eq!(
+            shown, counted,
+            "where it is shown and where the menus have it"
+        );
+        shown
+    };
+    let rows = |bench: &mut Bench, panel: &str| {
+        let all = 0..u32::MAX;
+        let near = ifpdf_view_commands::RowsNear {
+            panel: panel.to_string(),
+            id: "tree".to_string(),
+            ranges: vec![all],
+        };
+        bench.session.set_rows_near(w, near);
+        let content = format!("{:?}", bench.section(w, panel));
+        content.contains("layer.visible")
+    };
+    let fold = json!({ "id": "view.layers", "folded": true });
+    bench.run(w, "window.section.fold", fold);
+    for (name, bytes, lines) in [
+        ("a.pdf", pdf.as_slice(), false),
+        ("a.dxf", drawing.as_bytes(), true),
+        ("a.wrapped", &wrapped, false),
+        ("a.pdf", &pdf, false),
+    ] {
+        bench.open(w, name, bytes);
+        bench.settle();
+        assert_eq!(section(&bench), lines, "{name}");
+        assert_eq!(rows(&mut bench, "view.objects"), !lines, "{name}");
+        if lines {
+            assert!(rows(&mut bench, "view.layers"), "{name}");
+        }
+        let layout = &bench.session.arrangement(w).expect("its frame").layout;
+        let kept = layout.section("view.layers").expect("its place");
+        assert!(kept.folded, "{name}");
+    }
+}
+
 /// The document of a page of lines alone.
 fn lines_document(pdf: Vec<u8>) -> ifpdf_view_document::Document {
     let made = ifpdf_view_document::MadeOf {
@@ -3981,13 +4056,16 @@ fn a_dashed_line_shows_what_its_gaps_leave() {
 
 /// The picture of page 1 in the Pages drawer.
 fn small_picture(bench: &Bench, window: WindowId) -> Option<Arc<ifpdf_view_drawing::ViewImage>> {
-    let pages = match bench.section(window, ifpdf_view_commands::PAGES) {
-        Content::List(items) => items.into_iter().find_map(|item| match item {
-            Content::Thumbnails(pages) => Some(pages),
+    let of = |item: Content| match item {
+        Content::Own(own) => match ViewKind::of(&own) {
+            Some(ViewKind::Thumbnails(pages)) => Some(pages.clone()),
             _ => None,
-        }),
-        Content::Thumbnails(pages) => Some(pages),
+        },
         _ => None,
+    };
+    let pages = match bench.section(window, ifpdf_view_commands::PAGES) {
+        Content::List(items) => items.into_iter().find_map(of),
+        content => of(content),
     };
     let mut pictures = pages.expect("the pages in small").pictures.into_iter();
     pictures.find_map(|(page, picture)| (page == 1).then_some(picture))
@@ -4656,4 +4734,77 @@ fn a_unit_answered_holds_while_the_drawing_is_open() {
         (100.0, true),
         "it names no unit any more"
     );
+}
+
+/// which drawers have something to show, by the kind of the file and never by what it
+/// holds: of several panes every file's kind counts, whichever is the active one, and while two of
+/// them blink that of both, at every beat.
+#[test]
+fn a_drawer_has_something_by_the_kind_of_the_file() {
+    const ALL: [&str; 7] = [
+        "view.objects",
+        "view.pages",
+        "view.document",
+        "view.ink.details",
+        "view.fonts",
+        "view.comments",
+        "view.messages",
+    ];
+    let without = |gone: &[&str]| -> Vec<&str> {
+        let stays = ALL.into_iter().filter(|id| !gone.contains(id));
+        stays.collect()
+    };
+    fn has(bench: &Bench, window: WindowId) -> Vec<&'static str> {
+        let session = &bench.session;
+        let ids = (session.drawers_offered(window).into_iter()).map(|spec| spec.id);
+        ids.filter(|id| session.drawer_has(window, id)).collect()
+    }
+    let of_lines = without(&["view.objects", "view.comments"]);
+
+    let mut bench = Bench::wrapped("drawers", &Arc::default());
+    let w = bench.window;
+    assert_eq!(has(&bench, w), ALL, "no document");
+    for (name, file, expected) in [
+        ("plain.pdf", pdf_file(), &ALL[..]),
+        ("made.wrapped", wrapped::wrap(&pdf_file()), &ALL),
+        ("plan.dxf", plan(), &of_lines),
+    ] {
+        bench.open(w, name, &file);
+        bench.settle();
+        assert_eq!(has(&bench, w), expected, "{name}");
+    }
+
+    let pdf = bench.session.open_tab(w);
+    bench.open(pdf, "beside.pdf", &pdf_file());
+    bench.settle();
+    assert_eq!(has(&bench, w), of_lines, "the PDF has no pane");
+    assert!(bench.session.set_panes(w, 2));
+    assert_eq!(bench.session.panes(w), [w, pdf]);
+    for tab in [w, pdf] {
+        bench.session.set_area(tab, 400.0, 600.0, 1.0);
+    }
+    assert_eq!(has(&bench, w), ALL, "the drawing is the active one");
+    assert!(bench.session.turn(pdf));
+    assert_eq!(has(&bench, pdf), ALL, "the PDF is the active one");
+
+    bench.run(pdf, "window.tab.blink", json!({ "on": true }));
+    assert_eq!(bench.session.blinking(pdf), Some([pdf, w]));
+    assert_eq!(has(&bench, pdf), ALL, "the blinking begins");
+    bench.session.refreshed();
+    bench.settle();
+    let since = Instant::now();
+    bench.session.beat(since, &[]);
+    let every = Duration::from_millis(u64::from(bench.session.blink_every()));
+    assert!(bench.session.beat(since + every, &[]));
+    assert_eq!(bench.session.blinking(w), Some([w, pdf]), "a beat");
+    assert_eq!(has(&bench, w), ALL, "after a beat");
+    bench.run(w, "window.tab.blink", json!({ "on": false }));
+    assert_eq!(has(&bench, w), ALL, "the blinking is over");
+
+    let mut bench = Bench::new("drawers-pages", counted(&Arc::default(), &Arc::default()));
+    let w = bench.window;
+    bench.open(w, "a.sheet", &sheet_file());
+    bench.settle();
+    let of_pages = without(&["view.objects", "view.fonts", "view.comments"]);
+    assert_eq!(has(&bench, w), of_pages, "pages an extension draws");
 }

@@ -877,18 +877,14 @@ impl Guest for Gauge {
                 id: GAUGE.to_string(),
                 chord: None,
                 icon: Icon(GAUGE_ICON.to_string()),
-                toolbar: Some(ToolbarPlace {
-                    group: ifpdf_view_tape::MEASURE_GROUP,
-                    order: 2,
-                    apart: false,
-                    yields: 0,
-                }),
+                toolbar: Some(ToolbarPlace::measure()),
                 shape: PointerShape::Cross,
                 aim: true,
                 twice: None,
                 // The letters for the box over live text; the painted edges for the catch.
                 reads: vec![Read::Letters, Read::Geometry],
-                frame: None,
+                claims: true,
+                ..Default::default()
             }],
             texts: Vec::new(),
             ..Default::default()
@@ -931,6 +927,11 @@ impl Guest for Gauge {
                 let view = self.sight(reach, window)?;
                 let tool = &self.windows.entry(window).or_default().tool;
                 Ok(Response::Shape(tool.shape(view.as_ref())))
+            }
+            Request::Claims { window, .. } => {
+                let view = self.sight(reach, window)?;
+                let tool = &self.windows.entry(window).or_default().tool;
+                Ok(Response::Claims(tool.claims(view.as_ref())))
             }
             Request::Aim { window, .. } => {
                 let view = self.sight(reach, window)?;
@@ -1062,6 +1063,8 @@ impl Guest for Gauge {
 
 #[cfg(test)]
 mod tests {
+    use ifpdf_view_extension::{Mods, PointerButton, PointerEvent, PointerKind};
+
     use super::*;
 
     /// View asked for nothing: the news of a document needs no word of it.
@@ -1090,5 +1093,130 @@ mod tests {
             assert_eq!(told, Ok(Response::Done));
             assert_eq!(gauge.windows[&7].gauge.held, left, "again: {again}");
         }
+    }
+
+    const SIDE: f64 = 400.0;
+    const WINDOW: u64 = 7;
+
+    /// A page of 400 points, a point a pixel, with the pointer at `at`; nothing snaps.
+    struct Page {
+        at: [f64; 2],
+    }
+
+    impl Reach for Page {
+        fn ask(&mut self, query: Query) -> Result<Answer, Failure> {
+            const AS_IT_LIES: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            Ok(match query {
+                Query::Shows { .. } => Answer::Shows(Some(Shows {
+                    document: 1,
+                    percent: 100.0,
+                    page: 1,
+                    pages: 1,
+                    device: Some([1.0, 0.0, 0.0, -1.0, 0.0, SIDE]),
+                    stage: [0.0, 0.0, SIDE, SIDE],
+                    turn: AS_IT_LIES,
+                    turn_back: AS_IT_LIES,
+                    scale: 1.0,
+                    origin: [0.0, 0.0],
+                    pointer: Some((self.at, Mods::default())),
+                    area: [SIDE, SIDE],
+                    display: 1.0,
+                    ppi: 72,
+                    fit: Some(1.0),
+                    limit: 64.0,
+                })),
+                Query::Settings => Answer::Settings(json!({ "snap": false })),
+                Query::Unit => Answer::Unit(Unit::default()),
+                query => panic!("asked {query:?}"),
+            })
+        }
+    }
+
+    /// The point of the page at a place of the surface.
+    fn on_page([x, y]: [f64; 2]) -> PagePoint {
+        PagePoint {
+            page: 1,
+            x,
+            y: SIDE - y,
+        }
+    }
+
+    fn pointer(guest: &mut dyn Guest, kind: PointerKind, button: PointerButton, at: [f64; 2]) {
+        let request = Request::Pointer {
+            window: WINDOW,
+            tool: String::new(),
+            event: PointerEvent {
+                kind,
+                button: Some(button),
+                mods: Mods::default(),
+                surface: at,
+                page: Some(on_page(at)),
+            },
+        };
+        let replied = guest.handle(&mut Page { at }, request);
+        assert!(matches!(replied, Ok(Response::Reply(_))), "{replied:?}");
+    }
+
+    fn click(guest: &mut dyn Guest, down: [f64; 2], up: [f64; 2]) {
+        pointer(guest, PointerKind::Down, PointerButton::Primary, down);
+        pointer(guest, PointerKind::Up, PointerButton::Primary, up);
+    }
+
+    /// The pointer over the page at `at`, and whether a press there is the tool's whatever lies there.
+    fn says(guest: &mut dyn Guest, at: [f64; 2]) -> (PointerShape, bool) {
+        let (window, tool) = (WINDOW, String::new());
+        let shape = Request::Shape {
+            window,
+            tool: tool.clone(),
+        };
+        let mut ask = |request| guest.handle(&mut Page { at }, request);
+        match (ask(shape), ask(Request::Claims { window, tool })) {
+            (Ok(Response::Shape(shape)), Ok(Response::Claims(claims))) => (shape, claims),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The gauge's lines, its handle and what it began are its own, whatever lies there; the inside
+    /// of its band yields, though the pointer says that a press carries the band.
+    #[test]
+    fn the_gauge_claims_its_lines_and_what_it_began() {
+        use PointerShape::{Cross, EdgeLevel, Hand, Move};
+        let [upper, lower, inside, away] = [100.0, 300.0, 200.0, 360.0].map(|y| [200.0, y]);
+        let level = || {
+            let mut gauge = Gauge::default();
+            gauge.windows.entry(WINDOW).or_default().gauge.angle = Some(0.0);
+            gauge
+        };
+        let mut gauge = level();
+        assert_eq!(says(&mut gauge, upper), (Cross, false), "nothing measured");
+        click(&mut gauge, upper, upper);
+        assert_eq!(says(&mut gauge, away), (Cross, true), "between the lines");
+
+        let mut gauge = level();
+        let line = |at| GaugeLine {
+            at: on_page(at),
+            near: 0.0,
+        };
+        gauge.windows.entry(WINDOW).or_default().gauge.held = Some(Band {
+            from: line(upper),
+            to: line(lower),
+            angle: 0.0,
+        });
+        assert_eq!(says(&mut gauge, upper), (EdgeLevel, true), "a line");
+        assert_eq!(says(&mut gauge, inside), (Move, false), "the inside");
+        assert_eq!(says(&mut gauge, away), (Cross, false), "beside the band");
+        let along = (0..SIDE as u32).map(|x| says(&mut gauge, [f64::from(x), upper[1]]));
+        let handle = along.filter(|(shape, _)| *shape == Hand);
+        let handle = Vec::from_iter(handle.map(|(_, claims)| claims));
+        assert!(!handle.is_empty() && handle.iter().all(|claims| *claims));
+
+        // From the artwork: the first click, then a direction, where a band of the size hangs.
+        let mut gauge = Gauge::default();
+        let state = &mut gauge.windows.entry(WINDOW).or_default().gauge;
+        (state.angle, state.size) = (None, Some(40.0));
+        click(&mut gauge, inside, inside);
+        assert_eq!(says(&mut gauge, away), (Cross, true), "a direction sought");
+        click(&mut gauge, away, away);
+        assert_eq!(says(&mut gauge, upper), (Cross, true), "the band hangs");
     }
 }

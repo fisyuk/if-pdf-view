@@ -4,8 +4,10 @@
 //! guest) or the query (the guest is answered a failure).
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use ifpdf_view_extension as wire;
+use wire::canvas::{Canvas, Named, Step, Thing};
 
 /// The farthest a guest's point may lie from the origin, points or pixels: far past any side of a
 /// page or a surface View draws, so a finite value cannot overflow what View computes from it.
@@ -46,6 +48,73 @@ pub(super) fn ratio(ratio: f64) -> f64 {
     } else {
         0.75
     }
+}
+
+/// What of a canvas was read before: its things and named parts are read again only where they are
+/// others, for a still layer may have thousands.
+#[derive(Default)]
+pub(crate) struct CanvasRead {
+    layers: Vec<(u32, Arc<[Thing]>)>,
+    named: Arc<[Named]>,
+}
+
+/// What a part shows: one number not finite costs its window every frame, or ends the program past
+/// the border. A rectangle the wrong way round is no fault: a frame drawn upwards gives one.
+pub(crate) fn canvas(shown: &Canvas, read: &mut CanvasRead) -> Result<(), String> {
+    let mut ids = HashSet::new();
+    for layer in &shown.layers {
+        let id = layer.id;
+        if !ids.insert(id) {
+            return Err(format!("two layers {id} on one canvas"));
+        }
+        (layer.cut).map_or(Ok(()), |cut| sides(cut, &format!("the cut of layer {id}")))?;
+        (layer.at.into_iter()).try_for_each(|v| number(v, &format!("the place of layer {id}")))?;
+        let same = |(_, things): &(u32, Arc<[Thing]>)| Arc::ptr_eq(things, &layer.things);
+        if !read.layers.iter().any(same) {
+            (layer.things.iter())
+                .try_for_each(|thing| canvas_thing(thing, &format!("a thing of layer {id}")))?;
+        }
+    }
+    (shown.areas.iter()).try_for_each(|area| sides(area.rect, "an area"))?;
+    if !Arc::ptr_eq(&read.named, &shown.named) {
+        let mut names = HashSet::new();
+        for named in shown.named.iter() {
+            let id = named.id;
+            if !names.insert(id) {
+                return Err(format!("two named parts {id} on one canvas"));
+            }
+            sides(named.rect, &format!("the named part {id}"))?;
+        }
+    }
+    if let Some(named) = shown.named.iter().find(|named| !ids.contains(&named.layer)) {
+        let (id, layer) = (named.id, named.layer);
+        return Err(format!(
+            "the named part {id} of the layer {layer}, which is not there"
+        ));
+    }
+    read.layers.clear();
+    (read.layers).extend((shown.layers.iter()).map(|layer| (layer.id, Arc::clone(&layer.things))));
+    read.named = Arc::clone(&shown.named);
+    Ok(())
+}
+
+fn canvas_thing(thing: &Thing, what: &str) -> Result<(), String> {
+    match thing {
+        Thing::Rect(rect) => sides(rect.rect, what),
+        Thing::Path(path) => path.steps.iter().try_for_each(|step| match *step {
+            Step::Move(to) | Step::Line(to) => point(to, what),
+            Step::Curve(a, b, to) => points(&[a, b, to], what),
+            _ => Ok(()),
+        }),
+        Thing::Picture(picture) => sides(picture.rect, what),
+        Thing::Text(text) => point(text.at, what),
+        Thing::Ground(ground) => sides(ground.rect, what),
+        _ => Err(format!("{what} of a kind View does not know")),
+    }
+}
+
+fn sides(rect: [f64; 4], what: &str) -> Result<(), String> {
+    rect.into_iter().try_for_each(|v| number(v, what))
 }
 
 /// The height of a long list's rows, taken into [`wire::ROW_HEIGHTS`]; one not finite is that of

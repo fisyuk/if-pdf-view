@@ -15,9 +15,9 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use ifpdf_view_drawing::{
-    Composite, Drawn, Field, ImageFilter, InkKind, LineWeight, Look, ObjectProfiles, Offsets,
-    Overlay, PageBoxes, Print, ROUGH_K, Region, Repeat, ShownInks, TILE_SIDE, Tile, TileKey,
-    ViewImage, WideColor,
+    Composite, Drawn, Field, ImageFilter, InkKind, LineWeight, Look, MAX_SIDE, ObjectProfiles,
+    Offsets, Overlay, PageBoxes, Print, ROUGH_K, Region, Repeat, ShownInks, TILE_SIDE, Tile,
+    TileKey, ViewImage, WideColor,
 };
 use ifpdf_view_extension::AreaShapes;
 use ifpdf_view_qc::{Apart, Flexo, Marks};
@@ -47,6 +47,21 @@ use crate::units::Units;
 /// The least and the greatest level, device pixels per point.
 pub const MIN_LEVEL: f64 = 1.0 / 64.0;
 pub const MAX_LEVEL: f64 = 64.0;
+
+/// The least and the greatest level of a view, of
+/// its page's sides and those of what it shows of it, the page or a repeat's stage, points, and the
+/// level Fit gives. The least is Fit's where that is under [`MIN_LEVEL`], but only where all that is
+/// shown is at 1 ppi, the least the engine draws, at most [`View::FINER_PIECES`] pieces: a wrong
+/// `/UserUnit` would else ask for a picture of gigabytes. The greatest is that of the greatest whole
+/// ppi whose raster the engine still draws, at most [`MAX_LEVEL`] and never under [`MIN_LEVEL`].
+fn levels(page: [f64; 2], shown: [f64; 2], fit: f64) -> [f64; 2] {
+    let pieces = |side: f64| (side / 72.0 / f64::from(TILE_SIDE)).ceil();
+    let whole = pieces(shown[0]) * pieces(shown[1]) <= f64::from(View::FINER_PIECES);
+    let least = if whole { MIN_LEVEL.min(fit) } else { MIN_LEVEL };
+    let ppi = (72.0 * f64::from(MAX_SIDE) / page[0].max(page[1])).floor();
+    [least, (ppi / 72.0).clamp(MIN_LEVEL, MAX_LEVEL)]
+}
+
 /// The least ppi Fit ([`whole_ppi`]) and a step of zoom ([`Zoom::Near`]) make a whole one. Under it the
 /// step to a whole one would be seen, and a page of lines alone is drawn finer instead
 /// (`View::finer_ppi`).
@@ -756,12 +771,14 @@ impl Treatment {
 
     /// Whether the picture is made of exact tiles alone, from the first: it finds
     /// something by the plates, and on a rough tile, which may miss a fine detail, it would show
-    /// none where there is one. So with any marks, with the overlaps of a repeat's copies marked
+    /// none where there is one. So with any marks but those of a comparison, which come from no plate
+    /// of the picture, with the overlaps of a repeat's copies marked
     /// ([`Repeat::overlaps`]), and while it waits, for what comes may mark. A print, a shift and a
     /// repeat find nothing: alone or together they take rough tiles.
     pub fn exact_only(&self) -> bool {
+        let of_plates = |marking: &Marking| !matches!(marking.marks, Marks::Differ(_));
         self.waits
-            || self.marking.is_some()
+            || self.marking.as_ref().is_some_and(of_plates)
             || (self.repeat.as_ref())
                 .is_some_and(|repeat| repeat.faults.is_some() && repeat.overlaps())
     }
@@ -779,6 +796,22 @@ impl Treatment {
                 == (&next.repeat, &next.shift, &next.marking, &next.outlines)
             && self.areas == next.areas
             && (self.images, self.waits) == (next.images, next.waits)
+    }
+
+    /// Whether `next` differs only by how faded the artwork is around the marks of a comparison: its
+    /// slider dragged waits for the picture on its way as new numbers do.
+    pub(crate) fn new_look(&self, next: &Treatment) -> bool {
+        let faded =
+            (self.marking.as_ref().zip(next.marking.as_ref())).is_some_and(|(now, asked)| {
+                matches!(now.marks, Marks::Differ(_))
+                    && now.marks == asked.marks
+                    && now.look != asked.look
+            });
+        faded
+            && Treatment {
+                marking: next.marking.clone(),
+                ..self.clone()
+            } == *next
     }
 
     /// Whether `next` differs only by the frame repeated: a side dragged waits for the
@@ -870,6 +903,9 @@ pub struct View {
     /// The page's sides in points (`Render::size`); `None` before a document or when refused.
     pub(crate) size: Option<[f64; 2]>,
     pub(crate) zoom: Zoom,
+    /// The scale Fit gives at most: the panes linked beside it have pages that fit no larger.
+    /// The session writes it.
+    pub(crate) fit_most: Option<f64>,
     pub(crate) scale: f64,
     /// The movement of the zoom that has not landed yet.
     pub(crate) loose: Option<Loose>,
@@ -888,8 +924,16 @@ pub struct View {
     pub(crate) shown: Option<Arc<ViewImage>>,
     /// What the shown image holds, for its need.
     pub(crate) shown_key: Option<ShownKey>,
+    /// The sides and the anchor of the page shown by the picture that [`View::under_picture_of`] left
+    /// here, until one of this document's own comes.
+    pub(crate) shown_of: Option<([f64; 2], [f64; 2])>,
+    /// Of a document whose pages a reader describes, what stays at its place on the screen as a page
+    /// gets another size, by the page, points from its top left corner; empty for any other.
+    pub(crate) anchors: Arc<[[f64; 2]]>,
     /// The shown image is of the quick k = 1 tiles: `max_k` 4 tiles follow.
     pub(crate) shown_quick: bool,
+    /// The last Stop Drawing came while the window was not yet drawn in full.
+    pub(crate) stopped_short: bool,
     /// The shown image was sharp and up to date when the tab was hidden, and nothing it is drawn
     /// with has changed since.
     pub(crate) stands: bool,
@@ -1090,6 +1134,7 @@ impl View {
         View {
             page: old.page,
             zoom: old.zoom,
+            fit_most: old.fit_most,
             scale: old.scale,
             loose: old.loose,
             orientation: old.orientation,
@@ -1133,18 +1178,46 @@ impl View {
     }
 
     /// This view with the picture `old` shows, until its own first one is complete, is refused or is
-    /// stopped ([`View::drop_picture_before`]): no empty page stands between them. For the same page at the same place. It is no picture of this document's
-    /// (`shown_key`), so all of its own is asked for.
+    /// stopped ([`View::drop_picture_before`]): no empty page stands between them. For the same page;
+    /// where a reader described it with another size, the picture stands by its anchor
+    /// ([`View::shown_apart`]). It is no picture of this document's (`shown_key`), so all of its own is
+    /// asked for.
     pub(crate) fn under_picture_of(self, old: &View) -> View {
+        // One that was itself under the picture before it: the page is still that one's.
+        let before = old.shown_of.filter(|_| old.shown_key.is_none());
         View {
             shown: old.shown.clone(),
+            shown_of: before.or_else(|| old.size.zip(old.anchor())),
             shown_quick: old.shown_quick,
             stands: false,
             shown_k: old.shown_k,
             shown_treatment: old.shown_treatment.clone(),
+            ..self
+        }
+    }
+
+    /// This view with the page in small as `old` has it, of the same size.
+    pub(crate) fn with_overview_of(self, old: &View) -> View {
+        View {
             overview: old.overview.clone(),
             ..self
         }
+    }
+
+    /// What stays at its place on the screen as the page shown gets another size, points from its top
+    /// left corner; none of a document no reader describes.
+    pub(crate) fn anchor(&self) -> Option<[f64; 2]> {
+        self.anchors.get(self.page.checked_sub(1)?).copied()
+    }
+
+    /// The image shown, where it is of this page before a reader described it with another size or
+    /// anchor, and how far it stands from where it would by this page: points of the page as turned.
+    pub fn shown_apart(&self) -> Option<(&Arc<ViewImage>, [f64; 2])> {
+        let image = self.shown.as_ref().filter(|_| self.shown_key.is_none())?;
+        let (was, now) = self.shown_of.zip(self.size.zip(self.anchor()))?;
+        let at = |(size, anchor)| apply(self.orientation.affine(size), anchor);
+        let ([x, y], [left, top]) = (at(now), at(was));
+        (was != now).then_some((image, [x - left, y - top]))
     }
 
     /// Takes the picture of [`View::under_picture_of`] away: none of this document's is to come.
@@ -1156,6 +1229,64 @@ impl View {
             self.overview = None;
         }
     }
+}
+
+impl View {
+    /// This view, which holds no document yet, as a second one on what `of` shows: the same
+    /// page and place and the same picture, which nothing has to draw again. What the person holds and
+    /// has under way there stays there.
+    pub(crate) fn twin(self, of: &View) -> View {
+        let meter = self.meter.clone();
+        View {
+            document: of.document,
+            name: of.name.clone(),
+            pages: of.pages,
+            size: of.size,
+            shown: of.shown.clone(),
+            shown_key: of.shown_key.clone(),
+            shown_of: of.shown_of,
+            anchors: Arc::clone(&of.anchors),
+            shown_quick: of.shown_quick,
+            shown_k: of.shown_k,
+            shown_treatment: of.shown_treatment.clone(),
+            treatment: of.treatment.clone(),
+            overview: of.overview.clone(),
+            ink_generation: of.ink_generation,
+            composites: of.composites.clone(),
+            inks: of.inks.clone(),
+            swatches: of.swatches.clone(),
+            shades: of.shades.clone(),
+            message: of.message.clone(),
+            state: match &of.state {
+                DrawState::Drawing | DrawState::Stopped => DrawState::Idle,
+                state => state.clone(),
+            },
+            boxes: of.boxes.clone(),
+            means: of.means,
+            lines: of.lines,
+            given: of.given.clone(),
+            output: of.output,
+            media: of.media,
+            mode: Mode::Preview,
+            check: None,
+            repeat: false,
+            history: History::default(),
+            before: None,
+            marked: None,
+            meter,
+            meter_read: 0,
+            ..self.made_anew(of)
+        }
+    }
+}
+
+/// The place of a page that a reader describes ([`View::held`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HeldAnchor {
+    /// Where its anchor stands in the area, logical pixels.
+    pub at: [f64; 2],
+    pub size: [f64; 2],
+    pub scale: f64,
 }
 
 /// What of a view holds in another version of its file ([`View::reloaded`]).
@@ -1178,6 +1309,7 @@ impl View {
         let View {
             // Kept.
             zoom,
+            fit_most,
             scale,
             loose,
             orientation,
@@ -1229,7 +1361,10 @@ impl View {
             size: _,
             shown: _,
             shown_key: _,
+            shown_of: _,
+            anchors: _,
             shown_quick: _,
+            stopped_short: _,
             stands: _,
             shown_k: _,
             in_flight: _,
@@ -1288,6 +1423,7 @@ impl View {
         View {
             page: crossing.page,
             zoom: *zoom,
+            fit_most: *fit_most,
             scale: *scale,
             loose: *loose,
             orientation: *orientation,
@@ -1316,6 +1452,7 @@ impl Default for View {
             page: 1,
             size: None,
             zoom: Zoom::Fit,
+            fit_most: None,
             scale: 1.0,
             loose: None,
             orientation: Orientation::default(),
@@ -1327,7 +1464,10 @@ impl Default for View {
             opening_generation: 0,
             shown: None,
             shown_key: None,
+            shown_of: None,
+            anchors: Arc::default(),
             shown_quick: false,
+            stopped_short: false,
             stands: false,
             shown_k: 0,
             in_flight: None,
@@ -1513,7 +1653,8 @@ impl View {
             sides.into_iter().map(along).product()
         };
         let least = (ppi - GRAIN).ceil().max(1.0) as u32;
-        let most = (2.0 * ppi + GRAIN).floor() as u32;
+        // Under half a ppi the range would be empty, and a whole ppi is the least there is.
+        let most = (2.0 * ppi + GRAIN).floor().max(1.0) as u32;
         (least..=most)
             .rev()
             .find(|finer| pieces(*finer) <= f64::from(View::FINER_PIECES))
@@ -1639,6 +1780,15 @@ impl View {
     pub fn area_point(&self, page: [f64; 2]) -> Option<[f64; 2]> {
         let (turn, _, scale, origin) = self.turned()?;
         Some(ifpdf_view_extension::surface_at(turn, scale, origin, page))
+    }
+
+    /// Where the anchor of the page shown stands, for the page in its place to put its own there.
+    pub(crate) fn held(&self) -> Option<HeldAnchor> {
+        Some(HeldAnchor {
+            at: self.area_point(self.anchor()?)?,
+            size: self.size?,
+            scale: self.scale,
+        })
     }
 
     /// The place shown now, as the history keeps it: by the page point at the area's center.
@@ -1948,14 +2098,15 @@ impl View {
 
     /// The status line's word on the drawing, a text id: that it goes on while the window is owed
     /// a part of what it shows ([`View::drawing`]); once it stopped or was refused over a rough
-    /// picture, that the picture is not finished.
+    /// picture, that the picture is not finished. A stop over a finished one stopped no drawing and
+    /// says nothing.
     pub fn draw_status(&self) -> Option<&'static str> {
         match self.state {
             DrawState::Drawing => self.drawing().then_some("status-drawing"),
             DrawState::Stopped | DrawState::Refused(_) if self.rough_shown() => {
                 Some("status-unfinished")
             }
-            DrawState::Stopped => Some("status-stopped"),
+            DrawState::Stopped => self.stopped_short.then_some("status-stopped"),
             _ => None,
         }
     }
@@ -2135,7 +2286,10 @@ impl View {
         self.shown_stage()?;
         let display = self.area.scale;
         let scale = match zoom {
-            Zoom::Fit => return self.fit_by([1.0, 1.0]),
+            Zoom::Fit => {
+                let [least, _] = self.levels();
+                return Some(self.asked_fit()?.max(least / display));
+            }
             Zoom::Natural(ppi) => ppi.unwrap_or(self.display_ppi) / 72.0,
             Zoom::Pixels(ppi) => ppi / 72.0 / display,
             Zoom::Scale(scale) => scale,
@@ -2240,8 +2394,20 @@ impl View {
         self.fit_by(stretch)
     }
 
-    /// `Zoom::Fit`'s scale, the shown stage's sides times `stretch`: within the levels, and of a
-    /// whole ppi, rounded down ([`whole_ppi`]), so that the window shows the picture unstretched.
+    /// The scale at which the shown stage fits the view's own area, whatever the panes beside it ask.
+    pub(crate) fn own_fit(&self) -> Option<f64> {
+        self.fit_by([1.0, 1.0])
+    }
+
+    /// The scale the panes linked beside it leave to Fit, the view's least level not yet looked at.
+    fn asked_fit(&self) -> Option<f64> {
+        let own = self.own_fit()?;
+        Some(self.fit_most.map_or(own, |most| own.min(most)))
+    }
+
+    /// `Zoom::Fit`'s scale, the shown stage's sides times `stretch`: within the levels of a page of
+    /// those sides ([`levels`]), and of a whole ppi, rounded down ([`whole_ppi`]), so that the window
+    /// shows the picture unstretched.
     fn fit_by(&self, [wide, tall]: [f64; 2]) -> Option<f64> {
         let [left, top, right, bottom] = self.shown_stage()?;
         let (width, height) = ((right - left) * wide, (bottom - top) * tall);
@@ -2256,16 +2422,37 @@ impl View {
             std::mem::swap(&mut across, &mut down);
         }
         let room = (self.area.width / (width * across)).min(self.area.height / (height * down));
-        Some(whole_ppi(self.within_levels(room)?, self.area.scale))
+        let level = self.level_of(room)?;
+        let mut page = self.size?;
+        if self.orientation.turns() % 2 == 1 {
+            page.swap(0, 1);
+        }
+        let page = [page[0] * wide, page[1] * tall];
+        let [least, most] = levels(page, [width, height], level);
+        let display = self.area.scale;
+        Some(whole_ppi(level.clamp(least, most) / display, display))
     }
 
-    /// A scale within the levels at the display's scale; `None` for no positive scale or display.
+    /// The least and the greatest level the view can have ([`levels`]); [`MIN_LEVEL`] and
+    /// [`MAX_LEVEL`] with no page.
+    pub fn levels(&self) -> [f64; 2] {
+        let Some((page, [left, top, right, bottom])) = self.size.zip(self.shown_stage()) else {
+            return [MIN_LEVEL, MAX_LEVEL];
+        };
+        let fit = (self.asked_fit()).map_or(MIN_LEVEL, |fit| fit * self.area.scale);
+        levels(page, [right - left, bottom - top], fit)
+    }
+
+    /// The level of a scale on the display; `None` for no positive scale or display.
+    fn level_of(&self, scale: f64) -> Option<f64> {
+        let positive = |value: f64| value.is_finite() && value > 0.0;
+        (positive(scale) && positive(self.area.scale)).then_some(scale * self.area.scale)
+    }
+
+    /// A scale within the view's levels ([`View::levels`]); `None` for no positive scale or display.
     fn within_levels(&self, scale: f64) -> Option<f64> {
-        let display = self.area.scale;
-        if !(display.is_finite() && display > 0.0 && scale.is_finite() && scale > 0.0) {
-            return None;
-        }
-        Some((scale * display).clamp(MIN_LEVEL, MAX_LEVEL) / display)
+        let [least, most] = self.levels();
+        Some(self.level_of(scale)?.clamp(least, most) / self.area.scale)
     }
 
     /// Recomputes the scale from the zoom mode and places the page, keeping `keep`; then the pan
@@ -2593,7 +2780,7 @@ pub(crate) fn contains(outer: Region, inner: Region) -> bool {
 mod tests {
     use ifpdf_view_drawing::{Field, Region};
 
-    use super::{Area, Orientation, View, apply};
+    use super::{Area, MAX_LEVEL, MIN_LEVEL, Orientation, View, apply, levels};
 
     /// The eight orientations: every `(turns, flipped)`, on the front.
     fn all() -> impl Iterator<Item = Orientation> {
@@ -2611,6 +2798,19 @@ mod tests {
         let mut corners = vec![[0, 0], [w as i64, 0], [0, h as i64], [w as i64, h as i64]];
         corners.sort();
         corners
+    }
+
+
+
+    #[test]
+    fn a_long_page_widens_and_narrows_the_levels() {
+        let of = |[wide, tall]: [f64; 2], fit| levels([wide, tall], [wide, tall], fit);
+        let (ordinary, long, far) = ([595.0, 842.0], [4_535.43, 141_732.28], 0.00635);
+        assert_eq!(of(ordinary, 1.0), [MIN_LEVEL, MAX_LEVEL]);
+        assert_eq!(of(long, far), [far, 4228.0 / 72.0], "50 m");
+        assert_eq!(of(ordinary, far), [far, MAX_LEVEL], "linked with it");
+        assert_eq!(of([14_400_000.0; 2], 0.00006), [MIN_LEVEL, 41.0 / 72.0]);
+        assert_eq!(of([1e11; 2], 1e-8), [MIN_LEVEL; 2]);
     }
 
     /// the maps of the eight orientations and the relations of the commands on states.

@@ -551,6 +551,7 @@ mod tests {
                 bleed: None,
                 trim: None,
                 inks: vec![1],
+                anchor: [0.0; 2],
             },
             FormatPage {
                 name: None,
@@ -558,6 +559,7 @@ mod tests {
                 bleed: None,
                 trim: None,
                 inks: vec![0],
+                anchor: [0.0; 2],
             },
         ]));
         let info = Document::of_format(reader, 1, [0; 32], [0; 32], std::time::Duration::ZERO)

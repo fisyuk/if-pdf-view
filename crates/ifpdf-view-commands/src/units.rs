@@ -1,52 +1,9 @@
 //! The units of the page's lengths and the formatting of the file information.
 //!
 
-use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-
-/// The unit of the lengths shown: one for the application, every window's, kept in the stored
-/// arrangement ([`crate::Arrangement::units`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum Units {
-    #[default]
-    #[serde(rename = "mm")]
-    Millimeters,
-    #[serde(rename = "in")]
-    Inches,
-    #[serde(rename = "pt")]
-    Points,
-}
-
-impl Units {
-    /// The units in the order of the switch and of every list.
-    pub const ALL: [Units; 3] = [Units::Millimeters, Units::Inches, Units::Points];
-
-    /// The unit of a short name; any other is millimeters.
-    pub fn of(name: &str) -> Units {
-        let named = |one: &Units| one.short() == name;
-        Units::ALL.into_iter().find(named).unwrap_or_default()
-    }
-
-    /// The next unit of the switch: mm → in → pt → mm.
-    pub fn next(self) -> Units {
-        match self {
-            Units::Millimeters => Units::Inches,
-            Units::Inches => Units::Points,
-            Units::Points => Units::Millimeters,
-        }
-    }
-
-    /// The unit's short name, in message ids, the settings and the stored form: `mm`, `in`, `pt`.
-    pub fn short(self) -> &'static str {
-        match self {
-            Units::Millimeters => "mm",
-            Units::Inches => "in",
-            Units::Points => "pt",
-        }
-    }
-}
-
+pub use ifpdf_program::Units;
 use ifpdf_view_guests::units as shared;
+pub use ifpdf_view_guests::units::percent;
 
 use crate::extension::Text;
 use crate::texts::TextKey;

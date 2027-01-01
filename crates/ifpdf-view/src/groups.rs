@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use ifpdf_view_commands::{Error, FilesIn, FilesInside, Invocation, WindowId};
+use ifpdf_view_commands::{Error, FilesNew, FilesOutside, Invocation, WindowId};
 use masonry::kurbo::Point;
 
 use super::record::{CommandFile, Document, Together};
@@ -59,8 +59,9 @@ pub(crate) struct Group {
     pub(crate) left: Vec<Item>,
     /// [`Came::lost`], left out too.
     pub(crate) lost: Vec<(usize, String)>,
-    /// One document from View itself goes to a window beside the one given to, by File › Open and
-    /// Drop = New Window: should it fail, the word of it comes back here (`record`).
+    /// One document goes beside what the window given to shows: to a tab, from outside View too,
+    /// or from View itself to a window. Should it fail, what was made for it goes and the
+    /// word of it comes back here (`record`).
     pub(crate) beside: bool,
 }
 
@@ -99,34 +100,30 @@ impl Group {
 }
 
 impl Shell {
-    /// Takes apart the files that came together to `window`. Two or more documents, or one from
-    /// outside View under Files from Other Programs = New Window, get a window each; a file with
-    /// both uses is a document only where no other is and the group is not dropped on one.
-    /// No files from outside: a window to begin in, by
-    /// the same setting; macOS brings the program forward itself. A document by File › Open, Open
-    /// Recent or a drop onto a window that shows one gets a window of its own under File › Open and
-    /// Drop = New Window. Where the setting asked is New Tab, each
-    /// document of `window` that is no longer empty is a tab of it, several are in any case; so is
-    /// one dropped on the row of its tabs, whatever is set.
+    /// Takes apart the files that came together to `window`, and alone decides where each goes.
+    /// One document takes the place of the one `window` shows; from
+    /// outside View under Open Files from Other Programs = New, and dropped on the row of the tabs, it
+    /// goes beside that. Two or more go each to a tab or a window of its own, by Open Files; so
+    /// does the one that goes beside. An empty `window` takes the first of any. A file with both uses
+    /// is a document only where no other is and the group is not dropped on one.
+    /// No files from outside: a window to begin in, where
+    /// one file would get one; macOS brings the program forward itself.
     pub(crate) fn group(&self, window: WindowId, came: Came) -> Group {
         let on_row = came.on_row;
         let Came {
             paths, lost, from, ..
         } = came;
         let session = &self.session;
-        let macos = self.platform == Platform::MacOs;
-        let apart = from.outside()
-            && session.files_in() == FilesIn::NewWindow
-            && !(macos && from == OpenFrom::CommandLine);
-        let begins = apart && !macos && paths.is_empty() && lost.is_empty();
-        let from_view = matches!(from, OpenFrom::Dialog | OpenFrom::Drop | OpenFrom::Recent);
         let shows = !self.is_empty(window);
-        let inside =
-            from_view && session.files_inside() == FilesInside::NewWindow && shows && !on_row;
-        let tabs = match from.outside() {
-            true => session.files_in() == FilesIn::NewTab,
-            false => on_row || from_view && session.files_inside() == FilesInside::NewTab,
-        };
+        // Whether one document goes beside the one shown, not in its place.
+        let one_beside = on_row || from.outside() && session.files_outside() == FilesOutside::New;
+        let tabs = on_row || session.files_new() == FilesNew::Tab;
+        let begins = from.outside()
+            && one_beside
+            && !tabs
+            && self.platform != Platform::MacOs
+            && paths.is_empty()
+            && lost.is_empty();
 
         let check = session.check(window).filter(|_| from == OpenFrom::Drop);
         let (mut tool, mut left, mut rest) = (None, Vec::new(), Vec::new());
@@ -142,7 +139,7 @@ impl Shell {
             }
         }
 
-        let onto = from == OpenFrom::Drop && !self.is_empty(window) && !on_row;
+        let onto = from == OpenFrom::Drop && shows && !on_row;
         let plain = rest.iter().any(|item| !self.is_command(item));
         let (documents, commands): (Vec<_>, Vec<_>) = rest.into_iter().partition(|item| {
             !self.is_command(item) || (!plain && !onto && self.has_both_uses(item))
@@ -161,9 +158,9 @@ impl Shell {
         }
         left.sort_by_key(|item| item.at);
 
-        let beside = inside && documents.len() == 1;
-        let one = apart || inside || (tabs && shows);
-        let own = documents.len() > 1 || (one && !documents.is_empty());
+        let one = documents.len() == 1 && one_beside && shows;
+        let beside = one && (tabs || !from.outside());
+        let own = documents.len() > 1 || one;
         let mut parts: Vec<_> = documents.into_iter().map(|item| vec![item]).collect();
         match parts.first_mut() {
             Some(first) => first.extend(given),
@@ -225,6 +222,10 @@ impl Shell {
     /// ([`Shell::take_aside`]).
     pub(crate) fn open_here(&mut self, window: WindowId, group: &Group) -> Together {
         let comes = self.document_of(window, &group.here, group.from).is_some();
+        let window = match comes {
+            true => self.session.opens_in(window),
+            false => window,
+        };
         if comes && !self.session.unsaved(Some(window)).is_empty() {
             self.aside.push((window, Then::Group(group.clone())));
             return Together::default();
@@ -289,15 +290,17 @@ impl Shell {
     }
 
     /// Opens the parts of the group as tabs, right of the one shown in the window `window` stands in,
-    /// the first of them shown; that window itself takes the first while it is empty.
+    /// the first of them shown; an empty tab of that window takes the first.
     pub(crate) fn open_tabs(
         &mut self,
         window: WindowId,
         group: &Group,
         together: &mut Together,
     ) -> Option<WindowId> {
-        let mut last = self.session.shown_tab(window).unwrap_or(window);
-        let mut empty = self.is_empty(last);
+        let shown = self.session.shown_tab(window).unwrap_or(window);
+        let empty = self.session.empty_tab(window);
+        let mut last = empty.unwrap_or(shown);
+        let mut empty = empty.is_some();
         let mut first = None;
         for part in &group.parts {
             let made = !std::mem::take(&mut empty);

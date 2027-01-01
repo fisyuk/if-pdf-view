@@ -398,7 +398,7 @@ fn an_opacity_of_the_file_in_both_modes() {
 }
 
 /// the pictures' bound; a refused page is asked once; under pressure those in view alone,
-/// one at a time, with no store.
+/// one at a time, with no store, and a page refused so is asked once more when it is over.
 #[test]
 fn what_is_kept_and_what_is_refused() {
     let folder = Folder::new("thumbnails-kept");
@@ -469,6 +469,25 @@ fn what_is_kept_and_what_is_refused() {
             stub.calls.lock().unwrap()[index].kept.is_none(),
             "page {page}"
         );
+    }
+
+    stub.mode.store(6, Ordering::SeqCst);
+    near(&mut bench, 30..=30, 1.0);
+    let before = count(30);
+    let turns = [
+        (Pressure::Warning, 1, "once under pressure"),
+        (Pressure::Critical, 1, "the pressure lasts"),
+        (Pressure::Normal, 2, "once more without it"),
+        (Pressure::Warning, 2, "no more after that"),
+        (Pressure::Normal, 2, "nor then"),
+    ];
+    for (pressure, asked, what) in turns {
+        bench.session.on_pressure(pressure);
+        for _ in 0..3 {
+            polls(&mut bench);
+            bench.drain(&stub);
+        }
+        assert_eq!(count(30), before + asked, "{what}");
     }
 }
 

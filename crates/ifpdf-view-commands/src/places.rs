@@ -22,10 +22,10 @@ use serde_json::json;
 
 use super::omitted::{Sight, To, at_least};
 use super::{Session, WindowId, meter, omitted};
-use crate::extension::{PlaceTurn, place_at};
 use crate::panels::MESSAGES;
 use crate::registry::CommandId;
 use crate::view::{View, Zoom, apply, invert};
+use crate::view_kinds::{PlaceTurn, ViewKind, place_at};
 use crate::viewing::zoom_place_run;
 use crate::{Content, Error, Invocation, Overlay, PageRect};
 
@@ -269,14 +269,15 @@ pub(crate) fn buttons(
     });
     let sides = [place.left, place.bottom, place.right, place.top];
     let copy = Invocation::bare(omitted::MESSAGES_COPY.as_str());
-    Some(Content::Places {
+    let places = ViewKind::Places {
         depth: 0,
         turn,
         zoom: zoom_place_run(place.page, sides),
         near,
         right: Vec::new(),
         copy: Some(copy),
-    })
+    };
+    Some(places.into())
 }
 
 pub(crate) fn page_rect(page: usize, [left, bottom, right, top]: [f64; 4]) -> PageRect {
@@ -492,8 +493,7 @@ impl Session {
 
     /// Whether Messages is the open drawer of `window`.
     pub(crate) fn messages_open(&self, window: WindowId) -> bool {
-        let arrangement = self.arrangement(window);
-        arrangement.and_then(|arrangement| arrangement.drawer.as_deref()) == Some(MESSAGES)
+        self.open_drawer(window) == Some(MESSAGES)
     }
 
     /// Whether the bold frame of the open row `open` is lit now; `window` has looked at it.
@@ -519,7 +519,7 @@ impl Session {
             });
             Some(open.clicked + step(since).1?)
         };
-        let shown = (self.windows.iter()).filter(|window| self.is_shown(**window));
+        let shown = (self.windows.iter()).filter(|window| self.is_seen(**window));
         shown.filter_map(of).min()
     }
 
@@ -701,7 +701,7 @@ impl Session {
             });
             Some(brought.at + passing(since, brought.blinks?).1?)
         };
-        let shown = (self.windows.iter()).filter(|window| self.is_shown(**window));
+        let shown = (self.windows.iter()).filter(|window| self.is_seen(**window));
         shown.filter_map(of).min()
     }
 

@@ -1,0 +1,19 @@
+[package]
+name = "ifpdf-program"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[features]
+# What the tests of a crate above ask of this one.
+testing = []
+
+[dependencies]
+ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+fluent-bundle = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }

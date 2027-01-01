@@ -17,8 +17,11 @@ use crate::keys::{Chord, Key, Mods};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, Spec};
 use crate::session::curve::StoredCurve;
 use crate::session::deeper::{DEEPER_TIMES, Reticle};
+use crate::session::objects::ObjectsView;
 use crate::session::repeat::RepeatBox;
-use crate::session::settings::{CacheIn, FileChanged, FilesIn, FilesInside, WheelDoes, WheelHeld};
+use crate::session::settings::{
+    CacheIn, FileChanged, FilesNew, FilesOutside, WheelDoes, WheelHeld,
+};
 use crate::session::{RunContext, Session, WindowId, curve, quality};
 use crate::units::Units;
 
@@ -26,9 +29,24 @@ pub const TOOL_PICK: CommandId = CommandId::new("tool.pick");
 pub const PAGE_GO: CommandId = CommandId::new("view.page.go");
 pub const WINDOW_TOOLBAR: CommandId = CommandId::new("window.toolbar");
 pub const WINDOW_COMPARISON_BAR: CommandId = CommandId::new("window.comparison.bar");
+/// For a panel whatever its form: [`PANEL_SHOW`].
 pub const WINDOW_SIDE: CommandId = CommandId::new("window.side");
+/// Brings the panel `id` before the person, whatever its form: its drawer opens, or the side panel
+/// shows and its section is shown and unfolded. With `shown: false` it is put away: the drawer shuts,
+/// the section closes, the side panel stays. Without `shown` it is `true`: a second call changes
+/// nothing. A panel that is not offered now, as its tool is not in hand or its extension says no, is
+/// put so all the same and is seen once it is offered; but a drawer that waits for its tool alone
+/// shuts again if another tool is taken first. In an arrangement where one drawer always stands
+/// open ([`Session::column`]) `shown: false` shuts nothing of that one, and a drawer that waits for its
+/// tool stays kept whatever tool is taken. `panel.unknown` where no panel has the id,
+/// `extension.off` where its extension is switched off.
+pub const PANEL_SHOW: CommandId = CommandId::new("panel.show");
+/// For a panel whatever its form: [`PANEL_SHOW`].
 pub const WINDOW_DRAWER: CommandId = CommandId::new("window.drawer");
+pub const DRAWER_SHOWN: CommandId = CommandId::new("window.drawer.shown");
+/// For a panel whatever its form: [`PANEL_SHOW`].
 pub const WINDOW_SECTION: CommandId = CommandId::new("window.section");
+/// For a panel whatever its form: [`PANEL_SHOW`].
 pub const SECTION_FOLD: CommandId = CommandId::new("window.section.fold");
 pub const SECTION_MOVE: CommandId = CommandId::new("window.section.move");
 pub const WINDOW_WIDTH: CommandId = CommandId::new("window.width");
@@ -43,6 +61,11 @@ pub const HELP_TEXT_SIZE: CommandId = CommandId::new("help.text.size");
 const VERSION: u32 = 1;
 /// The drawer's width: default, least, most; logical pixels.
 pub const DRAWER_WIDTH: [f64; 3] = [240.0, 160.0, 480.0];
+/// The width of the column the drawers of an arrangement with a panel to work in stand in: default,
+/// least, most; logical pixels.
+pub const COLUMN_WIDTH: [f64; 3] = [240.0, 160.0, 640.0];
+/// Its first width where a panel in it is read in a wide column.
+pub(crate) const COLUMN_WIDE: f64 = 360.0;
 /// The side panel's width: default, least, most; logical pixels.
 pub const SIDE_WIDTH: [f64; 3] = [280.0, 200.0, 480.0];
 /// The width of a page's picture in Pages: default, least, most; logical pixels.
@@ -139,21 +162,73 @@ impl SectionState {
     }
 }
 
-/// The arrangement of a window's frame.
+/// How the panels of a window stand: what an arrangement by name has apart from the usual one.
+/// Whether a panel is seen, whatever its form, says
+/// [`Session::in_sight`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Arrangement {
-    pub version: u32,
-    pub toolbar: bool,
+pub struct PanelLayout {
     /// The side panel is shown.
     pub side: bool,
-    /// The open drawer's panel id.
+    /// The panel id of the drawer opened last. Which one stands says [`Session::open_drawer`].
     pub drawer: Option<String>,
-    /// Logical pixels.
+    /// Logical pixels; of the one that stands, [`Session::drawer_width`].
     pub drawer_width: f64,
     pub side_width: f64,
     /// The user's order of the sections; an id no longer registered stays, not shown, and so
     /// does the entry of a drawer with a full mode.
     pub sections: Vec<SectionState>,
+}
+
+/// An arrangement by name as a person left it, apart from the usual one.
+///
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NamedLayout {
+    #[serde(flatten)]
+    pub layout: PanelLayout,
+    /// The width the person gave the column ([`COLUMN_WIDTH`]), apart from that of a drawer at the
+    /// left, which every entry has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_width: Option<f64>,
+    /// What the person showed (`true`) or hid against the declaration, drawers and sections alike: a
+    /// newer declaration rules over all the rest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chosen: BTreeMap<String, bool>,
+}
+
+/// The arrangements by name, each read alone: one that is no layout is dropped.
+fn read_arrangements<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> Result<BTreeMap<String, NamedLayout>, D::Error> {
+    let value: Value = Deserialize::deserialize(from)?;
+    let Value::Object(entries) = value else {
+        return Ok(BTreeMap::new());
+    };
+    let read = |(id, value): (String, Value)| match serde_json::from_value(value) {
+        Ok(entry) => Some((id, entry)),
+        Err(error) => {
+            tracing::warn!(arrangement = %id, %error, "a stored arrangement is no layout: dropped alone");
+            None
+        }
+    };
+    Ok(entries.into_iter().filter_map(read).collect())
+}
+
+/// The arrangement of a window's frame.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Arrangement {
+    pub version: u32,
+    pub toolbar: bool,
+    /// The usual layout of the panels; its keys stand at the top level of the stored form.
+    #[serde(flatten)]
+    pub layout: PanelLayout,
+    /// The layouts a person changed in the arrangements of the extensions, by their ids; one nobody
+    /// changed is as its extension declares it and has no entry.
+    #[serde(
+        default,
+        deserialize_with = "read_arrangements",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub arrangements: BTreeMap<String, NamedLayout>,
     /// The ink meter's measurement resolution in ppi, one for the application: 72–1200;
     /// absent, 300. The stored key keeps its name `meter_dpi`: the arrangement is a file on the
     /// user's disk, and a key renamed would reset a saved value. Stored only while not the
@@ -210,6 +285,13 @@ pub struct Arrangement {
         skip_serializing_if = "is_language_default"
     )]
     pub language: String,
+    /// The view of Objects: `structure` or `imposition`; absent or another
+    /// value, `structure`. Stored only while it is not that.
+    #[serde(
+        default = "objects_view_default",
+        skip_serializing_if = "is_objects_view_default"
+    )]
+    pub objects_view: String,
     /// Whether the program looks for a new version of itself:
     /// `ask`, `auto` or `manual`; absent or another value, `ask`: the person was not asked yet.
     /// Stored only while it is not the default.
@@ -230,6 +312,13 @@ pub struct Arrangement {
         skip_serializing_if = "is_blink_every_default"
     )]
     pub blink_every: u32,
+    /// How much the artwork is faded around the marks of a comparison, in percent; absent,
+    /// 85. Stored only while it is not that.
+    #[serde(
+        default = "differences_fading_default",
+        skip_serializing_if = "is_differences_fading_default"
+    )]
+    pub differences_fading: u32,
     /// Whether the comparison bar is shown while the tab shown is linked with another of its window,
     /// one for all windows; absent, on.
     #[serde(
@@ -647,21 +736,20 @@ pub struct Arrangement {
         skip_serializing_if = "is_wheel_primary_default"
     )]
     pub wheel_primary: String,
-    /// Where a file opened from outside View opens: `new-tab`, `new-window` or `front-window`; absent
-    /// or another word, `new-tab`. Stored only while not that; a string for the reason `units` is
-    /// one.
+    /// Where a file opens that takes the place of no other: `tab` or `window`; absent or another word,
+    /// `tab`. Stored only while not that; a string for the reason `units` is one.
     #[serde(
-        default = "files_in_default",
-        skip_serializing_if = "is_files_in_default"
+        default = "files_new_default",
+        skip_serializing_if = "is_files_new_default"
     )]
-    pub files_in: String,
-    /// Where a file opened from View itself opens: `new-tab`, `this-window` or `new-window`; absent or
-    /// another word, `new-tab`. Stored only while not that.
+    pub files_new: String,
+    /// Where one file opened from outside View opens: `same`, in place of the open one, or `new`;
+    /// absent or another word, `new`. Stored only while not that.
     #[serde(
-        default = "files_inside_default",
-        skip_serializing_if = "is_files_inside_default"
+        default = "files_outside_default",
+        skip_serializing_if = "is_files_outside_default"
     )]
-    pub files_inside: String,
+    pub files_outside: String,
     /// What happens when another program changes the file of an open document: `notify` or `reload`;
     /// absent or another word, `notify`. Stored only while not that.
     #[serde(
@@ -774,6 +862,14 @@ fn blink_every_default() -> u32 {
 
 fn is_blink_every_default(every: &u32) -> bool {
     *every == blink_every_default()
+}
+
+fn differences_fading_default() -> u32 {
+    85
+}
+
+fn is_differences_fading_default(percent: &u32) -> bool {
+    *percent == differences_fading_default()
 }
 
 fn is_tile_memory_default(mib: &u32) -> bool {
@@ -912,16 +1008,16 @@ fn is_wheel_primary_default(word: &String) -> bool {
     *word == wheel_primary_default()
 }
 
-fn files_in_default() -> String {
-    FilesIn::default().name().to_string()
+fn files_new_default() -> String {
+    FilesNew::default().name().to_string()
 }
 
-fn files_inside_default() -> String {
-    FilesInside::default().name().to_string()
+fn is_files_new_default(word: &String) -> bool {
+    *word == files_new_default()
 }
 
-fn is_files_inside_default(word: &String) -> bool {
-    *word == files_inside_default()
+fn files_outside_default() -> String {
+    FilesOutside::default().name().to_string()
 }
 
 fn file_changed_default() -> String {
@@ -932,8 +1028,8 @@ fn is_file_changed_default(word: &String) -> bool {
     *word == file_changed_default()
 }
 
-fn is_files_in_default(word: &String) -> bool {
-    *word == files_in_default()
+fn is_files_outside_default(word: &String) -> bool {
+    *word == files_outside_default()
 }
 
 fn is_seam_lines_default(shown: &bool) -> bool {
@@ -1224,6 +1320,14 @@ fn rest_order_default() -> String {
     crate::RestOrder::default().name().to_string()
 }
 
+fn objects_view_default() -> String {
+    ObjectsView::default().name().to_string()
+}
+
+fn is_objects_view_default(view: &String) -> bool {
+    *view == objects_view_default()
+}
+
 fn checks_default() -> String {
     crate::updates::Checks::Ask.name().to_string()
 }
@@ -1265,7 +1369,7 @@ fn coverage_limit_default() -> u32 {
 }
 
 /// A width clamped to `[least, most]`; a width that is not a number is the default.
-fn clamp(width: f64, [default, least, most]: [f64; 3]) -> f64 {
+pub(crate) fn clamp(width: f64, [default, least, most]: [f64; 3]) -> f64 {
     if width.is_finite() {
         width.clamp(least, most)
     } else {
@@ -1273,18 +1377,82 @@ fn clamp(width: f64, [default, least, most]: [f64; 3]) -> f64 {
     }
 }
 
-impl Arrangement {
-    /// Toolbar and side panel shown, no drawer open, the default widths, every side panel open
-    /// and unfolded in registration order.
-    pub fn defaults(panels: &[PanelSpec]) -> Arrangement {
-        Arrangement {
-            version: VERSION,
-            toolbar: true,
+impl PanelLayout {
+    /// The side panel shown, no drawer open, the default widths, every side panel open and unfolded
+    /// in registration order.
+    pub fn defaults(panels: &[PanelSpec]) -> PanelLayout {
+        PanelLayout {
             side: true,
             drawer: None,
             drawer_width: DRAWER_WIDTH[0],
             side_width: SIDE_WIDTH[0],
             sections: Vec::new(),
+        }
+        .merge(panels)
+    }
+
+    /// A stored layout against today's panels: an id no longer registered stays where it
+    /// was; a side panel missing comes open and unfolded before the first listed side panel
+    /// registered after it, with none to the end; a drawer with a full mode has an entry too, a
+    /// missing one at the end; an open drawer that is not a registered drawer closes;
+    /// the widths are clamped.
+    pub(crate) fn merge(mut self, panels: &[PanelSpec]) -> PanelLayout {
+        let mut seen: Vec<String> = Vec::new();
+        self.sections.retain(|section| {
+            let first = !seen.contains(&section.id);
+            seen.push(section.id.clone());
+            first
+        });
+        let sides: Vec<&PanelSpec> = panels.iter().filter(|spec| spec.is_side()).collect();
+        for (index, spec) in sides.iter().enumerate() {
+            if self.section(spec.id).is_none() {
+                let after = sides.get(index + 1..).unwrap_or_default();
+                let before = (self.sections.iter())
+                    .position(|section| after.iter().any(|next| next.id == section.id));
+                let at = before.unwrap_or(self.sections.len());
+                self.sections.insert(at, SectionState::new(spec.id));
+            }
+        }
+        for spec in panels {
+            if spec.is_drawer() && spec.full_mode && self.section(spec.id).is_none() {
+                self.sections.push(SectionState::new(spec.id));
+            }
+        }
+        if self
+            .drawer
+            .as_deref()
+            .is_some_and(|id| !panels.iter().any(|p| p.is_drawer() && p.id == id))
+        {
+            self.drawer = None;
+        }
+        self.drawer_width = clamp(self.drawer_width, DRAWER_WIDTH);
+        self.side_width = clamp(self.side_width, SIDE_WIDTH);
+        self
+    }
+
+    /// The state of the section `id`.
+    pub fn section(&self, id: &str) -> Option<&SectionState> {
+        self.sections.iter().find(|section| section.id == id)
+    }
+}
+
+
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct FormerFiles {
+    files_in: String,
+    files_inside: String,
+}
+
+impl Arrangement {
+    /// The toolbar shown, the panels by [`PanelLayout::defaults`], every setting its default.
+    pub fn defaults(panels: &[PanelSpec]) -> Arrangement {
+        Arrangement {
+            version: VERSION,
+            toolbar: true,
+            layout: PanelLayout::defaults(panels),
+            arrangements: BTreeMap::new(),
             meter_ppi: meter_ppi_default(),
             coverage_limit: coverage_limit_default(),
             keep_logs: keep_logs_default(),
@@ -1293,9 +1461,11 @@ impl Arrangement {
             piece: 0,
             line_weight: line_weight_default(),
             language: language_default(),
+            objects_view: objects_view_default(),
             checks: checks_default(),
             tile_memory_mib: tile_memory_default(),
             blink_every: blink_every_default(),
+            differences_fading: differences_fading_default(),
             comparison_bar: comparison_bar_default(),
             tile_disk_gib: tile_disk_default(),
             tile_disk_place: tile_disk_place_default(),
@@ -1367,8 +1537,8 @@ impl Arrangement {
             wheel: wheel_default(),
             wheel_shift: wheel_shift_default(),
             wheel_primary: wheel_primary_default(),
-            files_in: files_in_default(),
-            files_inside: files_inside_default(),
+            files_new: files_new_default(),
+            files_outside: files_outside_default(),
             file_changed: file_changed_default(),
             barcode_popups: barcode_popups_default(),
             extension_settings: BTreeMap::new(),
@@ -1382,42 +1552,10 @@ impl Arrangement {
         .merge(panels)
     }
 
-    /// A stored arrangement against today's panels: an id no longer registered stays where it
-    /// was; a side panel missing comes open and unfolded before the first listed side panel
-    /// registered after it, with none to the end; a drawer with a full mode has an entry too, a
-    /// missing one at the end; an open drawer that is not a registered drawer closes;
-    /// the widths are clamped.
+    /// A stored arrangement against today's panels: the usual layout by the merge of its own, every
+    /// setting held to its bounds. The arrangements by name are the session's to bring to the panels.
     pub fn merge(mut self, panels: &[PanelSpec]) -> Arrangement {
-        let mut seen: Vec<String> = Vec::new();
-        self.sections.retain(|section| {
-            let first = !seen.contains(&section.id);
-            seen.push(section.id.clone());
-            first
-        });
-        let sides: Vec<&PanelSpec> = panels.iter().filter(|spec| spec.is_side()).collect();
-        for (index, spec) in sides.iter().enumerate() {
-            if self.section(spec.id).is_none() {
-                let after = sides.get(index + 1..).unwrap_or_default();
-                let before = (self.sections.iter())
-                    .position(|section| after.iter().any(|next| next.id == section.id));
-                let at = before.unwrap_or(self.sections.len());
-                self.sections.insert(at, SectionState::new(spec.id));
-            }
-        }
-        for spec in panels {
-            if !spec.is_side() && spec.full_mode && self.section(spec.id).is_none() {
-                self.sections.push(SectionState::new(spec.id));
-            }
-        }
-        if self
-            .drawer
-            .as_deref()
-            .is_some_and(|id| !panels.iter().any(|p| !p.is_side() && p.id == id))
-        {
-            self.drawer = None;
-        }
-        self.drawer_width = clamp(self.drawer_width, DRAWER_WIDTH);
-        self.side_width = clamp(self.side_width, SIDE_WIDTH);
+        self.layout = self.layout.merge(panels);
         self.thumbnail_size = clamp(self.thumbnail_size, THUMBNAIL_SIZE);
         let [_, least, most] = HELP_TEXT;
         self.help_text = self.help_text.clamp(least, most);
@@ -1518,16 +1656,18 @@ impl Arrangement {
         ] {
             *word = WheelDoes::of(word, held).name().to_string();
         }
-        self.files_in = FilesIn::of(&self.files_in).name().to_string();
-        self.files_inside = FilesInside::of(&self.files_inside).name().to_string();
+        self.files_new = FilesNew::of(&self.files_new).name().to_string();
+        self.files_outside = FilesOutside::of(&self.files_outside).name().to_string();
         self.file_changed = FileChanged::of(&self.file_changed).name().to_string();
         if !LANGUAGES.contains(&self.language.as_str()) {
             self.language = language_default();
         }
+        self.objects_view = ObjectsView::of(&self.objects_view).name().to_string();
         self.checks = crate::updates::Checks::of(&self.checks).name().to_string();
         if !TILE_MEMORY_MIB.contains(&self.tile_memory_mib) {
             self.tile_memory_mib = tile_memory_default();
         }
+        self.differences_fading = quality::clamp_fading(i64::from(self.differences_fading));
         if !BLINK_EVERY.contains(&self.blink_every) {
             self.blink_every = blink_every_default();
         }
@@ -1544,7 +1684,7 @@ impl Arrangement {
     /// coverage limit, smoothing and its grid, the two cache bounds, the disk cache's place, `piece`,
     /// `line_weight`, `around`, `rest_order`, Highlight Break's three, Total ink coverage's two,
     /// Highlight Overprints' four, the Size Gauge's three, the deeper zoom's four, the unit of
-    /// lengths, `overlay`, `process` and `checks`.
+    /// lengths, `overlay`, `process`, `checks` and `objects_view`.
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
@@ -1589,6 +1729,14 @@ impl Arrangement {
         if !arrangement.modes_parted {
             arrangement.part_modes();
         }
+        // The form is never written with them again, so once.
+        let former: FormerFiles = serde_json::from_str(text).unwrap_or_default();
+        if former.files_in == "new-window" || former.files_inside == "new-window" {
+            arrangement.files_new = FilesNew::Window.name().to_string();
+        }
+        if former.files_in == "front-window" {
+            arrangement.files_outside = FilesOutside::Same.name().to_string();
+        }
         Ok(arrangement)
     }
 
@@ -1621,11 +1769,6 @@ impl Arrangement {
         }
         self.modes_parted = true;
     }
-
-    /// The state of the section `id`.
-    pub fn section(&self, id: &str) -> Option<&SectionState> {
-        self.sections.iter().find(|section| section.id == id)
-    }
 }
 
 /// The sections the side panel shows: in the arrangement's order, open, registered and with a
@@ -1633,7 +1776,7 @@ impl Arrangement {
 /// back; a brought section stands at its place in the user's order. A window gives the panels it
 /// offers ([`Session::offered_panels`]).
 pub fn visible_sections<'p>(
-    a: &Arrangement,
+    a: &PanelLayout,
     panels: impl IntoIterator<Item = &'p PanelSpec>,
     holding: Holding<'_>,
 ) -> Vec<&'p PanelSpec> {
@@ -1650,22 +1793,8 @@ pub fn visible_sections<'p>(
         .collect()
 }
 
-/// The drawers whose buttons the strip shows: registered, with a context that holds in `holding`,
-/// a debug-only one only while `debug`, in
-/// registration order. A window gives the panels it offers ([`Session::offered_panels`]).
-pub fn visible_drawers<'p>(
-    panels: impl IntoIterator<Item = &'p PanelSpec>,
-    holding: Holding<'_>,
-    debug: bool,
-) -> Vec<&'p PanelSpec> {
-    panels
-        .into_iter()
-        .filter(|spec| !spec.is_side() && spec.holds(holding) && (debug || !spec.debug_only))
-        .collect()
-}
-
 /// A boolean setting: given, it sets; left out, it toggles.
-fn flip(value: &mut bool, given: Option<bool>) {
+pub(crate) fn flip(value: &mut bool, given: Option<bool>) {
     *value = given.unwrap_or(!*value);
 }
 
@@ -1685,6 +1814,14 @@ struct PageSettings {
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ShownSettings {
+    #[serde(default)]
+    shown: Option<bool>,
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DrawerSettings {
+    id: String,
     #[serde(default)]
     shown: Option<bool>,
 }
@@ -1806,9 +1943,81 @@ impl Session {
             Ok(())
         });
     }
+
+    /// Brings the panel `id` before the person in `window`, or puts it away ([`PANEL_SHOW`]).
+    fn show_panel(&mut self, window: WindowId, id: &str, shown: bool) -> Result<(), Error> {
+        self.known_panel(id, |_| true)?;
+        let of = |place: fn(&PanelSpec) -> bool| {
+            let mut panels = self.panels().iter();
+            panels.any(|panel| panel.id == id && place(panel))
+        };
+        let (side, inside) = (of(PanelSpec::is_side), of(PanelSpec::in_structure));
+        // What stands in the view Structure is before the person with it.
+        let id = if inside { crate::panels::OBJECTS } else { id };
+        if inside && shown {
+            return self.objects_go(window, ObjectsView::Structure);
+        }
+        if inside && self.objects_view(window) != ObjectsView::Structure {
+            return Ok(());
+        }
+        if side && shown {
+            self.show_section(window, id);
+            return Ok(());
+        }
+        if !side && !shown && self.column(window) && self.open_drawer(window) == Some(id) {
+            return Ok(());
+        }
+        self.arrange(window, |a, _| {
+            if side {
+                if let Some(section) = a.sections.iter_mut().find(|x| x.id == id) {
+                    section.open = false;
+                }
+            } else if shown {
+                a.drawer = Some(id.to_string());
+            } else {
+                a.drawer.take_if(|open| open == id);
+            }
+            Ok(())
+        })
+    }
+
+    /// The panel `id` is before the person in `window`: its drawer is open, or the side panel is
+    /// shown and its section shown and unfolded; and the window offers it: its extension is on, its
+    /// tool is in hand. Of a panel offered by its extension's own answer
+    /// ([`ifpdf_view_extension::PanelContext::Asked`]) that answer is taken for yes and is not asked
+    /// for, unless View has stopped the extension for an error: then it is no. So this may be called
+    /// anywhere, in an attendant too and under a lock your answers take. What you answer you know
+    /// yourself. Where one drawer always stands open ([`Session::column`]) and the person chose none,
+    /// it says which one does as the last round of the session saw it.
+    pub fn in_sight(&self, window: WindowId, id: &str) -> bool {
+        let Some(layout) = self.layout(window) else {
+            return false;
+        };
+        let holding = Holding {
+            unasked: true,
+            ..self.holding(window)
+        };
+        let panels = self.offered_panels();
+        let inside = panels
+            .iter()
+            .find(|panel| panel.id == id && panel.in_structure());
+        if let Some(panel) = inside {
+            return panel.holds(holding)
+                && !self.is_differences(window)
+                && self.objects_view(window) == ObjectsView::Structure
+                && self.in_sight(window, crate::panels::OBJECTS);
+        }
+        if self.open_drawer(window) == Some(id) {
+            let drawer = panels.iter().find(|panel| panel.id == id);
+            return drawer.is_some_and(|panel| self.drawer_offered(window, panel, true));
+        }
+        layout.side
+            && layout.section(id).is_some_and(|section| !section.folded)
+            && (visible_sections(layout, panels, holding).iter()).any(|panel| panel.id == id)
+    }
 }
 
-/// Registers the twelve commands of the frame.
+/// Registers the commands of the frame.
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     // Group 1 is of the tabs.
     let window = |group: u16, order| MenuPlace::new(MenuId::Window, group + 1, order);
@@ -1828,10 +2037,8 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(OnWindow::<ShownSettings> {
         spec: Spec::new(WINDOW_TOOLBAR).menu(window(1, 0)),
         act: |s, w, settings| {
-            s.arrange(w, |a, _| {
-                flip(&mut a.toolbar, settings.shown);
-                Ok(())
-            })
+            s.arrange_toolbar(w, settings.shown);
+            Ok(())
         },
     })?;
     r.command(OnWindow::<ShownSettings> {
@@ -1852,19 +2059,40 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
             })
         },
     })?;
+    r.command(OnWindow::<DrawerSettings> {
+        spec: Spec::new(PANEL_SHOW),
+        act: |s, w, settings| s.show_panel(w, &settings.id, settings.shown.unwrap_or(true)),
+    })?;
     r.command(OnWindow::<OpenSettings> {
         spec: Spec::new(WINDOW_DRAWER),
         act: |s, w, settings| {
-            s.known_panel(&settings.id, |p| !p.is_side())?;
+            s.known_panel(&settings.id, PanelSpec::is_drawer)?;
+            let stands = s.open_drawer(w) == Some(settings.id.as_str());
+            let opens = settings.open.unwrap_or(!stands);
+            if !opens && stands && s.column(w) {
+                // There one is always open.
+                return Ok(());
+            }
             s.arrange(w, |a, _| {
-                let open = a.drawer.as_deref() == Some(settings.id.as_str());
-                if settings.open.unwrap_or(!open) {
+                if opens {
                     a.drawer = Some(settings.id);
-                } else if open {
-                    a.drawer = None;
+                } else {
+                    a.drawer.take_if(|open| *open == settings.id);
                 }
                 Ok(())
             })
+        },
+    })?;
+    r.command(OnWindow::<DrawerSettings> {
+        spec: Spec::new(DRAWER_SHOWN),
+        act: |s, w, settings| {
+            if !s.in_named(w) {
+                // There every drawer has its icon.
+                return Err(Error::new("command.unavailable").arg("id", DRAWER_SHOWN.as_str()));
+            }
+            s.known_panel(&settings.id, PanelSpec::is_drawer)?;
+            s.show_drawer(w, &settings.id, settings.shown);
+            Ok(())
         },
     })?;
     r.command(OnWindow::<OpenSettings> {
@@ -1873,7 +2101,11 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
             s.known_panel(&settings.id, PanelSpec::is_side)?;
             s.arrange(w, |a, _| {
                 if let Some(section) = a.sections.iter_mut().find(|x| x.id == settings.id) {
-                    flip(&mut section.open, settings.open);
+                    // Turned over as it is on the screen: with the side panel hidden no section
+                    // is, and the one chosen comes with it, the others as they were kept.
+                    let seen = a.side && section.open;
+                    section.open = settings.open.unwrap_or(!seen);
+                    a.side |= settings.open.is_none() && section.open;
                 }
                 Ok(())
             })
@@ -1908,15 +2140,15 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         act: |s, w, settings| {
             s.known_panel(&settings.id, PanelSpec::is_side)?;
             let offered: Vec<_> = (s.offered_panels().into_iter())
-                .filter(|p| p.is_side())
+                .filter(|p| p.is_side() && s.has_section(p, w))
                 .map(|p| p.id)
                 .collect();
             s.arrange(w, |a, _| {
                 let Some(from) = a.sections.iter().position(|x| x.id == settings.id) else {
                     return Ok(());
                 };
-                // `by` counts only the sections that are open and offered: a closed one or one of
-                // an extension absent or off is stepped over, not swapped with.
+                // `by` counts only the sections that are open and offered: a closed one, one of
+                // an extension absent or off, or one this window cannot have now is stepped over, not swapped with.
                 let up = settings.by < 0;
                 let mut near: Vec<usize> = a
                     .sections
@@ -1946,6 +2178,10 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(OnWindow::<WidthSettings> {
         spec: Spec::new(WINDOW_WIDTH),
         act: |s, w, settings| {
+            if matches!(settings.place, Place::Drawer) && s.column(w) {
+                s.widen_column(w, settings.width);
+                return Ok(());
+            }
             s.arrange(w, |a, _| {
                 match settings.place {
                     Place::Drawer => a.drawer_width = clamp(settings.width, DRAWER_WIDTH),
@@ -1978,104 +2214,8 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(OnWindow::<NoSettings> {
         spec: Spec::new(ARRANGEMENT_RESET).menu(window(5, 0)),
         act: |s, w, _| {
-            s.arrange(w, |a, panels| {
-                // The frame's layout goes to the defaults; every application setting stays:
-                // the change becomes the start arrangement.
-                *a = Arrangement {
-                    meter_ppi: a.meter_ppi,
-                    coverage_limit: a.coverage_limit,
-                    keep_logs: a.keep_logs,
-                    smoothing: a.smoothing,
-                    smoothing_grid: a.smoothing_grid,
-                    piece: a.piece,
-                    line_weight: a.line_weight,
-                    language: std::mem::take(&mut a.language),
-                    checks: std::mem::take(&mut a.checks),
-                    tile_memory_mib: a.tile_memory_mib,
-                    blink_every: a.blink_every,
-                    comparison_bar: a.comparison_bar,
-                    tile_disk_gib: a.tile_disk_gib,
-                    tile_disk_place: std::mem::take(&mut a.tile_disk_place),
-                    free_on_close: a.free_on_close,
-                    free_disk_on_close: a.free_disk_on_close,
-                    debug_panel: a.debug_panel,
-                    around: std::mem::take(&mut a.around),
-                    rest_order: std::mem::take(&mut a.rest_order),
-                    prepare: a.prepare,
-                    object_profiles: a.object_profiles,
-                    display_profile: a.display_profile,
-                    overlay: std::mem::take(&mut a.overlay),
-                    process: a.process,
-                    minimum_dot: a.minimum_dot,
-                    break_color: std::mem::take(&mut a.break_color),
-                    break_fading: a.break_fading,
-                    hybrid_fading: a.hybrid_fading,
-                    wireframe_images: a.wireframe_images,
-                    coverage_color: std::mem::take(&mut a.coverage_color),
-                    coverage_fading: a.coverage_fading,
-                    overlap_color: std::mem::take(&mut a.overlap_color),
-                    overlap_fading: a.overlap_fading,
-                    overlap_any: a.overlap_any,
-                    overlap_inks: std::mem::take(&mut a.overlap_inks),
-                    flexo_prints: a.flexo_prints,
-                    flexo_range: a.flexo_range,
-                    flexo_graph: a.flexo_graph,
-                    flexo_whole: a.flexo_whole,
-                    flexo_way: std::mem::take(&mut a.flexo_way),
-                    flexo_curve: a.flexo_curve.take(),
-                    flexo_plates: a.flexo_plates,
-                    flexo_curve_dot: a.flexo_curve_dot,
-                    flexo_inks: std::mem::take(&mut a.flexo_inks),
-                    flexo_curve_prints: a.flexo_curve_prints,
-                    flexo_curve_prints_on: a.flexo_curve_prints_on,
-                    gauge_sizes: std::mem::take(&mut a.gauge_sizes),
-                    displays: std::mem::take(&mut a.displays),
-                    methods: std::mem::take(&mut a.methods),
-                    gauge_color: std::mem::take(&mut a.gauge_color),
-                    gauge_fading: a.gauge_fading,
-                    gauge_snap: a.gauge_snap,
-                    gauge_estimate: a.gauge_estimate,
-                    deeper_tools: std::mem::take(&mut a.deeper_tools),
-                    deeper: a.deeper,
-                    deeper_reticle: std::mem::take(&mut a.deeper_reticle),
-                    deeper_map: a.deeper_map,
-                    guard: a.guard,
-                    thumbnail_size: a.thumbnail_size,
-                    help_text: a.help_text,
-                    misregistration: a.misregistration,
-                    repeat_by: std::mem::take(&mut a.repeat_by),
-                    seam_lines: a.seam_lines,
-                    layout_faults: a.layout_faults,
-                    seam_color: std::mem::take(&mut a.seam_color),
-                    repeat_own: a.repeat_own,
-                    own_frames: std::mem::take(&mut a.own_frames),
-                    repeat_ink: a.repeat_ink,
-                    frame_ink: std::mem::take(&mut a.frame_ink),
-                    ink_shape: a.ink_shape,
-                    ink_steps: std::mem::take(&mut a.ink_steps),
-                    repeat_copies: std::mem::take(&mut a.repeat_copies),
-                    plate_trim: a.plate_trim,
-                    plate_trim_amounts: a.plate_trim_amounts,
-                    overhang: a.overhang,
-                    overhang_amounts: a.overhang_amounts,
-                    staggered_cut: a.staggered_cut,
-                    die_ink: std::mem::take(&mut a.die_ink),
-                    units: std::mem::take(&mut a.units),
-                    wheel: std::mem::take(&mut a.wheel),
-                    wheel_shift: std::mem::take(&mut a.wheel_shift),
-                    wheel_primary: std::mem::take(&mut a.wheel_primary),
-                    files_in: std::mem::take(&mut a.files_in),
-                    files_inside: std::mem::take(&mut a.files_inside),
-                    file_changed: std::mem::take(&mut a.file_changed),
-                    barcode_popups: a.barcode_popups,
-                    extension_settings: std::mem::take(&mut a.extension_settings),
-                    extensions: std::mem::take(&mut a.extensions),
-                    key_set: std::mem::take(&mut a.key_set),
-                    key_sets: std::mem::take(&mut a.key_sets),
-                    ..Arrangement::defaults(panels)
-                };
-                Ok(())
-            })
+            s.reset_arrangement(w);
+            Ok(())
         },
     })
 }
@@ -2086,7 +2226,7 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{Arrangement, HelpTextStep};
+    use super::{Arrangement, HelpTextStep, PanelLayout};
     use crate::jobs::Jobs;
     use crate::keys::{Chord, Key, Mods};
     use crate::methods::{KeptMethod, MethodKind, Methods};
@@ -2122,6 +2262,44 @@ mod tests {
         assert_eq!(with_shift, steps.map(Some));
     }
 
+    /// each stored pair of the two former settings is carried into the two of now, once: the
+    /// form written after has none of them, and a choice made later stays. Defect: a person's New
+    /// Window is lost, or comes back at every start.
+    #[test]
+    fn the_former_settings_of_files_are_carried_over_once() {
+        let plain: Value = serde_json::from_str(&Arrangement::defaults(&[]).to_json()).unwrap();
+        for (outside, inside, new, same) in [
+            (None, None, "tab", "new"),
+            (None, Some("this-window"), "tab", "new"),
+            (None, Some("new-window"), "window", "new"),
+            (Some("new-window"), None, "window", "new"),
+            (Some("new-window"), Some("this-window"), "window", "new"),
+            (Some("new-window"), Some("new-window"), "window", "new"),
+            (Some("front-window"), None, "tab", "same"),
+            (Some("front-window"), Some("this-window"), "tab", "same"),
+            (Some("front-window"), Some("new-window"), "window", "same"),
+        ] {
+            let row = format!("{outside:?}, {inside:?}");
+            let mut stored = plain.clone();
+            let object = stored.as_object_mut().unwrap();
+            for (key, word) in [("files_in", outside), ("files_inside", inside)] {
+                object.extend(word.map(|word| (key.to_string(), json!(word))));
+            }
+            let mut read = Arrangement::from_json(&stored.to_string()).unwrap();
+            assert_eq!(
+                (&*read.files_new, &*read.files_outside),
+                (new, same),
+                "{row}"
+            );
+            let again = Arrangement::from_json(&read.to_json()).unwrap();
+            assert_eq!(again, read, "{row}");
+            read.files_new = "tab".to_string();
+            read.files_outside = "new".to_string();
+            let again = Arrangement::from_json(&read.to_json()).unwrap();
+            assert_eq!(again, read, "{row}: a later choice");
+        }
+    }
+
 
 
 
@@ -2147,13 +2325,14 @@ mod tests {
             "debug_panel",
             "tile_memory_mib",
             "blink_every",
+            "differences_fading",
             "tile_disk_gib",
             "coverage_limit",
             "wheel",
             "wheel_shift",
             "wheel_primary",
-            "files_in",
-            "files_inside",
+            "files_new",
+            "files_outside",
             "file_changed",
         ] {
             assert!(!object.contains_key(key), "{key}: only a choice is stored");
@@ -2243,8 +2422,8 @@ mod tests {
         let zoomed = Arrangement::from_json(&zoomed.to_string()).unwrap();
         assert_eq!(wheel(&zoomed), first_wheel);
         assert!(!zoomed.to_json().contains("\"wheel\""), "not written");
-        assert_eq!(older.files_in, "new-tab", "the word absent");
-        assert_eq!(older.files_inside, "new-tab", "the word absent");
+        assert_eq!(older.files_new, "tab", "the word absent");
+        assert_eq!(older.files_outside, "new", "the word absent");
         assert_eq!(older.file_changed, "notify", "the word absent");
         assert_eq!(overlap(&older), ("red", 75, true, json!([])));
         // The color a user chose before the rows is that of "Any".
@@ -2312,8 +2491,8 @@ mod tests {
         object.insert("units".into(), json!("cm"));
         object.insert("wheel".into(), json!("off"));
         object.insert("wheel_shift".into(), json!("spin"));
-        object.insert("files_in".into(), json!("tab"));
-        object.insert("files_inside".into(), json!("tab"));
+        object.insert("files_new".into(), json!("pane"));
+        object.insert("files_outside".into(), json!("pane"));
         object.insert("file_changed".into(), json!("ask"));
         let without = json!([{ "name": "Cap", "mm": 1.5, "upright": false }]);
         object.insert("gauge_sizes".into(), without.clone());
@@ -2400,8 +2579,8 @@ mod tests {
         }
         assert_eq!(odd.units, "mm", "an unknown word");
         assert_eq!(wheel(&odd), first_wheel, "a word of a later build");
-        assert_eq!(odd.files_in, "new-tab", "a word of a later build");
-        assert_eq!(odd.files_inside, "new-tab", "a word of a later build");
+        assert_eq!(odd.files_new, "tab", "a word of a later build");
+        assert_eq!(odd.files_outside, "new", "a word of a later build");
         assert_eq!(odd.file_changed, "notify", "a word of a later build");
         assert_eq!(
             gauge(&odd),
@@ -2528,8 +2707,8 @@ mod tests {
             ("view.units", json!({ "unit": "in" })),
             ("app.wheel", json!({ "held": "none", "does": "up-down" })),
             ("app.wheel", json!({ "held": "primary", "does": "off" })),
-            ("app.files", json!({ "in": "front-window" })),
-            ("app.files.inside", json!({ "in": "new-window" })),
+            ("app.files.new", json!({ "in": "window" })),
+            ("app.files.outside", json!({ "in": "same" })),
             ("app.changed", json!({ "do": "reload" })),
             ("gauge.keep", json!({ "size": 2, "name": "Cap" })),
             ("gauge.note", json!({ "place": 1, "note": "page 12" })),
@@ -2638,8 +2817,8 @@ mod tests {
             ("up-down", "pages", "off"),
             "kept by the reset"
         );
-        assert_eq!(frame.files_in, "front-window", "kept by the reset");
-        assert_eq!(frame.files_inside, "new-window", "kept by the reset");
+        assert_eq!(frame.files_new, "window", "kept by the reset");
+        assert_eq!(frame.files_outside, "same", "kept by the reset");
         assert_eq!(frame.file_changed, "reload", "kept by the reset");
         let sizes = json!([{ "name": "Cap", "mm": 2.0, "upright": false, "note": "page 12" }]);
         assert_eq!(moved(frame), (sizes.clone(), "red", 20, true));
@@ -3299,7 +3478,10 @@ mod tests {
             piece: 256,
             around: around.into(),
             rest_order: order.into(),
-            side_width: 333.0,
+            layout: PanelLayout {
+                side_width: 333.0,
+                ..PanelLayout::defaults(&[])
+            },
             language: "ru".into(),
             ..Arrangement::defaults(&[])
         };

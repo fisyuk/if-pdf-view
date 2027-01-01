@@ -2,86 +2,14 @@
 //! drawer or View's own (Objects, Layers): what it shows, as data alone, and what the list tells back,
 //! the rows it has places for ([`RowsNear`]). The rows are asked at every refresh and kept nowhere here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+
+pub use ifpdf_program::rows::{PanelRows, ROW_HEIGHT, RowsHeld, RowsMoved, RowsNear, ShowRow};
 
 use super::Session;
 use crate::{Content, WindowId};
-
-/// The height of a row of View's own lists, logical pixels: of its widget too.
-pub const ROW_HEIGHT: f64 = 24.0;
-
-/// A list of a panel: how many rows, each how high, and those asked.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PanelRows {
-    pub panel: String,
-    /// The list's own: another is another list.
-    pub id: String,
-    pub count: u32,
-    /// Logical pixels.
-    pub height: f64,
-    /// The rows stand as far apart as the items of a drawer's list, not back to back.
-    pub apart: bool,
-    pub show: Option<ShowRow>,
-    /// The rows asked, each with its index, in order; none: late.
-    pub rows: Vec<(u32, Option<Content>)>,
-    /// The lasting key of each row given, a late one's too, by its index; none where the list
-    /// gives none.
-    pub keys: Vec<(u32, u64)>,
-    /// What moved since the list was shown last, by its keys.
-    pub moved: Option<RowsMoved>,
-}
-
-impl PanelRows {
-    /// Whose list it is: the panel and the list's own name.
-    pub fn list(&self) -> (&str, &str) {
-        (&self.panel, &self.id)
-    }
-}
-
-/// A row to be brought into view, once for each `request`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ShowRow {
-    pub row: u32,
-    pub request: u32,
-    /// Its top to the top of the view, also of one whole in view; else to the middle.
-    pub top: bool,
-}
-
-/// The rows a list has places for: those in view with one more on each side, and the row with the
-/// focus with its neighbors.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RowsNear {
-    pub panel: String,
-    pub id: String,
-    /// In order, apart from each other.
-    pub ranges: Vec<Range<u32>>,
-}
-
-/// What a list with keys shows as a refresh begins: the list on the
-/// screen is what the rows given are compared with.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RowsHeld {
-    pub panel: String,
-    pub id: String,
-    /// As the list told them last, in [`RowsNear`]: the application may refresh before that is taken.
-    pub ranges: Vec<Range<u32>>,
-    /// The places it has whose key is known, in order.
-    pub keys: Vec<(u32, u64)>,
-    /// The row being read, which keeps its place on the screen.
-    pub read: Option<u32>,
-    pub focused: Option<u32>,
-}
-
-/// Where the rows a list held are now.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RowsMoved {
-    /// Each held place by its former index; none: the row is gone.
-    pub rows: Vec<(u32, Option<u32>)>,
-    /// The former and the new index of the row that keeps its place on the screen: the one being read,
-    /// or the nearest that is left.
-    pub kept: Option<(u32, u32)>,
-}
 
 /// What a window keeps of its long lists between two refreshes.
 #[derive(Clone, Default)]
@@ -138,30 +66,43 @@ impl Session {
 }
 
 /// The long list `id` of View's own `panel` as the window shows it now: `walk` goes over all its rows
-/// and makes those asked alone.
+/// and makes those asked alone. In a `drawer` its rows stand as the items there and have their keys, as an
+/// extension's may: where one it held has moved, the list is walked again for where each is now and for
+/// the rows at the new places.
 pub(crate) fn own_rows(
     (session, window): (&Session, WindowId),
     (panel, id): (&str, &str),
-    apart: bool,
-    walk: impl FnOnce(&mut Walked),
+    drawer: bool,
+    walk: impl Fn(&mut Walked),
 ) -> Content {
-    let mut walked = Walked {
-        asked: session.rows_asked(window, (panel, id), u32::MAX),
-        range: 0,
-        count: 0,
-        rows: Vec::new(),
-    };
+    let mut walked = Walked::over(session.rows_asked(window, (panel, id), u32::MAX));
     walk(&mut walked);
+    let held = session
+        .rows_held(window, (panel, id))
+        .filter(|held| drawer && !walked.stands(held));
+    let moved = held.map(|held| {
+        let mut finding = Walked::over(Vec::new());
+        finding.sought = Some(held.keys.iter().map(|(_, key)| (*key, None)).collect());
+        walk(&mut finding);
+        let now = |key: &u64| *finding.sought.as_ref()?.get(key)?;
+        let rows: Vec<(u32, Option<u32>)> = (held.keys.iter())
+            .map(|(was, key)| (*was, now(key)))
+            .collect();
+        let kept = held.read.and_then(|read| kept(&rows, read));
+        walked = Walked::over(moved_ranges(held, &rows, kept, finding.count));
+        walk(&mut walked);
+        RowsMoved { rows, kept }
+    });
     Content::Rows(PanelRows {
         panel: panel.to_string(),
         id: id.to_string(),
         count: walked.count,
         height: ROW_HEIGHT,
-        apart,
+        apart: drawer,
         show: None,
         rows: walked.rows,
-        keys: Vec::new(),
-        moved: None,
+        keys: if drawer { walked.keys } else { Vec::new() },
+        moved,
     })
 }
 
@@ -172,6 +113,9 @@ pub(crate) struct Walked {
     range: usize,
     count: u32,
     rows: Vec<(u32, Option<Content>)>,
+    keys: Vec<(u32, u64)>,
+    /// The keys whose rows are looked for, with where each was met; none in a walk for rows.
+    sought: Option<HashMap<u64, Option<u32>>>,
 }
 
 /// A row counted: its index, and where it goes among the rows kept, if it was asked.
@@ -188,19 +132,58 @@ impl Slot {
 }
 
 impl Walked {
-    /// Counts the next row. Its content may be put after the rows that follow it are walked.
-    pub(crate) fn next(&mut self) -> Slot {
+    fn over(asked: Vec<Range<u32>>) -> Walked {
+        Walked {
+            asked,
+            range: 0,
+            count: 0,
+            rows: Vec::new(),
+            keys: Vec::new(),
+            sought: None,
+        }
+    }
+
+    /// Counts the next row, whose lasting key is that of `of`, another for each row of the list. Its
+    /// content may be put after the rows that follow it are walked; one left without any is late.
+    pub(crate) fn next(&mut self, of: impl Hash) -> Slot {
         let index = self.count;
         self.count = index.saturating_add(1);
         while (self.asked.get(self.range)).is_some_and(|range| range.end <= index) {
             self.range += 1;
         }
         let asked = (self.asked.get(self.range)).is_some_and(|range| range.contains(&index));
+        let key = || {
+            let mut hasher = DefaultHasher::new();
+            of.hash(&mut hasher);
+            hasher.finish()
+        };
+        if let Some(at) = self.sought.as_mut().and_then(|at| at.get_mut(&key())) {
+            *at = Some(index);
+        }
         let place = asked.then(|| {
+            self.keys.push((index, key()));
             self.rows.push((index, None));
             self.rows.len() - 1
         });
         Slot { index, place }
+    }
+
+    /// How many rows follow before the next one asked; none where keys are looked for.
+    pub(crate) fn idle(&mut self) -> usize {
+        if self.sought.is_some() {
+            return 0;
+        }
+        while (self.asked.get(self.range)).is_some_and(|range| range.end <= self.count) {
+            self.range += 1;
+        }
+        let next = self.asked.get(self.range).map_or(u32::MAX, |r| r.start);
+        next.saturating_sub(self.count) as usize
+    }
+
+    /// Counts `rows` rows of those [`Walked::idle`] tells of.
+    pub(crate) fn pass(&mut self, rows: usize) {
+        let rows = u32::try_from(rows).unwrap_or(u32::MAX);
+        self.count = self.count.saturating_add(rows);
     }
 
     /// The content of the row at `slot`, where it was asked.
@@ -209,4 +192,93 @@ impl Walked {
             *place = Some(row);
         }
     }
+
+    /// Whether every row `held` is where it was, as far as the rows walked tell.
+    fn stands(&self, held: &RowsHeld) -> bool {
+        held.keys.iter().all(|(index, key)| {
+            let now = self.keys.binary_search_by_key(index, |(index, _)| *index);
+            let now = now.ok().and_then(|at| self.keys.get(at));
+            *index < self.count && now.is_none_or(|(_, now)| now == key)
+        })
+    }
+}
+
+pub(crate) fn twice<T: Eq + std::hash::Hash>(mut all: impl Iterator<Item = T>) -> bool {
+    let mut seen = HashSet::new();
+    !all.all(|one| seen.insert(one))
+}
+
+/// The row that keeps its place on the screen, by its former and its new index: `read`, else the nearest
+/// after it that is there, else the nearest before it, of the `rows` that stood in one unbroken run with
+/// it. The run round a focused row out of view is another.
+pub(crate) fn kept(rows: &[(u32, Option<u32>)], read: u32) -> Option<(u32, u32)> {
+    let at = rows.iter().position(|(was, _)| *was == read)?;
+    let mut runs = rows.chunk_by(|a, b| a.0 + 1 == b.0);
+    let mut from = 0;
+    let run = runs.find(|run| {
+        from += run.len();
+        at < from
+    })?;
+    let there = |(was, now): &(u32, Option<u32>)| Some((*was, (*now)?));
+    let (before, after) = run.split_at(at + run.len() - from);
+    (after.iter().find_map(there)).or_else(|| before.iter().rev().find_map(there))
+}
+
+/// The ranges `held` had places for, moved with their rows: the view's by as much as the `kept` row, the
+/// focused row's own by as much as that row, none where that row is gone. In order, within `count`, joined
+/// where they meet.
+pub(crate) fn moved_ranges(
+    held: &RowsHeld,
+    rows: &[(u32, Option<u32>)],
+    kept: Option<(u32, u32)>,
+    count: u32,
+) -> Vec<Range<u32>> {
+    let now = |was: u32| {
+        rows.iter()
+            .find(|(own, _)| *own == was)
+            .map(|(_, now)| *now)
+    };
+    let has = |range: &Range<u32>, row: Option<u32>| row.is_some_and(|row| range.contains(&row));
+    let by = |range: &Range<u32>, (was, now): (u32, u32)| {
+        let to = |index: u32| {
+            let index = i64::from(index) + i64::from(now) - i64::from(was);
+            // Within a `u32` by the clamp.
+            index.clamp(0, i64::from(count)) as u32
+        };
+        to(range.start)..to(range.end)
+    };
+    let mut ranges = Vec::new();
+    for range in &held.ranges {
+        let view = match held.read {
+            Some(_) => has(range, held.read),
+            None => held.ranges.len() == 1 || !has(range, held.focused),
+        };
+        let focused = held.focused.filter(|row| range.contains(row));
+        if view {
+            ranges.push(by(range, kept.unwrap_or((0, 0))));
+        }
+        // Its key may not be known yet: then it is where it was.
+        if let Some(row) = focused
+            && let Some(to) = now(row).unwrap_or(Some(row))
+        {
+            match view {
+                // In view, and gone from there by itself: its own place, with its neighbors.
+                true => ranges.push(to.saturating_sub(1)..to.saturating_add(2).min(count)),
+                false => ranges.push(by(range, (row, to))),
+            }
+        }
+        if !view && focused.is_none() {
+            ranges.push(by(range, (0, 0)));
+        }
+    }
+    ranges.retain(|range| !range.is_empty());
+    ranges.sort_by_key(|range| range.start);
+    ranges.dedup_by(|next, range| {
+        let meet = next.start <= range.end;
+        if meet {
+            range.end = range.end.max(next.end);
+        }
+        meet
+    });
+    ranges
 }

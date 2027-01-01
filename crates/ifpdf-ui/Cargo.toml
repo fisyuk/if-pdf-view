@@ -1,0 +1,21 @@
+[package]
+name = "ifpdf-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The look by names and the widgets every program of the family builds its interface of:
+# the toolkit alone, no engine crate and no other crate of View.
+[features]
+# What the tests of a crate above ask of the widgets here.
+testing = ["dep:masonry_testing"]
+
+[dependencies]
+masonry = { workspace = true }
+masonry_testing = { workspace = true, optional = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+masonry_testing = { workspace = true }

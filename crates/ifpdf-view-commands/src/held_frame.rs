@@ -756,59 +756,132 @@ pub(crate) struct PieceRead {
     pub(crate) output: wire::Output,
 }
 
-/// The plates `names` of a region of the page raster, a byte a pixel row by row, from the tiles
-/// that cover it; a plate no tile holds is blank.
-fn piece_plates(
-    tiles: &[ifpdf_view_drawing::Tile],
-    region: Region,
-    names: &[String],
-) -> Vec<wire::Plate> {
-    let (wide, high) = (region.width as usize, region.height as usize);
-    names
-        .iter()
-        .map(|name| {
-            let mut samples = vec![0u8; wide * high];
-            for tile in tiles {
-                let Some(plate) = tile.plate(name) else {
-                    continue;
-                };
-                let t = tile.region;
-                let x0 = region.x.max(t.x);
-                let x1 = (region.x + region.width).min(t.x + t.width);
-                let y0 = region.y.max(t.y);
-                let y1 = (region.y + region.height).min(t.y + t.height);
-                for y in y0..y1 {
-                    let from = ((y - t.y) * t.width + (x0 - t.x)) as usize;
-                    let to = ((y - region.y) * region.width + (x0 - region.x)) as usize;
-                    let n = x1.saturating_sub(x0) as usize;
-                    if let (Some(src), Some(dst)) = (
-                        plate.samples.get(from..from + n),
-                        samples.get_mut(to..to + n),
-                    ) {
-                        dst.copy_from_slice(src);
-                    }
-                }
-            }
-            wire::Plate {
-                ink: name.clone(),
-                width: region.width,
-                height: region.height,
-                samples: samples.into(),
-            }
+/// The most bytes of the tiles one call of a piece draws, or the bound of a finder's store where that is
+/// less; a piece of more is drawn in strips.
+const AT_ONCE: u64 = 512 << 20;
+
+/// The calls a piece of the whole tiles `grid` is drawn by, each pixel of it `plates` bytes: one where its
+/// tiles take at most `most`, else strips of whole tile rows, as many as fit into half of that, for a
+/// call holds its planes beside its tiles.
+fn piece_calls(grid: Region, plates: usize, most: u64) -> Vec<Region> {
+    let plates = u64::try_from(plates).unwrap_or(u64::MAX);
+    let line = u64::from(grid.width).saturating_mul(plates).max(1);
+    if line.saturating_mul(u64::from(grid.height)) <= most {
+        return vec![grid];
+    }
+    let rows = most / 2 / line.saturating_mul(u64::from(TILE_SIDE));
+    let rows = u32::try_from(rows).unwrap_or(u32::MAX).max(1);
+    let high = rows.saturating_mul(TILE_SIDE);
+    let end = grid.y + grid.height;
+    (grid.y..end)
+        .step_by(high as usize)
+        .map(|y| Region {
+            y,
+            height: high.min(end - y),
+            ..grid
         })
         .collect()
 }
 
-/// A piece's red light ([`wire::Piece::red`]) as its last plate, its ink empty: the measure's
-/// composite of the plates rendered (`barcodes.rs`, `measure_code`), the printing ones first,
-/// then the Technical ones, each once in the order the tiles give them.
-fn red_plate(
+/// The plates of a region of the page raster, a byte a pixel row by row, filled call by call; what no
+/// tile holds is blank.
+struct PiecePlates {
+    region: Region,
+    plates: Vec<wire::Plate>,
+}
+
+impl PiecePlates {
+    fn new(region: Region, names: &[String]) -> PiecePlates {
+        let mut plates = PiecePlates {
+            region,
+            plates: Vec::new(),
+        };
+        for name in names {
+            plates.add(name);
+        }
+        plates
+    }
+
+    /// One more plate, blank. Its samples are made where they stay: a copy would be held beside it.
+    fn add(&mut self, ink: &str) {
+        let pixels = self.region.width as usize * self.region.height as usize;
+        self.plates.push(wire::Plate {
+            ink: ink.to_string(),
+            width: self.region.width,
+            height: self.region.height,
+            samples: std::iter::repeat_n(0u8, pixels).collect(),
+        });
+    }
+
+    /// Lays `tiles` into the plates, with `all` those the plates lack too, in the order they come.
+    fn lay(&mut self, tiles: &[ifpdf_view_drawing::Tile], all: bool) {
+        for plate in tiles.iter().flat_map(|tile| &tile.plates).filter(|_| all) {
+            if !self.plates.iter().any(|held| held.ink == plate.name) {
+                self.add(&plate.name);
+            }
+        }
+        for held in &mut self.plates {
+            let of = tiles.iter().filter_map(|tile| {
+                let plate = tile.plate(&held.ink)?;
+                Some((tile.region, &plate.samples[..]))
+            });
+            lay_into(&mut held.samples, self.region, of);
+        }
+    }
+
+    /// The part of the region `strip` covers, where it covers any.
+    fn part(&self, strip: Region) -> Option<Region> {
+        let of = self.region;
+        let [x, y] = [of.x.max(strip.x), of.y.max(strip.y)];
+        let right = (of.x + of.width).min(strip.x + strip.width);
+        let bottom = (of.y + of.height).min(strip.y + strip.height);
+        (x < right && y < bottom).then(|| Region {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        })
+    }
+}
+
+/// Copies the samples of `parts`, each with its region, into those of `region`, nobody else's yet.
+fn lay_into<'a>(
+    samples: &mut Arc<[u8]>,
+    region: Region,
+    parts: impl Iterator<Item = (Region, &'a [u8])>,
+) {
+    let Some(samples) = Arc::get_mut(samples) else {
+        return;
+    };
+    for (t, source) in parts {
+        let x0 = region.x.max(t.x);
+        let x1 = (region.x + region.width).min(t.x + t.width);
+        let y0 = region.y.max(t.y);
+        let y1 = (region.y + region.height).min(t.y + t.height);
+        let n = x1.saturating_sub(x0) as usize;
+        for y in y0..y1 {
+            let from = (y - t.y) as usize * t.width as usize + (x0.saturating_sub(t.x)) as usize;
+            let to = (y - region.y) as usize * region.width as usize
+                + (x0.saturating_sub(region.x)) as usize;
+            if let (Some(src), Some(dst)) =
+                (source.get(from..from + n), samples.get_mut(to..to + n))
+            {
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+}
+
+/// The red light ([`wire::Piece::red`]) of `region`, a byte a pixel: the measure's composite of the
+/// plates rendered (`barcodes.rs`, `measure_code`), the printing ones first, then the Technical ones,
+/// each once in the order the tiles give them.
+fn red_of(
     tiles: &[ifpdf_view_drawing::Tile],
     region: Region,
     document: &ifpdf_view_document::Document,
     lit: &Lit,
     render: &dyn ifpdf_view_drawing::Render,
-) -> Result<wire::Plate, DrawError> {
+) -> Result<Vec<u8>, DrawError> {
     let mut names: Vec<&str> = Vec::new();
     for plate in tiles.iter().flat_map(|tile| &tile.plates) {
         if !names.contains(&plate.name.as_str()) {
@@ -818,13 +891,7 @@ fn red_plate(
     let technical = |name: &&str| lit.kind(name) == ifpdf_view_drawing::InkKind::Technical;
     let (die, inks): (Vec<&str>, Vec<&str>) = names.into_iter().partition(technical);
     let lit = lit.of_plates(inks.into_iter().chain(die));
-    let red = super::barcodes::red_light(tiles, region, document, lit.composite(), render)?;
-    Ok(wire::Plate {
-        ink: String::new(),
-        width: region.width,
-        height: region.height,
-        samples: red.into(),
-    })
+    super::barcodes::red_light(tiles, region, document, lit.composite(), render)
 }
 
 impl Session {
@@ -1135,23 +1202,34 @@ impl Session {
                     DrawError::Canceled => JobError::Stopped,
                     error => JobError::Failed(draw_error(&error)),
                 };
-                let tiles = guarded(|| render.plates(&doc, &request)).map_err(failed)?;
-                // A native piece has every plate of its tiles, in the order they come.
                 let region = if native { grid } else { region };
-                let mut names = piece.plates.clone();
                 if native {
                     let [right, bottom] = [grid.x + grid.width, grid.y + grid.height];
                     handed.region = [grid.x, grid.y, right, bottom];
-                    for plate in tiles.iter().flat_map(|tile| &tile.plates) {
-                        if !names.contains(&plate.name) {
-                            names.push(plate.name.clone());
-                        }
+                }
+                let mut whole = PiecePlates::new(region, &piece.plates);
+                // The red light is the last plate, its ink empty.
+                let mut red = PiecePlates::new(region, &[]);
+                if lit.is_some() {
+                    red.add("");
+                }
+                for strip in piece_calls(grid, rendered, most.min(AT_ONCE)) {
+                    if stop.is_stopped() {
+                        return Err(JobError::Stopped);
+                    }
+                    request.region = strip;
+                    let tiles = guarded(|| render.plates(&doc, &request)).map_err(failed)?;
+                    // A native piece has every plate of its tiles, in the order they come.
+                    whole.lay(&tiles, native);
+                    if let (Some(lit), Some(part), Some(plate)) =
+                        (&lit, red.part(strip), red.plates.first_mut())
+                    {
+                        let light = red_of(&tiles, part, &doc, lit, &*render).map_err(failed)?;
+                        lay_into(&mut plate.samples, region, [(part, &light[..])].into_iter());
                     }
                 }
-                plates = piece_plates(&tiles, region, &names);
-                if let Some(lit) = &lit {
-                    plates.push(red_plate(&tiles, region, &doc, lit, &*render).map_err(failed)?);
-                }
+                plates = whole.plates;
+                plates.append(&mut red.plates);
             }
             let canceled = || stop.is_stopped();
             let output = find.read(&handed, plates, &canceled);

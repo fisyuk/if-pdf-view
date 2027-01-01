@@ -468,10 +468,10 @@ fn linked_windows_stand_at_one_user_point() {
 #[test]
 fn what_goes_by_the_page_shown_goes_by_the_media_box() {
     let folder = Folder::new("area-boxes");
-    // The form's `re` has an operand too many: the engine's note leads to the form.
+    // A `re` of the form that paints nothing has an operand too many: its note leads to the form.
     let mut form =
-        b"<< /Type /XObject /Subtype /Form /BBox [0 0 20 10] /Length 28 >>\nstream\n".to_vec();
-    form.extend_from_slice(b"0 0 0 1 k 9 0 0 20 10 re f  \nendstream");
+        b"<< /Type /XObject /Subtype /Form /BBox [0 0 20 10] /Length 41 >>\nstream\n".to_vec();
+    form.extend_from_slice(b"0 0 0 1 k 9 0 0 20 10 re n 0 0 20 10 re f\nendstream");
     let page = [
         "/CropBox [50 20 150 80]",
         "<< /XObject << /F 3 0 R >> >>",

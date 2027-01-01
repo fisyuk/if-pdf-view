@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
-    AbsentRow, Action, Arrangement, Availability, BUILT_IN, Command, CommandId, Content, EntryRow,
-    EntryTabs, Error, Extension, Gray, GuestMaker, HAND, Invocation, Language, NoOutput,
-    NoSettings, Origin, PanelView, Registrar, RunContext, Session, SettingsTab, Spec, Text,
-    TextKey, ToolView, Unavailable, ViewExtension, ViewWithout, WindowId, ZOOM_IN, visible_drawers,
-    visible_sections,
+    AbsentRow, Action, Arrangement, Availability, BUILT_IN, CanvasAt, CanvasPart, CanvasParts,
+    Command, CommandId, Content, EntryRow, EntryTabs, Error, Extension, Gray, GuestMaker, HAND,
+    Invocation, Language, NoOutput, NoSettings, Origin, OwnPart, PanelCanvas, PanelView, Registrar,
+    RunContext, Session, SettingsTab, Spec, Text, TextKey, ToolView, Unavailable, ViewExtension,
+    ViewKind, ViewWithout, WindowId, WindowRequest, ZOOM_IN, visible_sections,
 };
 use ifpdf_view_extension as wire;
+use ifpdf_view_extension::canvas::{self, Act, Area, Canvas, Layer, Named, Part, Place, Rect};
 use serde_json::{Value, json};
 
 mod counting;
@@ -537,6 +538,7 @@ fn a_module_stands_by_its_places() {
         .clone();
     let sections = |arrangement: &ifpdf_view_commands::Arrangement| -> Vec<String> {
         arrangement
+            .layout
             .sections
             .iter()
             .map(|section| section.id.clone())
@@ -544,7 +546,10 @@ fn a_module_stands_by_its_places() {
     };
     let whole = sections(&stored);
     assert!(whole.iter().any(|id| id == "shop.shelf"), "{whole:?}");
-    stored.sections.retain(|section| section.id != "shop.shelf");
+    stored
+        .layout
+        .sections
+        .retain(|section| section.id != "shop.shelf");
     assert_eq!(sections(&stored.merge(bench.session.panels())), whole);
 }
 
@@ -2152,18 +2157,18 @@ fn a_panel_shows_while_its_guest_says_so() {
     (bench.r.give_points(&mut bench.session)).expect("the points hold");
     let shown = |bench: &Bench| -> Vec<&'static str> {
         let session = &bench.session;
-        let arrangement = session.arrangement(bench.window).expect("a frame");
+        let layout = session.layout(bench.window).expect("a frame");
         let holding = session.holding(bench.window);
         // Of every registered panel: an extension that is off is not asked even so.
-        (visible_sections(arrangement, session.panels(), holding).into_iter())
-            .chain(visible_drawers(session.panels(), holding, false))
+        (visible_sections(layout, session.panels(), holding).into_iter())
+            .chain((session.panels().iter()).filter(|spec| spec.is_drawer() && spec.holds(holding)))
             .map(|panel| panel.id)
             .filter(|id| id.starts_with("shop."))
             .collect()
     };
     let drawer = |bench: &Bench| {
         let arrangement = bench.session.arrangement(bench.window).expect("a frame");
-        arrangement.drawer.clone()
+        arrangement.layout.drawer.clone()
     };
     let pick = |bench: &mut Bench, tool: &str| {
         (bench.run("tool.pick", json!({ "id": tool }))).expect("a tool");
@@ -2177,6 +2182,9 @@ fn a_panel_shows_while_its_guest_says_so() {
     assert_eq!(shown(&bench), both);
     say(&says.offered, false);
     assert!(shown(&bench).is_empty(), "it says no");
+    says.asked();
+    assert!(bench.session.in_sight(bench.window, "shop.shelf"));
+    assert!(says.asked().is_empty(), "its answer is taken for yes");
     say(&says.offered, true);
     assert_eq!(
         (shown(&bench), drawer(&bench)),
@@ -2231,6 +2239,7 @@ fn a_panel_shows_while_its_guest_says_so() {
     says.asked();
     say(&says.strays, false);
     assert!(shown(&bench).is_empty(), "stopped");
+    assert!(!bench.session.in_sight(bench.window, "shop.shelf"));
     assert!(says.asked().is_empty(), "stopped, it is not asked");
 }
 
@@ -2566,4 +2575,883 @@ fn an_extension_sets_a_methods_opacity() {
     assert_eq!(bench.stopped("shop.other"), None);
     assert!(shown.contains("app.method.add"), "{shown}");
     assert!(!shown.contains("kind-semi-opaque"), "{shown}");
+}
+
+/// What a guest with buttons for the chosen comment answers next, in the test's hand, and what it was
+/// asked of since the test last looked.
+struct Buttoned {
+    id: &'static str,
+    answer: Mutex<Result<Vec<wire::Content>, wire::Failure>>,
+    asked: Mutex<Vec<wire::ChosenComment>>,
+}
+
+impl Buttoned {
+    fn new(id: &'static str) -> Arc<Buttoned> {
+        Arc::new(Buttoned {
+            id,
+            answer: Mutex::new(Ok(Vec::new())),
+            asked: Mutex::default(),
+        })
+    }
+
+    fn say(&self, answer: Result<Vec<wire::Content>, wire::Failure>) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    fn asked(&self) -> Vec<wire::ChosenComment> {
+        std::mem::take(&mut *self.asked.lock().unwrap())
+    }
+
+    /// Its button, by its place among its own.
+    fn button(&self, n: u32) -> wire::Content {
+        wire::Content::Button {
+            label: wire::Text::Plain(format!("{} {n}", self.id)),
+            run: wire::Invocation {
+                id: "shop.answer".to_string(),
+                settings: json!({ "n": n }),
+            },
+            enabled: true,
+            tip: None,
+        }
+    }
+}
+
+/// The guest itself.
+struct Answering(Arc<Buttoned>);
+
+impl wire::Guest for Answering {
+    fn declare(&self) -> wire::Declaration {
+        let mut own = shop(self.0.id);
+        // The first brings the shop's words, which are every extension's.
+        if self.0.id != "first" {
+            own.texts.clear();
+        }
+        own.comment_buttons = true;
+        own
+    }
+
+    fn handle(
+        &mut self,
+        _: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        let wire::Request::CommentButtons { comment, .. } = request else {
+            return Ok(wire::Response::Done);
+        };
+        self.0.asked.lock().unwrap().push(comment);
+        self.0
+            .answer
+            .lock()
+            .unwrap()
+            .clone()
+            .map(wire::Response::Contents)
+    }
+}
+
+/// A page with three annotations: "Named", an object of generation 2 with a name, "Bare", written
+/// straight into the page's list, and an answer to the first.
+fn commented_pdf() -> Vec<u8> {
+    let objects = [
+        (0, "<< /Type /Catalog /Pages 2 0 R >>"),
+        (0, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        (
+            0,
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 300] /Resources << >> /Annots [4 2 R \
+             << /Type /Annot /Subtype /Text /Rect [50 50 70 70] /Contents (Bare) >> 5 0 R] >>",
+        ),
+        (
+            2,
+            "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /NM (one) /Contents (Named) >>",
+        ),
+        (
+            0,
+            "<< /Type /Annot /Subtype /Text /Rect [10 10 30 30] /IRT 4 2 R /Contents (Answered) >>",
+        ),
+    ];
+    let mut out = String::from("%PDF-1.7\n");
+    let mut table = String::from("0000000000 65535 f \n");
+    for (index, (generation, body)) in objects.iter().enumerate() {
+        table.push_str(&format!("{:010} {generation:05} n \n", out.len()));
+        out.push_str(&format!("{} {generation} obj\n{body}\nendobj\n", index + 1));
+    }
+    let (at, size) = (out.len(), objects.len() + 1);
+    out.push_str(&format!(
+        "xref\n0 {size}\n{table}trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{at}\n%%EOF\n"
+    ));
+    out.into_bytes()
+}
+
+/// the extensions with buttons for the chosen comment are told which it is, and their
+/// buttons stand under it in the order they registered, before its replies. Nothing chosen, none is
+/// asked; what one answers amiss is that one's alone, and an outside extension has no such buttons.
+#[test]
+fn extensions_have_buttons_under_the_chosen_comment() {
+    let guests = [Buttoned::new("first"), Buttoned::new("second")];
+    let [first, second] = &guests;
+    let drawer = |bench: &Bench| {
+        let panel = bench.r.find_panel("view.comments").expect("Comments");
+        match panel.content(&PanelView::new(&bench.session, bench.window)) {
+            Content::List(rows) => rows,
+            other => panic!("{other:?}"),
+        }
+    };
+    let opened = |guests: &[Arc<Buttoned>], name: &str| {
+        let mut bench = bench(&[], &[]);
+        for guest in guests {
+            let guest = Arc::clone(guest);
+            (bench.r)
+                .guest_module(Arc::new(move || Box::new(Answering(Arc::clone(&guest)))))
+                .expect("the module registers");
+        }
+        (bench.r.give_points(&mut bench.session)).expect("the points hold");
+        let folder = format!("ifpdf-view-{name}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        bench.files.push(Folder(folder.clone()));
+        let [pdf, beside] = ["box.pdf", "box.xfdf"].map(|name| folder.join(name));
+        std::fs::write(&pdf, commented_pdf()).unwrap();
+        let form = "<?xml version='1.0' encoding='UTF-8'?>\n\
+             <xfdf xmlns='http://ns.adobe.com/xfdf/'><annots><text rect='0,0,9,9'/>\
+             <text page='0' rect='0,0,9,9'><contents>Beside</contents></text></annots></xfdf>";
+        std::fs::write(&beside, form).unwrap();
+        bench.session.set_area(bench.window, 400.0, 400.0, 1.0);
+        (bench.run("file.open", json!({ "path": pdf.to_str().unwrap() }))).expect("it opens");
+        (bench.run(
+            "window.drawer",
+            json!({ "id": "view.comments", "open": true }),
+        ))
+        .expect("the drawer opens");
+        bench.session.settle(&bench.jobs);
+        (bench, beside.to_str().unwrap().to_string())
+    };
+    // Chosen by its text, as the list numbers it.
+    let choose = |bench: &mut Bench, text: &str| {
+        let list = bench.run("comments.list", json!({})).expect("the list");
+        let listed = list["comments"].as_array().expect("comments").iter();
+        let at = listed.clone().position(|comment| comment["text"] == text);
+        let n = at.unwrap_or_else(|| panic!("no {text}: {list}")) + 1;
+        (bench.run("comments.show", json!({ "n": n }))).expect("it is shown");
+        bench.session.settle(&bench.jobs);
+    };
+    let (mut bench, path) = opened(&guests, "comment-buttons");
+    let (mut without, _) = opened(&[], "comment-without-buttons");
+
+    // (b), (d)
+    assert_eq!(drawer(&bench), drawer(&without));
+    assert_eq!(
+        [first.asked(), second.asked()],
+        [vec![], vec![]],
+        "no choice"
+    );
+
+    // (a)
+    let told = |name: Option<&str>, object, beside| wire::ChosenComment {
+        page: 1,
+        name: name.map(str::to_string),
+        object,
+        beside,
+    };
+    let file = wire::CommentFile {
+        path: Some(path),
+        place: 2,
+    };
+    for (text, comment) in [
+        ("Bare", told(None, None, None)),
+        ("Beside", told(None, None, Some(file))),
+        ("Named", told(Some("one"), Some([4, 2]), None)),
+    ] {
+        choose(&mut bench, text);
+        choose(&mut without, text);
+        assert_eq!(
+            drawer(&bench),
+            drawer(&without),
+            "{text}: no buttons, no room"
+        );
+        let asked = vec![comment];
+        assert_eq!(
+            [first.asked(), second.asked()],
+            [asked.clone(), asked],
+            "{text}"
+        );
+    }
+
+    // (c)
+    let plain = drawer(&without);
+    let shown = |bench: &Bench| -> Vec<String> {
+        let rows = drawer(bench);
+        let own = |row: &Content| match row {
+            Content::Button { label, run, .. } if run.id == "shop.answer" => {
+                Some(bench.words("en", label))
+            }
+            _ => None,
+        };
+        let buttons: Vec<_> = rows.iter().filter_map(own).collect();
+        if let Some(at) = rows.iter().position(|row| own(row).is_some()) {
+            let at_text = |text: &str| {
+                let is = |row: &Content| format!("{row:?}").contains(text);
+                rows.iter().position(is).expect("a row")
+            };
+            assert!(at_text("Named") < at, "under the comment");
+            assert_eq!(at_text("Answered").min(at), at, "before the replies");
+            let mut rest = rows.clone();
+            rest.drain(at..at + buttons.len());
+            assert_eq!(rest, plain, "together, and the rest as without them");
+        }
+        buttons
+    };
+    first.say(Ok(vec![first.button(1), first.button(2)]));
+    second.say(Ok(vec![second.button(1)]));
+    assert_eq!(shown(&bench), ["first 1", "first 2", "second 1"]);
+
+    // (e), and one that is off.
+    first.say(Err(wire::Failure::new("shop.closed").arg("shelf", 3)));
+    assert_eq!(shown(&bench), ["second 1"]);
+    first.say(Ok(vec![first.button(1)]));
+    assert_eq!(shown(&bench), ["first 1", "second 1"], "it answers again");
+    (bench.run("app.extension", json!({ "id": "second", "on": false }))).expect("off");
+    second.asked();
+    assert_eq!(shown(&bench), ["first 1"]);
+    assert_eq!(second.asked(), [], "off, it is not asked");
+    (bench.run("app.extension", json!({ "id": "second", "on": true }))).expect("on");
+
+    // (f)
+    let label = wire::Content::Label(wire::Text::Plain("first".to_string()));
+    first.say(Ok(vec![first.button(1), label]));
+    assert_eq!(shown(&bench), ["second 1"]);
+    let reason = bench.stopped("first").expect("it is stopped");
+    assert_eq!(reason, "an item under a comment that is no button");
+    assert_eq!(bench.stopped("second"), None);
+    assert_eq!(bench.stopped("view.comments"), None);
+    first.asked();
+    assert_eq!(shown(&bench), ["second 1"]);
+    assert_eq!(first.asked(), [], "stopped, it is not asked");
+
+    // (b), the drawer closed.
+    (bench.run(
+        "window.drawer",
+        json!({ "id": "view.comments", "open": false }),
+    ))
+    .expect("closed");
+    second.asked();
+    bench.session.settle(&bench.jobs);
+    assert_eq!(second.asked(), [], "closed");
+
+    // (g)
+    let outside = Answering(Buttoned::new("first"));
+    let refused = Registrar::new().guest(Origin::Outside, Box::new(outside));
+    let refused = refused.expect_err("from outside");
+    assert_eq!(refused.code, "extension.outside");
+    assert!(
+        format!("{refused:?}").contains("comment_buttons"),
+        "{refused:?}"
+    );
+}
+
+
+
+#[test]
+fn a_switch_or_an_arrangement_out_of_place_is_refused() {
+    let button = |id: &str, order, name: &str, rank| wire::CommandDecl {
+        settings: json!({ "type": "object", "properties": { "on": { "type": "boolean" } } }),
+        toolbar: Some(wire::Button {
+            place: wire::ToolbarPlace {
+                group: 1,
+                order,
+                ..Default::default()
+            },
+            switch: Some(wire::SwitchPlace {
+                name: name.to_string(),
+                rank,
+            }),
+            ..Default::default()
+        }),
+        ..command(id)
+    };
+    let fellow = |second: wire::CommandDecl| wire::Declaration {
+        commands: vec![button("shop.one", 1, "shop-name", 0), second],
+        checked: ["shop.one", "shop.two"].map(str::to_string).into(),
+        ..shop("shop")
+    };
+    let sound = fellow(button("shop.two", 1, "shop-name", 1));
+    let arranged = |id: &str| wire::Declaration {
+        arrangements: vec![wire::ArrangementDecl {
+            id: id.to_string(),
+            hidden: Vec::new(),
+        }],
+        ..shop("shop")
+    };
+    let module = |declaration: &wire::Declaration, origin| {
+        let mut r = Registrar::new();
+        r.add(&ViewExtension).expect("View registers");
+        let first = wire::Declaration {
+            about: wire::About {
+                id: "first".to_string(),
+                name: "first-name".to_string(),
+                about: "first-name".to_string(),
+                ..Default::default()
+            },
+            texts: vec![wire::TextTable {
+                language: "en".to_string(),
+                ftl: "first-name = First\n".to_string(),
+            }],
+            ..arranged("first.view")
+        };
+        r.guest_module(maker(&first)).expect("the first registers");
+        r.guest_made(origin, maker(declaration))
+    };
+    for declaration in [&sound, &arranged("shop.view")] {
+        module(declaration, Origin::Module).expect("it registers");
+    }
+
+    let failed = "extension.failed";
+    let unchecked = wire::Declaration {
+        checked: vec!["shop.one".to_string()],
+        ..sound.clone()
+    };
+    let no_setting = wire::CommandDecl {
+        settings: json!({ "type": "object" }),
+        ..button("shop.two", 1, "shop-name", 1)
+    };
+    let wordless = wire::PanelFace {
+        word: Some("shop-word".to_string()),
+        ..wire::PanelFace::default()
+    };
+    let wordless = wire::Declaration {
+        panels: vec![wire::PanelDecl::new(
+            "shop.bench",
+            wire::PanelPlace::Work(wordless),
+        )],
+        ..shop("shop")
+    };
+    let (own, out) = (Origin::Module, Origin::Outside);
+    let cases = [
+        (wordless, own, failed, "the word of its panel `shop.bench`"),
+        (
+            fellow(button("shop.two", 2, "shop-name", 1)),
+            own,
+            failed,
+            "shop.two",
+        ),
+        (
+            fellow(button("shop.two", 1, "shop-name", 0)),
+            own,
+            failed,
+            "shop.two",
+        ),
+        (unchecked, own, failed, "checked"),
+        (fellow(no_setting), own, failed, "`on`"),
+        (
+            fellow(button("shop.two", 1, "menu-view", 1)),
+            own,
+            failed,
+            "menu-view",
+        ),
+        (arranged("shop.View"), own, "point.name", "shop.View"),
+        (arranged("first.view"), own, "point.taken", "first.view"),
+        (
+            arranged("shop.view"),
+            out,
+            "extension.outside",
+            "arrangements",
+        ),
+    ];
+    for (declaration, origin, code, named) in cases {
+        let error = module(&declaration, origin).expect_err(named);
+        assert_eq!(error.code, code, "{named}: {error}");
+        assert!(error.to_string().contains(named), "{named}: {error}");
+    }
+}
+
+/// What the test says to the parts of a canvas, and what they did.
+#[derive(Default)]
+struct Easel {
+    /// Each part made and each gone, by its place.
+    notes: Mutex<Vec<String>>,
+    shows: Mutex<Canvas>,
+    panics: AtomicBool,
+}
+
+impl Easel {
+    fn note(&self, what: &str, at: &str) {
+        (self.notes.lock().expect("whole")).push(format!("{what} {at}"));
+    }
+
+    /// What was noted since the last look, in no order of its own.
+    fn noted(&self) -> Vec<String> {
+        let mut notes = std::mem::take(&mut *self.notes.lock().expect("whole"));
+        notes.sort();
+        notes
+    }
+}
+
+struct Sheet(Arc<Easel>, String);
+
+impl Part for Sheet {
+    fn show(&mut self, _: &Place<'_>) -> Canvas {
+        self.0.shows.lock().expect("whole").clone()
+    }
+
+    fn event(&mut self, _: &Place<'_>, _: &Act) -> canvas::Answer {
+        assert!(!self.0.panics.load(Ordering::Relaxed), "a torn sheet");
+        canvas::Answer::taken()
+    }
+}
+
+impl Drop for Sheet {
+    fn drop(&mut self) {
+        self.0.note("gone", &self.1);
+    }
+}
+
+const SHELF: &str = "shop.shelf";
+/// In place of a panel: over the page.
+const PAGE: &str = "page";
+
+/// A guest with the canvas `id` in its panel and in the own window of it.
+struct Easeled(&'static str);
+
+impl wire::Guest for Easeled {
+    fn declare(&self) -> wire::Declaration {
+        let window = Some(wire::OwnWindow::new("shop.open"));
+        wire::Declaration {
+            commands: vec![command("shop.open")],
+            panels: vec![wire::PanelDecl {
+                window,
+                ..panel(SHELF)
+            }],
+            ..shop("shop")
+        }
+    }
+
+    fn handle(
+        &mut self,
+        _: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        let canvas = || wire::Content::Canvas {
+            id: self.0.to_string(),
+            ratio: 9.0,
+            name: wire::Text::Key("shop-name".to_string()),
+        };
+        Ok(match request {
+            wire::Request::Panel { .. } => wire::Response::Content(Some(canvas())),
+            wire::Request::Window { .. } => {
+                let title = wire::Text::Key("shop-name".to_string());
+                let shown = wire::WindowContent::new(title).picture(canvas());
+                wire::Response::Window(Box::new(shown))
+            }
+            _ => wire::Response::Done,
+        })
+    }
+}
+
+/// View, an extension that stands alone, and the shop, whose guest names the canvas `id` and whose
+/// own part registers `sheet` in each of `panels`, or the canvas over the page for [`PAGE`].
+fn easeled(
+    id: &'static str,
+    panels: &'static [&'static str],
+    easel: &Arc<Easel>,
+) -> Result<Bench, Error> {
+    let mut it = bench(&[], &[]);
+    it.r.add(&Plain).expect("it registers");
+    let easel = Arc::clone(easel);
+    let own: OwnPart = Box::new(move |r| {
+        for panel in panels {
+            let (easel, over) = (Arc::clone(&easel), *panel == PAGE);
+            let make = move |at: CanvasAt| {
+                let place = match (over, at.own_window) {
+                    (true, _) => " page",
+                    (_, true) => " own",
+                    _ => "",
+                };
+                let at = format!("{}{place}", at.window.0);
+                easel.note("made", &at);
+                Box::new(Sheet(Arc::clone(&easel), at)) as Box<dyn Part>
+            };
+            if over {
+                r.page_canvas(Text::Key(TextKey::message("shop-name")), Box::new(make))?;
+            } else {
+                r.canvas(panel, "sheet", Box::new(make))?;
+            }
+        }
+        Ok(())
+    });
+    (it.r).guest_module_with(Arc::new(move || Box::new(Easeled(id))), own)?;
+    it.session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+    it.r.give_points(&mut it.session).expect("the points hold");
+    it.window = it.session.open_window();
+    Ok(it)
+}
+
+impl Bench {
+    /// What the shop's panel shows in `window`.
+    fn shelf(&self, window: WindowId) -> Content {
+        let panel = self.r.find_panel(SHELF).expect("the panel");
+        panel.content(&PanelView::new(&self.session, window))
+    }
+
+    /// The parts of its canvases, none made yet.
+    fn parts(&self) -> CanvasParts {
+        self.r.canvas_parts(self.jobs.waker())
+    }
+
+    fn sheet(&self, parts: &CanvasParts, window: WindowId) -> CanvasPart {
+        let shelf = self.shelf(window);
+        match canvas_of(&shelf) {
+            Some(canvas) => parts.part(canvas.key).expect("a part"),
+            None => panic!("{shelf:?}"),
+        }
+    }
+
+    fn own_sheet(&self, parts: &CanvasParts, window: WindowId) -> CanvasPart {
+        let shown = self.session.window_content(window, SHELF);
+        assert_eq!(shown.picture, None);
+        let canvas = shown.canvas.expect("a canvas");
+        parts.part(canvas.key).expect("a part")
+    }
+
+    /// The part over the page of `window`, where a canvas stands there.
+    fn over(&self, parts: &CanvasParts, window: WindowId) -> Option<CanvasPart> {
+        let found = self.session.page_canvases(window);
+        assert!(found.len() <= 1, "{found:?}");
+        let canvas = found.into_iter().next()?;
+        assert_eq!(self.words("en", &canvas.name), "Shop");
+        Some(parts.part(canvas.key).expect("a part"))
+    }
+
+    /// Opens in `window` a page whose crop box is smaller than its media box.
+    fn open_cropped(&mut self, window: WindowId, name: &str) {
+        let boxes = "/MediaBox [0 0 300 300] /CropBox [30 20 270 250]".to_string();
+        let page = (boxes, "<< >>".to_string(), b"0 g 50 50 90 90 re f".to_vec());
+        let dir = std::env::temp_dir().join(format!(
+            "ifpdf-view-over-page-{name}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        let file = dir.join("page.pdf");
+        self.files.push(Folder(dir));
+        let bytes = ifpdf_view_document::testing::boxed_pages_pdf(&[page]);
+        std::fs::write(&file, bytes).expect("a file");
+        self.session.set_area(window, 400.0, 400.0, 1.0);
+        let path = json!({ "path": file.to_str().expect("a path of Unicode") });
+        self.run_in(window, "file.open", path);
+        self.session.settle(&self.jobs);
+    }
+
+    fn run_in(&mut self, window: WindowId, id: &str, settings: Value) {
+        let mut cx = RunContext::new(&mut self.session, Some(window), &self.jobs);
+        let ran = self.r.registry().run_json(&mut cx, id, settings);
+        ran.unwrap_or_else(|error| panic!("{id}: {error}"));
+    }
+}
+
+/// The canvas a panel shows, where it shows one.
+fn canvas_of(content: &Content) -> Option<&PanelCanvas> {
+    match content {
+        Content::Own(own) => match ViewKind::of(own) {
+            Some(ViewKind::Canvas(canvas)) => Some(canvas),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+struct NoLook;
+
+impl canvas::Look for NoLook {
+    fn size(&self, _: canvas::SizeName) -> f64 {
+        1.0
+    }
+
+    fn text(&self, _: canvas::TextRole, _: &str) -> [f64; 2] {
+        [0.0; 2]
+    }
+
+    fn rgba(&self, _: canvas::ColorName) -> [u8; 4] {
+        [0; 4]
+    }
+}
+
+/// a canvas has one part for each place, a document window and in it the section or
+/// the own window, made once and kept whatever is asked anew; it goes with its place, for every tab
+/// an own window showed. An extension switched off keeps its parts. One that panics is stopped
+/// with its reason, its parts forgotten and not dropped, and the others run on.
+#[test]
+fn a_canvas_has_one_part_for_each_place() {
+    let easel = Arc::new(Easel::default());
+    let mut it = easeled("sheet", &[SHELF], &easel).expect("it registers");
+    let [a, b] = [it.window, it.session.open_window()];
+    let tab = it.session.open_tab(a);
+    let open = WindowRequest::PanelWindow {
+        window: a,
+        panel: SHELF,
+        on: true,
+    };
+    RunContext::new(&mut it.session, Some(a), &it.jobs).request(open);
+
+    let parts = it.parts();
+    let places = |it: &Bench| {
+        let (sheet, own) = (|of| it.sheet(&parts, of), |of| it.own_sheet(&parts, of));
+        [sheet(a), sheet(b), own(a), own(tab)]
+    };
+    let first = places(&it);
+    (it.run("app.language", json!({ "language": "ru" }))).expect("the language is set");
+    parts.settle(&it.session);
+    assert_eq!(places(&it), first);
+    for (n, part) in first.iter().enumerate() {
+        assert!(!first[..n].contains(part), "{part:?} stands in two places");
+    }
+    drop(first);
+    let made = [
+        format!("made {}", a.0),
+        format!("made {} own", a.0),
+        format!("made {}", b.0),
+        format!("made {} own", tab.0),
+    ];
+    assert_eq!(easel.noted(), sorted(made));
+
+    it.session.panel_window_closed(a, SHELF);
+    parts.settle(&it.session);
+    let gone = [format!("gone {} own", a.0), format!("gone {} own", tab.0)];
+    assert_eq!(easel.noted(), sorted(gone));
+    it.session.close_window(b);
+    parts.settle(&it.session);
+    assert_eq!(easel.noted(), [format!("gone {}", b.0)]);
+
+    let kept = it.sheet(&parts, a);
+    for (on, shown) in [(false, false), (true, true)] {
+        (it.run("app.extension", json!({ "id": "shop", "on": on }))).expect("it is switched");
+        parts.settle(&it.session);
+        let now = canvas_of(&it.shelf(a)).and_then(|now| parts.part(now.key));
+        assert_eq!(now, shown.then(|| kept.clone()), "switched on: {on}");
+    }
+
+    let look = NoLook;
+    let place = Place::new([10.0, 10.0], 1.0, &look, kept.waker());
+    assert!(kept.event(&place, &Act::Focus(true)).taken);
+    easel.panics.store(true, Ordering::Relaxed);
+    assert_eq!(
+        kept.event(&place, &Act::Focus(false)),
+        canvas::Answer::passed()
+    );
+    let why = it.stopped("shop").expect("it is stopped");
+    assert!(why.contains("a torn sheet"), "{why}");
+    assert_eq!(kept.show(&place), None);
+    assert_eq!(it.shelf(a), Content::List(Vec::new()));
+    (it.run("plain.sell", json!({}))).expect("another extension's command runs");
+    drop(kept);
+    it.session.close_window(a);
+    parts.settle(&it.session);
+    assert_eq!(easel.noted(), [""; 0], "neither made nor dropped");
+}
+
+
+
+
+
+#[test]
+fn a_canvas_over_the_page_stands_with_its_document() {
+    let easel = Arc::new(Easel::default());
+    let mut it = easeled("sheet", &[SHELF, PAGE], &easel).expect("it registers");
+    let a = it.window;
+    let b = it.session.open_tab(a);
+    let parts = it.parts();
+    assert_eq!(it.over(&parts, a), None, "no document yet");
+    assert_eq!(it.session.page_document(a), None);
+    it.open_cropped(a, "first");
+    it.open_cropped(b, "second");
+    let first = it.over(&parts, a).expect("over the first");
+    let second = it.over(&parts, b).expect("over the second");
+    assert!(first != second && first != it.sheet(&parts, a));
+    let made = [
+        format!("made {}", a.0),
+        format!("made {} page", a.0),
+        format!("made {} page", b.0),
+    ];
+    assert_eq!(easel.noted(), sorted(made));
+
+    // The same document: turned, nearer, by another area of its pages, in another language, with an
+    // opening begun and stopped.
+    let number = it.session.page_document(a).expect("a document");
+    assert_ne!(it.session.page_document(b), Some(number));
+    let known = it.session.view(a).and_then(|view| view.document());
+    for (id, settings) in [
+        ("view.turn.clockwise", json!({})),
+        ("view.zoom.in", json!({})),
+        ("view.media", json!({ "shown": true })),
+        ("app.language", json!({ "language": "ru" })),
+    ] {
+        it.run_in(a, id, settings);
+        it.session.settle(&it.jobs);
+        assert_eq!(it.session.page_document(a), Some(number), "{id}");
+    }
+    let by_area = it.session.view(a).and_then(|view| view.document());
+    assert_ne!(
+        by_area, known,
+        "the other area is a document of the session's own"
+    );
+    it.run_in(a, "app.language", json!({ "language": "en" }));
+    let path = json!({ "path": it.files[1].0.join("page.pdf").to_str().expect("of Unicode") });
+    it.run_in(a, "file.open", path);
+    it.run_in(a, "view.draw.stop", json!({}));
+    it.session.settle(&it.jobs);
+    assert_eq!(it.session.page_document(a), Some(number), "stopped");
+    assert_eq!(it.over(&parts, a).as_ref(), Some(&first));
+
+    // Another file in the window: the canvas stays.
+    it.open_cropped(a, "third");
+    assert_ne!(it.session.page_document(a), Some(number));
+    assert_eq!(it.over(&parts, a).as_ref(), Some(&first));
+
+    for (on, stands) in [(false, None), (true, Some(&first))] {
+        it.run_in(a, "app.extension", json!({ "id": "shop", "on": on }));
+        parts.settle(&it.session);
+        assert_eq!(it.over(&parts, a).as_ref(), stands, "switched on: {on}");
+    }
+
+    it.run_in(a, "view.link", json!({ "window": b.0 }));
+    it.run_in(a, "window.tab.differences", json!({}));
+    it.session.settle(&it.jobs);
+    let tab = it.session.shown_tab(a).expect("its tab");
+    assert!(it.session.is_differences(tab));
+    let pages = it.session.view(tab).and_then(|view| view.document());
+    assert!(pages.is_some(), "it shows pages");
+    assert_eq!(it.over(&parts, tab), None);
+
+    it.session.close_window(b);
+    parts.settle(&it.session);
+    assert_eq!(easel.noted(), [""; 0], "a widget still has it");
+    drop(second);
+    assert_eq!(easel.noted(), [format!("gone {} page", b.0)]);
+
+    easel.panics.store(true, Ordering::Relaxed);
+    let look = NoLook;
+    let place = Place::new([10.0, 10.0], 1.0, &look, first.waker());
+    assert_eq!(first.event(&place, &Act::Placed), canvas::Answer::passed());
+    assert!(it.stopped("shop").is_some());
+    assert_eq!(it.over(&parts, a), None);
+    drop(first);
+    it.session.close_window(a);
+    parts.settle(&it.session);
+    assert_eq!(easel.noted(), [""; 0], "forgotten, not dropped");
+}
+
+fn sorted<const N: usize>(mut notes: [String; N]) -> [String; N] {
+    notes.sort();
+    notes
+}
+
+/// a canvas out of place is refused at the start, each by its code and what is wrong;
+/// one that nobody registered, and a wrong answer of a part, stop the extension with the reason. A
+/// rectangle the wrong way round is no wrong answer.
+#[test]
+fn a_canvas_out_of_place_or_a_wrong_answer_stops_its_extension() {
+    let easel = Arc::new(Easel::default());
+    let other: &[&[&str]] = &[&["shop.cellar"], &["layers"]];
+    for panels in other {
+        let error = easeled("sheet", panels, &easel).err().expect(panels[0]);
+        assert_eq!(error.code, "extension.failed");
+        assert!(error.to_string().contains(panels[0]), "{error}");
+    }
+    let twice: [&[&str]; 2] = [&[SHELF, SHELF], &[PAGE, PAGE]];
+    for panels in twice {
+        let error = easeled("sheet", panels, &easel).err().expect("twice");
+        assert_eq!(error.code, "point.taken", "{panels:?}");
+    }
+    let mut it = easeled("sheet", &[SHELF], &easel).expect("it registers");
+    let make = |_: CanvasAt| -> Box<dyn Part> { unreachable!("it is refused") };
+    let outside = it.r.canvas(SHELF, "other", Box::new(make));
+    let over = Text::Plain("Over".to_string());
+    for refused in [outside, it.r.page_canvas(over, Box::new(make))] {
+        let error = refused.expect_err("outside of an own part");
+        assert_eq!(error.code, "extension.failed");
+    }
+
+    let it = easeled("nobodys", &[SHELF], &easel).expect("it registers");
+    assert_eq!(it.shelf(it.window), Content::List(Vec::new()));
+    let why = it.stopped("shop").expect("it is stopped");
+    assert!(why.contains("nobodys"), "{why}");
+    assert_eq!(easel.noted(), [""; 0], "no part is made");
+
+    let layer = |id: u32, at: f64, x: f64| Layer {
+        id,
+        at: [1.0, 0.0, 0.0, 1.0, at, 0.0],
+        things: Arc::new([Rect {
+            rect: [x, 9.0, 0.0, 0.0],
+            ..Rect::default()
+        }
+        .into()]),
+        ..Layer::default()
+    };
+    let named = |id: u32, layer: u32, x: f64| Named {
+        id,
+        layer,
+        rect: [x, 9.0, 0.0, 0.0],
+        ..Named::default()
+    };
+    let canvas = |layers: &[Layer], named: &[Named]| Canvas {
+        layers: layers.to_vec(),
+        named: named.into(),
+        ..Canvas::default()
+    };
+    let sound = canvas(
+        &[layer(1, 0.0, 9.0), layer(2, 5.0, 9.0)],
+        &[named(1, 2, 9.0), named(2, 2, 9.0)],
+    );
+    let nan = f64::NAN;
+    for (what, wrong) in [
+        ("the place of layer 1", canvas(&[layer(1, nan, 9.0)], &[])),
+        ("a thing of layer 1", canvas(&[layer(1, 0.0, nan)], &[])),
+        (
+            "the named part 7",
+            canvas(&[layer(1, 0.0, 9.0)], &[named(7, 1, nan)]),
+        ),
+        (
+            "two layers 1",
+            canvas(&[layer(1, 0.0, 9.0), layer(1, 0.0, 9.0)], &[]),
+        ),
+        (
+            "two named parts 7",
+            canvas(&[layer(1, 0.0, 9.0)], &[named(7, 1, 9.0), named(7, 1, 9.0)]),
+        ),
+        (
+            "the cut of layer 1",
+            canvas(
+                &[Layer {
+                    cut: Some([0.0, nan, 9.0, 9.0]),
+                    ..layer(1, 0.0, 9.0)
+                }],
+                &[],
+            ),
+        ),
+        (
+            "an area",
+            Canvas {
+                areas: Arc::new([Area {
+                    rect: [0.0, 9.0, nan, 9.0],
+                    ..Area::default()
+                }]),
+                ..sound.clone()
+            },
+        ),
+        // Its `Arc` is the one read before, and the layer it is of is gone.
+        (
+            "of the layer 2",
+            Canvas {
+                layers: vec![layer(1, 0.0, 9.0)],
+                ..sound.clone()
+            },
+        ),
+    ] {
+        let it = easeled("sheet", &[SHELF], &easel).expect("it registers");
+        let part = it.sheet(&it.parts(), it.window);
+        let look = NoLook;
+        let place = Place::new([10.0, 10.0], 1.0, &look, part.waker());
+        *easel.shows.lock().expect("whole") = sound.clone();
+        assert_eq!(part.show(&place), Some(sound.clone()), "before {what}");
+        *easel.shows.lock().expect("whole") = wrong;
+        assert_eq!(part.show(&place), None, "{what}");
+        let why = it.stopped("shop").expect(what);
+        assert!(why.contains(what), "{what}: {why}");
+    }
 }

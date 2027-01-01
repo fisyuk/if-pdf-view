@@ -2,7 +2,7 @@
 //! shell runs it, the view read again.
 
 use super::{Bench, Folder, Stub, pdf};
-use crate::{Content, MAX_LEVEL, NAVIGATOR, NavigatorAct, PanelView, Zoom};
+use crate::{Content, MAX_LEVEL, NAVIGATOR, NavigatorAct, PanelView, ViewKind, Zoom};
 
 /// A bench of 800 × 600 at display scale 1 with one page of `sides` open and drawn.
 fn opened(folder: &Folder, sides: [f64; 2]) -> Bench {
@@ -37,11 +37,17 @@ fn shown(bench: &Bench) -> ([f64; 4], f64) {
     let Content::List(items) = content else {
         panic!("a list: {content:?}");
     };
-    match &items[..] {
-        [Content::Navigator(drawn), Content::ZoomRow { at, .. }] => {
-            (drawn.frame.expect("a frame"), *at)
-        }
-        other => panic!("the picture and the zoom row: {other:?}"),
+    let own = |item: &'_ Content| match item {
+        Content::Own(own) => ViewKind::of(own).cloned(),
+        _ => None,
+    };
+    let kinds: Vec<_> = items.iter().map(own).collect();
+    match &kinds[..] {
+        [
+            Some(ViewKind::Navigator(drawn)),
+            Some(ViewKind::ZoomRow { at, .. }),
+        ] => (drawn.frame.expect("a frame"), *at),
+        _ => panic!("the picture and the zoom row: {items:?}"),
     }
 }
 

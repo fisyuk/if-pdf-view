@@ -9,6 +9,9 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use ifpdf_ui::look;
+use ifpdf_ui::look::color::{BUTTON_OFF, LABEL};
+use ifpdf_ui::look::size::{GAP_LARGE, GAP_SMALL, by_service};
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::problem::listener::Lines;
 use ifpdf_view_commands::problem::{
@@ -30,7 +33,6 @@ use masonry::parley::{FontContext, Layout, LayoutContext, OverflowWrap};
 use masonry::peniko::{Blob, Color, ImageAlphaType, ImageData, ImageFormat};
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{Background, ContentColor, Gap, LineBreaking, Padding};
-use masonry::theme::{self, TEXT_COLOR, ZYNC_800};
 use masonry::widgets::{
     Button, ButtonPress, CheckboxToggled, Flex, Image, InsertNewline, Label, SizedBox, TextAction,
 };
@@ -53,18 +55,22 @@ pub(crate) const MIN_SIZE: (f64, f64) = (CONTENT + 2.0 * MARGIN, 480.0);
 pub(crate) const PRIVACY: &str = "https://report.ifpdf.app/privacy";
 
 /// The margin around the rows, the width of their names, the gap between rows.
-const MARGIN: f64 = 24.0;
+const MARGIN: f64 = look::size::WINDOW_MARGIN;
 /// The content's width, however wide the window: each row is as wide, its texts wrapping.
 ///
-const CONTENT: f64 = 560.0;
-const NAMES: f64 = 96.0;
-const GAP: f64 = 12.0;
+const CONTENT: f64 = by_service(560.0);
+const NAMES: f64 = by_service(96.0);
+const GAP: f64 = GAP_LARGE;
 /// The description's field height, the thumbnail's width in logical pixels.
 const DESCRIPTION: f64 = 112.0;
 const THUMBNAIL: f64 = 160.0;
 /// The gap between the two paragraphs of the terms.
-const PARAGRAPHS: f64 = 8.0;
-const TEXT_SIZE: f32 = 13.0;
+const PARAGRAPHS: f64 = look::size::GAP;
+/// Before a button that follows another, or the words it acts on.
+const BUTTONS: f64 = look::size::GAP;
+/// How far the note of a checkbox stands in from it.
+const NOTE: f64 = 24.0;
+const TEXT_SIZE: f32 = look::size::TEXT_SERVICE;
 /// The rows of a program's line at most: the footer does not scroll, so what it takes it takes from
 /// the form.
 const LINE_ROWS: usize = 2;
@@ -283,7 +289,7 @@ struct Line {
 impl Line {
     fn new(text: String, gap: f64) -> Line {
         let mut styles = StyleSet::new(TEXT_SIZE);
-        theme::default_text_styles(&mut styles);
+        look::text_styles(&mut styles);
         styles.insert(StyleProperty::FontSize(TEXT_SIZE));
         styles.insert(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
         Line {
@@ -376,7 +382,7 @@ impl Widget for Line {
     fn paint(&mut self, _: &mut PaintCtx<'_>, _: &PropertiesRef<'_>, painter: &mut Painter<'_>) {
         if let Some((_, laid)) = &self.laid {
             let at = Affine::translate((0.0, self.gap));
-            render_text(painter, at, laid, &[TEXT_COLOR.into()], true);
+            render_text(painter, at, laid, &[LABEL.into()], true);
         }
     }
 
@@ -399,7 +405,7 @@ impl Widget for Line {
 }
 
 /// The gaps of the row of a report's link: before it, and before Copy Link after it.
-const LINK_GAPS: (f64, f64) = (24.0, 10.0);
+const LINK_GAPS: (f64, f64) = (2.0 * GAP_LARGE, 10.0);
 
 /// The row of a report's private link the browser opens: its name and Copy Link at their own
 /// widths, between them the link at its own or, where it is less, at what they leave, the button
@@ -528,26 +534,26 @@ fn say(texts: &Texts, language: &Language, id: &str, args: &[(&'static str, Stri
 /// A wrapping label of `color`; of the text's own color, the theme's, which a disabled control
 /// dims (a color set on the label would win over it).
 fn label(text: String, color: Color) -> NewWidget<Label> {
-    let text = Label::new(text)
+    let text = look::label(text)
         .with_style(StyleProperty::FontSize(TEXT_SIZE))
         .with_style(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
     let label = NewWidget::new(text).with_props(LineBreaking::WordWrap);
-    match color == TEXT_COLOR {
+    match color == LABEL {
         true => label,
         false => label.with_props(ContentColor::new(color)),
     }
 }
 
 /// A button of `text`; not `enabled`, disabled on the panel's ground, as the checkboxes
-/// (`content::checkbox`).
+/// (`look::checkbox`).
 fn button(text: String, enabled: bool) -> NewWidget<Button> {
-    let text = Label::new(text).with_style(StyleProperty::FontSize(TEXT_SIZE));
+    let text = look::label(text).with_style(StyleProperty::FontSize(TEXT_SIZE));
     let button = Button::new(NewWidget::new(text));
     match enabled {
         true => NewWidget::new(button),
         false => NewWidget::new(button)
             .disabled(true)
-            .with_props(Background::Color(ZYNC_800)),
+            .with_props(Background::Color(BUTTON_OFF)),
     }
 }
 
@@ -610,7 +616,7 @@ fn linked(
     bound.push((link.id(), Bound::Browse(address)));
     let line = Flex::row()
         .with_fixed(label(words, SECONDARY))
-        .with_fixed_spacer(4.px())
+        .with_fixed_spacer(GAP_SMALL.px())
         .with_fixed(link);
     NewWidget::new(line).erased()
 }
@@ -973,21 +979,22 @@ fn status(
     (bound, kept): (&mut Vec<(WidgetId, Bound)>, &mut Kept),
 ) -> NewWidget<dyn Widget> {
     let say = |id: &str| say(texts, language, id, &[]);
-    let name = label(say("report-status"), TEXT_COLOR);
+    let name = label(say("report-status"), LABEL);
     let copy = button(say("report-copy-link"), true);
     bound.push((copy.id(), Bound::Copy(link.clone())));
     if !opens {
         kept.link = None;
         let status = Flex::row()
             .with_fixed(name)
-            .with_fixed_spacer(4.px())
-            .with(label(link.clone(), TEXT_COLOR), 1.0)
+            .with_fixed_spacer(GAP_SMALL.px())
+            .with(label(link.clone(), LABEL), 1.0)
             .with_fixed(copy);
         return NewWidget::new(status).erased();
     }
     let shown = Link::new(link.clone(), link.clone()).with_size(TEXT_SIZE);
     // As the About window's link has it.
-    let shown = NewWidget::new(shown).with_props(Padding::from_vh(2.px(), 5.px()));
+    let (beside, over) = about_window::LINK_PAD;
+    let shown = NewWidget::new(shown).with_props(Padding::from_vh(over.px(), beside.px()));
     bound.push((shown.id(), Bound::Report(link.clone())));
     kept.link = Some((shown.id(), copy.id()));
     let status = Status {
@@ -1018,9 +1025,9 @@ fn lower(
     let mut rows: Vec<NewWidget<dyn Widget>> = Vec::new();
 
     // The snapshot: its checkbox, the thumbnail either way, Retake.
-    let check = content::checkbox(
+    let check = look::checkbox(
         model.snapshot,
-        label(say("report-snapshot", &[]), TEXT_COLOR),
+        label(say("report-snapshot", &[]), LABEL),
         model.window && open,
     );
     let mut toggles = vec![(check.id(), Bound::Toggle("snapshot"))];
@@ -1037,11 +1044,19 @@ fn lower(
             let image = SizedBox::new(NewWidget::new(image));
             NewWidget::new(image.width(THUMBNAIL.px()).height(high.px())).erased()
         }
-        None => NewWidget::new(SizedBox::empty().width(THUMBNAIL.px()).height(1.px())).erased(),
+        None => NewWidget::new(
+            SizedBox::empty()
+                .width(THUMBNAIL.px())
+                .height(look::size::LINE),
+        )
+        .erased(),
     };
     let shot = Flex::row()
         .cross_axis_alignment(CrossAxisAlignment::Start)
-        .with(NewWidget::new(left).with_props(Gap::new(4.px())), 1.0)
+        .with(
+            NewWidget::new(left).with_props(Gap::new(GAP_SMALL.px())),
+            1.0,
+        )
         .with_fixed(picture)
         .with_fixed_spacer(GAP.px());
     let shot = add_button(
@@ -1068,12 +1083,12 @@ fn lower(
             true,
         ),
     };
-    let check = content::checkbox(model.attach, label(text, TEXT_COLOR), usable && open);
+    let check = look::checkbox(model.attach, label(text, LABEL), usable && open);
     toggles.push((check.id(), Bound::Toggle("attach")));
     bound.extend(toggles);
     rows.push(NewWidget::new(Flex::row().with_fixed(check)).erased());
     let note = label(say("report-pdf-note", &[]), SECONDARY);
-    let note = NewWidget::new(Flex::row().with_fixed_spacer(24.px()).with(note, 1.0));
+    let note = NewWidget::new(Flex::row().with_fixed_spacer(NOTE.px()).with(note, 1.0));
     rows.push(note.erased());
     rows.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
 
@@ -1081,16 +1096,16 @@ fn lower(
     // list the two leave no room for a name.
     let mut list = Flex::column().cross_axis_alignment(CrossAxisAlignment::Start);
     if model.pictures.is_empty() {
-        list = list.with_fixed(label(say("report-pictures-none", &[]), TEXT_COLOR));
+        list = list.with_fixed(label(say("report-pictures-none", &[]), LABEL));
     }
     for (n, (name, bytes)) in model.pictures.iter().enumerate() {
         let text = say(
             "report-picture",
             &[("name", name.clone()), ("size", size(*bytes))],
         );
-        let line = Flex::row().with(label(text, TEXT_COLOR), 1.0);
+        let line = Flex::row().with(label(text, LABEL), 1.0);
         let line = add_button(
-            line.with_fixed_spacer(8.px()),
+            line.with_fixed_spacer(BUTTONS.px()),
             (say("report-remove", &[]), open),
             Bound::Run(edit("drop", json!(n + 1))),
             bound,
@@ -1106,7 +1121,7 @@ fn lower(
     );
     if model.pastes {
         buttons = add_button(
-            buttons.with_fixed_spacer(8.px()),
+            buttons.with_fixed_spacer(BUTTONS.px()),
             (say("report-paste-picture", &[]), more),
             Bound::Run(bare(REPORT_PASTE.as_str())),
             bound,
@@ -1154,13 +1169,13 @@ fn lower(
             "report-sent-stopped",
             &[("number", late.number.to_string())],
         );
-        lines.push(label(line, TEXT_COLOR).erased());
+        lines.push(label(line, LABEL).erased());
         let after = (model.lines.after.as_ref(), 0.0);
         lines.push(program_line((texts, language), after, &mut kept.after));
         let link = (&late.link, late.opens);
         lines.push(status(link, texts, language, (bound, kept)));
         if model.pdf == Pdf::Canceled {
-            lines.push(label(say("report-pdf-canceled", &[]), TEXT_COLOR).erased());
+            lines.push(label(say("report-pdf-canceled", &[]), LABEL).erased());
         }
     }
 
@@ -1174,10 +1189,10 @@ fn lower(
     match &model.state {
         problem::State::Idle => {}
         problem::State::Sending => {
-            lines.push(label(say("report-sending", &[]), TEXT_COLOR).erased());
+            lines.push(label(say("report-sending", &[]), LABEL).erased());
         }
         problem::State::Stopping => {
-            lines.push(label(say("report-stopping", &[]), TEXT_COLOR).erased());
+            lines.push(label(say("report-stopping", &[]), LABEL).erased());
         }
         problem::State::Failed(error) => {
             // Whether an unanswered report was sent nobody knows.
@@ -1185,7 +1200,7 @@ fn lower(
                 "report.unanswered" => reason(error),
                 _ => say("report-failed", &[("reason", reason(error))]),
             };
-            lines.push(label(line, TEXT_COLOR).erased());
+            lines.push(label(line, LABEL).erased());
         }
         problem::State::Sent {
             number,
@@ -1193,7 +1208,7 @@ fn lower(
             opens,
         } => {
             let line = say("report-sent", &[("number", number.to_string())]);
-            told.push(label(line, TEXT_COLOR).erased());
+            told.push(label(line, LABEL).erased());
             let after = (model.lines.after.as_ref(), 0.0);
             told.push(program_line((texts, language), after, &mut kept.after));
             told.push(status((link, *opens), texts, language, (bound, kept)));
@@ -1230,10 +1245,10 @@ fn lower(
                 }
             };
             if let Some(line) = line {
-                let mut pdf = Flex::row().with(label(line, TEXT_COLOR), 1.0);
+                let mut pdf = Flex::row().with(label(line, LABEL), 1.0);
                 for (text, command) in buttons {
                     pdf = add_button(
-                        pdf.with_fixed_spacer(8.px()),
+                        pdf.with_fixed_spacer(BUTTONS.px()),
                         (say(text, &[]), true),
                         Bound::Run(bare(command)),
                         bound,
@@ -1253,13 +1268,13 @@ fn lower(
     // stands in its place, so that the footer grows no higher.
     match (&model.refusal, &model.saved) {
         (Some(error), _) | (None, Some(Err(error))) => {
-            lines.push(label(reason(error), TEXT_COLOR).erased());
+            lines.push(label(reason(error), LABEL).erased());
         }
         (None, Some(Ok(name))) => {
-            lines.push(label(say("save-done", &[("name", name.clone())]), TEXT_COLOR).erased());
+            lines.push(label(say("save-done", &[("name", name.clone())]), LABEL).erased());
             if let (true, File::Disk { name, .. }) = (model.attach, &model.file) {
                 let line = say("report-saved-pdf", &[("name", name.clone())]);
-                lines.push(label(line, TEXT_COLOR).erased());
+                lines.push(label(line, LABEL).erased());
             }
         }
         (None, None) => {}
@@ -1272,7 +1287,7 @@ fn lower(
         footer.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
     }
     if !matches!(model.state, problem::State::Sent { .. }) {
-        let line = SizedBox::empty().height(1.px());
+        let line = SizedBox::empty().height(look::size::LINE);
         let line = NewWidget::new(line).with_props(Background::Color(HAIRLINE));
         footer.push(line.erased());
         footer.push(NewWidget::new(SizedBox::empty().height(GAP.px())).erased());
@@ -1437,8 +1452,7 @@ mod tests {
     use masonry::accesskit::{Action, ActionRequest, TreeId};
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
     use masonry::core::{
-        FromDynWidget, KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetId,
-        WidgetMut, WidgetRef, WidgetTag,
+        KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetId, WidgetRef,
     };
     use masonry::kurbo::{Rect, Vec2};
     use masonry::peniko::ImageData;
@@ -1562,28 +1576,6 @@ mod tests {
             pictures: Vec::new(),
             service: false,
             ..full(language, &picture())
-        }
-    }
-
-    impl crate::view::Tree for TestHarness<Root> {
-        fn edit<W: Widget + FromDynWidget + ?Sized, R>(
-            &mut self,
-            tag: WidgetTag<W>,
-            f: impl FnOnce(WidgetMut<'_, W>) -> R,
-        ) -> R {
-            self.edit_widget(tag, f)
-        }
-
-        fn edit_id<R>(
-            &mut self,
-            id: WidgetId,
-            f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
-        ) -> Option<R> {
-            (self.render_root().has_widget(id)).then(|| self.edit_widget_with_id(id, f))
-        }
-
-        fn focus_text(&mut self, id: WidgetId) -> bool {
-            crate::view::Tree::focus_text(self.render_root(), id)
         }
     }
 

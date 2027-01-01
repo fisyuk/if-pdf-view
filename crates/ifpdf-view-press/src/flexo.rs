@@ -11,7 +11,7 @@
 use ifpdf_view_extension::{
     Answer, CheckDecl, CheckGroup, Content, CurveNote, CurveOf, Declaration, Failure, Field, Graph,
     GraphLine, GraphMark, Guest, Icon, InkCurve, Invocation, ListedInk, PickOption, Press,
-    PressCurve, Print, Printed, Query, Reach, Request, Response, Text, Treatment,
+    PressCurve, Print, Printed, Query, Reach, Request, Response, Text, Treatment, kinds,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -698,15 +698,17 @@ impl Flexo {
                 .to_vec(),
             chosen: Some(usize::from(whole)),
         };
-        let group = |shown: Graph| Content::Group {
-            title: key("flexo-graph"),
-            folded: !open,
-            run: run(GRAPH, json!({ "open": !open })),
-            side: open.then(|| Box::new(part.clone())),
-            content: Box::new(match open {
+        let group = |shown: Graph| {
+            let fold = run(GRAPH, json!({ "open": !open }));
+            let content = match open {
                 true => Content::Graph(shown),
                 false => Content::List(Vec::new()),
-            }),
+            };
+            Content::from(kinds::Group {
+                folded: !open,
+                control: open.then(|| part.clone()),
+                ..kinds::Group::new(key("flexo-graph"), fold, content)
+            })
         };
         let numbers = Self::numbers(&press, kept);
         let curved = Self::curved(&press, kept);

@@ -1,12 +1,14 @@
 //! The formats extensions read: which
 //! format a file is ([`claims`]), and a file open by its reader ([`ReaderFile`]): the instances of
 //! the guest made for this file alone, a share of the session's ([`Readers`]), each told `Describe`
-//! once, their answers checked, their calls cancelable. What a reader does wrong breaks the file, never the extension: the file
+//! once for each description, their answers checked, their calls cancelable. What they ask of the files
+//! beside the opened one is [`super::neighbors`]'s. What a reader does wrong breaks the file, never the extension: the file
 //! may be the cause. A format whose files go to a command reads nothing.
 //! One that gives a PDF is asked to make it once at each opening,
 //! by an instance of its own.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak, mpsc};
 use std::time::{Duration, Instant};
@@ -14,18 +16,20 @@ use std::time::{Duration, Instant};
 use ifpdf_host::Cancel;
 use ifpdf_view_document::{
     Document, FormatError, FormatFile, FormatInk, FormatPage, Guard, LONGEST_PDF, MadeOf,
-    NotOpened, format_hash, length_refused, sha256,
+    NotOpened, format_hash, length_refused, pages_hash, sha256,
 };
 use ifpdf_view_drawing::{Render, canceled};
 use ifpdf_view_extension as wire;
 use ifpdf_view_extension::{Gives, Guest, INKS_MAX, NAME_MAX, PAGES_MAX, Reach};
 use serde_json::Value;
 
+use super::neighbors::{Calls, Ends, FILES_MOST, Folders, Opened, Picked, Roll, Snapshot};
 use super::readers::{Place, Readers, Share};
 use super::{GuestMaker, Hosted, Origin};
 use crate::Error;
 use crate::jobs::{JobError, JobStop, STACK, panic_message};
 use crate::remarks::{self, Remark};
+use crate::session::file_shares::Bound;
 use crate::session::{MadeBeside, guarded};
 
 /// The most bytes a call of `read` gives the reader of a document, and a call of `give` takes.
@@ -190,13 +194,14 @@ fn is_name(name: &str) -> bool {
 
 impl Format {
     /// How much of the beginning of a file of `length` bytes [`Format::length_refused`] is given:
-    /// none of one a PDF may be as long as, nor where no format is registered; else as far as
-    /// [`claims`] looks, at most [`HEAD_MOST`].
+    /// none of one of at most `longest`, nor where no format is registered; else as far as [`claims`]
+    /// looks, at most [`HEAD_MOST`].
     pub(crate) fn head_length<'f>(
         formats: impl Iterator<Item = &'f wire::FormatDecl>,
         length: u64,
+        longest: u64,
     ) -> u64 {
-        if length_refused(length).is_none() {
+        if length_refused(length, longest).is_none() {
             return 0;
         }
         // The window's last header, whole.
@@ -207,17 +212,21 @@ impl Format {
         furthest.max().unwrap_or(0).min(HEAD_MOST).min(length)
     }
 
-    /// Why a file of `length` bytes named `name` is not read whole: longer than a PDF may be, and
-    /// none of `formats` claims it by its name and its `head` ([`Format::head_length`]).
+    /// Why a file of `length` bytes named `name` is not read whole: longer than `bound` lets a PDF
+    /// be, and none of `formats` claims it by its name and its `head` ([`Format::head_length`]).
     pub(crate) fn length_refused<'f>(
         formats: impl Iterator<Item = &'f wire::FormatDecl> + Clone,
         name: &str,
         length: u64,
         head: &[u8],
+        bound: Bound,
     ) -> Option<NotOpened> {
-        length_refused(length)
+        length_refused(length, bound.longest)
             .filter(|_| claims(formats, name, head).is_none())
-            .map(|error| ifpdf_view_document::refused(&error, Guard::Off))
+            .map(|error| NotOpened {
+                why: bound.why,
+                ..ifpdf_view_document::refused(&error, Guard::Off)
+            })
     }
 
     /// The extension whose format it is.
@@ -277,75 +286,52 @@ impl Format {
         self.hosted.refusal()
     }
 
-    /// A new instance told `Describe` through `reach`, with its answer.
-    fn instance(&self, reach: &mut FileReach<'_>) -> Result<(Box<dyn Guest>, wire::Response), End> {
-        let mut guest = catch_unwind(AssertUnwindSafe(|| (self.make)()))
-            .map_err(|payload| End::broken(panic_message(payload.as_ref())))?;
-        let request = wire::Request::Describe {
-            format: self.decl.id.clone(),
-            length: reach.bytes.len() as u64,
-        };
-        let response = reach.call(guest.as_mut(), request)?;
-        Ok((guest, response))
-    }
-
     /// Opens the file `bytes` by the format's reader: the first instance is told
     /// `Describe` and its answer, checked, is the document. It is one of the session's `readers`,
-    /// and waits for its place among them. Refused with the extension off or stopped; a reader that
-    /// fails or goes over a limit is `format.failed`.
+    /// and waits for its place among them. `before`: the document the file had in its window, whose
+    /// answer and files' numbers the new one has. Refused with the extension off or stopped; a
+    /// reader that fails or goes over a limit is `format.failed`.
     pub(crate) fn open(
         &self,
-        bytes: Vec<u8>,
-        readers: &Arc<Readers>,
+        bytes: Arc<Vec<u8>>,
+        opened: Opened,
+        (readers, folders): (&Arc<Readers>, &Arc<Folders>),
+        before: Option<&ReaderFile>,
         stop: &JobStop,
-    ) -> Result<Document, JobError> {
-        let refused = |error: Error| JobError::Failed(error);
+    ) -> Result<(Document, MadeBeside), JobError> {
         if let Some(error) = self.hosted.refusal() {
-            return Err(refused(error));
+            return Err(JobError::Failed(error));
         }
-        let cancel = Cancel::new();
-        let flag = cancel.clone();
-        stop.on_stop(move || flag.cancel());
         let started = Instant::now();
         let file_hash = sha256(&bytes);
-        let hash = format_hash(
+        let by_reader = format_hash(
             file_hash,
             self.hosted.component,
             &self.decl.id,
             &self.hosted.about.version,
         );
-        let hash_time = started.elapsed();
-        let length = bytes.len() as u64;
-        let mut file = ReaderFile {
+        let before = before.filter(|before| before.format.decl.id == self.decl.id);
+        let share = Arc::new(readers.share(&self.hosted));
+        let roll = before.map_or_else(Arc::default, |before| Arc::clone(&before.roll));
+        let file = ReaderFile {
             format: self.clone(),
             bytes,
+            opened,
+            hashes: [file_hash, by_reader],
+            hash_time: started.elapsed(),
             pages: Vec::new(),
             inks: Vec::new(),
-            share: readers.share(&self.hosted),
+            about: None,
+            answer: before.and_then(|before| before.answer.clone()),
+            added: before.map_or_else(Vec::new, |before| before.added.clone()),
+            roll,
+            folders: Arc::clone(folders),
+            snapshot: Snapshot::default(),
+            number: share.describes(),
+            share,
+            outdated: AtomicBool::new(false),
         };
-        let first = || {
-            let ends = |_: Option<&str>| {
-                let ended = canceled(&cancel) || self.hosted.refusal().is_some();
-                ended.then_some(End::Canceled)
-            };
-            let mut place = file.share.take(ends)?;
-            let (guest, response) = file.instance(&cancel)?;
-            let described = described(response).map_err(End::broken)?;
-            place.guest = Some(guest);
-            Ok(described)
-        };
-        let described = first();
-        match described {
-            Ok((pages, inks)) => {
-                (file.pages, file.inks) = (pages, inks);
-                let file = Arc::new(file);
-                Ok(Document::of_format(
-                    file, length, file_hash, hash, hash_time,
-                ))
-            }
-            Err(End::Canceled) => Err(self.canceled(stop)),
-            Err(End::Broken(reason)) => Err(refused(self.failed(&reason))),
-        }
+        file.describe(true, stop)
     }
 
     /// The error of a call that ended canceled. [`JobError::Stopped`], of which the window says
@@ -451,6 +437,7 @@ impl Format {
         &self,
         name: &str,
         bytes: Arc<Vec<u8>>,
+        (opened, folders): (&Opened, &Arc<Folders>),
         (settings, answer, guard): (&Value, Option<Value>, Guard),
         render: &dyn Render,
         stop: &JobStop,
@@ -473,6 +460,7 @@ impl Format {
         let mut reach = FileReach::new(&self.hosted, &bytes, &cancel);
         reach.settings = Some(settings);
         reach.given = Some(Given::within(LONGEST_PDF));
+        reach.beside = Some(Calls::make((opened, &self.decl.extensions), folders));
         let outcome = reach.answer(guest.as_mut(), request);
         let given = reach.given.take().unwrap_or_default();
         // The stop is set before the instance goes: its threads may be waited for there.
@@ -511,6 +499,7 @@ impl Format {
                     places,
                     more,
                     asks: remark.asks && about.is_some(),
+                    layers: false,
                 })
             })
             .collect::<Result<Vec<_>, String>>()
@@ -542,6 +531,7 @@ impl Format {
             remarks,
             answer,
             about,
+            reader: None,
         };
         Ok((document, beside))
     }
@@ -553,7 +543,7 @@ impl Format {
             End::Canceled => self.canceled(stop),
             End::Broken(reason) if over => {
                 let longest = u64::try_from(LONGEST_PDF).unwrap_or(u64::MAX);
-                let refused = length_refused(longest.saturating_add(1))
+                let refused = length_refused(longest.saturating_add(1), longest)
                     .map(|error| ifpdf_view_document::refused(&error, Guard::Off));
                 JobError::Failed(match refused {
                     Some(refused) => self.no_pdf(name, &refused),
@@ -622,24 +612,275 @@ fn refused_draw(error: Error) -> FormatError {
     }
 }
 
-/// A file open by its format's reader.
-struct ReaderFile {
+/// The error of a file beside the opened one that is not the one the document was described with.
+fn lost_error((code, name, reason): (&'static str, String, String)) -> Error {
+    match code {
+        wire::REFUSED => Error::new("beside.refused")
+            .arg("name", name)
+            .arg("reason", reason),
+        _ => Error::new("beside.changed").arg("name", name),
+    }
+}
+
+/// What a document of pages is described anew with.
+#[derive(Clone, Default)]
+pub(crate) struct Again {
+    pub answer: Option<Value>,
+    /// The numbers of the files added, and the paths of those picked since, which have none yet.
+    pub added: Vec<u32>,
+    pub picked: Vec<PathBuf>,
+}
+
+/// A file open by its format's reader, as one description of it has it.
+pub(crate) struct ReaderFile {
     format: Format,
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
+    opened: Opened,
+    /// The SHA-256 of the file, and that with its reader ([`format_hash`]).
+    hashes: [[u8; 32]; 2],
+    hash_time: Duration,
     pages: Vec<FormatPage>,
     inks: Vec<FormatInk>,
-    /// Its instances, each told `Describe`, of the session's.
-    share: Share,
+    /// What the reader put into [`wire::Sheets::about`].
+    about: Option<Value>,
+    /// The person's answer it was described by ([`wire::Effect::RemakeFile`]).
+    answer: Option<Value>,
+    /// The files of the document, over its reloads and openings again.
+    roll: Arc<Roll>,
+    /// The numbers of those the person added, as they were added.
+    added: Vec<u32>,
+    folders: Arc<Folders>,
+    /// What the first `Describe` asked of the files beside, and was told.
+    snapshot: Snapshot,
+    /// The number of this description.
+    number: u64,
+    /// Its instances, of the session's.
+    share: Arc<Share>,
+    /// A drawing was refused for a file beside that is another now, or because an instance described
+    /// another document: the words send the person to the reload, so it finds the document changed,
+    /// whatever the disk says by then. Never taken back: another window may stand refused still.
+    outdated: AtomicBool,
+}
+
+/// What an instance told of the file.
+struct Described {
+    pages: Vec<FormatPage>,
+    inks: Vec<FormatInk>,
+    about: Option<Value>,
 }
 
 impl ReaderFile {
-    /// A new instance told `Describe`, with its answer.
-    fn instance(&self, cancel: &Cancel) -> Result<(Box<dyn Guest>, wire::Response), End> {
-        (self.format).instance(&mut FileReach::new(
-            &self.format.hosted,
-            &self.bytes,
-            cancel,
-        ))
+    /// The extension whose reader described it.
+    pub(crate) fn extension(&self) -> &str {
+        self.format.extension()
+    }
+
+    /// The name of its format ([`wire::FormatDecl::id`]).
+    pub(crate) fn format_id(&self) -> &str {
+        &self.format.decl.id
+    }
+
+    pub(crate) fn answer(&self) -> Option<&Value> {
+        self.answer.as_ref()
+    }
+
+    /// Whether `other` is of the same opening as this one: described by another answer, or with other
+    /// files added.
+    pub(crate) fn is_of(&self, other: &ReaderFile) -> bool {
+        Arc::ptr_eq(&self.share, &other.share)
+    }
+
+    /// The numbers of the files the person added, as they were added.
+    pub(crate) fn added(&self) -> &[u32] {
+        &self.added
+    }
+
+    /// The endings and the name of its format.
+    pub(crate) fn of_format(&self) -> (&[String], &str) {
+        (&self.format.decl.extensions, &self.format.decl.name)
+    }
+
+    /// Why no file named `name` is added to it, by its ending.
+    pub(crate) fn refuses_ending(&self, name: &str) -> Option<Error> {
+        let refused = || {
+            Error::new("beside.kind")
+                .arg("name", name)
+                .arg("format", &self.format.decl.name)
+        };
+        (!self.format.names(name)).then(refused)
+    }
+
+    /// The same file described anew as `again` has it, its instances asked and nothing of it read: the
+    /// light way of an opening. Where files were added or taken away those beside are looked at anew.
+    pub(crate) fn again(
+        &self,
+        again: Again,
+        stop: &JobStop,
+    ) -> Result<(Document, MadeBeside), JobError> {
+        if let Some(error) = self.format.hosted.refusal() {
+            return Err(JobError::Failed(error));
+        }
+        let Again {
+            answer,
+            mut added,
+            picked,
+        } = again;
+        for path in &picked {
+            if added.len() + 2 > FILES_MOST {
+                let error = Error::new("beside.many").arg("number", FILES_MOST);
+                return Err(JobError::Failed(error));
+            }
+            let mut calls = Calls::first(self.files(), (&self.roll, &added), &self.folders);
+            let number = calls.picked(path, &|| stop.is_stopped());
+            drop(calls);
+            added.push(number.map_err(|refused| match refused {
+                Picked::Stopped => self.format.canceled(stop),
+                Picked::No(error) => JobError::Failed(error),
+            })?);
+        }
+        let looks = added != self.added;
+        let file = ReaderFile {
+            format: self.format.clone(),
+            bytes: Arc::clone(&self.bytes),
+            opened: self.opened.clone(),
+            hashes: self.hashes,
+            hash_time: Duration::ZERO,
+            pages: Vec::new(),
+            inks: Vec::new(),
+            about: None,
+            answer,
+            roll: Arc::clone(&self.roll),
+            added,
+            folders: Arc::clone(&self.folders),
+            snapshot: self.snapshot.clone(),
+            number: self.share.describes(),
+            share: Arc::clone(&self.share),
+            outdated: AtomicBool::new(!looks && self.outdated.load(Ordering::Acquire)),
+        };
+        file.describe(looks, stop)
+    }
+
+    fn files(&self) -> (&Opened, &[String]) {
+        (&self.opened, &self.format.decl.extensions)
+    }
+
+    /// The questions of a call by what was described.
+    fn first(&self) -> Calls<'_> {
+        Calls::first(self.files(), (&self.roll, &self.added), &self.folders)
+    }
+
+    fn later(&self) -> Calls<'_> {
+        Calls::later(self.files(), &self.roll, &self.folders, &self.snapshot)
+    }
+
+    /// The document of this file, described by one instance. `anew`: the files beside are looked at, in
+    /// place of what an earlier description was told.
+    fn describe(mut self, anew: bool, stop: &JobStop) -> Result<(Document, MadeBeside), JobError> {
+        let cancel = Cancel::new();
+        let flag = cancel.clone();
+        stop.on_stop(move || flag.cancel());
+        let share = Arc::clone(&self.share);
+        let first = || {
+            // No drawing by this description has been yet that could have broken it.
+            let ends = |_: Option<&str>| {
+                let refused = self.format.hosted.refusal().is_some();
+                (canceled(&cancel) || refused).then_some((End::Canceled, None))
+            };
+            let mut place = share.take(self.number, true, ends)?;
+            let mut calls = match anew {
+                true => self.first(),
+                false => self.later(),
+            };
+            let guest = place.guest.take();
+            let (guest, told) = self.tell(guest, &mut calls, &cancel)?;
+            (place.guest, place.told) = (Some(guest), self.number);
+            Ok((told, anew.then(|| calls.taken())))
+        };
+        let (told, snapshot) = match first() {
+            Ok(told) => told,
+            Err((End::Canceled, _)) => return Err(self.format.canceled(stop)),
+            Err((_, Some(lost))) => return Err(JobError::Failed(lost_error(lost))),
+            Err((End::Broken(reason), None)) => {
+                return Err(JobError::Failed(self.format.failed(&reason)));
+            }
+        };
+        (self.pages, self.inks, self.about) = (told.pages, told.inks, told.about);
+        self.snapshot = snapshot.unwrap_or(self.snapshot);
+        let length = self.bytes.len() as u64;
+        let ([file_hash, by_reader], hash_time) = (self.hashes, self.hash_time);
+        let hash = pages_hash(by_reader, &self.key());
+        let file = Arc::new(self);
+        let beside = MadeBeside {
+            reader: Some(Arc::clone(&file)),
+            about: file.about.clone(),
+            ..MadeBeside::default()
+        };
+        let document = Document::of_format(file, length, file_hash, hash, hash_time);
+        Ok((document, beside))
+    }
+
+    /// What the pictures are kept by beside the opened file and its reader.
+    fn key(&self) -> String {
+        let pages = self.pages.iter().map(|page| {
+            serde_json::json!([
+                page.name,
+                page.size,
+                page.bleed,
+                page.trim,
+                page.inks,
+                page.anchor
+            ])
+        });
+        let inks = self
+            .inks
+            .iter()
+            .map(|ink| serde_json::json!([ink.name, ink.cmyk]));
+        serde_json::json!({
+            "pages": pages.collect::<Vec<_>>(),
+            "inks": inks.collect::<Vec<_>>(),
+            "answer": self.answer,
+            "files": self.snapshot.key(),
+        })
+        .to_string()
+    }
+
+    /// Tells `guest`, or a new instance, `Describe`, and checks its answer. A file lost since the
+    /// document was described ends it, whatever the reader makes of it.
+    #[allow(clippy::type_complexity)]
+    fn tell<'c>(
+        &'c self,
+        guest: Option<Box<dyn Guest>>,
+        calls: &mut Calls<'c>,
+        cancel: &Cancel,
+    ) -> Result<(Box<dyn Guest>, Described), (End, Option<(&'static str, String, String)>)> {
+        let broken = |reason: String| (End::broken(reason), None);
+        let mut guest = match guest {
+            Some(guest) => guest,
+            None => catch_unwind(AssertUnwindSafe(|| (self.format.make)()))
+                .map_err(|payload| broken(panic_message(payload.as_ref())))?,
+        };
+        let request = wire::Request::Describe {
+            format: self.format.decl.id.clone(),
+            length: self.bytes.len() as u64,
+            answer: self.answer.clone(),
+        };
+        let mut reach = FileReach::new(&self.format.hosted, &self.bytes, cancel);
+        let empty = self.first();
+        reach.beside = Some(std::mem::replace(calls, empty));
+        let response = reach.call(guest.as_mut(), request);
+        if let Some(asked) = reach.beside.take() {
+            *calls = asked;
+        }
+        let lost = calls.lost.take();
+        match response {
+            Err(End::Canceled) => Err((End::Canceled, None)),
+            _ if lost.is_some() => {
+                self.outdated.store(true, Ordering::Release);
+                Err((End::broken("a file beside is another"), lost))
+            }
+            Err(end) => Err((end, None)),
+            Ok(response) => Ok((guest, described(response).map_err(broken)?)),
+        }
     }
 
     /// Why nothing is asked of the file's reader now: its extension off or stopped, the file
@@ -661,38 +902,53 @@ impl ReaderFile {
             self.refusal(broken).or_else(canceled)
         };
         loop {
-            let mut place = self.share.take(ends).inspect_err(|_| self.release())?;
-            if place.guest.is_some() {
+            let mut place =
+                (self.share.take(self.number, false, ends)).inspect_err(|_| self.release())?;
+            if place.guest.is_some() && place.told == self.number {
                 return Ok(place);
             }
-            match self.instance(cancel) {
-                Ok((guest, _)) => {
-                    place.guest = Some(guest);
+            let guest = place.guest.take();
+            match self.tell(guest, &mut self.later(), cancel) {
+                Ok((guest, told)) if told.pages == self.pages && told.inks == self.inks => {
+                    (place.guest, place.told) = (Some(guest), self.number);
                     return Ok(place);
                 }
-                Err(End::Broken(reason)) => {
+                // Its plates would not fit what the pictures are kept by. The next one may describe
+                // all again.
+                Ok(_) => {
+                    tracing::info!("another instance described other pages or inks");
+                    self.outdated.store(true, Ordering::Release);
+                    return Err(refused_draw(Error::new("format.differs")));
+                }
+                Err((_, Some(lost))) => return Err(refused_draw(lost_error(lost))),
+                Err((End::Broken(reason), None)) => {
                     let format = &self.format.decl.id;
                     tracing::warn!(%format, %reason, "another instance of a reader did not start");
                     if !place.unstarted() {
                         return Err(refused_draw(self.format.failed(&reason)));
                     }
                 }
-                Err(End::Canceled) => return Err(self.end(End::Canceled)),
+                Err((End::Canceled, None)) => return Err(self.end(End::Canceled)),
             }
         }
+    }
+
+    /// Why the file is broken as this description has it.
+    fn broken(&self) -> Option<String> {
+        self.share.broken(self.number)
     }
 
     /// The error of a call that ended so; a broken file is marked, the first reason kept. A call
     /// ended because the extension went off is refused for that, not canceled.
     fn end(&self, end: End) -> FormatError {
         if let End::Broken(reason) = end
-            && self.share.breaks(&reason)
+            && self.share.breaks(self.number, &reason)
         {
             let format = &self.format.decl.id;
             tracing::warn!(%format, %reason, "a format's reader failed");
         }
         self.release();
-        (self.refusal(self.share.broken().as_deref())).unwrap_or(FormatError::Canceled)
+        (self.refusal(self.broken().as_deref())).unwrap_or(FormatError::Canceled)
     }
 }
 
@@ -717,9 +973,19 @@ impl FormatFile for ReaderFile {
         self.share.most()
     }
 
+    fn stands(&self, stop: &Cancel) -> bool {
+        let mut calls = self.first();
+        // A reload of a broken one is a new try, though nothing on the disk changed.
+        let outdated = self.outdated.load(Ordering::Acquire) || self.broken().is_some();
+        !outdated && calls.stands(&self.snapshot, &|| canceled(stop))
+    }
+
     fn release(&self) {
-        if self.refusal(self.share.broken().as_deref()).is_some() {
-            self.share.rest();
+        if self.format.refusal().is_some() {
+            self.share.rest(None);
+        } else if self.broken().is_some() {
+            // A late failure of a former description leaves the next one's.
+            self.share.rest(Some(self.number));
         }
     }
 
@@ -741,6 +1007,7 @@ impl FormatFile for ReaderFile {
         let samples = right.saturating_sub(left) * bottom.saturating_sub(top);
         let mut reach = FileReach::new(&self.format.hosted, &self.bytes, cancel);
         (reach.inks, reach.samples) = (inks, samples);
+        reach.beside = Some(self.later());
         reach.plates = vec![None; inks.len()];
         let request = wire::Request::Draw {
             format: self.format.decl.id.clone(),
@@ -756,6 +1023,11 @@ impl FormatFile for ReaderFile {
                 _ => Err(End::broken("an answer out of place to `draw`")),
             }
         });
+        let lost = reach.beside.take().and_then(|calls| calls.lost);
+        if let Some(lost) = lost.filter(|_| !matches!(drawn, Err(End::Canceled))) {
+            self.outdated.store(true, Ordering::Release);
+            return Err(refused_draw(lost_error(lost)));
+        }
         drawn.map_err(|end| {
             // A trapped instance answers no more, and a canceled one was stopped halfway.
             place.guest = None;
@@ -862,6 +1134,8 @@ struct FileReach<'c> {
     settings: Option<&'c Value>,
     /// The PDF, while it is made.
     given: Option<Given>,
+    /// The files beside the opened one, where the call may ask of them.
+    beside: Option<Calls<'c>>,
     /// Why the call ends here: a limit gone over.
     broken: Option<String>,
 }
@@ -886,6 +1160,7 @@ impl<'c> FileReach<'c> {
             plates: Vec::new(),
             settings: None,
             given: None,
+            beside: None,
             broken: None,
         }
     }
@@ -945,6 +1220,17 @@ impl<'c> FileReach<'c> {
     }
 }
 
+impl FileReach<'_> {
+    /// The failure of a question or a reading of the files beside.
+    fn ends(&self, ends: Ends) -> wire::Failure {
+        match ends {
+            Ends::Stopped => self.ended(),
+            Ends::No(reason) => no(reason),
+            Ends::Lost(code, reason) => wire::Failure::new(code).arg("reason", reason),
+        }
+    }
+}
+
 /// A failure of the reader's own call, which goes on.
 fn no(reason: impl std::fmt::Display) -> wire::Failure {
     wire::Failure::new("extension.failed").arg("reason", reason)
@@ -956,17 +1242,31 @@ impl Reach for FileReach<'_> {
         match (query, self.settings) {
             (wire::Query::Canceled, _) => Ok(wire::Answer::Canceled(false)),
             (wire::Query::Settings, Some(settings)) => Ok(wire::Answer::Settings(settings.clone())),
+            (
+                query @ (wire::Query::FilesBeside
+                | wire::Query::FileOf { .. }
+                | wire::Query::FileNamed { .. }),
+                _,
+            ) if let Some(calls) = &mut self.beside => {
+                let stop = Arc::clone(&self.stop);
+                (calls.ask(query, &|| stop.look())).map_err(|ends| self.ends(ends))
+            }
             _ => Err(no("a format's reader asks for no window")),
         }
     }
 
     fn read(&mut self, file: u32, at: u64, length: u32) -> Result<Vec<u8>, wire::Failure> {
         self.goes_on()?;
-        if file != 0 {
-            return Err(no(format!("no file {file}")));
-        }
         if length > READ_MAX {
             return Err(no(format!("a read of {length} bytes, over {READ_MAX}")));
+        }
+        if file != 0 {
+            let Some(calls) = &mut self.beside else {
+                return Err(no(format!("no file {file}")));
+            };
+            let stop = Arc::clone(&self.stop);
+            let read = calls.read(file, at, length, &|| stop.look());
+            return read.map_err(|ends| self.ends(ends));
         }
         let part = usize::try_from(at).ok().and_then(|from| {
             let to = from.checked_add(usize::try_from(length).ok()?)?;
@@ -1019,11 +1319,15 @@ impl Reach for FileReach<'_> {
 }
 
 /// The pages and inks a reader described, under the limits, or what is over them.
-fn described(response: wire::Response) -> Result<(Vec<FormatPage>, Vec<FormatInk>), String> {
+fn described(response: wire::Response) -> Result<Described, String> {
     let wire::Response::Described(wire::Described::Pages(sheets)) = response else {
         return Err("an answer out of place to `describe`".to_string());
     };
-    let wire::Sheets { pages, inks } = sheets;
+    let wire::Sheets { pages, inks, about } = sheets;
+    let long = |about: &Value| about.to_string().len() > wire::SHEETS_ABOUT_MAX;
+    if about.as_ref().is_some_and(long) {
+        return Err("what it tells about the file is over 64 KiB".to_string());
+    }
     if !(1..=PAGES_MAX).contains(&pages.len()) {
         return Err(format!("{} pages, not 1 to {PAGES_MAX}", pages.len()));
     }
@@ -1050,7 +1354,7 @@ fn described(response: wire::Response) -> Result<(Vec<FormatPage>, Vec<FormatInk
             cmyk: ink.cmyk,
         })
         .collect();
-    Ok((pages, inks))
+    Ok(Described { pages, inks, about })
 }
 
 /// A page described, of a file of `inks` inks.
@@ -1074,6 +1378,10 @@ fn page_of(sheet: wire::Sheet, inks: usize) -> Result<FormatPage, String> {
     {
         return Err(format!("a box of {rect:?} pt"));
     }
+    let near = |at: &f64| at.is_finite() && at.abs() <= SIDE_MAX;
+    if !sheet.anchor.iter().all(near) {
+        return Err(format!("its anchor is {:?} pt", sheet.anchor));
+    }
     let mut places = Vec::with_capacity(sheet.inks.len().min(inks));
     for ink in sheet.inks {
         let place = usize::try_from(ink).unwrap_or(usize::MAX);
@@ -1088,6 +1396,7 @@ fn page_of(sheet: wire::Sheet, inks: usize) -> Result<FormatPage, String> {
         bleed: sheet.bleed,
         trim: sheet.trim,
         inks: places,
+        anchor: sheet.anchor,
     })
 }
 
@@ -1147,7 +1456,13 @@ mod tests {
             let bytes = Arc::new(b"one".to_vec());
             let given = (&Value::Null, None, guard);
             let stop = JobStop::new();
-            (format.make("a.one", bytes, given, &EngineRender, &stop))
+            let opened = Opened {
+                path: "a.one".into(),
+                length: 3,
+                modified: None,
+            };
+            let beside = (&opened, &Arc::default());
+            (format.make("a.one", bytes, beside, given, &EngineRender, &stop))
                 .map(|(document, _)| document.page_count())
                 .map_err(|error| error.to_error().code)
         });
@@ -1181,7 +1496,7 @@ mod tests {
         let error = (format.unmade("a.wrapped", end, given.over, &JobStop::new())).to_error();
         assert_eq!(error.code, "format.pdf");
         // The words for a file of that length, whoever made it.
-        let words = length_refused(LONGEST_PDF as u64 + 1).expect("over the bound");
+        let words = length_refused(2, 1).expect("over the bound");
         assert_eq!(error.get("reason"), Some(&*words.to_string()));
         assert_eq!(error.get("why"), Some("large"), "no protection is at work");
     }
@@ -1319,23 +1634,28 @@ mod tests {
     /// 1 MiB.
     #[test]
     fn a_long_file_of_a_format_goes_on() {
-        let longest = ifpdf_view_document::LONGEST_PDF as u64;
+        let longest = 1 << 40;
+        let bound = Bound {
+            longest,
+            why: "memory",
+        };
         let mut sheet = format("a.sheet", &[], &[(0, b"SHEET")]);
         let refused = |formats: &[&wire::FormatDecl], length, head: &[u8]| {
-            Format::length_refused(formats.iter().copied(), "a.sheet", length, head).is_some()
+            let formats = formats.iter().copied();
+            Format::length_refused(formats, "a.sheet", length, head, bound).is_some()
         };
         assert!(!refused(&[&sheet], longest + 1, b"SHEET 1"));
         assert!(refused(&[&sheet], longest + 1, b"%PDF-1.7"));
         assert!(refused(&[], longest + 1, b"SHEET 1"));
         assert!(!refused(&[], longest, b"%PDF-1.7"));
 
-        assert_eq!(Format::head_length([&sheet].into_iter(), longest), 0);
-        assert_eq!(Format::head_length([].into_iter(), longest + 1), 0);
-        assert_eq!(Format::head_length([&sheet].into_iter(), longest + 1), 1028);
+        let head = |formats: &[&wire::FormatDecl], length| {
+            Format::head_length(formats.iter().copied(), length, longest)
+        };
+        assert_eq!(head(&[&sheet], longest), 0);
+        assert_eq!(head(&[], longest + 1), 0);
+        assert_eq!(head(&[&sheet], longest + 1), 1028);
         sheet.starts[0].at = u32::MAX;
-        assert_eq!(
-            Format::head_length([&sheet].into_iter(), longest + 1),
-            1 << 20
-        );
+        assert_eq!(head(&[&sheet], longest + 1), 1 << 20);
     }
 }

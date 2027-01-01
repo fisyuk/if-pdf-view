@@ -1,60 +1,14 @@
-//! Errors as codes with arguments: a person reads the message `error-<code>` of the
-//! texts in his language; a log or an MCP client reads the code.
+//! The codes of the errors and the arguments some of them carry; [`Error`] itself is of
+//! `ifpdf-program`.
 
-use std::fmt;
-
+pub use ifpdf_program::Error;
 use ifpdf_view_document::Refused;
 
-/// An error of a command, a registration or a text table.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Error {
-    /// One of [`ERROR_CODES`], or an extension's own code.
-    pub code: &'static str,
-    /// The arguments of the message, by name.
-    pub args: Vec<(&'static str, String)>,
+/// The refusal of an extension that is off, by the user's switch or because it cannot be used now:
+/// nothing is wrong, and it is asked again once the extension is on.
+pub(crate) fn of_one_off(error: &Error) -> bool {
+    matches!(error.code, "extension.off" | "extension.unavailable")
 }
-
-impl Error {
-    pub fn new(code: &'static str) -> Error {
-        Error {
-            code,
-            args: Vec::new(),
-        }
-    }
-
-    /// The error with one more argument.
-    pub fn arg(mut self, name: &'static str, value: impl fmt::Display) -> Error {
-        self.args.push((name, value.to_string()));
-        self
-    }
-
-    /// The value of the argument `name`.
-    pub fn get(&self, name: &str) -> Option<&str> {
-        self.args
-            .iter()
-            .find(|(key, _)| *key == name)
-            .map(|(_, value)| value.as_str())
-    }
-
-    /// The refusal of an extension that is off, by the user's switch or because it cannot be used
-    /// now: nothing is wrong, and it is asked again once the extension is on.
-    pub(crate) fn of_one_off(&self) -> bool {
-        matches!(self.code, "extension.off" | "extension.unavailable")
-    }
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.code)?;
-        for (index, (name, value)) in self.args.iter().enumerate() {
-            let lead = if index == 0 { ": " } else { ", " };
-            write!(f, "{lead}{name} = {value}")?;
-        }
-        Ok(())
-    }
-}
-
-impl std::error::Error for Error {}
 
 /// Why the engine refused, by its code: the word by which the texts choose the sentence (`read-why`,
 /// `error-draw-page`), as the engine's own text is English and for its developer.
@@ -107,6 +61,7 @@ pub const ERROR_CODES: &[&str] = &[
     "keys.newer",
     "keys.write",
     "panel.context",
+    "panel.place",
     "panel.unknown",
     "tool.unknown",
     "tool.unavailable",
@@ -125,6 +80,12 @@ pub const ERROR_CODES: &[&str] = &[
     "attendant.stopped",
     "extension.outside",
     "extension.failed",
+    "beside.changed",
+    "beside.kind",
+    "beside.many",
+    "beside.open",
+    "beside.refused",
+    "format.differs",
     "format.failed",
     "format.pdf",
     "text.syntax",
@@ -138,6 +99,7 @@ pub const ERROR_CODES: &[&str] = &[
     "structure.read",
     "file.reveal",
     "licenses.open",
+    "window.another",
     "window.closed",
     "window.closed.several",
     "page.picture",

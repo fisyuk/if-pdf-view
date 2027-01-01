@@ -1,226 +1,40 @@
-//! The main view: the document surface and the status line (page n
-//! of m, the zoom in percent of natural size at 72 ppi, the profile the colors are seen by, "Drawing…"
-//! or "Drawing stopped", the last message); with no document, the empty view: a line of text,
-//! the last message after the red triangle of an error, with the command for a terminal that mends
-//! it, and an "Open…" button that runs `file.open`. Every type of Masonry stays in the Window crate
-//! (G3).
+//! The main view as the window drives it: the keys no widget took ([`text_event`]), and the tests of the
+//! page with the empty view, which drive the whole window. What they show is the body of a pane
+//! (`body.rs`). Every type of Masonry stays in the Window crate (G3).
 
-use masonry::app::RenderRoot;
+pub(crate) use ifpdf_ui::root::Tree;
+use ifpdf_view_commands::{Mods, Texts, WindowId};
+use masonry::core::TextEvent;
 use masonry::core::keyboard::{Code, KeyState};
-use masonry::core::{
-    ErasedAction, FromDynWidget, NewWidget, TextEvent, Widget, WidgetId, WidgetMut, WidgetRef,
-    WidgetTag,
-};
-use masonry::layout::AsUnit;
-use masonry::properties::types::{CrossAxisAlignment, MainAxisAlignment};
-use masonry::properties::{LineBreaking, Padding};
-use masonry::widgets::{Button, ButtonPress, Flex, IndexedStack, Label};
 
-use crate::content::level_color;
-use crate::shell::{Input, Shell, Shown};
-use crate::surface::{Surface, SurfaceInput};
-use crate::widgets::text_edit::TextEdit;
-use crate::widgets::told::Told;
-use crate::widgets::tree::IconMark;
-use ifpdf_view_commands::{Icon, Mods, Text, TextKey, Texts, WRONG_ICON, WindowId};
-use ifpdf_view_extension::Level;
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use crate::body::SURFACE;
+#[cfg(test)]
+pub(crate) use crate::body::{Body, MESSAGE, OPEN_BUTTON, PANES, Words};
+pub(crate) use crate::body::{bodies, refresh_body};
+#[cfg(test)]
+pub(crate) use crate::page_ties::input_of;
+use crate::shell::{Shell, Shown};
 
-pub(crate) const STACK: WidgetTag<IndexedStack> = WidgetTag::named("main-stack");
-pub(crate) const SURFACE: WidgetTag<Surface> = WidgetTag::named("surface");
-pub(crate) const MESSAGE: WidgetTag<Label> = WidgetTag::named("message");
-/// The message with all that stands beside it and under it.
-pub(crate) const TOLD: WidgetTag<Told> = WidgetTag::named("told");
-/// The triangle before the message; empty while there is none.
-pub(crate) const MESSAGE_SIGN: WidgetTag<IconMark> = WidgetTag::named("message-sign");
-pub(crate) const OPEN_BUTTON: WidgetTag<Button> = WidgetTag::named("open");
-pub(crate) const EMPTY_TEXT: WidgetTag<Label> = WidgetTag::named("empty-text");
-
-/// The main view's center: a stack of the empty view and the surface; the frame holds the options
-/// bar above it and the status line. Also the ids of the "Open…" button and the surface.
-pub(crate) fn center(empty: &str, open: &str) -> (NewWidget<Flex>, WidgetId, WidgetId) {
-    let button = NewWidget::new(Button::with_text(open.to_string())).with_tag(OPEN_BUTTON);
-    let open_id = button.id();
-    // In the form of an error about the file in Messages.
-    let sign = IconMark::new(Icon::NONE, String::new(), level_color(Level::Error));
-    let message = Told::new(
-        NewWidget::new(sign).with_tag(MESSAGE_SIGN),
-        NewWidget::new(Label::new(""))
-            .with_tag(MESSAGE)
-            .with_props(LineBreaking::WordWrap),
-    );
-    let empty_view = Flex::column()
-        .main_axis_alignment(MainAxisAlignment::Center)
-        .with_fixed(NewWidget::new(Label::new(empty.to_string())).with_tag(EMPTY_TEXT))
-        .with_fixed(
-            NewWidget::new(message)
-                .with_tag(TOLD)
-                .with_props(Padding::from_vh(0.0.px(), 16.0.px())),
-        )
-        .with_fixed(button);
-    let surface = NewWidget::new(Surface::default()).with_tag(SURFACE);
-    let surface_id = surface.id();
-    let stack = IndexedStack::new()
-        .with(NewWidget::new(empty_view))
-        .with(surface)
-        .with_active_child(0);
-    let center = NewWidget::new(
-        Flex::column()
-            .cross_axis_alignment(CrossAxisAlignment::Stretch)
-            .with(NewWidget::new(stack).with_tag(STACK), 1.0),
-    );
-    (center, open_id, surface_id)
+/// The center as the tests of the main view make it, with View's makers.
+#[cfg(test)]
+pub(crate) fn center(
+    empty: &str,
+    open: &str,
+) -> (
+    masonry::core::NewWidget<masonry::widgets::Flex>,
+    Body,
+    masonry::core::WidgetId,
+) {
+    let [empty, open] = [empty, open].map(str::to_string);
+    crate::body::center(&Words { empty, open }, crate::page_ties::makes())
 }
 
-/// The empty view's line and its "Open…" button set again: a language change.
-pub(crate) fn set_center(tree: &mut impl Tree, empty: &str, open: &str) {
-    tree.edit(EMPTY_TEXT, |mut label| {
-        Label::set_text(&mut label, empty.to_string())
-    });
-    tree.edit(OPEN_BUTTON, |mut button| {
-        let mut child = Button::child_mut(&mut button);
-        Label::set_text(&mut child.downcast::<Label>(), open.to_string());
-    });
-}
-
-/// A widget tree the main view lives in: a window's root, or the test harness.
-pub(crate) trait Tree {
-    fn edit<W: Widget + FromDynWidget + ?Sized, R>(
-        &mut self,
-        tag: WidgetTag<W>,
-        f: impl FnOnce(WidgetMut<'_, W>) -> R,
-    ) -> R;
-
-    /// Makes the tagged widget the one keys go to while no widget has the focus.
-    fn focus_fallback<W: Widget + FromDynWidget + ?Sized>(&mut self, _tag: WidgetTag<W>) {}
-
-    /// Edits a widget by id (a widget made again and again cannot keep a tag: Masonry 0.5 keeps
-    /// a removed widget's tag); `None` when it is not in the tree.
-    fn edit_id<R>(
-        &mut self,
-        _id: WidgetId,
-        _f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
-    ) -> Option<R> {
-        None
-    }
-
-    /// Focuses a text area by id with its text selected; whether it is in the tree.
-    fn focus_text(&mut self, _id: WidgetId) -> bool {
-        false
-    }
-
-    /// The widget with the focus.
-    fn focused(&self) -> Option<WidgetId> {
-        None
-    }
-
-    /// Looks at a widget by id and changes nothing; `None` when it is not in the tree.
-    fn look<R>(&self, _id: WidgetId, _f: impl FnOnce(WidgetRef<'_, dyn Widget>) -> R) -> Option<R> {
-        None
-    }
-
-    /// The widget that has the pointer while it is pressed.
-    fn captured(&self) -> Option<WidgetId> {
-        None
-    }
-
-    /// The control a pointer press holds, which acts at the release.
-    fn pressed(&self) -> Option<WidgetId> {
-        let id = self.captured()?;
-        let of = self.look(id, crate::content::button_of_bare).flatten();
-        Some(of.unwrap_or(id))
-    }
-}
-
-/// Selects the whole text of a text area.
-pub(crate) fn select_all(mut area: WidgetMut<'_, TextEdit>) {
-    let len = area.widget.text().len();
-    TextEdit::select_byte_range(&mut area, 0, len);
-}
-
-impl Tree for RenderRoot {
-    fn edit<W: Widget + FromDynWidget + ?Sized, R>(
-        &mut self,
-        tag: WidgetTag<W>,
-        f: impl FnOnce(WidgetMut<'_, W>) -> R,
-    ) -> R {
-        self.edit_widget_with_tag(tag, f)
-    }
-
-    fn focus_fallback<W: Widget + FromDynWidget + ?Sized>(&mut self, tag: WidgetTag<W>) {
-        let id = self.get_widget_with_tag(tag).map(|widget| widget.id());
-        if id.is_some() {
-            let _ = self.set_focus_fallback(id);
-        }
-    }
-
-    fn edit_id<R>(
-        &mut self,
-        id: WidgetId,
-        f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
-    ) -> Option<R> {
-        self.has_widget(id).then(|| self.edit_widget(id, f))
-    }
-
-    fn focused(&self) -> Option<WidgetId> {
-        self.focused_widget()
-    }
-
-    fn captured(&self) -> Option<WidgetId> {
-        self.pointer_capture_target()
-    }
-
-    fn look<R>(&self, id: WidgetId, f: impl FnOnce(WidgetRef<'_, dyn Widget>) -> R) -> Option<R> {
-        self.get_widget(id).map(f)
-    }
-
-    fn focus_text(&mut self, id: WidgetId) -> bool {
-        if !self.has_widget(id) || !self.focus_on(Some(id)) {
-            return false;
-        }
-        self.edit_widget(id, |mut area| select_all(area.downcast()));
-        true
-    }
-}
-
-/// Brings the main view to what the shell shows of its window.
+/// Brings the first pane to what the shell shows: all of the main view while there is one.
 pub(crate) fn refresh(tree: &mut impl Tree, shown: &Shown, texts: &Texts) {
-    let index = usize::from(shown.document);
-    tree.edit(STACK, |mut stack| {
-        if stack.widget.active_child() != index {
-            IndexedStack::set_active_child(&mut stack, index);
-        }
-    });
-    tree.edit(SURFACE, |mut surface| {
-        Surface::set(&mut surface, shown, texts)
-    });
-    tree.edit(MESSAGE, |mut label| {
-        if label.widget.text().as_ref() != shown.message.as_str() {
-            Label::set_text(&mut label, shown.message.clone());
-        }
-    });
-    let (icon, name) = if shown.message.is_empty() {
-        (Icon::NONE, String::new())
-    } else {
-        let name = Text::Key(TextKey::message("remark-error"));
-        (WRONG_ICON, crate::content::text(texts, &name))
-    };
-    tree.edit(MESSAGE_SIGN, |mut sign| {
-        IconMark::set(&mut sign, icon, name)
-    });
-    let text = |id: &str| crate::content::text(texts, &Text::Key(TextKey::message(id)));
-    let around = (text("view-terminal"), text("update-copy"));
-    tree.edit(TOLD, |mut told| {
-        Told::set_command(&mut told, shown.command.as_deref(), around)
-    });
-}
-
-/// The input of a widget's action, free of the toolkit's types; `open`: the action is the
-/// "Open…" button's. `None` for an action View does not take.
-pub(crate) fn input_of(action: ErasedAction, open: bool) -> Option<Input> {
-    if open && action.is::<ButtonPress>() {
-        return Some(Input::Open);
+    if let Some(first) = bodies(tree).first() {
+        refresh_body(tree, first, shown, texts);
     }
-    action.downcast::<SurfaceInput>().ok().map(|input| input.0)
 }
 
 /// A text event no widget took: Space holds the lent Hand;
@@ -267,31 +81,21 @@ pub(crate) mod tests {
         WideColor, testing,
     };
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
-    use masonry::core::{
-        KeyboardEvent, Modifiers, PointerButton, TextEvent, Widget, WidgetMut, WidgetTag,
-    };
+    use masonry::core::{KeyboardEvent, Modifiers, PointerButton, TextEvent};
     use masonry::kurbo::Point;
     use masonry::widgets::Flex;
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::json;
 
     #[cfg(unix)]
-    use super::set_center;
-    use super::{OPEN_BUTTON, SURFACE, Tree, center, input_of, refresh, text_event};
-    use crate::shell::Shell;
-    use crate::testing::default_property_set;
+    use super::Words;
+    use super::{OPEN_BUTTON, SURFACE, center, input_of, refresh, text_event};
     #[cfg(unix)]
-    use crate::widgets::told::COPY_BUTTON;
-
-    impl Tree for TestHarness<Flex> {
-        fn edit<W: Widget + masonry::core::FromDynWidget + ?Sized, R>(
-            &mut self,
-            tag: WidgetTag<W>,
-            f: impl FnOnce(WidgetMut<'_, W>) -> R,
-        ) -> R {
-            self.edit_widget(tag, f)
-        }
-    }
+    use crate::body::set_center;
+    use crate::shell::Shell;
+    use crate::testing::{default_property_set, on_ground};
+    #[cfg(unix)]
+    use ifpdf_page::told::COPY_BUTTON;
 
     /// The pages of the stub, in points: each its own size.
     const PAGES: [[f64; 2]; 3] = [[300.0, 400.0], [400.0, 300.0], [200.0, 200.0]];
@@ -428,8 +232,8 @@ pub(crate) mod tests {
                 .get(&Language::ENGLISH, &TextKey::message(id), &[])
                 .expect("the text exists")
         };
-        let (view, _, _) = center(&text("view-empty"), &text("view-open"));
-        let mut params = TestHarnessParams::default();
+        let (view, ..) = center(&text("view-empty"), &text("view-open"));
+        let mut params = on_ground();
         params.window_size = (800, 600).into();
         params.max_screenshot_size = 64 * TestHarnessParams::KIBIBYTE;
         params.scale_factor = scale;
@@ -816,7 +620,8 @@ pub(crate) mod tests {
                 let texts = bench.1.texts();
                 (texts.get(&russian, &TextKey::message(id), &[])).expect("the text exists")
             };
-            set_center(&mut bench.0, &text("view-empty"), &text("view-open"));
+            let (empty, open) = (text("view-empty"), text("view-open"));
+            set_center(&mut bench.0, &Words { empty, open });
             let mut shown = bench.1.shown(bench.2);
             let view = bench.1.session().view(bench.2).expect("the window's view");
             let error = view.message().expect("the opening's failure");
@@ -830,7 +635,8 @@ pub(crate) mod tests {
                 (texts.get(&Language::ENGLISH, &TextKey::message(id), &[]))
                     .expect("the text exists")
             };
-            set_center(&mut bench.0, &text("view-empty"), &text("view-open"));
+            let (empty, open) = (text("view-empty"), text("view-open"));
+            set_center(&mut bench.0, &Words { empty, open });
         }
     }
 

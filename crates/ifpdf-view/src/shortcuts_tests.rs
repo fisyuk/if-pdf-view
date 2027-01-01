@@ -32,9 +32,9 @@ use crate::testing::{
     self, Bench, FRENCH, GERMAN, Own, acme, chord_strokes, chord_text, data, layout_of, texts_named,
 };
 use crate::view::tests::File;
+use crate::widgets::combo_box::ComboBox;
 use crate::widgets::scroll::Scroll;
 use crate::widgets::text_edit::{TextBox, TextEdit};
-use crate::widgets::zoom_field::ZoomField;
 
 const LANGUAGES: [(&str, &str); 2] = [("en", ""), ("ru", "_russian")];
 
@@ -1237,8 +1237,8 @@ fn the_choice(bench: &mut Bench) -> (String, Vec<String>, Vec<usize>) {
     let node = (harness.access_tree().state()).node_by_tree_local_id(node, TreeId::ROOT);
     let shown = node.and_then(|node| node.data().value().map(str::to_string));
     let choice = harness.get_widget_with_id(parts[0]);
-    let choice = choice.downcast::<ZoomField>().expect("the drop-down");
-    let ids = (choice.inner().listed().into_iter())
+    let choice = choice.downcast::<ComboBox>().expect("the drop-down");
+    let ids = (crate::testing::listed(choice.inner()).into_iter())
         .filter_map(|(_, run)| run.settings["id"].as_str().map(str::to_string))
         .collect();
     let off = (parts.iter().enumerate())
@@ -1512,7 +1512,7 @@ fn a_change_of_the_keys_leaves_the_open_list() {
         let mut settings = bench.settings().expect("open");
         let (harness, _) = settings.parts();
         harness.edit_widget_with_id(choice, |mut choice| {
-            choice.downcast::<ZoomField>().widget.list()
+            choice.downcast::<ComboBox>().widget.list()
         })
     };
     let own = |bench: &mut Bench| {

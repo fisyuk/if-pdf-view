@@ -292,10 +292,19 @@ fn crate_of(module: &str) -> &str {
     module.split("::").next().unwrap_or(module)
 }
 
-/// Whether the crate of `module` is one of View's.
+/// Whether the crate of `module` is one of View's, those every program of the family shares among
+/// them, `ifpdf_window`, the window without a document, too.
 fn is_own(module: &str) -> bool {
     let name = crate_of(module);
-    name == "ifpdf_view" || name.starts_with("ifpdf_view_")
+    [
+        "ifpdf_view",
+        "ifpdf_page",
+        "ifpdf_ui",
+        "ifpdf_program",
+        "ifpdf_window",
+    ]
+    .contains(&name)
+        || name.starts_with("ifpdf_view_")
 }
 
 /// Whether the messages of the foreign crate of `module` pass.
@@ -418,7 +427,7 @@ mod tests {
     use tracing::level_filters::LevelFilter;
     use tracing::{Level, Subscriber};
 
-    use super::{BEFORE, FILE, LINES, MOST, ProgramLog, over};
+    use super::{BEFORE, FILE, LINES, MOST, ProgramLog, is_own, over};
     use crate::app::atlas;
 
     const HOME: &str = "/home/anna.berg";
@@ -503,6 +512,23 @@ mod tests {
             assert_eq!(log.clean(&error.to_string()), code);
         }
         std::fs::remove_dir_all(&folder).expect("cleared");
+    }
+
+    /// the warnings of every crate of the program come with their words. The one
+    /// crate beside them, the service one, has no name of `ifpdf`.
+    #[test]
+    fn every_crate_of_view_is_own() {
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let folders = std::fs::read_dir(crates).expect("the crates");
+        let names: Vec<String> = folders
+            .map(|folder| folder.expect("a folder"))
+            .filter(|folder| folder.path().join("Cargo.toml").exists())
+            .map(|folder| folder.file_name().to_string_lossy().replace('-', "_"))
+            .filter(|name| name.starts_with("ifpdf"))
+            .collect();
+        assert!(names.contains(&"ifpdf_view".to_string()), "{names:?}");
+        let foreign: Vec<&String> = names.iter().filter(|name| !is_own(name)).collect();
+        assert!(foreign.is_empty(), "{foreign:?}");
     }
 
     /// a log grown over its bound makes room for the next.

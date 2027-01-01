@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use ifpdf_view_barcodes::{Code, Type, Verdict, parts};
-use ifpdf_view_extension::{self as wire, Content, Icon, Text};
+use ifpdf_view_extension::{self as wire, Content, Icon, Text, kinds};
 use serde_json::json;
 
 use super::guest::{
@@ -53,14 +53,13 @@ fn buttons(page: usize, row: usize, (at, count): (usize, usize), code: &FoundCod
         next: go(CodeGo::Next),
     });
     let copy = run(BARCODES_COPY, json!({ "row": row, "page": page }));
-    Content::Places {
+    kinds::Places {
         depth: 1,
         turn,
-        page,
-        rect: code.bounds(),
-        right: Vec::new(),
         copy: Some(copy),
+        ..kinds::Places::new(page, code.bounds())
     }
+    .into()
 }
 
 /// The line of a row: a triangle, the type, the content, a mark where it is wrong, the count.
@@ -87,7 +86,7 @@ fn code_row(
             label: key("command-barcodes-show"),
         },
         Content::Name(Text::Plain(type_title(code.code.kind).to_string())),
-        Content::Middle(Text::Plain(printed(&code.code).0)),
+        kinds::coded(Text::Plain(printed(&code.code).0)),
     ];
     if code.wrong {
         items.push(Content::Mark {
@@ -98,16 +97,13 @@ fn code_row(
     if count > 1 {
         items.push(Content::Note(Text::Plain(format!("×\u{a0}{count}"))));
     }
-    Content::Row {
+    kinds::Row {
         items,
         selected,
-        dimmed: false,
-        tooltip: None,
         run: Some(show),
-        context: None,
-        tree: None,
-        hover: None,
+        ..Default::default()
     }
+    .into()
 }
 
 /// The name of a type on the screen, not translated.
@@ -303,12 +299,13 @@ pub fn details(found: &FoundCode, further: Further) -> Vec<Content> {
 
 /// The section's heading, what it says at its right and its button.
 pub fn heading(right: Option<Text>, button: Option<(Text, wire::Invocation)>) -> Content {
-    Content::Heading {
-        text: key(&format!("check-{}", BARCODES.replace('.', "-"))),
-        tip: None,
-        right,
-        button,
+    let text = key(&format!("check-{}", BARCODES.replace('.', "-")));
+    kinds::Heading {
+        count: right,
+        action: button,
+        ..kinds::Heading::new(text)
     }
+    .into()
 }
 
 /// The section's line of its tool, the frame.
@@ -401,16 +398,11 @@ pub fn rows(of: &Rows<'_>) -> Vec<Content> {
         }
         if !found.unread.is_empty() {
             let times = Text::Plain(format!("×\u{a0}{}", found.unread.len()));
-            items.push(Content::Row {
+            let row = kinds::Row {
                 items: vec![Content::Label(key("codes-unread")), Content::Note(times)],
-                selected: false,
-                dimmed: false,
-                tooltip: None,
-                run: None,
-                context: None,
-                tree: None,
-                hover: None,
-            });
+                ..Default::default()
+            };
+            items.push(row.into());
         }
         items.extend((of.notes)(*page));
         if parted && !items.is_empty() {

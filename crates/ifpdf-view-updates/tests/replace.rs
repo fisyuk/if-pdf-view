@@ -384,6 +384,12 @@ fn pack(made: &Path, package: &Path) {
 
 
 fn check(case: &str, stand: &Stand, stands: &str, starts: &[(&str, bool, Option<&str>)]) {
+    // The helper ends once the system has started the program, which takes its lock only later: on a
+    // busy machine that moment without a lock is longer than what counts as quiet.
+    stand.wait(&format!("{case}: the starts"), || {
+        stand.starts().len() >= starts.len()
+    });
+    stand.settle();
     let all = stand.starts();
     let all: Vec<_> = (all.iter())
         .map(|(version, files, told)| (version.as_str(), *files, told.as_deref()))

@@ -176,6 +176,13 @@ impl Reload {
     }
 }
 
+/// A reload that an opening put off.
+#[derive(Default)]
+pub(super) struct ReloadWaits {
+    waits: Waits,
+    over: Option<(PathBuf, Over)>,
+}
+
 /// What a window knows of its file.
 #[derive(Default)]
 struct Known {
@@ -206,7 +213,7 @@ pub(crate) struct Files {
     known: HashMap<WindowId, Known>,
     hands: HashMap<WindowId, Hands>,
     /// The windows nobody sees: minimized, or covered where the system tells it.
-    unseen: Vec<WindowId>,
+    pub(super) unseen: Vec<WindowId>,
     threads: HashMap<PathBuf, Thread>,
     /// What is due of the files beside the PDFs.
     pub(super) beside: beside::Besides,
@@ -313,10 +320,42 @@ impl Session {
             frame.seen = seen;
         }
         // Behind another tab nobody sees it.
-        self.see(window, seen && !self.hidden(window));
+        for window in self.told_of(window) {
+            self.see(window, seen && !self.hidden(window));
+        }
     }
 
+    /// A file is seen on the tab Differences too, which looks at none itself.
     pub(super) fn see(&mut self, window: WindowId, seen: bool) {
+        if let Some(of) = self.tabs.compared(window) {
+            for file in of.files() {
+                self.see_file(file, seen || self.seen_now(file));
+            }
+        } else {
+            let of = self.differences_of(window);
+            self.see_file(window, seen || of.is_some_and(|of| self.seen_now(of.tab)));
+        }
+    }
+
+    /// Whether `window` stands in a pane of a window of the system somebody sees.
+    pub(super) fn seen_now(&self, window: WindowId) -> bool {
+        self.is_seen(window) && self.frame(window).is_none_or(|frame| frame.seen)
+    }
+
+    /// Whose file `window` tells of: its own, but on the tab Differences the second file's, or the
+    /// first's where only that one has changed.
+    fn file_told(&self, window: WindowId) -> WindowId {
+        let Some(of) = self.tabs.compared(window) else {
+            return window;
+        };
+        let news = |file| self.file_status(file).is_some() || self.file_strip(file).is_some();
+        match news(of.first) && !news(of.second) {
+            true => of.first,
+            false => of.second,
+        }
+    }
+
+    fn see_file(&mut self, window: WindowId, seen: bool) {
         self.files.unseen.retain(|unseen| *unseen != window);
         if !seen {
             self.files.unseen.push(window);
@@ -339,6 +378,12 @@ impl Session {
     /// The file of `window`'s document is looked at now: the window came to the front or is seen
     /// again.
     pub fn look_at_once(&mut self, window: WindowId) {
+        if let Some(of) = self.tabs.compared(window) {
+            for file in of.files() {
+                self.look_at_once(file);
+            }
+            return;
+        }
         let path = self.watched_path(window);
         if let Some(thread) = path.and_then(|path| self.files.threads.get(&path)) {
             thread.look();
@@ -358,6 +403,9 @@ impl Session {
     /// The path the file of `window`'s document is watched by: the one it was opened by, for a link
     /// pointed at another file is a change; of one opened by a handle, the disk host's.
     fn watched_path(&self, window: WindowId) -> Option<PathBuf> {
+        if self.is_differences(window) {
+            return None;
+        }
         let id = self.views.get(&window)?.document?;
         match &self.documents.get(&id)?.source {
             Source::Path(path) => Some(path.clone()),
@@ -367,6 +415,7 @@ impl Session {
 
     /// Whether `window` shows a document of a file, and none of its reloads runs.
     pub fn can_reload(&self, window: WindowId) -> bool {
+        let window = self.file_told(window);
         let known = self.files.known.get(&window);
         self.watched_path(window).is_some()
             && !known.is_some_and(Known::reloads)
@@ -375,6 +424,9 @@ impl Session {
 
     /// The strip over the document of `window`, if one stands there.
     pub fn file_strip(&self, window: WindowId) -> Option<Strip> {
+        if self.is_differences(window) {
+            return self.file_strip(self.file_told(window));
+        }
         let known = self
             .files
             .known
@@ -393,6 +445,7 @@ impl Session {
 
     /// Closes the strip of `window` until its file's next change.
     pub fn close_file_strip(&mut self, window: WindowId) {
+        let window = self.file_told(window);
         if let Some(known) = self.files.known.get_mut(&window) {
             known.closed = true;
         }
@@ -400,6 +453,9 @@ impl Session {
 
     /// What the status line says of the file of `window`'s document.
     pub fn file_status(&self, window: WindowId) -> Option<FileStatus> {
+        if self.is_differences(window) {
+            return self.file_status(self.file_told(window));
+        }
         let known = self.files.known.get(&window);
         let ready = |reload: &Reload| matches!(reload.phase, Phase::Ready(..));
         let reload = known.and_then(|known| known.reload.as_ref());
@@ -442,6 +498,7 @@ impl Session {
     /// Reloads the file of `window`'s document as the person asks: what is there now, with no wait for
     /// its rest; or lets the version that waits for the hands in.
     pub fn reload_file(&mut self, window: WindowId, jobs: &Jobs) {
+        let window = self.file_told(window);
         if self.watched_path(window).is_none() {
             return;
         }
@@ -650,7 +707,35 @@ impl Session {
         {
             thread.stop_reading();
         }
+        if let Phase::Gathering(opened) | Phase::Ready(opened, _) = &reload.phase {
+            opened.hold.end();
+        }
         self.drop_and_reclaim(reload.phase, true);
+    }
+
+    /// What of a reload of `window` is to come again after an opening that reads nothing of the file: one
+    /// asked for by hand, one it goes over to another file by. One by itself comes by the version told.
+    pub(super) fn reload_waits(&self, window: WindowId) -> ReloadWaits {
+        let Some(known) = self.files.known.get(&window) else {
+            return ReloadWaits::default();
+        };
+        let reload = known.reload.as_ref();
+        let over = reload.and_then(|reload| match reload.begun {
+            Begun::Over(over) => Some((reload.path.clone(), over)),
+            _ => None,
+        });
+        let by_hand = reload.is_some_and(|reload| reload.by_hand && over.is_none());
+        ReloadWaits {
+            waits: if by_hand { Waits::Due } else { known.waits },
+            over: over.or_else(|| known.over.clone()),
+        }
+    }
+
+    /// The reload that [`Session::reload_waits`] told is due again.
+    pub(super) fn reload_comes_again(&mut self, window: WindowId, waits: ReloadWaits) {
+        if let Some(known) = self.files.known.get_mut(&window) {
+            (known.waits, known.over) = (waits.waits, waits.over);
+        }
     }
 
     /// Whether a reload of `window` runs that nothing tells of.
@@ -875,7 +960,7 @@ impl Session {
         reload.by_hand
             && !reload.kept
             && !self.unsaved_work(window).is_empty()
-            && !self.made_anew_alike(window, &opened.document)
+            && !self.made_anew_alike(window, opened)
     }
 
     /// Begins a reload of `window`: its file's thread reads, once for all windows that wait for it.
@@ -894,7 +979,8 @@ impl Session {
         let formats: Vec<_> = self.formats_known().cloned().collect();
         let (disk, ops) = (Arc::clone(&self.disk), Arc::clone(&self.files.ops));
         let of = source.clone();
-        let read = move |stop: &Stop| ops.read_file(&disk, &formats, of, stop);
+        let weighs = self.shows(window, false).weighs;
+        let read = move |stop: &Stop| ops.read_file(&disk, &formats, of, &weighs, stop);
         let ops = Arc::clone(&self.files.ops);
         let thread = (self.files.threads.entry(path.clone()))
             .or_insert_with(|| Thread::start(path.clone(), Asked::default(), ops, jobs.waker()));
@@ -1008,10 +1094,13 @@ impl Session {
         let for_own = matches!(reload.begun, Begun::Own(_));
         let over = reload.goes_over();
         let formats: Vec<_> = self.formats_known().cloned().collect();
-        let settings = self.maker_settings(&formats, answer);
+        let mut settings = self.maker_settings(&formats, answer);
+        settings.before = open.reader.clone();
+        let reader = open.reader.clone();
         let guard = self.opening_guard();
         let (readers, render) = (Arc::clone(&self.readers), Arc::clone(&self.render));
-        let (shows, beside) = (self.shows(window), self.looks_beside());
+        let (shows, beside) = (self.shows(window, false), self.looks_beside());
+        let (shares, hold) = (self.file_shares.clone(), file.hold.number());
         let handle = jobs.spawn_apart(Job::new(move |stop| {
             let same = file.info.length == of.length && Digest::of(&file.bytes) == shown;
             let ours = |file: &FileRead| {
@@ -1020,7 +1109,18 @@ impl Session {
             };
             let own = over || !same && ours(&file);
             // Read for a version of ours, one of somebody else's waits for its rest and the person.
-            if !over && (same && !anew || for_own && !same && !own) {
+            // The files beside a document of pages may be others with the opened one as it was.
+            let stands = |file: &crate::guest::ReaderFile| {
+                let cancel = ifpdf_host::Cancel::new();
+                let flag = cancel.clone();
+                stop.on_stop(move || flag.cancel());
+                ifpdf_view_document::FormatFile::stands(file, &cancel)
+            };
+            let same_all = same && !anew && reader.as_deref().is_none_or(stands);
+            if stop.is_stopped() {
+                return Err(JobError::Stopped);
+            }
+            if !over && (same_all || for_own && !same && !own) {
                 let opened = None;
                 return Ok(Box::new(Remade { same, own, opened }));
             }
@@ -1039,6 +1139,7 @@ impl Session {
                 opened: Some(opened),
             }))
         }));
+        shares.goes_with(hold, handle.stopper());
         self.reload_runs(window, number, handle);
     }
 
@@ -1064,7 +1165,7 @@ impl Session {
             let layers = !view.layers.printed() || view.layers.configuration() > 0;
             layers || view.inks.left_alone().is_some()
         });
-        depends && !(same && self.made_anew_alike(window, &opened.document))
+        depends && !(same && self.made_anew_alike(window, opened))
     }
 
     /// Gathers the information of the document that is ready, the old one shown meanwhile.
@@ -1103,7 +1204,7 @@ impl Session {
         };
         let phase = std::mem::replace(&mut reload.phase, Phase::Making);
         if let Phase::Gathering(opened) = phase {
-            let output = ifpdf_view_drawing::output_key(&opened.document);
+            let output = ifpdf_view_drawing::plates_key(&opened.document);
             let mut profiles = super::object_profiles::Gathered::none(output);
             let state = match result {
                 Ok(value) => match value.downcast::<super::GatheredInfo>() {
@@ -1239,6 +1340,7 @@ impl Session {
             false => Way::Version(information),
         };
         self.install(window, *opened, reload.source, way);
+        self.differences_go_over(window, false);
         self.opened_recent(over.as_deref());
         let ms = reload.began.elapsed().as_millis();
         tracing::info!(window = window.0, ms, "the new version is shown");
@@ -1261,6 +1363,11 @@ impl Session {
         };
         let all = self.start.process;
         let there = |ink: &str| {
+            // A reader told of its inks with the document.
+            if let (None, Some(file)) = (gathered, new.format()) {
+                let process = all && ifpdf_view_document::PROCESS.contains(&ink);
+                return process || file.inks().iter().any(|one| one.name == ink);
+            }
             gathered.is_some_and(|information| {
                 let mut inks = information.document_inks.iter();
                 inks.any(|one| {
@@ -1284,14 +1391,29 @@ impl Session {
 
     /// Lays out the page of a version just installed where the old one stood: by the place kept, or,
     /// where the page has another size, by the page point `spot` had in the middle of the area,
-    /// within the limits of the new one.
-    pub(super) fn stay(&mut self, window: WindowId, spot: Option<Spot>) {
+    /// within the limits of the new one; of a page a reader describes, its anchor stays where it was,
+    /// `held`, at the same scale, Fit's too where the size is another.
+    pub(super) fn stay(
+        &mut self,
+        window: WindowId,
+        spot: Option<Spot>,
+        held: Option<crate::view::HeldAnchor>,
+    ) {
+        if let (Some(held), Some(view)) = (&held, self.views.get_mut(&window))
+            && view.zoom == crate::Zoom::Fit
+            && view.size != Some(held.size)
+        {
+            view.zoom = crate::Zoom::Scale(held.scale);
+        }
         if self.views.get(&window).is_some_and(View::repeats) {
             self.treat(window);
         }
         self.with_view(window, |view| {
             view.relayout(Keep::Place);
-            if let Some(at) = spot.and_then(|spot| view.spot_at(&spot)) {
+            let anchor = view.anchor().and_then(|anchor| view.area_point(anchor));
+            if let Some((held, at)) = held.zip(anchor) {
+                view.pan(held.at[0] - at[0], held.at[1] - at[1]);
+            } else if let Some(at) = spot.and_then(|spot| view.spot_at(&spot)) {
                 let middle = view.center();
                 view.pan(middle[0] - at[0], middle[1] - at[1]);
             }

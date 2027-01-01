@@ -11,8 +11,8 @@ use ifpdf_view::testing::{Bench, Found};
 use ifpdf_view::{App, Identity};
 use ifpdf_view_commands::jobs::{Job, JobResult, Wake};
 use ifpdf_view_commands::{
-    AppWindow, Attendant, Attending, Button, Error, Extension, FilesIn, GuestMaker, Invocation,
-    JobId, JobOf, JobWhen, Key, Language, News, PictureAct, PictureDo, Registrar, Turn,
+    AppWindow, Attendant, Attending, Button, Error, Extension, FilesOutside, GuestMaker,
+    Invocation, JobId, JobOf, JobWhen, Key, Language, News, PictureAct, PictureDo, Registrar, Turn,
     WindowRequest,
 };
 use ifpdf_view_document::testing::{info_pdf, inks_pdf, pages_pdf};
@@ -225,7 +225,12 @@ fn bench(given: &Given, high: u32) -> Bench {
 /// The side panel with the section of `panel` alone.
 fn alone(bench: &mut Bench, panel: &str) {
     let window = bench.window();
-    let sections = &bench.session().arrangement(window).expect("one").sections;
+    let sections = &bench
+        .session()
+        .arrangement(window)
+        .expect("one")
+        .layout
+        .sections;
     let others: Vec<String> = (sections.iter().map(|section| section.id.clone()))
         .filter(|id| id != panel)
         .collect();
@@ -1906,20 +1911,20 @@ fn pictures_of_a_negative_number() {
     }
 }
 
-/// Settings › View's choice of the window for a file opened from outside View.
+/// Settings › View's choice of the place for a file opened from outside View.
 #[test]
-fn the_window_of_a_file_from_outside_is_chosen() {
+fn the_place_of_a_file_from_outside_is_chosen() {
     let mut bench = Bench::new(App::new(Identity::view()), (640, 400), 1.0);
     bench.run("app.settings", json!({ "tab": "view" }));
     bench.ran();
     let mut settings = bench.settings().expect("it is open");
-    let front = settings.find("app.files", &json!({ "in": "front-window" }));
-    let [front] = front[..] else {
-        panic!("one button: {front:?}")
+    let same = settings.find("app.files.outside", &json!({ "in": "same" }));
+    let [same] = same[..] else {
+        panic!("one button: {same:?}")
     };
-    settings.click(front);
-    assert_eq!(one_ran(&mut bench).0, "app.files");
-    assert_eq!(bench.session().files_in(), FilesIn::FrontWindow);
+    settings.click(same);
+    assert_eq!(one_ran(&mut bench).0, "app.files.outside");
+    assert_eq!(bench.session().files_outside(), FilesOutside::Same);
 }
 
 const PLAN: &str = "plan.sheets";

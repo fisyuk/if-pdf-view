@@ -8,8 +8,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use ifpdf_host::Cancel;
-use ifpdf_model::ObjId;
 use ifpdf_model::filter::Work;
+use ifpdf_model::{ObjId, Object};
 
 use crate::{Document, Refused, info};
 
@@ -55,6 +55,9 @@ pub enum NotUsed {
     External,
     /// The profile is of another color space than CMYK: the space's ICC signature.
     Space(String),
+    /// The profile is CMYK and of another class than an output device's, `prtr`: the class's ICC
+    /// signature.
+    Class(String),
     /// The profile is larger than the engine takes.
     TooLarge,
     /// The file has more profiles than the engine reads of one, and this one is past them: the
@@ -68,10 +71,9 @@ pub enum NotUsed {
 pub(crate) type Read = std::sync::OnceLock<Result<Arc<IntentProfile>, NotUsed>>;
 
 impl Document {
-    /// The profile of the first `GTS_PDFX` output intent of the catalog whose embedded profile is
-    /// CMYK by its header; without one, of the first such intent of any subtype. With no CMYK
-    /// profile the reason is that of the first intent in the same order. Read once, at the first
-    /// call; none for a file that is not a PDF.
+    /// The profile of the printing condition among the output intents of the catalog
+    /// ([`choose_profile`]), or why there is none; a list that is refused is one without an intent.
+    /// Read once, at the first call; none for a file that is not a PDF.
     pub fn intent_profile(&self) -> Option<Result<&Arc<IntentProfile>, &NotUsed>> {
         let engine = self.engine()?;
         Some(self.intent.get_or_init(|| read(engine)).as_ref())
@@ -87,27 +89,111 @@ impl Document {
     }
 }
 
-fn read(engine: &ifpdf_model::Document) -> Result<Arc<IntentProfile>, NotUsed> {
-    // Both read the same list in the same order: the one tells the spaces, the other the streams.
-    let (Ok((data, _)), Ok(intents)) = (info::output_intents(engine), engine.output_intents())
-    else {
-        return Err(NotUsed::NoIntent);
+/// The printing profile among output intents ([`choose_profile`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChosenProfile {
+    /// The index of its intent in `intents`, not `OutputIntent::place`, which may have gaps; the
+    /// stream's object is that intent's `profile`.
+    pub at: usize,
+    pub profile: Arc<IntentProfile>,
+}
+
+/// The profile that gives the printing condition among `intents`, the list of the catalog
+/// (`ifpdf_model::Document::output_intents`) or of a page (`page_output_intents`) of `engine`: the
+/// first embedded CMYK profile of an output device (the class `prtr`) by its header, first of the
+/// `GTS_PDFX` intents and then of the others, each in the order of the list. Of the list's distinct
+/// profiles those past the 16th are never chosen. With none the reason is that of the first intent
+/// in the same order, [`NotUsed::NoIntent`] for an empty list; a list that cannot be read is the
+/// caller's to tell apart. A chosen profile whose size field is wrong is [`NotUsed::Damaged`], with
+/// no look at the next intent.
+///
+/// ISO 15930-7, 6.4.2.1, asks for the class `prtr`, and tells a reader of PDF/X-4 to ignore the
+/// intents of other subtypes. This does not settle what to take past a `GTS_PDFX` profile of another
+/// class, for a file with one does not conform: here the others are looked at.
+///
+/// A profile chosen may still give no links for the color: View then draws by its built-in one, as
+/// `ifpdf_view_drawing::prepare` tells.
+///
+/// View's own picture goes by the catalog's list on every page, one with a list of its own too.
+pub fn choose_profile(
+    engine: &ifpdf_model::Document,
+    intents: &[ifpdf_model::OutputIntent],
+) -> Result<ChosenProfile, NotUsed> {
+    let is_pdfx = |intent: &ifpdf_model::OutputIntent| {
+        (intent.subtype.as_ref()).is_some_and(|name| name.as_bytes() == PDFX.as_bytes())
     };
-    let (pdfx, others): (Vec<_>, Vec<_>) = (data.iter().zip(&intents.value))
-        .partition(|(data, _)| data.subtype.as_deref() == Some(PDFX));
+    let (pdfx, others): (Vec<_>, Vec<_>) =
+        (intents.iter().enumerate()).partition(|(_, intent)| is_pdfx(intent));
     let ordered = [pdfx, others].concat();
-    let chosen = ordered.iter().find_map(|(data, intent)| {
-        let profile = data.profile.as_ref()?;
-        let cmyk = profile.space.as_deref() == Some("CMYK");
-        cmyk.then_some((profile, intent.profile?))
-    });
-    let Some((profile, id)) = chosen else {
-        let first = ordered.first().ok_or(NotUsed::NoIntent)?;
-        return Err(refused(engine, *first));
-    };
+    // The bound is taken in the list's own order, as the engine's report takes it.
+    let mut read: Vec<ObjId> = Vec::new();
+    for id in intents.iter().filter_map(|intent| intent.profile) {
+        if read.len() == REASONS {
+            break;
+        }
+        if !read.contains(&id) {
+            read.push(id);
+        }
+    }
+    let mut unfit: HashMap<ObjId, NotUsed> = HashMap::new();
+    for (at, intent) in &ordered {
+        let Some(id) = intent.profile.filter(|id| read.contains(id)) else {
+            continue;
+        };
+        if unfit.contains_key(&id) {
+            continue;
+        }
+        match printing(engine, id) {
+            Ok((bytes, description)) => {
+                let profile = whole(bytes, description, id)?;
+                return Ok(ChosenProfile { at: *at, profile });
+            }
+            Err(reason) => {
+                unfit.insert(id, reason);
+            }
+        }
+    }
+    let (_, first) = ordered.first().ok_or(NotUsed::NoIntent)?;
+    Err(match first.profile {
+        // One past the bound is read for its reason alone, as its entry in the file information is
+        // ([`unread`]).
+        Some(id) => (unfit.remove(&id))
+            .or_else(|| decoded(engine, id, PROFILE_BYTES).err())
+            .unwrap_or(NotUsed::TooMany),
+        None if refers_outside(first) => NotUsed::External,
+        None => NotUsed::NoProfile,
+    })
+}
+
+/// The bytes and the description of the profile's stream, a CMYK profile of an output device by its
+/// header, or why it is none: the space is judged before the class, as a given profile's.
+fn printing(
+    engine: &ifpdf_model::Document,
+    id: ObjId,
+) -> Result<(Vec<u8>, Option<String>), NotUsed> {
     let bytes = decoded(engine, id, PROFILE_BYTES)?;
-    // ICC.1:2022, 7.2.2: the field is the exact size of the profile. With another one the tables of
-    // a cut profile, or of a whole one, are read wrong and no link tells of it.
+    let header = info::icc_header(&bytes);
+    // Shorter than a header, it has neither.
+    let (Some(space), Some(class)) = (header.space, header.class) else {
+        return Err(NotUsed::Damaged);
+    };
+    if space != "CMYK" {
+        return Err(NotUsed::Space(space));
+    }
+    if class != "prtr" {
+        return Err(NotUsed::Class(class));
+    }
+    Ok((bytes, header.description))
+}
+
+/// The chosen profile, if its size is the one it tells. ICC.1:2022, 7.2.2: the field is the exact
+/// size of the profile. With another one the tables of a cut profile, or of a whole one, are read
+/// wrong and no link tells of it.
+fn whole(
+    bytes: Vec<u8>,
+    description: Option<String>,
+    id: ObjId,
+) -> Result<Arc<IntentProfile>, NotUsed> {
     let size = (bytes.first_chunk::<4>()).map(|size| u32::from_be_bytes(*size));
     if size.map(u64::from) != u64::try_from(bytes.len()).ok() {
         return Err(NotUsed::Damaged);
@@ -115,29 +201,25 @@ fn read(engine: &ifpdf_model::Document) -> Result<Arc<IntentProfile>, NotUsed> {
     Ok(Arc::new(IntentProfile {
         sha256: crate::sha256(&bytes),
         bytes: Arc::from(bytes),
-        description: profile.description.clone(),
+        description,
         stream: Some(id),
     }))
 }
 
-/// Why the intent has no CMYK profile.
-fn refused(
-    engine: &ifpdf_model::Document,
-    (data, intent): (&info::IntentData, &ifpdf_model::OutputIntent),
-) -> NotUsed {
-    match (&data.profile, intent.profile) {
-        // Shorter than a header, it has no space.
-        (Some(profile), _) => (profile.space.clone()).map_or(NotUsed::Damaged, NotUsed::Space),
-        // The report has no profile for a failed decoding of any kind: the stream tells which. One
-        // that decodes was left out by the engine's bound alone.
-        (None, Some(id)) => (decoded(engine, id, PROFILE_BYTES).err()).unwrap_or(NotUsed::TooMany),
-        (None, None) if data.profile_ref => NotUsed::External,
-        (None, None) => NotUsed::NoProfile,
-    }
+/// Whether the intent refers to a profile outside the file; null is no key (ISO 32000-1:2008, 7.3.7).
+fn refers_outside(intent: &ifpdf_model::OutputIntent) -> bool {
+    (intent.value.key(b"DestOutputProfileRef"))
+        .is_some_and(|value| !matches!(value.object(), Some(Object::Null)))
 }
 
-/// The most unread profiles of a file that are asked for their reason, as many as the engine reads of
-/// one (`ifpdf_info`, `PROFILES`).
+fn read(engine: &ifpdf_model::Document) -> Result<Arc<IntentProfile>, NotUsed> {
+    let intents = engine.output_intents().map_err(|_| NotUsed::NoIntent)?;
+    choose_profile(engine, &intents.value).map(|chosen| chosen.profile)
+}
+
+/// The most distinct profiles of a list of output intents that are read, as many as the engine reads
+/// of one (`ifpdf_info`, `PROFILES`): [`choose_profile`] takes none past them, and as many unread ones
+/// of a file are asked for their reason.
 const REASONS: usize = 16;
 
 /// The most pages of a set of page intents that are looked at for a profile the report does not tell.
@@ -265,7 +347,7 @@ fn decoded(engine: &ifpdf_model::Document, id: ObjId, most: usize) -> Result<Vec
 mod tests {
     use ifpdf_host::Cancel;
 
-    use super::{MANY_PROFILES, NotUsed};
+    use super::{MANY_PROFILES, NotUsed, choose_profile};
     use crate::Document;
     use crate::testing::{Embedded, intents_pdf, objects_pages_pdf, profile_of, stream};
 
@@ -324,8 +406,8 @@ mod tests {
         assert_eq!(codes, [[Some("pdf.malformed".to_string())]]);
     }
 
-    /// which intent's profile is taken, and the reason where
-    /// none is.
+    /// which intent's
+    /// profile is taken, and the reason where none is.
     #[test]
     fn the_profile_of_the_printing_condition_or_the_reason() {
         let cmyk = |name: &str| profile_of(name, b"CMYK");
@@ -336,6 +418,16 @@ mod tests {
             whole[..whole.len() / 2 + 32].to_vec()
         };
         assert!(half.len() > 128, "its header is whole");
+        let of_class = |class: &[u8; 4], mut profile: Vec<u8>| {
+            profile[12..16].copy_from_slice(class);
+            whole(profile)
+        };
+        let many = |last: Embedded| -> Vec<_> {
+            (1..=super::REASONS)
+                .map(|n| ("GTS_PDFA1", rgb(&format!("Screen {n}"))))
+                .chain([("GTS_PDFX", last)])
+                .collect()
+        };
         let small_field = {
             let mut whole = cmyk("Small field");
             let size = (whole.len() as u32 / 2).to_be_bytes();
@@ -361,7 +453,10 @@ mod tests {
             ),
             (
                 "RGB",
-                vec![("GTS_PDFA1", whole(profile_of("Screen", b"RGB ")))],
+                vec![(
+                    "GTS_PDFA1",
+                    of_class(b"mntr", profile_of("Screen", b"RGB ")),
+                )],
                 Err(NotUsed::Space("RGB".into())),
             ),
             (
@@ -381,6 +476,14 @@ mod tests {
                 Ok("Press"),
             ),
             (
+                "the PDF/X intent has a scanner's profile",
+                vec![
+                    ("GTS_PDFX", of_class(b"scnr", cmyk("Scanner"))),
+                    ("GTS_PDFA1", whole(cmyk("Archive"))),
+                ],
+                Ok("Archive"),
+            ),
+            (
                 "a stream that does not decode",
                 vec![("GTS_PDFX", Embedded::Undecodable)],
                 Err(NotUsed::Damaged),
@@ -392,11 +495,13 @@ mod tests {
             ),
             (
                 "past the engine's bound: first in its order, last in the engine's",
-                (1..=super::REASONS)
-                    .map(|n| ("GTS_PDFA1", rgb(&format!("Screen {n}"))))
-                    .chain([("GTS_PDFX", rgb("Press"))])
-                    .collect(),
+                many(rgb("Press")),
                 Err(NotUsed::TooMany),
+            ),
+            (
+                "damaged past the engine's bound",
+                many(Embedded::Undecodable),
+                Err(NotUsed::Damaged),
             ),
             (
                 "cut to half",
@@ -414,6 +519,12 @@ mod tests {
             let got = document.intent_profile().expect("a PDF");
             let got = got.map(|own| own.description.as_deref().unwrap_or_default());
             assert_eq!(got, wanted.as_ref().copied(), "{name}");
+            // Its place is that in the list given, not in the order of the choice.
+            let engine = document.engine().expect("a PDF");
+            let intents = engine.output_intents().expect("they are read").value;
+            if let Ok(chosen) = choose_profile(engine, &intents) {
+                assert_eq!(intents[chosen.at].profile, chosen.profile.stream, "{name}");
+            }
         }
     }
 }

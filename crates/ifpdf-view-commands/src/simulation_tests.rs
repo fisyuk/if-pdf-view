@@ -5,8 +5,8 @@
 use std::sync::atomic::AtomicBool;
 
 use ifpdf_view_document::testing::{
-    cmyk_profile, fields_for_pdf, icc_stream, made_csv, objects_pages_pdf, pale_cmyk_profile,
-    printed_pdf, profile_of, profile_of_black, separation,
+    WIDE_INKS, cmyk_profile, fields_for_pdf, icc_stream, made_csv, objects_pages_pdf,
+    pale_cmyk_profile, printed_pdf, profile_of, profile_of_black, separation, wide_profile,
 };
 use ifpdf_view_document::{ColorWalk, FileInfo, WalkEnd, WalkStop};
 use ifpdf_view_drawing::{
@@ -20,6 +20,7 @@ use super::over::pick;
 use super::profiles::hold;
 use super::*;
 
+use crate::session::object_profiles::{APP_PROFILES, PROFILES_USED};
 use crate::{Invocation, Near, Origin, PAGES, WindowRequest};
 
 /// the objects of a page an extension leaves out, by the hand and the engine of these tests.
@@ -613,6 +614,84 @@ fn every_reading_follows_the_given_profile() {
     assert!(picture(&bench) != plain, "the print is another picture");
 }
 
+
+
+#[test]
+fn a_profile_of_six_inks_changes_the_picture_alone() {
+    let folder = Folder::new("simulation-six-inks");
+    let [_, own, _] = profiles();
+    let mut inks = WIDE_INKS;
+    let wide = wide_profile("Six inks", &inks, true);
+    inks[5].1 = [55.0, 70.0, 5.0];
+    let two_magentas = wide_profile("Two magentas", &inks, false);
+    let render = Engine::holding(Held::Nothing);
+    let mut bench = window_of(&render);
+    let desk = hand(&mut bench, Origin::BuiltIn, "one");
+    points(&mut bench);
+    bench.open(&folder.file("sheet.pdf", &sheet(&own)));
+    bench.session.settle(&bench.jobs);
+    bench.run("tool.pick", json!({ "id": crate::METER }));
+    hold(&mut bench, 0, 1, false);
+    let read = |bench: &Bench| {
+        let of = crate::ToolView::new(&bench.session, bench.window);
+        let inkspector = bench.registrar.make_tool(crate::METER).expect("the tool");
+        let rows = inkspector.popup(&of).expect("a pop-up").rows;
+        let popup = crate::panels::lines(bench.registrar.text_tables(), &rows);
+        let gathered = render.gathered.load(Ordering::SeqCst);
+        (late(bench), popup, (gathered, render.walks()))
+    };
+    let (first, before) = (picture(&bench), read(&bench));
+
+    gives(&mut bench, "one", &desk, Some(("Press W", &wide)));
+    let under = picture(&bench);
+    assert!(under != first, "the picture");
+    let after = read(&bench);
+    assert_eq!(after.2, before.2, "nothing is read again");
+    assert_eq!(after.1, before.1, "the Inkspector");
+    assert_eq!(after.0, before.0);
+    assert_eq!(in_force(&bench).0, "Press W");
+    let status = bench.session.simulation_status(bench.window);
+    let status = status.expect("said in the status line");
+    let texts = bench.registrar.text_tables();
+    let status = status.words(Some(texts), &crate::Language::ENGLISH);
+    assert!(status.contains("Press W"), "{status}");
+    let news = std::mem::take(&mut desk.lock().unwrap().news);
+    let [(wire::Request::Simulation { .. }, Some(told))] = news.as_slice() else {
+        panic!("one news of one gift: {news:?}");
+    };
+    let digest = |profile: &[u8]| -> String {
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(profile);
+        digest.iter().map(|byte| format!("{byte:02x}")).collect()
+    };
+    assert_eq!(
+        [&told.sha256, &told.file_sha256],
+        [&digest(&wide), &digest(&own)]
+    );
+    assert!(told.picture_alone);
+
+    gives(
+        &mut bench,
+        "one",
+        &desk,
+        Some(("Two magentas", &two_magentas)),
+    );
+    let news = std::mem::take(&mut desk.lock().unwrap().news);
+    let refused = wire::Request::SimulationRefused {
+        window: bench.window.0,
+        name: "Two magentas".to_string(),
+        reason: wire::ProfileRefused::UnknownInks(6),
+    };
+    assert_eq!(
+        news.iter().map(|(news, _)| news).collect::<Vec<_>>(),
+        [&refused]
+    );
+    assert_eq!(in_force(&bench).0, "Press W");
+    assert!(picture(&bench) == under);
+
+    gives(&mut bench, "one", &desk, None);
+    assert!(picture(&bench) == first, "taken back");
+}
+
 /// Check 6: a profile given again and one taken back draw nothing, the pages are walked once whatever
 /// is given, and another window on the file keeps its own.
 #[test]
@@ -1118,6 +1197,39 @@ fn an_extension_gives_a_profile_and_hears_of_it() {
             (&given, Some(wire::Giver::Asking))
         );
         assert!(!told.reading && told.sha256 != told.file_sha256);
+    }
+}
+
+/// an extension is told whether the window's picture uses the
+/// profiles embedded in objects, by the window's own choice and not by the setting, and hears once of
+/// a choice that changes it.
+#[test]
+fn an_extension_hears_whether_the_profiles_of_objects_are_used() {
+    let folder = Folder::new("simulation-objects");
+    let [_, own, _] = profiles();
+    let mut bench = window_of(&Engine::holding(Held::Nothing));
+    let desk = hand(&mut bench, Origin::BuiltIn, "one");
+    points(&mut bench);
+    bench.run(APP_PROFILES.as_str(), json!({ "on": false }));
+    bench.open(&folder.file("sheet.pdf", &sheet(&own)));
+    bench.session.settle(&bench.jobs);
+    let window = bench.window.0;
+    let query = wire::Query::SimulationProfile { window };
+    let told = match bench.session.answer_for_test(query) {
+        wire::Answer::SimulationProfile(told) => told.expect("a document"),
+        other => panic!("{other:?}"),
+    };
+    assert!(!told.object_profiles, "as the file opens");
+    assert!(desk.lock().unwrap().news.is_empty(), "nothing changed yet");
+
+    let after = wire::SimulationProfile {
+        object_profiles: true,
+        ..told
+    };
+    let news = (wire::Request::Simulation { window }, Some(after));
+    for wanted in [vec![news], vec![]] {
+        bench.run(PROFILES_USED.as_str(), json!({ "on": true }));
+        assert_eq!(std::mem::take(&mut desk.lock().unwrap().news), wanted);
     }
 }
 

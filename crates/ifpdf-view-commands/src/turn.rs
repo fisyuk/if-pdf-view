@@ -3,6 +3,7 @@
 //! the page and what was set for it is the document's; the panels round it and the tool in hand are
 //! the row's.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use super::modes::marking_check;
@@ -10,16 +11,87 @@ use super::schedule::raise_picture;
 use super::{Frame, Hand, Kind, Session, WindowId, stop_ground};
 use crate::Error;
 use crate::Mode;
-use crate::arrangement::Arrangement;
-use crate::builtin::{
-    MERGE_WINDOWS, TAB_BLINK, TAB_CLOSE_OTHERS, TAB_MOVE, TAB_NEXT, TAB_PREVIOUS, TAB_SWAP,
+use crate::arrangement::{
+    Arrangement, COLUMN_WIDE, COLUMN_WIDTH, DRAWER_WIDTH, NamedLayout, PanelLayout, clamp, flip,
 };
+use crate::builtin::{
+    MERGE_WINDOWS, PANE_CLOSE, PANES, TAB_BLINK, TAB_CLOSE_OTHERS, TAB_DIFFERENCES, TAB_MOVE,
+    TAB_NEW, TAB_NEXT, TAB_PREVIOUS, TAB_SWAP,
+};
+use crate::extension::{ArrangementEntry, PanelSpec};
 use crate::tabs::RowId;
 use crate::view::{DrawState, View};
 use ifpdf_view_extension as wire;
 
 /// The name of a turn in the log: a click, a key, the menu and the list are all one.
 const TURN: &str = "window.tab.show";
+
+/// An arrangement of the panels by name, as its extension declares it.
+///
+pub(super) struct Named {
+    source: &'static str,
+    id: &'static str,
+    /// The panels not shown until the person shows them.
+    hidden: Vec<String>,
+    /// How it begins: what is in effect while nobody has changed anything in it.
+    begins: PanelLayout,
+}
+
+impl Named {
+    /// Whether the panel `id` is shown, by the person's choice, else by the declaration.
+    fn shows(&self, chosen: &BTreeMap<String, bool>, id: &str) -> bool {
+        (chosen.get(id).copied()).unwrap_or_else(|| self.declares(id))
+    }
+
+    fn declares(&self, id: &str) -> bool {
+        !self.hidden.iter().any(|hidden| hidden == id)
+    }
+
+    /// Notes what the person chose of the panel `id`; what is as declared is no choice.
+    fn choose(&self, chosen: &mut BTreeMap<String, bool>, id: &str, shown: bool) {
+        if shown == self.declares(id) {
+            chosen.remove(id);
+        } else {
+            chosen.insert(id.to_string(), shown);
+        }
+    }
+
+    /// `entry` brought to the panels of today and the declaration, which rules over all but what the
+    /// person chose: a hidden panel open in it goes.
+    fn brought(&self, mut entry: NamedLayout, panels: &[PanelSpec]) -> NamedLayout {
+        entry.chosen.retain(|id, shown| *shown != self.declares(id));
+        let mut layout = entry.layout.merge(panels);
+        for section in &mut layout.sections {
+            // A drawer with a full mode has an entry too, whose `open` says nothing.
+            if !panels.iter().any(|p| p.id == section.id && p.is_drawer()) {
+                section.open = self.shows(&entry.chosen, &section.id);
+            }
+        }
+        (layout.drawer).take_if(|open| !self.shows(&entry.chosen, open));
+        NamedLayout {
+            layout,
+            column_width: entry.column_width.map(|width| clamp(width, COLUMN_WIDTH)),
+            ..entry
+        }
+    }
+
+    /// Puts `entry` into `of`, or takes it out where it is again as declared.
+    fn keep(&self, of: &mut Arrangement, entry: NamedLayout) {
+        let own = entry.chosen.is_empty() && entry.column_width.is_none();
+        if own && entry.layout == self.begins {
+            of.arrangements.remove(self.id);
+        } else {
+            of.arrangements.insert(self.id.to_string(), entry);
+        }
+    }
+
+    /// Brings the entry `of` has to the panels of today and the declaration.
+    fn bring(&self, of: &mut Arrangement, panels: &[PanelSpec]) {
+        if let Some(entry) = of.arrangements.remove(self.id) {
+            self.keep(of, self.brought(entry, panels));
+        }
+    }
+}
 
 impl Session {
     /// The row `window`'s document stands in: its window of the system.
@@ -67,19 +139,37 @@ impl Session {
         self.tabs.drawn(self.row(window)?)
     }
 
-    /// Whom what a window of the system tells of `window` is for: itself, and shown, the document
-    /// drawn behind it too.
-    pub(super) fn told_of(&self, window: WindowId) -> impl Iterator<Item = WindowId> + use<> {
-        let behind = (self.drawn_tab(window)).filter(|_| self.is_shown(window));
-        std::iter::once(window).chain(behind)
+    /// Whom what a window of the system tells of `window` is for, the display, the color and whether
+    /// it is seen: every document in a pane there and the one drawn; `window` alone where it is in no
+    /// pane.
+    pub(super) fn told_of(&self, window: WindowId) -> Vec<WindowId> {
+        match self.row(window).filter(|_| self.is_seen(window)) {
+            Some(row) => {
+                let panes = self.tabs.panes(row).iter().copied();
+                panes.chain(self.tabs.drawn(row)).collect()
+            }
+            None => vec![window],
+        }
     }
 
-    /// Whether `window` is the document its window of the system shows.
+    /// Whom the area told of `window` is for: itself, and of the active one, the one drawn behind it
+    /// too.
+    pub(super) fn area_of_tab(&self, window: WindowId) -> Vec<WindowId> {
+        let behind = (self.drawn_tab(window)).filter(|_| self.is_shown(window));
+        std::iter::once(window).chain(behind).collect()
+    }
+
+    /// Whether a person sees `window`: it stands in a pane.
+    pub fn is_seen(&self, window: WindowId) -> bool {
+        self.tabs.is_seen(window)
+    }
+
+    /// Whether `window` is the active document of its window of the system.
     pub(crate) fn is_shown(&self, window: WindowId) -> bool {
         self.tabs.is_shown(window)
     }
 
-    /// Whether another document of its window is shown over this one, which is not drawn.
+    /// Whether this document of its window stands in no pane and is not drawn.
     pub fn hidden(&self, window: WindowId) -> bool {
         self.tabs.is_hidden(window)
     }
@@ -95,12 +185,23 @@ impl Session {
         let windows = self.tabs.ids().nth(1).is_some();
         match id {
             _ if id == TAB_NEXT.as_str() || id == TAB_PREVIOUS.as_str() => Some(several),
-            _ if id == TAB_SWAP.as_str() || id == TAB_BLINK.as_str() => {
+            _ if [TAB_SWAP, TAB_BLINK, TAB_DIFFERENCES]
+                .map(|id| id.as_str())
+                .contains(&id) =>
+            {
                 Some(self.other_of(window).is_some())
             }
-            _ if id == TAB_CLOSE_OTHERS.as_str() => Some(several),
-            _ if id == TAB_MOVE.as_str() => Some(several || windows),
+            _ if id == TAB_CLOSE_OTHERS.as_str() => Some(several && !self.is_differences(window)),
+            _ if id == PANES.as_str() => Some(several),
+            _ if id == PANE_CLOSE.as_str() => Some(self.panes(window).len() > 1),
+            _ if id == TAB_MOVE.as_str() => {
+                Some((several || windows) && !self.is_differences(window))
+            }
             _ if id == MERGE_WINDOWS.as_str() => Some(windows),
+            _ if id == TAB_NEW.as_str() => {
+                Some(self.tabs(window).iter().any(|tab| !self.is_empty(*tab)))
+            }
+            _ if Session::of_section(id) => Some(self.compares(window)),
             _ => None,
         }
     }
@@ -132,13 +233,17 @@ impl Session {
         };
         let was = std::mem::replace(&mut view.check, check);
         if was != check
+            && !self.tabs.is_differences(window)
             && self.tabs.is_shown(window)
             && let Some(hand) = self.hand_mut(window)
         {
             hand.check = check;
-            // At a beat nobody comes to take it: a mark on one file alone would read as a difference.
-            if let Some(behind) = self.drawn_tab(window) {
-                self.check_of_hand(behind);
+            // Nobody comes to take it at a beat or beside: a mark on one file alone would read as a
+            // difference.
+            for tab in self.told_of(window) {
+                if tab != window {
+                    self.check_of_hand(tab);
+                }
             }
         }
     }
@@ -147,6 +252,8 @@ impl Session {
     /// each other, and the mode is the tab's own.
     pub(super) fn check_of_hand(&mut self, window: WindowId) {
         let check = self.hand(window).and_then(|hand| hand.check);
+        // The tab Differences keeps every check off, as a mode does.
+        let check = check.filter(|_| !self.is_differences(window));
         self.with_view(window, |view| {
             view.check = check.filter(|id| view.mode == Mode::Preview || !marking_check(id));
         });
@@ -155,16 +262,43 @@ impl Session {
     /// A new document right of `beside` in its window, hidden: it begins as another file opened in
     /// that window would. A window of its own where there is no `beside`.
     pub fn open_tab(&mut self, beside: WindowId) -> WindowId {
+        let beside = self.compared_file(beside);
         let Some(view) = (self.views.get(&beside)).map(|view| self.begun_as(view)) else {
             return self.open_window();
         };
         self.telling_tabs(|session| session.put_new_tab(beside, view))
     }
 
+    /// `window.tab.new`: shows the empty tab of the window of `window`, else a new one right of it.
+    pub(crate) fn new_tab(&mut self, window: WindowId) {
+        let tab = self.empty_tab(window);
+        let tab = tab.unwrap_or_else(|| self.open_tab(window));
+        self.turn(tab);
+    }
+
+    /// The empty tab of the window `window` stands in: the one shown before another.
+    pub fn empty_tab(&self, window: WindowId) -> Option<WindowId> {
+        let tabs = self.tabs(window).iter().copied();
+        (self.shown_tab(window).into_iter().chain(tabs))
+            .find(|tab| self.is_empty(*tab) && !self.is_differences(*tab))
+    }
+
+    /// Whether `window` shows no document and none is being opened in it.
+    pub fn is_empty(&self, window: WindowId) -> bool {
+        let shows = |view: &View| view.document().is_some() || view.opening();
+        !self.views.get(&window).is_some_and(shows)
+    }
+
     fn put_new_tab(&mut self, beside: WindowId, view: View) -> WindowId {
         self.forget_closed();
         let id = self.next_window();
         self.tabs.beside(id, beside);
+        self.add_tab(id, beside, view);
+        id
+    }
+
+    /// The view of a tab that stands in its row already, hidden, with the color of `beside`.
+    pub(super) fn add_tab(&mut self, id: WindowId, beside: WindowId, view: View) {
         self.windows.push(id);
         // It counts as in front before the one shown, not after it.
         let shown = self.shown_tab(id);
@@ -177,7 +311,7 @@ impl Session {
         }
         self.see(id, false);
         self.timing_window(id, true);
-        id
+        self.timing_follows(id);
     }
 
     /// Shows another document of its window, the only way there is. A turn is no pick: no section
@@ -185,15 +319,39 @@ impl Session {
     ///
     /// The log has it as an action of the tab turned to. The picture that tab had is on the screen
     /// before anything is asked for it: no poll runs before [`Session::refreshed`].
+    ///
+    /// A tab in a pane becomes the active one there and nothing moves; another takes the pane of the
+    /// active one, and beside others joins them (P.2, P.4).
     pub fn turn(&mut self, window: WindowId) -> bool {
+        self.turn_as(window, true)
+    }
+
+    /// [`Session::turn`] of X and of the end of its hold: a glance, which links nothing (P.4).
+    pub fn glance(&mut self, window: WindowId) -> bool {
+        self.turn_as(window, false)
+    }
+
+    fn turn_as(&mut self, window: WindowId, joins: bool) -> bool {
         if self.row(window).is_none() || self.is_shown(window) {
             return false;
         }
         self.stop_blinking(window);
+        let (comes, was) = (!self.is_seen(window), self.shown_tab(window));
         let begun = self.action_begin(Some(window), TURN, &serde_json::Value::Null);
         self.telling_tabs(|session| {
             session.tabs.show(window);
             session.settle_tabs();
+            // One that stood in a pane does not come, and is in front all the same.
+            if let Some(was) = was {
+                session.front_after(window, was);
+            }
+            if comes && joins {
+                if let Some(row) = session.row(window) {
+                    session.panels_follow(row, true);
+                }
+                session.mark_joins(window);
+            }
+            session.panes_changed();
         });
         self.action_ran(begun, Ok(()));
         let view = self.views.get(&window);
@@ -240,11 +398,17 @@ impl Session {
         let Some(from) = self.row(window) else {
             return false;
         };
+        if self.is_differences(window) {
+            return false;
+        }
         self.stop_blinking_of(window);
         if let Some(to) = to {
             self.stop_blinking(to);
         }
-        let stood = !self.hidden(window);
+        if to.is_none_or(|to| self.row(to) != Some(from)) && self.tabs(window).len() > 1 {
+            self.end_differences_of(window);
+        }
+        let (stood, seen) = (!self.hidden(window), self.is_seen(window));
         let moved = match to {
             None => {
                 let frame = self.frames.get(&from).cloned();
@@ -269,6 +433,17 @@ impl Session {
             if stood && self.row(window) != Some(from) {
                 self.take_row(window);
             }
+            let row = self.row(window);
+            if !(seen && row == Some(from)) {
+                if let Some(row) = row {
+                    self.panels_follow(row, true);
+                }
+                self.mark_joins(window);
+            }
+            if row != Some(from) {
+                self.panels_follow(from, seen);
+            }
+            self.panes_changed();
         }
         moved
     }
@@ -283,21 +458,28 @@ impl Session {
         self.telling_tabs(|session| {
             for row in &others {
                 session.stop_blinking_in(*row);
+                session.end_differences_in(*row);
                 for tab in session.tabs.tabs(*row).to_vec() {
                     session.tabs.move_to(tab, to, Some(usize::MAX));
                 }
                 session.drop_empty_row(*row);
             }
             session.settle_tabs();
+            session.panes_changed();
         });
         !others.is_empty()
     }
 
-    /// The documents of the window `window` stands in as the interface tells them.
+    /// The documents of the window `window` stands in as the interface tells them: files alone, and
+    /// for the tab Differences shown the file it stands for.
     pub(crate) fn wire_tabs(&self, window: WindowId) -> wire::Tabs {
         wire::Tabs {
-            shown: self.shown_tab(window).map_or(0, |shown| shown.0),
-            windows: self.tabs(window).iter().map(|tab| tab.0).collect(),
+            shown: (self.shown_tab(window))
+                .map_or(0, |shown| self.tabs.file_of(shown).unwrap_or(shown).0),
+            windows: (self.tabs(window).iter())
+                .filter(|tab| !self.is_differences(**tab))
+                .map(|tab| tab.0)
+                .collect(),
         }
     }
 
@@ -419,6 +601,7 @@ impl Session {
         self.let_frame_go(window);
         self.stop_search(window);
         self.stop_check_in(window);
+        self.stop_differences();
         self.stop_meter(window);
         self.stop_deeper(window);
         self.stop_comment_layers(window);
@@ -460,7 +643,7 @@ impl Session {
     }
 
     /// What a new window starts with, and what stands in the hand there.
-    pub(super) fn new_frame(&self) -> Frame {
+    pub(super) fn new_frame(&self, window: WindowId) -> Frame {
         Frame {
             hand: Hand {
                 tool: crate::HAND.to_string(),
@@ -469,32 +652,530 @@ impl Session {
                 check: None,
             },
             arrangement: self.start.clone(),
+            panels_of: window,
+            stands: None,
             seen: true,
             rows_near: Default::default(),
         }
     }
 
-    /// Changes the arrangement of the window a document stands in, given the registered panels; a
-    /// change becomes the one a new window starts with and is marked for the store. A refusal changes
-    /// nothing.
+    /// Takes the arrangements by name the extensions declare; [`Session::set_points`] makes how each
+    /// begins. With none the command of their drawers could never run, so it is left out.
+    pub(crate) fn set_arrangements(&mut self, arrangements: &[ArrangementEntry]) {
+        let named = |entry: &ArrangementEntry| Named {
+            source: entry.source,
+            id: entry.id,
+            hidden: entry.hidden.clone(),
+            begins: PanelLayout::defaults(&[]),
+        };
+        self.named = arrangements.iter().map(named).collect();
+        let shown = crate::DRAWER_SHOWN.as_str();
+        match arrangements.is_empty() {
+            true => self.without.insert(shown),
+            false => self.without.remove(shown),
+        };
+    }
+
+    /// The panels are others: how each arrangement by name begins is made anew, and what a person
+    /// changed in them is brought to today's in every window and in what a new one starts with.
+    pub(super) fn bring_arrangements(&mut self) {
+        for named in &mut self.named {
+            for id in &named.hidden {
+                if !self.panels.iter().any(|panel| panel.id == id) {
+                    tracing::info!(
+                        extension = named.source,
+                        arrangement = named.id,
+                        panel = %id,
+                        "an arrangement hides a panel nobody has: passed by"
+                    );
+                }
+            }
+            let begins = NamedLayout {
+                layout: PanelLayout::defaults(&self.panels),
+                column_width: None,
+                chosen: BTreeMap::new(),
+            };
+            named.begins = named.brought(begins, &self.panels).layout;
+            named.bring(&mut self.start, &self.panels);
+            for frame in self.frames.values_mut() {
+                named.bring(&mut frame.arrangement, &self.panels);
+            }
+        }
+    }
+
+    /// The same for what the store gave a new window to start with.
+    pub(super) fn bring_start(&mut self) {
+        for named in &self.named {
+            named.bring(&mut self.start, &self.panels);
+        }
+    }
+
+    /// The tab whose arrangement the panels of `window` are in: in a pane or drawn behind one the tab
+    /// its window goes by, hidden the tab itself.
+    fn panels_of(&self, window: WindowId) -> WindowId {
+        match self.frame(window) {
+            Some(frame) if !self.hidden(window) => frame.panels_of,
+            _ => window,
+        }
+    }
+
+    /// The arrangement by name in effect for `window`, none for the usual one. Asked at each reading,
+    /// so a fault of its extension leaves no window without View's panels.
+    fn named(&self, window: WindowId) -> Option<&Named> {
+        self.named_of(self.panels_of(window))
+    }
+
+    /// The arrangement by name of the tab `tab` itself, whichever tab the panels of its window go by.
+    fn named_of(&self, tab: WindowId) -> Option<&Named> {
+        let word = *self.words.get(&tab)?;
+        let named = self.named.iter().find(|named| named.id == word)?;
+        (self.extension_on(named.source) && !self.extension_stopped(named.source)).then_some(named)
+    }
+
+    /// The layout of the panels in effect for `window`: of the arrangement its extension last said for
+    /// the tab the panels go by, else the usual one. It has what is stored: which drawer stands is
+    /// [`Session::open_drawer`], how wide it is [`Session::drawer_width`].
+    pub fn layout(&self, window: WindowId) -> Option<&PanelLayout> {
+        let form = &self.frame(window)?.arrangement;
+        Some(match self.named(window) {
+            Some(named) => {
+                (form.arrangements.get(named.id)).map_or(&named.begins, |entry| &entry.layout)
+            }
+            None => &form.layout,
+        })
+    }
+
+    /// Whether the drawer `id` has its icon while it is closed in the arrangement in effect for
+    /// `window`: by the person's choice, else by the declaration; always in the usual one.
+    pub fn drawer_shown(&self, window: WindowId, id: &str) -> bool {
+        let Some(named) = self.named(window) else {
+            return true;
+        };
+        let entry = (self.arrangement(window)).and_then(|form| form.arrangements.get(named.id));
+        entry.map_or_else(
+            || named.declares(id),
+            |entry| named.shows(&entry.chosen, id),
+        )
+    }
+
+    /// The drawers that belong to `named`: of an extension switched on, and not hidden by the
+    /// declaration. Neither the person's choice nor what is offered is asked, so that nothing of it
+    /// changes from file to file.
+    fn belonging<'s>(&'s self, named: &'s Named) -> impl Iterator<Item = &'s PanelSpec> {
+        (self.panels.iter())
+            .filter(|spec| spec.is_drawer() && named.declares(spec.id))
+            .filter(|spec| self.panel_off(spec.id).is_none())
+    }
+
+    fn has_column(&self, named: &Named) -> bool {
+        self.belonging(named).any(|spec| spec.work)
+    }
+
+    /// The arrangement in effect for `window` where it has the column.
+    fn with_column(&self, window: WindowId) -> Option<&Named> {
+        self.named(window).filter(|named| self.has_column(named))
+    }
+
+    /// Whether the drawers of `window` stand as the column with tabs, one always open: in an
+    /// arrangement by name that a panel to work in belongs to. Public for the window that
+    /// draws them alone: an extension does not go by where its panels stand.
+    pub fn column(&self, window: WindowId) -> bool {
+        self.with_column(window).is_some()
+    }
+
+    /// [`Session::column`] of the arrangement `id` itself, in effect or not.
+    pub(super) fn column_of(&self, id: &str) -> bool {
+        (self.named.iter()).any(|named| named.id == id && self.has_column(named))
+    }
+
+    /// The drawer that stands open in `window`. Without the column it is the stored one; with it, the
+    /// one the last round settled, for guests are asked for it and may not be asked here: of a hidden
+    /// tab, and until that round, the stored one.
+    pub fn open_drawer(&self, window: WindowId) -> Option<&str> {
+        let stored = self.layout(window)?.drawer.as_deref();
+        let Some(named) = self.with_column(window).filter(|_| !self.hidden(window)) else {
+            return stored;
+        };
+        match self.frame(window)?.stands {
+            Some((of, stands)) if of == named.id => stands,
+            _ => stored,
+        }
+    }
+
+    /// Settles which drawer stands in each window with the column, once a round. Where it is another
+    /// than before, the attendants are owed one more call: they go by [`Session::in_sight`], and were
+    /// called already. Whether one is.
+    pub(super) fn settle_drawers(&mut self) -> bool {
+        let mut other = false;
+        for row in self.rows() {
+            let Some(window) = self.row_shown(row) else {
+                continue;
+            };
+            let Some(named) = self.with_column(window) else {
+                continue;
+            };
+            let offered = |spec: &PanelSpec| self.drawer_offered(window, spec, false);
+            let stored = self.layout(window).and_then(|now| now.drawer.as_deref());
+            let tabs = self.drawers_placed(window);
+            let stands = standing(named, stored, &tabs, offered);
+            let stands = Some((named.id, stands));
+            if let Some(frame) = self.frames.get_mut(&row)
+                && frame.stands != stands
+            {
+                frame.stands = stands;
+                other = true;
+            }
+        }
+        if other {
+            self.owe_attendants();
+        }
+        other
+    }
+
+    /// Which of `drawers`, those [`Session::drawers_offered`] gave, stands open in `window`.
+    pub fn stands_among(&self, window: WindowId, drawers: &[&PanelSpec]) -> Option<&'static str> {
+        let stored = self.layout(window)?.drawer.as_deref();
+        let offered = |spec: &PanelSpec| drawers.iter().any(|drawer| drawer.id == spec.id);
+        let placed = self.drawers_placed(window);
+        match self.with_column(window) {
+            Some(named) => standing(named, stored, &placed, offered),
+            None => (placed.iter())
+                .find(|spec| Some(spec.id) == stored && offered(spec))
+                .map(|spec| spec.id),
+        }
+    }
+
+    /// The width of the open drawer of `window`. The column's is its own, a person's or that of its
+    /// panels: the stored one of a drawer at the left is in every entry, so it says nothing of the
+    /// person's wish.
+    pub fn drawer_width(&self, window: WindowId) -> f64 {
+        let Some(named) = self.with_column(window) else {
+            return (self.layout(window)).map_or(DRAWER_WIDTH[0], |layout| layout.drawer_width);
+        };
+        let form = self.arrangement(window);
+        let entry = form.and_then(|form| form.arrangements.get(named.id));
+        entry
+            .and_then(|entry| entry.column_width)
+            .unwrap_or_else(|| {
+                let wide = self.belonging(named).any(|spec| spec.wide);
+                if wide { COLUMN_WIDE } else { COLUMN_WIDTH[0] }
+            })
+    }
+
+    /// Gives the column of `window` the width `width`, held to its bounds.
+    pub(crate) fn widen_column(&mut self, window: WindowId, width: f64) {
+        let width = clamp(width, COLUMN_WIDTH);
+        if self.drawer_width(window) != width {
+            self.change_named(window, |_, entry| entry.column_width = Some(width));
+        }
+    }
+
+    /// Whether an arrangement by name is in effect for `window`.
+    pub(crate) fn in_named(&self, window: WindowId) -> bool {
+        self.named(window).is_some()
+    }
+
+    /// Keeps the icon of the drawer `id` in the arrangement by name in effect for `window`, or takes
+    /// it away, the other of the two with no `shown`; a drawer taken away closes. Nothing in the usual
+    /// one.
+    pub(crate) fn show_drawer(&mut self, window: WindowId, id: &str, shown: Option<bool>) {
+        let was = self.drawer_shown(window, id);
+        let shown = shown.unwrap_or(!was);
+        let open = (self.layout(window)).is_some_and(|layout| layout.drawer.as_deref() == Some(id));
+        if shown == was && (shown || !open) {
+            return;
+        }
+        self.change_named(window, |named, entry| {
+            named.choose(&mut entry.chosen, id, shown);
+            (entry.layout.drawer).take_if(|open| !shown && open == id);
+        });
+    }
+
+    /// The extension `source` says which of its arrangements `window` has ([`crate::Attending::arrange`]).
+    /// Whether another one is in effect there.
+    pub(super) fn arrange_as(
+        &mut self,
+        window: WindowId,
+        source: &'static str,
+        arrangement: Option<&str>,
+    ) -> bool {
+        if !self.extension_on(source) || self.is_differences(window) {
+            return false;
+        }
+        let own = |named: &&Named| named.source == source;
+        let word = match arrangement {
+            Some(id) => {
+                let named = self.named.iter().filter(own).find(|named| named.id == id);
+                if named.is_none() {
+                    tracing::warn!(
+                        extension = source,
+                        arrangement = id,
+                        "no arrangement it declares"
+                    );
+                    return false;
+                }
+                named.map(|named| named.id)
+            }
+            None => None,
+        };
+        let (shown, now) = (
+            self.shown_tab(window).unwrap_or(window),
+            |session: &Session, tab| session.named(tab).map(|named| named.id),
+        );
+        let before = now(self, shown);
+        match word {
+            Some(id) => _ = self.words.insert(window, id),
+            None => {
+                let said = self.words.get(&window).copied();
+                if (self.named.iter().filter(own)).any(|named| said == Some(named.id)) {
+                    self.words.remove(&window);
+                }
+            }
+        }
+        if shown == window
+            && let Some(frame) = self.frame_mut(window)
+        {
+            frame.panels_of = window;
+        }
+        let other = now(self, shown) != before;
+        self.rearranged |= other;
+        other
+    }
+
+    /// The words of the extension `source` go, in every tab: on again, it speaks anew.
+    pub(super) fn forget_words(&mut self, source: &str) {
+        let own = |id: &&'static str| {
+            (self.named.iter()).any(|named| named.source == source && named.id == *id)
+        };
+        let before = self.words.len();
+        self.words.retain(|_, id| !own(id));
+        self.rearranged |= self.words.len() != before;
+    }
+
+    /// The panels of a window of the system go over to the tab shown there where the tab they go by is
+    /// no more of it or, its panes being others now (`panes`), stands in none. Called by each path that
+    /// changes the panes but X, blinking and the merge of windows, under which nothing moves.
+    ///
+    pub(super) fn panels_follow(&mut self, row: RowId, panes: bool) {
+        let Some(shown) = self.tabs.shown(row) else {
+            return;
+        };
+        if let Some(frame) = self.frames.get_mut(&row)
+            && (self.tabs.of(frame.panels_of) != Some(row)
+                || panes && self.tabs.is_hidden(frame.panels_of))
+        {
+            frame.panels_of = shown;
+        }
+    }
+
+    /// Changes the layout of the panels in effect for `window`, given the registered panels; a change
+    /// becomes what a new window starts with and is marked for the store: of an arrangement by name its
+    /// entry alone, else all but those. A refusal changes nothing.
     pub(crate) fn arrange(
         &mut self,
         window: WindowId,
-        change: impl FnOnce(&mut Arrangement, &[crate::extension::PanelSpec]) -> Result<(), Error>,
+        change: impl FnOnce(&mut PanelLayout, &[PanelSpec]) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let row = self.tabs.of(window);
-        let Some(frame) = row.and_then(|row| self.frames.get_mut(&row)) else {
+        let Some(was) = self.layout(window).cloned() else {
             return Ok(());
         };
-        let mut next = frame.arrangement.clone();
+        let mut next = was.clone();
         change(&mut next, &self.panels)?;
-        if next != frame.arrangement {
-            frame.arrangement = next.clone();
-            self.start = next;
-            self.changed = true;
+        if next == was {
+            return Ok(());
+        }
+        self.change_named(window, |named, entry| {
+            for section in &next.sections {
+                let open = was.section(&section.id).map(|section| section.open);
+                if open != Some(section.open) {
+                    named.choose(&mut entry.chosen, &section.id, section.open);
+                }
+            }
+            entry.layout = next.clone();
+        });
+        if self.named(window).is_none() {
+            if let Some(frame) = self.frame_mut(window) {
+                frame.arrangement.layout = next;
+            }
+            self.hand_on(window);
         }
         Ok(())
     }
+
+    /// Changes the entry of the arrangement by name in effect for `window`, in its frame and in what a
+    /// new window starts with; nothing with the usual one.
+    fn change_named(&mut self, window: WindowId, change: impl FnOnce(&Named, &mut NamedLayout)) {
+        let Some(id) = self.named(window).map(|named| named.id) else {
+            return;
+        };
+        let Some(row) = self.row(window) else {
+            return;
+        };
+        let (Some(named), Some(frame)) = (
+            self.named.iter().find(|named| named.id == id),
+            self.frames.get_mut(&row),
+        ) else {
+            return;
+        };
+        let form = &mut frame.arrangement;
+        let mut entry = (form.arrangements.get(id).cloned()).unwrap_or_else(|| NamedLayout {
+            layout: named.begins.clone(),
+            column_width: None,
+            chosen: BTreeMap::new(),
+        });
+        let was = entry.layout.drawer.clone();
+        change(named, &mut entry);
+        // A command is followed at once: the round settles it only after. Where the one cleared did
+        // not stand, the one that does stays.
+        let stood = frame.stands.filter(|(of, _)| *of == id);
+        let stood = stood.and_then(|(_, stands)| stands);
+        let drawer = &entry.layout.drawer;
+        if *drawer != was && (drawer.is_some() || was.as_deref() == stood) {
+            let stands = entry.layout.drawer.as_deref();
+            let panel = self.panels.iter().find(|p| Some(p.id) == stands);
+            frame.stands = Some((id, panel.map(|panel| panel.id)));
+        }
+        named.keep(form, entry.clone());
+        named.keep(&mut self.start, entry);
+        self.changed = true;
+    }
+
+    /// The form of the window a document stands in, but for the arrangements by name, is what a new
+    /// window starts with, and is marked for the store.
+    fn hand_on(&mut self, window: WindowId) {
+        let Some(form) = self.arrangement(window).cloned() else {
+            return;
+        };
+        let arrangements = std::mem::take(&mut self.start.arrangements);
+        self.start = Arrangement {
+            arrangements,
+            ..form
+        };
+        self.changed = true;
+    }
+
+    /// Shows the toolbar of the window a document stands in or puts it away, the other of the two
+    /// with no `shown`.
+    pub(crate) fn arrange_toolbar(&mut self, window: WindowId, shown: Option<bool>) {
+        let named = self.named(window).is_some();
+        let Some(frame) = self.frame_mut(window) else {
+            return;
+        };
+        let was = frame.arrangement.toolbar;
+        flip(&mut frame.arrangement.toolbar, shown);
+        let now = frame.arrangement.toolbar;
+        if now == was {
+            return;
+        }
+        if named {
+            self.start.toolbar = now;
+            self.changed = true;
+        } else {
+            self.hand_on(window);
+        }
+    }
+
+    /// Brings the layout in effect for `window` back: the usual one to the defaults, one by name to its
+    /// declaration. The toolbar is shown; the other layouts and every setting of the application stay.
+    pub(crate) fn reset_arrangement(&mut self, window: WindowId) {
+        self.arrange_toolbar(window, Some(true));
+        if self.named(window).is_some() {
+            self.change_named(window, |named, entry| {
+                entry.layout = named.begins.clone();
+                entry.column_width = None;
+                entry.chosen.clear();
+            });
+            return;
+        }
+        _ = self.arrange(window, |layout, panels| {
+            *layout = PanelLayout::defaults(panels);
+            Ok(())
+        });
+    }
+
+    /// The drawer open in each layout of the form of `window`, by the arrangement's id, `None` the
+    /// usual one's. One nobody declares stays as it is.
+    pub(super) fn open_drawers(&self, window: WindowId) -> Vec<(Option<&'static str>, String)> {
+        let Some(frame) = self.frame(window) else {
+            return Vec::new();
+        };
+        let form = &frame.arrangement;
+        let usual = form.layout.drawer.clone().map(|open| (None, open));
+        let named = self.named.iter().filter_map(|named| {
+            let entry = form.arrangements.get(named.id)?;
+            Some((Some(named.id), entry.layout.drawer.clone()?))
+        });
+        usual.into_iter().chain(named).collect()
+    }
+
+    /// The tabs in which a drawer open in the layout `of` of `window` ([`Session::open_drawers`]) is
+    /// asked whether its context holds: of the layout in effect those its panels are asked of
+    /// ([`Session::tabs_asked`]), of another the tabs that have it, `window` where none has.
+    pub(super) fn tabs_of_layout(
+        &self,
+        window: WindowId,
+        of: Option<&'static str>,
+    ) -> Vec<WindowId> {
+        let id = |named: Option<&Named>| named.map(|named| named.id);
+        if id(self.named(window)) == of {
+            return self.tabs_asked(window);
+        }
+        let mut tabs = self.tabs(window).to_vec();
+        tabs.retain(|tab| id(self.named_of(*tab)) == of);
+        if tabs.is_empty() {
+            tabs.push(window);
+        }
+        tabs
+    }
+
+    /// Closes the drawer `open` of one layout of `window` ([`Session::open_drawers`]). Of the one in
+    /// effect as [`Session::arrange`] does; of another the closing alone is handed on, where a new
+    /// window would have the same drawer open there.
+    pub(super) fn close_drawer(&mut self, window: WindowId, of: Option<&'static str>, open: &str) {
+        if self.named(window).map(|named| named.id) == of {
+            _ = self.arrange(window, |layout, _| {
+                layout.drawer = None;
+                Ok(())
+            });
+            return;
+        }
+        let Some(row) = self.row(window) else {
+            return;
+        };
+        let forms = (self.frames.get_mut(&row)).map(|frame| &mut frame.arrangement);
+        for form in forms.into_iter().chain([&mut self.start]) {
+            match of {
+                None => _ = (form.layout.drawer).take_if(|drawer| drawer == open),
+                Some(id) => {
+                    let named = self.named.iter().find(|named| named.id == id);
+                    if let (Some(named), Some(mut entry)) = (named, form.arrangements.remove(id)) {
+                        (entry.layout.drawer).take_if(|drawer| drawer == open);
+                        named.keep(form, entry);
+                    }
+                }
+            }
+        }
+        self.changed = true;
+    }
+}
+
+/// Which of `tabs`, the drawers of an arrangement `named` with the column in their order, stands: the
+/// stored one where it is `offered`, else the first offered that the declaration does not hide, so that
+/// one the person brings back takes no other's place; only with none of these the first of all. Each is
+/// asked once, and none after the one found.
+fn standing(
+    named: &Named,
+    stored: Option<&str>,
+    tabs: &[&PanelSpec],
+    offered: impl Fn(&PanelSpec) -> bool,
+) -> Option<&'static str> {
+    let is_stored = |spec: &&&PanelSpec| Some(spec.id) == stored;
+    let rest = || tabs.iter().filter(|spec| !is_stored(spec));
+    (tabs.iter().filter(is_stored))
+        .chain(rest().filter(|spec| named.declares(spec.id)))
+        .chain(rest().filter(|spec| !named.declares(spec.id)))
+        .find(|spec| offered(spec))
+        .map(|spec| spec.id)
 }
 
 /// Whether the picture shown is of the full pass, of what the view asks for and in its inks now.

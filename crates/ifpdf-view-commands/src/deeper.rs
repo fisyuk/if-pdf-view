@@ -28,9 +28,7 @@ use crate::extension::{Content, PagePoint, Text};
 use crate::jobs::{Job, JobError, JobResult, Jobs};
 use crate::registry::{Command, CommandId, Icon, NoOutput, Spec};
 use crate::units::Units;
-use crate::view::{
-    COMPOSITES_KEPT_BYTES, DocumentId, DrawState, Held, MAX_LEVEL, Need, View, apply, ppi_of,
-};
+use crate::view::{COMPOSITES_KEPT_BYTES, DocumentId, DrawState, Held, Need, View, apply, ppi_of};
 use crate::{Error, Registrar};
 
 /// `tool.deeper`: the deeper zoom of a tool, shown all the time the tool is picked.
@@ -226,7 +224,8 @@ impl View {
     /// The times the deeper zoom shows where `most` are asked: the largest whose level is one
     /// the view itself can have; `None` where not even 2 are.
     fn deeper_times(&self, most: u8) -> Option<u8> {
-        let fits = |times: &u8| *times <= most && self.level() * f64::from(*times) <= MAX_LEVEL;
+        let [_, greatest] = self.levels();
+        let fits = |times: &u8| *times <= most && self.level() * f64::from(*times) <= greatest;
         DEEPER_TIMES.into_iter().find(fits)
     }
 

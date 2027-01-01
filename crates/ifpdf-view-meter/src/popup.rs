@@ -3,7 +3,7 @@
 
 use ifpdf_view_extension::{
     Answer, Content, Failure, InkKind, ListedInk, Meter, MeterPrint, Native, PagePoint, Popup,
-    Query, Reach, ReadAt, Reading, Simulation, Text, Unit, Values, apply,
+    Query, Reach, ReadAt, Reading, Simulation, Text, Unit, Values, apply, kinds,
 };
 use ifpdf_view_guests::units::{covered, in_unit, length};
 
@@ -14,14 +14,13 @@ use crate::{METER_POINTS, NEAR, on_surface, out_of_place, shown, shown_area, sho
 const AREA_NEAR: f64 = 6.0;
 /// The most inks of a page whose zeros a point's pop-up lists too.
 const POPUP_INKS: usize = 12;
-/// The pop-up's width for points without their columns, a column's, and its width for an area:
-/// a name of the length of "PANTONE 485 C" is whole, beside a whole sheet's covered area
-/// too.
+/// The pop-up's width for points without their columns, and a column's: a name of the length
+/// of "PANTONE 485 C" is whole, in the width of an area's ([`Popup::long`]) beside a whole sheet's
+/// covered area too.
 const POPUP_NAMES: f64 = 184.0;
 const POPUP_COLUMN: f64 = 52.0;
 /// A column's width beside the column Original, for the longer heads; View's cells take the same.
 pub const POPUP_ORIGINAL: f64 = 72.0;
-const POPUP_AREA: f64 = 352.0;
 /// The most points the pop-up lists with two columns each, in the file and on the print.
 const POPUP_PRINTED: usize = 4;
 
@@ -109,12 +108,7 @@ pub(crate) fn popup(reach: &mut dyn Reach, window: u64) -> Result<Option<Popup>,
         rows.extend(layers_line(&meter));
         rows.extend(reading.and_then(|reading| capped(reading, meter.ppi)));
         rows.extend(given_profile(reach, window)?);
-        return Ok(Some(Popup {
-            rows: Content::List(rows),
-            width: POPUP_AREA,
-            target,
-            clear: vec![target],
-        }));
+        return Ok(Some(Popup::long(Content::List(rows), target)));
     }
     let points = shown(&meter);
     let clear: Vec<[f64; 4]> = points
@@ -193,12 +187,13 @@ fn original<'a>(readings: &[Option<Values>], outcomes: &'a [Outcome]) -> Option<
 }
 
 /// The last line, while an extension's profile is in force in place of the file's: which one the
-/// values are for.
+/// values are for. None under a profile of the picture alone: they are by the file's.
 fn given_profile(reach: &mut dyn Reach, window: u64) -> Result<Option<Content>, Failure> {
     let told = match reach.ask(Query::SimulationProfile { window })? {
         Answer::SimulationProfile(told) => told,
         _ => return Err(out_of_place("simulation_profile")),
     };
+    let told = told.filter(|told| !told.picture_alone);
     let Some(Simulation::Given { name, .. }) = told.map(|told| told.simulation) else {
         return Ok(None);
     };
@@ -391,16 +386,11 @@ fn in_parentheses(text: Text, counted: bool) -> Text {
 
 /// A row of the pop-up.
 fn popup_row(items: Vec<Content>) -> Content {
-    Content::Row {
+    kinds::Row {
         items,
-        selected: false,
-        dimmed: false,
-        tooltip: None,
-        run: None,
-        context: None,
-        tree: None,
-        hover: None,
+        ..Default::default()
     }
+    .into()
 }
 
 /// An ink's swatch and name in the pop-up: the color the person chose, else its own.
@@ -560,18 +550,11 @@ pub fn area_block(
 /// inks added up, the mean of the inks' sum in percent, and its maximum, each with one value and by
 /// its short name; no tooltip, for the pop-up takes no pointer.
 fn total_rows(unit: Unit, reading: &Values) -> Vec<Content> {
-    let row = |label: &str, text: Text, area: Option<Text>| Content::Row {
-        items: vec![
+    let row = |label: &str, text: Text, area: Option<Text>| {
+        popup_row(vec![
             Content::Label(key(&format!("{label}-short"))),
             Content::Meter { text, area },
-        ],
-        selected: false,
-        dimmed: false,
-        tooltip: None,
-        run: None,
-        context: None,
-        tree: None,
-        hover: None,
+        ])
     };
     let area = covered(reading.total_sum, reading.ppi, unit);
     vec![

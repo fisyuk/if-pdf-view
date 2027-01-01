@@ -26,8 +26,8 @@ use ifpdf_view_drawing::{
     WideColor, apply_levels, apply_trial, area_layer, area_planes, cells_area, center_out, cover,
     even_covered, fade_over, faults, fetch, finer, ground_ppi, in_memory, lines_over, lookup,
     mark_over, most_spots, moved, next_window, on_substrate, outline_over, part, picked_tints,
-    print, printed, printed_cells, quick_first, render_around, render_level, render_map,
-    render_missing, simulate, tile_cells, tile_region, trial_levels, trial_split,
+    print, printed, printed_cells, quick_first, render_around, render_awaiting, render_level,
+    render_map, simulate, tile_cells, tile_region, trial_levels, trial_split,
     work::{Budget, Strips, with_call_want, with_strips},
 };
 
@@ -139,8 +139,11 @@ struct Fetched {
     first: bool,
     /// The first job's missing cells not in its call, center-out.
     remaining: Vec<(u32, u32)>,
-    /// The call's cells and its `Render::plates` time; none when nothing was missing.
+    /// The call's cells and its `Render::plates` time; none when nothing was missing, or the tiles next
+    /// to the file ended it.
     call: Option<(Vec<(u32, u32)>, Duration)>,
+    /// The cells a later job has done with: its tiles' and its call's.
+    done: Vec<(u32, u32)>,
     /// The strips the call went in.
     strips: Option<Strips>,
     took: Duration,
@@ -265,7 +268,9 @@ pub(super) fn call_log(value: &(dyn std::any::Any + Send)) -> Option<(CallLog, O
     if let Some(level) = value.downcast_ref::<PrepareDone>() {
         return Some((level.log.clone(), None));
     }
-    if let Some(log) = super::pass::call_log(value).or_else(|| super::sums::call_log(value)) {
+    let differences = || super::differences::call_log(value);
+    let pass = super::pass::call_log(value).or_else(|| super::sums::call_log(value));
+    if let Some(log) = pass.or_else(differences) {
         return Some((log, None));
     }
     value
@@ -454,6 +459,14 @@ impl Session {
         if found.is_none() {
             // Every cell found: the need is complete, its image made at this poll.
             view.in_flight = None;
+            // No job follows to tell the full k: the tiles came with a quick pass, from
+            // next to the file.
+            let full = (view.held.as_ref())
+                .and_then(|held| held.tiles.first())
+                .map(|tile| (page, ppi, need.drawn, ceiling, tile.key.k));
+            if let Some(full) = full {
+                self.record_full_k(window, full);
+            }
             return;
         }
         let found = found.unwrap_or_default();
@@ -598,6 +611,7 @@ impl Session {
                 remaining,
                 area: 0,
                 call: None,
+                done: Vec::new(),
                 strips: None,
                 took: started.elapsed(),
                 started,
@@ -676,6 +690,12 @@ impl Session {
         let k = (held.tiles.iter().map(|tile| tile.key.k)).max();
         let k = k.unwrap_or(need.max_k).min(need.max_k);
         let in_sight = need.cells_of(visible);
+        // A fresh set is drawn anew, whatever lies next to the file.
+        let awaited = if view.fresh.is_some() {
+            Vec::new()
+        } else {
+            held.remaining.clone()
+        };
         let mut request = plates_request(
             need.page,
             need.ppi,
@@ -738,21 +758,33 @@ impl Session {
             let call_start = Instant::now();
             let (answer, strips) = with_call_want(want, || {
                 with_strips(most, || {
-                    render_missing(&cache, render.as_ref(), &document, &request, &cells)
+                    let render = render.as_ref();
+                    render_awaiting(&cache, render, &document, &request, &cells, &awaited)
                 })
             });
-            let (tiles, time) = answer.map_err(|error| match error {
+            let drew = answer.map_err(|error| match error {
                 DrawError::Canceled => JobError::Stopped,
                 error => JobError::Failed(draw_error(&error)),
             })?;
             let grant = ifpdf_view_drawing::work::last_grant();
-            let region = cells_region(&cells, raster);
+            let (tiles, time) = (drew.tiles, drew.took);
+            let strips = strips.filter(|_| drew.call.is_some());
+            let mut done: Vec<(u32, u32)> = (tiles.iter())
+                .map(|tile| (tile.key.column, tile.key.row))
+                .collect();
+            done.extend(drew.call.iter().flatten());
+            // What the engine was asked, by a call the tiles ended too.
+            let asked = (drew.call.clone())
+                .or_else(|| drew.ended.then_some(cells))
+                .unwrap_or_default();
+            let region = cells_region(&asked, raster);
             let boxed = region
                 .and_then(|region| tile_cells(region, raster).ok())
-                .map_or(cells.len(), |boxed| boxed.len());
+                .map_or(asked.len(), |boxed| boxed.len());
             let k = tiles.first().map(|tile| tile.key.k);
             let megapixels = tiles
                 .iter()
+                .take(tiles.len().saturating_sub(drew.came))
                 .map(|tile| {
                     let k = f64::from(tile.key.k.max(1));
                     f64::from(tile.region.width) * f64::from(tile.region.height) * k * k / 1e6
@@ -761,14 +793,17 @@ impl Session {
             let log = CallLog {
                 start: Some(started),
                 end: Some(Instant::now()),
-                missing: Some(cells.len()),
+                missing: Some(asked.len()),
                 missing_area: region.map(|r| u64::from(r.width) * u64::from(r.height)),
-                call_start: (!cells.is_empty()).then_some(call_start),
-                engine: (!cells.is_empty()).then_some(time),
+                call_start: (!asked.is_empty()).then_some(call_start),
+                engine: (!asked.is_empty()).then_some(time),
                 k,
                 region,
                 kept: Some(tiles.len()),
-                dropped: Some(boxed.saturating_sub(cells.len())),
+                dropped: Some(boxed.saturating_sub(asked.len())),
+                came: (drew.came > 0).then_some(drew.came),
+                ended: drew.ended,
+                record_k: drew.ks.map(|(_, record)| record),
                 megapixels,
                 store: before.zip(stats()),
                 grant,
@@ -785,8 +820,9 @@ impl Session {
                 quick,
                 first: false,
                 remaining: Vec::new(),
-                area: cells_area(&cells, raster),
-                call: Some((cells, time)),
+                area: cells_area(&asked, raster),
+                call: drew.call.map(|cells| (cells, time)),
+                done,
                 strips,
                 took: started.elapsed(),
                 started,
@@ -917,9 +953,7 @@ impl Session {
                 // A call of a need left: its tiles wait in the cache.
                 return false;
             };
-            if let Some((cells, _)) = &fetched.call {
-                held.remaining.retain(|cell| !cells.contains(cell));
-            }
+            held.remaining.retain(|cell| !fetched.done.contains(cell));
             held.tiles.extend(fetched.tiles);
             held.calls.extend(call);
             if held.under.is_some() && held.complete() {
@@ -3473,7 +3507,7 @@ impl View {
 
     /// Whether every visible cell is drawn as the full pass draws it, in the present inks: by the
     /// shown image, or by the tile pictures of the newest need.
-    pub(super) fn finished(&self) -> bool {
+    pub(crate) fn finished(&self) -> bool {
         let Some(held) = Session::held_now(self) else {
             return false;
         };
@@ -3549,6 +3583,7 @@ fn show(view: &mut View, image: ViewImage, key: ShownKey, quick: bool) -> Option
     view.stands = false;
     view.shown_k = key.k;
     view.shown_key = Some(key);
+    view.shown_of = None;
     view.shown_treatment = view.treatment.clone();
     if view.in_flight.is_none()
         && view.composing.is_none()

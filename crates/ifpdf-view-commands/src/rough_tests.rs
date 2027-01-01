@@ -902,7 +902,7 @@ fn a_tool_picked_over_the_exact_pass_marks_no_rough_tile() {
 }
 
 /// The exact pass stopped or refused leaves the rough picture, and the status line says that it is
-/// not finished; a stop over the exact picture is one as before.
+/// not finished; a stop over the exact picture stops no drawing and says nothing.
 #[test]
 fn the_status_line_names_an_unfinished_picture() {
     for (mode, _) in MODES {
@@ -939,7 +939,7 @@ fn the_status_line_names_an_unfinished_picture() {
                 bench.drain(&stub);
                 assert_eq!(bench.view().draw_status(), None, "{at}: drawn");
                 bench.session.stop_drawing(window);
-                assert_eq!(bench.view().draw_status(), Some("status-stopped"), "{at}");
+                assert_eq!(bench.view().draw_status(), None, "{at}: nothing was drawn");
             }
         }
     }

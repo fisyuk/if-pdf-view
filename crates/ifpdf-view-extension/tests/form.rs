@@ -307,3 +307,16 @@ fn the_form_has_a_number_of_its_own() {
          raised, a space, and\n{digest}"
     );
 }
+
+/// A raise of the number says what changed: the first section of `CHANGES.md` is of this number.
+#[test]
+fn the_changes_begin_with_this_number() {
+    let changes = include_str!("../CHANGES.md");
+    let first = changes.lines().find_map(|line| line.strip_prefix("## "));
+    assert_eq!(
+        first,
+        Some(interface_text().as_str()),
+        "CHANGES.md tells the makers of extensions what changed: a section for each number, the \
+         newest first, with what was, what is and what to write instead, or that there is nothing to do"
+    );
+}

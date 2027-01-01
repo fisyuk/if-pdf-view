@@ -2,16 +2,16 @@
 //! Document, Ink Details and Fonts, Messages and Timing Summary on the left, the sections Inks and
 //! Layers on the right; the drawer Debug (`debug.rs`) and the section Quality Control
 //! (`quality.rs`) register with them.
-//!
-//!
-//!
+//! Objects has the layers of the document too, but of a drawing of lines. The file
+//! information: the current page's boxes in Pages, the
+//! document's in Document, its inks in Ink Details, its fonts in Fonts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, json};
 
 use ifpdf_view_document::{
-    Applied, Dot, FileInfo, Layers, Node, Origin, Reading, ScreenLabel, info,
+    Applied, Document, Dot, FileInfo, Layers, Node, Origin, Reading, ScreenLabel, info,
 };
 use ifpdf_view_drawing::{CHECKER_CELL, PageBoxes, ShownBox, SubstrateKind};
 use ifpdf_view_extension::Level;
@@ -20,21 +20,24 @@ use crate::Error;
 use crate::WindowId;
 use crate::error::refused_args;
 use crate::extension::{
-    Content, Fact, Hover, Invocation, Lead, Panel, PanelSpec, PanelView, PickOption, Registrar,
-    Text, TreeItem,
+    Content, Fact, Hover, Invocation, Lead, Panel, PanelContext, PanelSpec, PanelView, PickOption,
+    Registrar, Text, TreeItem,
 };
 use crate::info::{BOXES, InfoState, UNITS};
 use crate::inks::{Inks, ShownKind, ValueSource, percent};
 use crate::layers::{
-    LAYER_ALL, LAYER_ALONE, LAYER_CONFIGURATION, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE,
-    ViewLayers, hidden, name, named, path_text,
+    LAYER_ALL, LAYER_ALONE, LAYER_CONFIGURATION, LAYER_FOLD, LAYER_PRINTED, LAYER_SELECT,
+    LAYER_VISIBLE, OUTSIDE, SEVERAL, ViewLayers, ancestors, hidden, name, named, path_of,
+    path_text,
 };
 use crate::registry::Icon;
+use crate::session::objects::{NodeKey, ObjectsView, PageForms, Picked, Seen, folded};
 use crate::session::rows::{Walked, own_rows};
 use crate::shortcuts::{RowId, Shortcuts};
 use crate::texts::TextKey;
 use crate::units;
 use crate::view::View;
+use crate::view_kinds::ViewKind;
 
 pub const OBJECTS: &str = "view.objects";
 pub const PAGES: &str = "view.pages";
@@ -242,14 +245,14 @@ fn inks(cx: &PanelView<'_>) -> Content {
         };
         // The rule, then the kind's source.
         let (source, opacity) = inks.kind_source(&name);
-        let mark = mark.map(|tip| Content::KindMark {
-            kind,
-            tooltip: Text::Join(vec![
+        let mark = mark.map(|tip| {
+            let tooltip = Text::Join(vec![
                 tip,
                 plain(" ("),
                 source_words(source, opacity),
                 plain(")"),
-            ]),
+            ]);
+            Content::from(ViewKind::KindMark { kind, tooltip })
         });
         keys.push(name.clone());
         sorted.push(Content::Row {
@@ -796,7 +799,7 @@ fn substrate_row(view: &View) -> Content {
             ("clear", vec![light, dark, dark, light])
         }
     };
-    Content::SubstrateRow {
+    ViewKind::SubstrateRow {
         colors,
         // The kind by its own text, chosen in the message by `kind` (`substrate-<kind>`).
         label: message("inks-substrate", vec![("kind", kind.to_string())]),
@@ -806,6 +809,7 @@ fn substrate_row(view: &View) -> Content {
             settings: json!({}),
         },
     }
+    .into()
 }
 
 /// A dropped ink row's command: `ink.order.move` to its place after its removal.
@@ -829,6 +833,10 @@ const RING_ICON: Icon = Icon(
 pub const WRONG_ICON: Icon = Icon("M12 4L21 20H3ZM12 10V14.5M12 17V17.5");
 /// Our "differs" mark: a layer prints otherwise than the file's default view.
 const DIFFERS_ICON: Icon = Icon("M12 3L22 20H2ZM12 9V14M12 16V18");
+/// A check mark: the view shows the print state.
+const CHECK_ICON: Icon = Icon("M5 12.5L10 17.5L19 7");
+/// A one in a frame: no other layer is shown.
+const ALONE_ICON: Icon = Icon("M4 4H20V20H4ZM9.5 9.5L12.5 7.5V16.5");
 
 fn run(id: crate::CommandId, settings: serde_json::Value) -> Invocation {
     Invocation {
@@ -845,10 +853,10 @@ fn empty() -> Content {
     }
 }
 
-/// The layers section: the configurations, in a file with
-/// more than its default, "As printed" with the "differs" mark, a hairline, one row per visible
-/// node of the tree (eye, printer, fold, name, lock or ring), "Show all layers"; built from the
-/// file's layers and the view's state only.
+/// The layers section, of a drawing of lines alone: every other
+/// document has its layers in Objects. Their controls
+/// ([`layer_controls`]), a hairline and one row per visible node of the tree; built from the file's
+/// layers and the view's state only.
 fn layers(cx: &PanelView<'_>) -> Content {
     let Some(view) = view(cx).filter(|view| view.document().is_some()) else {
         return Content::Label(key("view-empty"));
@@ -870,22 +878,20 @@ fn layers(cx: &PanelView<'_>) -> Content {
         },
     };
     let state = view.layers();
-    let differs = layers.differs();
     let mut rows = Vec::new();
-    rows.extend(configuration_line(info, picked));
-    rows.extend([printed_row(layers, state, &differs), Content::Rule]);
+    layer_controls(info, layers, state, &mut rows);
     let of = (cx.session(), cx.window());
     rows.push(own_rows(of, (LAYERS, TREE), false, |walked| {
-        let mut tree = Tree {
-            layers,
-            state,
-            page: view.page(),
-            path: Vec::new(),
-            above: Vec::new(),
-            walked,
-        };
-        tree.rows(&layers.tree, None);
+        Tree::new((layers, state), view.page(), None, walked).rows(&layers.tree, None);
     }));
+    Content::List(rows)
+}
+
+/// What stands above the layers: the configurations, in a file with more than its default, "As printed"
+/// with the "differs" mark, "Show all layers" and a hairline.
+fn layer_controls(info: &FileInfo, layers: &Layers, state: &ViewLayers, rows: &mut Vec<Content>) {
+    rows.extend(configuration_line(info, state.configuration()));
+    rows.push(printed_row(layers, state, &layers.differs()));
     rows.push(Content::Toggle {
         label: key("layers-all"),
         on: state.all(),
@@ -893,7 +899,7 @@ fn layers(cx: &PanelView<'_>) -> Content {
         enabled: true,
         hint: None,
     });
-    Content::List(rows)
+    rows.push(Content::Rule);
 }
 
 /// The line "Configuration", `picked` the one
@@ -939,7 +945,7 @@ fn configuration_line(info: &FileInfo, picked: usize) -> Option<Content> {
     })
 }
 
-/// "As printed": selected while the view shows the print state; the "differs" mark while any
+/// "As printed": a check mark while the view shows the print state; the "differs" mark while any
 /// layer prints otherwise than the configuration shown has it.
 fn printed_row(layers: &Layers, state: &ViewLayers, differs: &[usize]) -> Content {
     let names: Vec<String> = differs.iter().map(|item| name(layers, *item)).collect();
@@ -962,9 +968,18 @@ fn printed_row(layers: &Layers, state: &ViewLayers, differs: &[usize]) -> Conten
             level: Level::Note,
         }
     };
+    let check = if state.printed() {
+        Content::Mark {
+            icon: CHECK_ICON,
+            label: key("layers-printed-mark"),
+            level: Level::Note,
+        }
+    } else {
+        empty()
+    };
     Content::Row {
         items: vec![
-            empty(),
+            check,
             Content::Mark {
                 icon: PRINTER_ICON,
                 label: key("layers-prints"),
@@ -973,7 +988,7 @@ fn printed_row(layers: &Layers, state: &ViewLayers, differs: &[usize]) -> Conten
             Content::Label(key("layers-printed")),
             mark,
         ],
-        selected: state.printed(),
+        selected: false,
         dimmed: false,
         tooltip: (!differs.is_empty()).then_some(text),
         run: Some(run(LAYER_PRINTED, json!({}))),
@@ -987,43 +1002,83 @@ fn printed_row(layers: &Layers, state: &ViewLayers, differs: &[usize]) -> Conten
 /// The name of the one long list of Layers and of that of Objects, whatever page or document.
 pub(crate) const TREE: &str = "tree";
 
-/// The layer tree as it is walked once for each refresh.
+/// What a row of a long list of View's own is, for its lasting key: a node of the layer tree by its path,
+/// one of the two rows after it, a form, a repeat by its first copy.
+#[derive(Hash)]
+enum RowOf<'a> {
+    Layer(&'a [usize]),
+    Last(&'static str),
+    Form(NodeKey),
+    Repeat(NodeKey),
+}
+
+/// The layer tree with the forms of the page under the layers they are placed on, as it is walked once
+/// for each refresh.
 struct Tree<'a> {
     layers: &'a Layers,
     state: &'a ViewLayers,
     /// The page shown, from 1.
     page: usize,
+    /// None in the section on the right.
+    forms: Option<&'a FormRows<'a>>,
+    /// The items walked past: one that stands in the tree twice has its forms at its first place.
+    met: HashSet<usize>,
     /// The place of the nodes walked, and the layers above them, the nearest last.
     path: Vec<usize>,
     above: Vec<usize>,
     walked: &'a mut Walked,
 }
 
-impl Tree<'_> {
+impl<'a> Tree<'a> {
+    fn new(
+        (layers, state): (&'a Layers, &'a ViewLayers),
+        page: usize,
+        forms: Option<&'a FormRows<'a>>,
+        walked: &'a mut Walked,
+    ) -> Tree<'a> {
+        Tree {
+            layers,
+            state,
+            page,
+            forms,
+            met: HashSet::new(),
+            path: Vec::new(),
+            above: Vec::new(),
+            walked,
+        }
+    }
+
     /// Walks the rows of `nodes`, the children of the row `parent`, their folded nodes' descendants left
-    /// out, and makes those asked. Whether a layer of them, folded or not, is painted on the page.
+    /// out, and makes those asked; under a layer its sublayers, then its forms. Whether a layer of them,
+    /// folded or not, is painted on the page.
     fn rows(&mut self, nodes: &[Node], parent: Option<u32>) -> bool {
         let mut any = false;
         for (index, node) in nodes.iter().enumerate() {
             self.path.push(index);
-            let folded = (!node.children().is_empty()).then(|| self.state.folded(&self.path));
+            let forms = self.forms_of(node);
+            let inner = !node.children().is_empty() || !forms.is_empty();
+            let folded = inner.then(|| self.state.folded(node, &self.path));
             // A node's row stands before its sublayers' and is made after them.
-            let slot = self.walked.next();
+            let slot = self.walked.next(RowOf::Layer(&self.path));
             if let Node::Layer { item, .. } = node {
                 self.above.push(*item);
             }
             let below = if folded == Some(true) {
-                self.on_page(node.children())
+                self.pass(node.children())
             } else {
                 self.rows(node.children(), Some(slot.index))
             };
+            if let (Some(of), Some(false)) = (self.forms, folded) {
+                let (under, depth) = (Some(slot.index), self.depth() + 1);
+                of.listed(forms, (under, depth), self.walked);
+            }
             if let Node::Layer { .. } = node {
                 self.above.pop();
             }
             let here = below || matches!(node, Node::Layer { item, .. } if self.painted(*item));
             any |= here;
             if slot.asked() {
-                let row = self.row(node, folded, parent, here);
+                let row = self.row(node, folded, parent, here, forms.len());
                 self.walked.put(slot, row);
             }
             self.path.pop();
@@ -1031,10 +1086,80 @@ impl Tree<'_> {
         any
     }
 
+    /// The forms under `node`, one walked just now: those of a layer, at its first place in the tree.
+    fn forms_of(&mut self, node: &Node) -> &'a [usize] {
+        let (Some(forms), Node::Layer { item, .. }) = (self.forms, node) else {
+            return &[];
+        };
+        let layer = self.layers.items.get(*item);
+        layer
+            .filter(|_| self.met.insert(*item))
+            .and_then(|layer| forms.of.groups.layers.get(&layer.id))
+            .map_or(&[][..], Vec::as_slice)
+    }
+
+    /// The rows after the layers, each only where the page has such forms: those on several layers, and
+    /// those outside the layers.
+    fn last_rows(&mut self) {
+        let Some(of) = self.forms else {
+            return;
+        };
+        let groups = &of.of.groups;
+        let several = (SEVERAL, "objects-several", None, &groups.several);
+        let outside = (
+            OUTSIDE,
+            "objects-no-layer",
+            Some("objects-no-layer-tip"),
+            &groups.outside,
+        );
+        for ((node, title, tip, forms), folded) in
+            [several, outside].into_iter().zip(self.state.last_folded)
+        {
+            if forms.is_empty() {
+                continue;
+            }
+            let slot = self.walked.next(RowOf::Last(node));
+            if slot.asked() {
+                let named = match folded {
+                    true => "objects-unfold",
+                    false => "objects-fold",
+                };
+                let fold = Content::Fold {
+                    depth: 0,
+                    folded: Some(folded),
+                    run: Some(run(LAYER_FOLD, json!({ "node": node, "folded": !folded }))),
+                    label: Text::Join(vec![key(named), plain(" "), key(title)]),
+                };
+                let tree = TreeItem {
+                    level: 1,
+                    expanded: Some(!folded),
+                    parent: None,
+                };
+                let count = of.count(forms.len());
+                let row = label_row((key(title), tip.map(key)), fold, count, Some(tree));
+                self.walked.put(slot, row);
+            }
+            if !folded {
+                of.listed(forms, (Some(slot.index), 1), self.walked);
+            }
+        }
+    }
+
+    fn depth(&self) -> u32 {
+        u32::try_from(self.path.len().saturating_sub(1)).unwrap_or(u32::MAX)
+    }
+
     /// The row of `node`, the one walked, under the row `parent`; `here`: a layer of it is painted on
-    /// the page.
-    fn row(&self, node: &Node, folded: Option<bool>, parent: Option<u32>, here: bool) -> Content {
-        let depth = u32::try_from(self.path.len().saturating_sub(1)).unwrap_or(u32::MAX);
+    /// the page; `forms`: how many it has under it.
+    fn row(
+        &self,
+        node: &Node,
+        folded: Option<bool>,
+        parent: Option<u32>,
+        here: bool,
+        forms: usize,
+    ) -> Content {
+        let depth = self.depth();
         let fold = Content::Fold {
             depth,
             folded,
@@ -1053,13 +1178,31 @@ impl Tree<'_> {
         });
         match node {
             Node::Layer { item, .. } => {
-                let absent = self.absent(*item, here);
-                layer_row(self.layers, self.state, *item, fold, tree, absent)
+                let of = LayerRow {
+                    fold,
+                    tree,
+                    count: self.forms.and_then(|of| of.count(forms)),
+                    selected: self.forms.is_some() && self.state.chosen() == Some(*item),
+                    run: self.forms.map(|_| {
+                        let layer = self.layers.id_text(*item);
+                        run(LAYER_SELECT, json!({ "layer": layer }))
+                    }),
+                    hover: None,
+                    absent: absent(
+                        self.layers,
+                        self.state,
+                        self.page,
+                        (*item, here),
+                        &self.above,
+                    ),
+                };
+                layer_row(self.layers, self.state, *item, of)
             }
-            Node::Label { text, .. } => label_row(plain(text.clone()), fold, tree),
+            Node::Label { text, .. } => label_row((plain(text.clone()), None), fold, None, tree),
             Node::Outside { children } => {
                 let n = children.len().to_string();
-                label_row(message("layers-outside", vec![("n", n)]), fold, tree)
+                let title = message("layers-outside", vec![("n", n)]);
+                label_row((title, None), fold, None, tree)
             }
         }
     }
@@ -1068,37 +1211,65 @@ impl Tree<'_> {
         self.layers.painted(item, self.page)
     }
 
-    /// Whether a layer of `nodes` or under them is painted on the page.
-    fn on_page(&self, nodes: &[Node]) -> bool {
-        nodes.iter().any(|node| {
-            matches!(node, Node::Layer { item, .. } if self.painted(*item))
-                || self.on_page(node.children())
-        })
+    /// Goes past `nodes` and all under them, in a folded one: whether a layer of them is painted on the
+    /// page.
+    fn pass(&mut self, nodes: &[Node]) -> bool {
+        let mut any = false;
+        for node in nodes {
+            if let Node::Layer { item, .. } = node {
+                any |= self.painted(*item);
+                self.met.insert(*item);
+            }
+            any |= self.pass(node.children());
+        }
+        any
     }
+}
 
-    /// Why nothing of `item` is on the page as shown:
-    /// neither it nor a layer under it is painted there (`here`), or all it paints there
-    /// stands under a layer above it, the nearest named, that is not shown. None where the page's
-    /// paintings are not known whole.
-    fn absent(&self, item: usize, here: bool) -> Option<Text> {
-        if !self.layers.known(self.page) {
-            return None;
-        }
-        if !here {
-            let page = vec![("page", self.page.to_string())];
-            return Some(message("inks-not-on-page", page));
-        }
-        let hides = |above: &usize| {
-            let counts = self.layers.items.get(*above).is_some_and(|l| l.counts);
-            counts
-                && *above != item
-                && !self.state.shown(self.layers, *above)
-                && self.layers.only_under(item, *above, self.page)
-        };
-        let above = self.above.iter().rev().copied().find(hides)?;
-        let layer = vec![("layer", name(self.layers, above))];
-        Some(message("layers-hidden-with", layer))
+/// Whether a layer of `nodes` or under them is painted on `page`.
+fn on_page(layers: &Layers, nodes: &[Node], page: usize) -> bool {
+    nodes.iter().any(|node| {
+        matches!(node, Node::Layer { item, .. } if layers.painted(*item, page))
+            || on_page(layers, node.children(), page)
+    })
+}
+
+/// Why nothing of a layer is on the page as shown.
+pub(crate) enum Absent {
+    /// Neither it nor a layer under it is painted there.
+    Page(Text),
+    /// All it paints there stands under this layer, which is not shown.
+    With(Text),
+}
+
+/// Why nothing of `item` is on the page as shown:
+/// neither it nor a layer under it is painted there (`here`), or all it paints there
+/// stands under a layer of `above`, the nearest last, that is not shown. None where the page's
+/// paintings are not known whole.
+fn absent(
+    layers: &Layers,
+    state: &ViewLayers,
+    page: usize,
+    (item, here): (usize, bool),
+    above: &[usize],
+) -> Option<Absent> {
+    if !layers.known(page) {
+        return None;
     }
+    if !here {
+        let page = vec![("page", page.to_string())];
+        return Some(Absent::Page(message("inks-not-on-page", page)));
+    }
+    let hides = |above: &usize| {
+        let counts = layers.items.get(*above).is_some_and(|l| l.counts);
+        counts
+            && *above != item
+            && !state.shown(layers, *above)
+            && layers.only_under(item, *above, page)
+    };
+    let above = above.iter().rev().copied().find(hides)?;
+    let layer = vec![("layer", name(layers, above))];
+    Some(Absent::With(message("layers-hidden-with", layer)))
 }
 
 /// The fold triangle's accessible name: "Fold <name>", or "Unfold <name>" while folded; the
@@ -1120,13 +1291,21 @@ fn fold_name(layers: &Layers, node: &Node, folded: bool) -> Text {
     }
 }
 
-/// A label's row: no eye and no printer, dimmed as the secondary text.
-fn label_row(text: Text, fold: Content, tree: Option<TreeItem>) -> Content {
+/// A label's row, `title` and its tooltip: no eye and no printer, dimmed as the secondary text.
+fn label_row(
+    (title, tooltip): (Text, Option<Text>),
+    fold: Content,
+    count: Option<Text>,
+    tree: Option<TreeItem>,
+) -> Content {
+    let mut items = vec![fold, empty(), empty(), Content::Label(title)];
+    items.extend(count.map(cell));
+    items.push(empty());
     Content::Row {
-        items: vec![empty(), empty(), fold, Content::Label(text), empty()],
+        items,
         selected: false,
         dimmed: true,
-        tooltip: None,
+        tooltip,
         run: None,
         context: None,
         tree,
@@ -1135,17 +1314,119 @@ fn label_row(text: Text, fold: Content, tree: Option<TreeItem>) -> Content {
     }
 }
 
-/// A layer's row: the eye (none for an inert layer, dimmed for a locked one), the printer
-/// while it prints, the fold, the name, the lock or the ring; a right click shows it alone; dimmed,
-/// `absent` saying why, while nothing of it is on the page shown.
-fn layer_row(
+/// A word at a row's right end.
+fn cell(text: Text) -> Content {
+    Content::Cells {
+        texts: vec![text],
+        original: false,
+    }
+}
+
+/// What a layer's row is given by the list it stands in.
+pub(crate) struct LayerRow {
+    pub(crate) fold: Content,
+    pub(crate) tree: Option<TreeItem>,
+    pub(crate) count: Option<Text>,
+    pub(crate) selected: bool,
+    /// What a click on it runs; none: it opens or closes it.
+    pub(crate) run: Option<Invocation>,
+    pub(crate) hover: Option<crate::Hover>,
+    pub(crate) absent: Option<Absent>,
+}
+
+/// The row of the layer that is the object `layer`, for an extension's list in the place of Structure, whose
+/// `of` leaves `absent` to this; an empty one where the file has no such layer.
+pub(crate) fn given_layer_row(
+    session: &crate::Session,
+    window: WindowId,
+    layer: [u32; 2],
+    of: LayerRow,
+) -> Content {
+    let layers = session.layers_of(window).and_then(Result::ok);
+    let row = (session.view(window).zip(layers)).and_then(|(view, layers)| {
+        let item = layers.items.iter().position(|item| item.id == layer)?;
+        let (_, absent) = place_of(layers, view.layers(), view.page(), item);
+        let of = LayerRow { absent, ..of };
+        Some(layer_row(layers, view.layers(), item, of))
+    });
+    row.unwrap_or_else(|| Content::Row {
+        items: Vec::new(),
+        selected: false,
+        dimmed: false,
+        tooltip: None,
+        run: None,
+        context: None,
+        tree: None,
+        hover: None,
+        stop: None,
+    })
+}
+
+/// The layers `item` stands under in the tree, the nearest last, and why nothing of it is on `page`.
+fn place_of(
     layers: &Layers,
     state: &ViewLayers,
+    page: usize,
     item: usize,
-    fold: Content,
-    tree: Option<TreeItem>,
-    absent: Option<Text>,
-) -> Content {
+) -> (Vec<usize>, Option<Absent>) {
+    let path = path_of(&layers.tree, item).unwrap_or_default();
+    let mut above = ancestors(&layers.tree, &path);
+    above.reverse();
+    let below = layers.node(&path).map_or(&[][..], Node::children);
+    let here = layers.painted(item, page) || on_page(layers, below, page);
+    let absent = absent(layers, state, page, (item, here), &above);
+    (above, absent)
+}
+
+/// What a layer is, a line each: whether it prints, and the default view where that differs, its
+/// processing step, its lock, the others of its set.
+fn layer_words(layers: &Layers, state: &ViewLayers, item: usize) -> Vec<Text> {
+    let Some(layer) = layers.items.get(item) else {
+        return Vec::new();
+    };
+    let mut prints = vec![key(match (layer.counts, layer.print) {
+        (false, _) => "layers-inert",
+        (true, true) => "layers-prints",
+        (true, false) => "layers-not-printed",
+    })];
+    if layer.counts && layer.print != layer.default {
+        prints.extend([
+            plain(", "),
+            key(match (state.configuration(), layer.default) {
+                (0, true) => "layers-default-on",
+                (0, false) => "layers-default-off",
+                (_, true) => "layers-default-on-configuration",
+                (_, false) => "layers-default-off-configuration",
+            }),
+        ]);
+    }
+    let mut words = vec![Text::Join(prints)];
+    if let Some(step) = &layer.step {
+        words.push(message("layers-step", vec![("step", step.to_string())]));
+    }
+    if layer.locked {
+        words.push(key("layers-locked"));
+    }
+    words.extend(layer_set(layers, item));
+    words
+}
+
+/// That `item` is one of a set, with the others of it.
+fn layer_set(layers: &Layers, item: usize) -> Option<Text> {
+    let others: Vec<String> = layers
+        .sets_of(item)
+        .flat_map(|set| set.iter().copied())
+        .filter(|member| *member != item)
+        .map(|member| name(layers, member))
+        .collect();
+    (!others.is_empty()).then(|| message("layers-set", vec![("others", others.join(", "))]))
+}
+
+/// A layer's row, the same in every list: the fold, the eye (none
+/// for an inert layer, dimmed for a locked one), the printer while it prints, the name, the count, the
+/// mark of one shown alone, the lock or the ring; a right click shows it alone; dimmed, the tooltip saying
+/// why, while it is hidden or nothing of it is on the page shown.
+fn layer_row(layers: &Layers, state: &ViewLayers, item: usize, of: LayerRow) -> Content {
     let Some(layer) = layers.items.get(item) else {
         return empty();
     };
@@ -1175,14 +1456,7 @@ fn layer_row(
         }),
         level: Level::Note,
     };
-    let others: Vec<String> = layers
-        .sets_of(item)
-        .flat_map(|set| set.iter().copied())
-        .filter(|member| *member != item)
-        .map(|member| name(layers, member))
-        .collect();
-    let set =
-        (!others.is_empty()).then(|| message("layers-set", vec![("others", others.join(", "))]));
+    let set = layer_set(layers, item);
     let mark = match (&set, layer.locked) {
         (_, true) => Content::Mark {
             icon: LOCK_ICON,
@@ -1196,123 +1470,483 @@ fn layer_row(
         },
         (None, false) => empty(),
     };
-    let line = || plain("\n");
-    let mut tip = vec![plain(title.clone()), line()];
-    tip.push(key(match (layer.counts, layer.print) {
-        (false, _) => "layers-inert",
-        (true, true) => "layers-prints",
-        (true, false) => "layers-not-printed",
+    let alone = (!state.all() && state.alone() == Some(item)).then(|| key("layers-alone-mark"));
+    let hidden = layer.counts && !on;
+    let dimmed = hidden || of.absent.is_some();
+    let mut tip = vec![plain(title.clone())];
+    let absent = of.absent.map(|(Absent::Page(why) | Absent::With(why))| why);
+    let words = (layer_words(layers, state, item).into_iter())
+        .chain(alone.clone())
+        .chain(hidden.then(|| key("row-hidden")))
+        .chain(absent);
+    for word in words {
+        tip.extend([plain("\n"), word]);
+    }
+    let mut items = vec![of.fold, eye, printer, Content::Label(plain(title))];
+    items.extend(of.count.map(cell));
+    items.extend(alone.map(|label| Content::Mark {
+        icon: ALONE_ICON,
+        label,
+        level: Level::Note,
     }));
-    if layer.counts && layer.print != layer.default {
-        tip.extend([
-            plain(", "),
-            key(match (state.configuration(), layer.default) {
-                (0, true) => "layers-default-on",
-                (0, false) => "layers-default-off",
-                (_, true) => "layers-default-on-configuration",
-                (_, false) => "layers-default-off-configuration",
-            }),
-        ]);
-    }
-    if let Some(step) = &layer.step {
-        let step = message("layers-step", vec![("step", step.to_string())]);
-        tip.extend([line(), step]);
-    }
-    if layer.locked {
-        tip.extend([line(), key("layers-locked")]);
-    }
-    if let Some(set) = set {
-        tip.extend([line(), set]);
-    }
-    let dimmed = absent.is_some();
-    if let Some(absent) = absent {
-        tip.extend([line(), absent]);
-    }
+    items.push(mark);
     Content::Row {
-        items: vec![eye, printer, fold, Content::Label(plain(title)), mark],
-        selected: !state.all() && state.alone() == Some(item),
+        items,
+        selected: of.selected,
         dimmed,
         tooltip: Some(Text::Join(tip)),
-        run: None,
+        run: of.run,
         context: layer
             .counts
             .then(|| run(LAYER_ALONE, json!({ "layer": id }))),
-        tree,
-        hover: None,
+        tree: of.tree,
+        hover: of.hover,
         stop: None,
     }
 }
 
-/// Objects: the page it shows ("Page n of m", none with no document), then by the
-/// reading of its forms: "Reading the forms…", the stop, the failure's reason, one line for no
-/// forms, else the tree, the notes and the selected node's properties
-/// with "Show on Page".
+/// The facts of the layer `item`: its path in the tree, whether it shows, then what its row's tooltip
+/// says.
+fn layer_facts(layers: &Layers, state: &ViewLayers, page: usize, item: usize) -> Vec<Content> {
+    let (above, absent) = place_of(layers, state, page, item);
+    let names: Vec<String> = (above.iter().chain([&item]))
+        .map(|item| name(layers, *item))
+        .collect();
+    let counts = layers.items.get(item).is_some_and(|layer| layer.counts);
+    let (with, page) = match absent {
+        Some(Absent::With(why)) => (Some(why), None),
+        Some(Absent::Page(why)) => (None, Some(why)),
+        None => (None, None),
+    };
+    let shows = match (counts, state.shown(layers, item)) {
+        (false, _) => with,
+        (true, true) => Some(with.unwrap_or_else(|| key("layers-shown"))),
+        (true, false) => Some(key("row-hidden")),
+    };
+    let words = (shows.into_iter())
+        .chain(layer_words(layers, state, item))
+        .chain(page);
+    let path = plain(names.join(" / "));
+    let mut facts = vec![tipped(path.clone(), path)];
+    facts.extend(words.map(Content::Note));
+    facts
+}
+
+/// Objects: the page it shows with the number of layers, those
+/// hidden on it and that the forms are read, which keep their place under both views; then the controls of
+/// the layers and one tree, the layers of the document with the forms of the page under those they are
+/// placed on; the forms alone where the document has no layers, or keeps them in the section on the right;
+/// the stop, the failure's reason or one line for no forms, and the notes; at the foot the facts of the row
+/// chosen, a form's with "Show on Page". In the view Imposition the list is of the repeats with their
+/// copies, and only the page line tells of the layers. An extension's list may stand in the place of
+/// Structure's, its later items at the foot.
 fn objects(cx: &PanelView<'_>) -> Content {
-    use crate::session::objects::ObjectsShown;
+    use crate::session::objects::{ListPlace, OBJECTS_VIEW, ObjectsShown};
     let Some(view) = view(cx).filter(|view| view.document().is_some()) else {
         return Content::Label(key("view-empty"));
     };
-    let mut rows = vec![Content::Label(message(
+    let (session, window) = (cx.session(), cx.window());
+    let way = session.objects_view(window);
+    let structure = way == ObjectsView::Structure;
+    // The extension in the place of the list, asked under Structure alone.
+    let given = structure.then(|| session.in_structure(window)).flatten();
+    let place = session.objects_place(window, given.as_ref().map(|given| given.list.is_some()));
+    let info = match info_state(cx, view) {
+        Some(InfoState::Ready(info)) => Some(info),
+        _ => None,
+    };
+    let aside = session.layers_aside(window);
+    let read = info.filter(|_| !aside);
+    let read = read.map(|info| (info, info.configuration(view.layers().configuration())));
+    let layers = match &read {
+        Some((info, Ok(layers))) if !layers.items.is_empty() => Some((*info, *layers)),
+        _ => None,
+    };
+    let counted = layers.map(|(_, layers)| layers.items.len());
+    // Under Imposition the page line alone tells of them.
+    let (read, layers) = (read.filter(|_| structure), layers.filter(|_| structure));
+    let shown = session.objects_shown(window);
+    let option = |view: ObjectsView| {
+        let name = match view {
+            ObjectsView::Structure => "objects-view-structure",
+            ObjectsView::Imposition => "objects-view-imposition",
+        };
+        let run = objects_run(OBJECTS_VIEW, json!({ "view": view.name() }));
+        (key(name), run)
+    };
+    let switch = Content::Choice {
+        label: key("objects-view"),
+        options: ObjectsView::ALL.map(option).to_vec(),
+        chosen: ObjectsView::ALL.iter().position(|view| *view == way),
+    };
+
+    let mut line = vec![message(
         "status-page",
         vec![
             ("page", view.page().to_string()),
             ("pages", view.pages().to_string()),
         ],
-    ))];
-    let (session, window) = (cx.session(), cx.window());
-    let layout = match session.objects_shown(window) {
-        None => {
-            rows.push(Content::Note(key("objects-none")));
-            return Content::List(rows);
+    )];
+    if let Some(n) = counted {
+        let n = vec![("number", n.to_string())];
+        line.extend([plain(" · "), message("objects-layers", n)]);
+        let (off, known) = session.layers_off_here(window);
+        let id = if known {
+            "objects-layers-hidden"
+        } else {
+            "objects-layers-hidden-unknown"
+        };
+        if off > 0 {
+            line.extend([plain(" · "), message(id, vec![("number", off.to_string())])]);
         }
-        Some(ObjectsShown::Reading) => {
-            rows.push(Content::Label(key("objects-reading")));
-            return Content::List(rows);
-        }
-        Some(ObjectsShown::Stopped) => {
-            rows.push(Content::Note(error_text(&Error::new("job.stopped"))));
-            return Content::List(rows);
-        }
-        Some(ObjectsShown::Failed(error)) => {
-            rows.push(Content::Note(error_text(&error)));
-            return Content::List(rows);
-        }
-        Some(ObjectsShown::Read { layout }) => layout,
-    };
-    if layout.roots.is_empty() {
-        rows.push(Content::Note(key("objects-none")));
     }
+    if matches!(shown, Some(ObjectsShown::Reading)) {
+        line.extend([plain(" · "), key("objects-reading")]);
+    }
+    let head = vec![switch, Content::Whole(Text::Join(line))];
+    let mut rows = Vec::new();
+    if let Some((info, Err(refused))) = &read {
+        let id = match info.report {
+            Err(_) => "layers-info-refused",
+            Ok(_) => "layers-refused",
+        };
+        rows.push(Content::Note(message(id, refused_args(refused))));
+    }
+    if let Some((info, layers)) = layers {
+        layer_controls(info, layers, view.layers(), &mut rows);
+    }
+    if let Some(given) = given {
+        rows.extend(given.before);
+        if let Some(list) = given.list {
+            rows.push(Content::Rows(list));
+            return Content::Parts {
+                head,
+                items: rows,
+                foot: given.after,
+            };
+        }
+    }
+
     let state = session.objects_state_ref(window);
     let unit = view.units();
-    let report = match info_state(cx, view) {
-        Some(InfoState::Ready(info)) => info.report.as_ref().ok(),
-        _ => None,
-    };
+    let report = info.and_then(|info| info.report.as_ref().ok());
     let listed = report.map_or(&[][..], |report| report.data.layers.as_slice());
-    let layers = session.shown_layers(window);
+    let hiding = session.shown_layers(window);
     let hides = |node: &ifpdf_view_qc::layout::Node| {
-        (layers.as_ref()).is_some_and(|shown| hidden(&node.oc, listed, shown))
+        (hiding.as_ref()).is_some_and(|shown| hidden(&node.oc, listed, shown))
     };
-    if !layout.roots.is_empty() {
-        let list = own_rows((session, window), (OBJECTS, TREE), true, |walked| {
-            object_rows(&layout.roots, None, 0, state, unit, &hides, walked);
-        });
-        rows.push(list);
+    let (forms, why) = match shown {
+        Some(ObjectsShown::Read(forms)) => (Some(forms), None),
+        Some(ObjectsShown::Stopped) => (None, Some(error_text(&Error::new("job.stopped")))),
+        Some(ObjectsShown::Failed(error)) => (None, Some(error_text(&error))),
+        Some(ObjectsShown::Reading) => (None, None),
+        None => (None, Some(key("objects-none"))),
+    };
+    // The former page's hold their places while this one's are read.
+    let held = match structure && forms.is_none() {
+        true => session.objects_held(window),
+        false => None,
+    };
+    let picked = state.and_then(|state| state.selected);
+    let seen = (picked.zip(forms)).and_then(|(picked, forms)| forms.seen(way, picked));
+    let selected = seen.and_then(|seen| match seen {
+        Seen::Node(node) => Some(Picked {
+            key: (node.form, node.placement),
+            repeat: false,
+        }),
+        Seen::Repeat(_) => picked,
+    });
+    let nothing = PageForms::default();
+    let form_rows = FormRows {
+        of: forms.or(held.map(|(forms, _)| forms)).unwrap_or(&nothing),
+        toggled: match held {
+            Some((_, toggled)) => Some(toggled),
+            None => state.map(|state| &state.toggled),
+        },
+        unfolded: state.map(|state| &state.unfolded),
+        selected,
+        unit,
+        hides: &hides,
+        late: held.is_some(),
+    };
+    let of = (session, window);
+    if !structure {
+        match forms {
+            Some(forms) if forms.repeats.repeats.is_empty() => {
+                rows.push(Content::Note(key("imposition-none")));
+            }
+            Some(_) => rows.push(own_rows(of, (OBJECTS, TREE), true, |walked| {
+                form_rows.repeats(None, (None, 0), walked);
+            })),
+            None => {}
+        }
+    } else if place == ListPlace::Empty {
+        // Theirs may still come.
+    } else if let Some((_, layers)) = layers {
+        rows.push(own_rows(of, (OBJECTS, TREE), true, |walked| {
+            let shown = (layers, view.layers());
+            let mut tree = Tree::new(shown, view.page(), Some(&form_rows), walked);
+            tree.rows(&layers.tree, None);
+            tree.last_rows();
+        }));
+    } else if let Some(forms) = forms.filter(|forms| !forms.layout.roots.is_empty()) {
+        let roots = &forms.layout.roots;
+        rows.push(own_rows(of, (OBJECTS, TREE), true, |walked| {
+            form_rows.rows(roots, (None, 0), walked);
+        }));
     }
-    object_notes(&layout.notes, &mut rows);
-    let selected = state.and_then(|state| state.selected);
-    let node = selected.and_then(|key| crate::session::objects::find(&layout.roots, key));
-    if let Some(node) = node {
-        rows.push(Content::Rule);
-        rows.extend(object_properties(view, node, unit));
-        rows.push(Content::Button {
-            label: key("objects-show"),
-            run: Invocation::bare(crate::session::objects::OBJECTS_SHOW),
-            enabled: true,
-            tip: None,
+    let own = place == ListPlace::Own;
+    rows.extend(why.filter(|_| own).map(Content::Note));
+    if let Some(forms) = forms.filter(|_| own) {
+        if structure && forms.layout.roots.is_empty() {
+            rows.push(Content::Note(key("objects-none")));
+        }
+        object_notes(&forms.layout.notes, &mut rows);
+    }
+
+    let chosen = view.layers().chosen().zip(layers);
+    let show = || Content::Button {
+        label: key("objects-show"),
+        run: Invocation::bare(crate::session::objects::OBJECTS_SHOW),
+        enabled: true,
+        tip: None,
+    };
+    let mut foot = Vec::new();
+    if let Some((item, (_, layers))) = chosen {
+        foot.extend(layer_facts(layers, view.layers(), view.page(), item));
+    } else if let Some((seen, forms)) = seen.zip(forms) {
+        match seen {
+            Seen::Node(node) => {
+                let copy = forms.copy((node.form, node.placement));
+                foot.extend(copy.filter(|_| !structure).map(copy_place));
+                foot.extend(object_properties(view, node, unit));
+                foot.extend(object_layers(node, listed));
+                foot.extend(hidden_inside(node, &hides));
+            }
+            Seen::Repeat(repeat) => foot.extend(repeat_facts(forms, repeat, unit, listed)),
+        }
+        foot.push(show());
+    } else if !own || rows.iter().any(|item| matches!(item, Content::Rows(_))) {
+        foot.push(Content::Note(key("objects-choose")));
+    }
+    Content::Parts {
+        head,
+        items: rows,
+        foot,
+    }
+}
+
+/// The facts of a form about the layers: those it is placed on, and those of the forms inside it.
+fn object_layers(node: &ifpdf_view_qc::layout::Node, listed: &[info::LayerData]) -> Vec<Content> {
+    use ifpdf_view_qc::layout::{layers_inside, layers_on};
+    let on = layer_names(layers_on(node, listed), listed);
+    let inside = layer_names(layers_inside(node, listed), listed);
+    let on = on.map(|on| whole_value("panel-view-layers", on));
+    let inside = inside.map(|inside| {
+        let tip = key("objects-layers-inside-tip");
+        tipped_value(key("objects-layers-inside"), inside, tip)
+    });
+    on.into_iter().chain(inside).collect()
+}
+
+/// How many of the forms inside `node` the layers shown hide, where it is not hidden itself: a closed copy
+/// has no rows inside it that could be dimmed.
+fn hidden_inside(
+    node: &ifpdf_view_qc::layout::Node,
+    hides: &dyn Fn(&ifpdf_view_qc::layout::Node) -> bool,
+) -> Option<Content> {
+    fn walk(
+        nodes: &[ifpdf_view_qc::layout::Node],
+        hides: &dyn Fn(&ifpdf_view_qc::layout::Node) -> bool,
+    ) -> (usize, usize) {
+        nodes.iter().fold((0, 0), |(hidden, all), node| {
+            let (below, many) = walk(&node.children, hides);
+            (hidden + below + usize::from(hides(node)), all + many + 1)
+        })
+    }
+    let (hidden, all) = if hides(node) {
+        (0, 0)
+    } else {
+        walk(&node.children, hides)
+    };
+    (hidden > 0).then(|| {
+        let tip = key("objects-hidden-inside-tip");
+        tipped_value(key("objects-hidden-inside"), one_of(hidden, all), tip)
+    })
+}
+
+/// "3 of 28".
+fn one_of(n: usize, of: usize) -> Text {
+    message(
+        "objects-copy",
+        vec![("n", n.to_string()), ("of", of.to_string())],
+    )
+}
+
+/// The names of the layers `on`, joined; none for none.
+fn layer_names(
+    on: Vec<ifpdf_view_qc::layout::OnLayer>,
+    listed: &[info::LayerData],
+) -> Option<Text> {
+    let named = |on: &ifpdf_view_qc::layout::OnLayer| {
+        let layer = listed.iter().find(|layer| layer.id == on.layer);
+        let name = layer.and_then(|layer| layer.name.clone());
+        let name = name.unwrap_or_else(|| format!("{} {}", on.layer[0], on.layer[1]));
+        match on.condition {
+            true => message("objects-by-condition", vec![("layer", name)]),
+            false => plain(name),
+        }
+    };
+    let mut words = Vec::new();
+    for on in &on {
+        if !words.is_empty() {
+            words.push(plain(", "));
+        }
+        words.push(named(on));
+    }
+    (!words.is_empty()).then_some(Text::Join(words))
+}
+
+/// The place of a copy in its repeat: "5 of 9, row 2".
+fn copy_place((repeat, place): (&ifpdf_view_qc::layout::Repeat, usize)) -> Content {
+    let set = repeat.sets.first();
+    let mut words = vec![one_of(place + 1, set.map_or(0, |set| set.copies.len()))];
+    // Row by row only in a full lattice, the one that has a step.
+    let across = set
+        .filter(|set| set.step.iter().any(Option::is_some))
+        .and(repeat.across);
+    if let Some(row) = across.and_then(|across| place.checked_div(across as usize)) {
+        let n = (row + 1).to_string();
+        words.extend([plain(", "), message("imposition-row", vec![("n", n)])]);
+    }
+    value_of("imposition-copy", Text::Join(words))
+}
+
+/// The name of one of the things laid on a grid: what its copies share, else the first copy's.
+fn repeat_name(forms: &PageForms, set: &ifpdf_view_qc::layout::Copies) -> Text {
+    let node = set.copies.first().and_then(|first| forms.node(*first));
+    let content = (node.and_then(|node| node.properties.as_ref()))
+        .and_then(|properties| properties.content_name.as_ref());
+    match (content, node) {
+        (Some(content), _) => plain(content.clone()),
+        (None, Some(node)) => object_name(node),
+        (None, None) => key("objects-form"),
+    }
+}
+
+/// The facts of a repeat: its name, its grid and copies; the step; the gaps and the size of a copy, those
+/// of each of the things that lie over each other where they differ; the layers of them all.
+fn repeat_facts(
+    forms: &PageForms,
+    repeat: &ifpdf_view_qc::layout::Repeat,
+    unit: units::Units,
+    listed: &[info::LayerData],
+) -> Vec<Content> {
+    use ifpdf_view_qc::layout::{Copies, OnLayer, Spread, layers_inside, layers_on};
+    const AXES: [&str; 2] = ["imposition-across", "imposition-down"];
+    // Two numbers that are one in the file but for their rounding.
+    let near = |a: f64, b: f64| {
+        Spread {
+            least: a.min(b),
+            greatest: a.max(b),
+        }
+        .even()
+        .is_some()
+    };
+    let Some(first) = repeat.sets.first() else {
+        return Vec::new();
+    };
+    let mut facts = vec![whole_value("objects-name", repeat_name(forms, first))];
+    if let Some((across, down)) = repeat.across.zip(repeat.down) {
+        facts.push(tipped_value(
+            key("imposition-grid"),
+            plain(format!("{across} × {down}")),
+            key("imposition-grid-tip"),
+        ));
+    }
+    let copies = plain(first.copies.len().to_string());
+    facts.push(value_of("imposition-copies", copies));
+
+    let long = |spread: Spread| match spread.even() {
+        Some(even) => {
+            let v = vec![("v", units::length(even, unit))];
+            units::in_unit("objects-length", unit, v)
+        }
+        None => {
+            let ends = vec![
+                ("least", units::length(spread.least, unit)),
+                ("greatest", units::length(spread.greatest, unit)),
+            ];
+            units::in_unit("imposition-range", unit, ends)
+        }
+    };
+    let along = |label: &str, axis: &str| Text::Join(vec![key(label), plain(" "), key(axis)]);
+    for (axis, step) in AXES.into_iter().zip(first.step) {
+        facts.extend(step.map(|step| Content::Value {
+            label: along("imposition-step", axis),
+            value: long(step),
+        }));
+    }
+
+    // Of things whose numbers differ each with its name.
+    let each = |same: bool| match same {
+        true => vec![(first, None)],
+        false => (repeat.sets.iter())
+            .map(|set| (set, Some(repeat_name(forms, set))))
+            .collect::<Vec<(&Copies, Option<Text>)>>(),
+    };
+    let said = |name: Option<Text>, value: Text| match name {
+        Some(name) => Text::Join(vec![name, plain(": "), value]),
+        None => value,
+    };
+    for (at, axis) in AXES.into_iter().enumerate() {
+        let gap = |set: &Copies| set.gap.get(at).copied().flatten();
+        let same = repeat.sets.iter().all(|set| match (gap(set), gap(first)) {
+            (Some(a), Some(b)) => near(a.least, b.least) && near(a.greatest, b.greatest),
+            (a, b) => a == b,
+        });
+        for (set, name) in each(same) {
+            let Some(gap) = gap(set) else { continue };
+            let over = gap.greatest < 0.0 && !near(gap.greatest, 0.0);
+            let (label, gap) = match over {
+                true => {
+                    let (least, greatest) = (-gap.greatest, -gap.least);
+                    ("imposition-overlap", Spread { least, greatest })
+                }
+                // Boxes that touch but for the rounding do not overlap.
+                false if near(gap.least, 0.0) => ("imposition-gap", Spread { least: 0.0, ..gap }),
+                false => ("imposition-gap", gap),
+            };
+            let value = said(name, long(gap));
+            facts.push(tipped_value(
+                along(label, axis),
+                value,
+                key("imposition-gap-tip"),
+            ));
+        }
+    }
+    let same =
+        (repeat.sets.iter()).all(|set| set.size.iter().zip(&first.size).all(|(a, b)| near(*a, *b)));
+    for (set, name) in each(same) {
+        let [w, h] = set.size;
+        let size = units::size(w, h, unit);
+        facts.push(match name {
+            None => value_of("imposition-size", size),
+            name => whole_value("imposition-size", said(name, size)),
         });
     }
-    Content::List(rows)
+
+    let mut on: Vec<OnLayer> = Vec::new();
+    let nodes = (repeat.sets.iter().flat_map(|set| &set.copies)).filter_map(|of| forms.node(*of));
+    for node in nodes {
+        for layer in [layers_on(node, listed), layers_inside(node, listed)].concat() {
+            if !on.contains(&layer) {
+                on.push(layer);
+            }
+        }
+    }
+    facts.extend(layer_names(on, listed).map(|on| whole_value("imposition-layers", on)));
+    facts
 }
 
 /// An Objects command's invocation with its settings.
@@ -1323,58 +1957,197 @@ fn objects_run(id: &str, settings: serde_json::Value) -> Invocation {
     }
 }
 
-/// Walks the rows of `nodes`, the children of the row `parent` (none: the top list), `depth` in, and
-/// makes those asked; a folded node's children left out; one whose form the layers shown
-/// hide, by `hides`, dimmed, its tooltip saying so.
-fn object_rows(
-    nodes: &[ifpdf_view_qc::layout::Node],
-    parent: Option<u32>,
-    depth: u32,
-    state: Option<&crate::session::objects::TreeState>,
+/// The rows of the forms of a page in the tree of Objects.
+struct FormRows<'a> {
+    of: &'a PageForms,
+    /// The nodes whose fold differs from its start.
+    toggled: Option<&'a HashSet<NodeKey>>,
+    /// The repeats unfolded.
+    unfolded: Option<&'a HashSet<NodeKey>>,
+    /// The row chosen, as the view shown has it.
+    selected: Option<Picked>,
     unit: units::Units,
-    hides: &dyn Fn(&ifpdf_view_qc::layout::Node) -> bool,
-    walked: &mut Walked,
-) {
-    for (index, node) in nodes.iter().enumerate() {
-        let folded = (!node.children.is_empty())
-            .then(|| state.map_or_else(|| default_folded(node), |state| state.folded(node)));
-        let slot = walked.next();
-        if slot.asked() {
+    /// Whether the layers shown hide a form: its row is dimmed, its tooltip saying so.
+    ///
+    hides: &'a dyn Fn(&ifpdf_view_qc::layout::Node) -> bool,
+    /// The forms are another page's, whose rows only hold their places.
+    late: bool,
+}
+
+impl FormRows<'_> {
+    /// How many forms stand under a row; none for no form, and while the page's are read.
+    fn count(&self, forms: usize) -> Option<Text> {
+        (forms > 0 && !self.late).then(|| plain(forms.to_string()))
+    }
+
+    /// Walks the rows of the forms of the top level at `indexes`, as [`FormRows::rows`]. Those before the
+    /// next row asked that have nothing in them are counted and not looked at: a page has tens of
+    /// thousands, and the list is walked at each move of the pointer.
+    fn listed(&self, indexes: &[usize], under: (Option<u32>, u32), walked: &mut Walked) {
+        let mut at = 0;
+        while let Some(left) = indexes.get(at..).filter(|left| !left.is_empty()) {
+            let bare = left.iter().take(walked.idle());
+            let bare = bare.take_while(|index| self.of.bare(**index)).count();
+            walked.pass(bare);
+            at += bare;
+            let node = (indexes.get(at)).and_then(|index| self.of.layout.roots.get(*index));
+            if let Some(node) = node {
+                self.form(node, (at, indexes.len()), under, walked);
+            }
+            at += 1;
+        }
+    }
+
+    /// Walks the rows of `nodes`, the children of the row `parent` (none: the top list), `depth` in, and
+    /// makes those asked; a folded node's children left out.
+    fn rows(
+        &self,
+        nodes: &[ifpdf_view_qc::layout::Node],
+        under: (Option<u32>, u32),
+        walked: &mut Walked,
+    ) {
+        for (index, node) in nodes.iter().enumerate() {
+            self.form(node, (index, nodes.len()), under, walked);
+        }
+    }
+
+    /// The row of `node`, the one at `index` of `many`, and those under it.
+    fn form(
+        &self,
+        node: &ifpdf_view_qc::layout::Node,
+        (index, many): (usize, usize),
+        (parent, depth): (Option<u32>, u32),
+        walked: &mut Walked,
+    ) {
+        let of = (node.form, node.placement);
+        let slot = walked.next(RowOf::Form(of));
+        // Nothing stands under a closed copy. Of a form with nothing in it only its row tells of that.
+        let closed = (slot.asked() || !node.children.is_empty())
+            .then(|| self.of.closed(node))
+            .flatten();
+        let opens = closed.is_none() && !node.children.is_empty();
+        let folded = opens.then(|| folded(self.toggled, node));
+        if slot.asked() && !self.late {
             let tree = TreeItem {
                 level: depth + 1,
                 expanded: folded.map(|folded| !folded),
                 parent,
             };
-            let summary = object_summary(node, (index, nodes.len()), unit);
-            let selected =
-                state.is_some_and(|state| state.selected == Some((node.form, node.placement)));
-            walked.put(slot, object_row(node, tree, summary, selected, hides(node)));
+            let summary = match closed {
+                Some(place) => one_of(place.at + 1, place.of),
+                None => object_summary(node, (index, many), self.unit),
+            };
+            let of = Picked {
+                key: of,
+                repeat: false,
+            };
+            let dimmed = (self.hides)(node);
+            walked.put(slot, self.row(of, object_name(node), tree, summary, dimmed));
         }
         if folded == Some(false) {
-            let under = Some(slot.index);
-            object_rows(&node.children, under, depth + 1, state, unit, hides, walked);
+            let under = (Some(slot.index), depth + 1);
+            self.rows(&node.children, under, walked);
         }
+    }
+
+    /// Walks the repeats of Imposition in the copy of another, by the indexes of both, or in none: under
+    /// each its copies, folded at the start, and under a copy the repeats in it.
+    fn repeats(
+        &self,
+        copy: Option<(usize, usize)>,
+        (parent, depth): (Option<u32>, u32),
+        walked: &mut Walked,
+    ) {
+        for (at, repeat) in self.of.repeats_in(copy) {
+            let Some((set, first)) =
+                (repeat.sets.first()).and_then(|set| Some((set, *set.copies.first()?)))
+            else {
+                continue;
+            };
+            let open = self.unfolded.is_some_and(|of| of.contains(&first));
+            let slot = walked.next(RowOf::Repeat(first));
+            if slot.asked() {
+                let tree = TreeItem {
+                    level: depth + 1,
+                    expanded: Some(open),
+                    parent,
+                };
+                let of = Picked {
+                    key: first,
+                    repeat: true,
+                };
+                let grid = repeat.across.zip(repeat.down);
+                let summary = grid_summary(grid, set.copies.len());
+                let mut all = repeat.sets.iter().flat_map(|set| &set.copies);
+                let dimmed = all.all(|of| self.of.node(*of).is_none_or(|node| (self.hides)(node)));
+                let name = repeat_name(self.of, set);
+                walked.put(slot, self.row(of, name, tree, summary, dimmed));
+            }
+            let copies = set.copies.iter().enumerate().filter(|_| open);
+            let parent = Some(slot.index);
+            for (place, of) in copies {
+                let inside = !self.of.repeats_in(Some((at, place))).is_empty();
+                let node = self.of.node(*of).filter(|_| inside);
+                let folded = node.map(|node| folded(self.toggled, node));
+                let slot = walked.next(RowOf::Form(*of));
+                if slot.asked()
+                    && let Some(node) = self.of.node(*of)
+                {
+                    let tree = TreeItem {
+                        level: depth + 2,
+                        expanded: folded.map(|folded| !folded),
+                        parent,
+                    };
+                    let summary = one_of(place + 1, set.copies.len());
+                    let dimmed = (self.hides)(node);
+                    let of = Picked {
+                        key: *of,
+                        repeat: false,
+                    };
+                    walked.put(slot, self.row(of, object_name(node), tree, summary, dimmed));
+                }
+                if folded == Some(false) {
+                    self.repeats(Some((at, place)), (Some(slot.index), depth + 2), walked);
+                }
+            }
+        }
+    }
+
+    /// The row of `of`, named `title`.
+    fn row(&self, of: Picked, title: Text, tree: TreeItem, summary: Text, dimmed: bool) -> Content {
+        object_row(
+            of,
+            title,
+            tree,
+            summary,
+            (self.selected == Some(of), dimmed),
+        )
     }
 }
 
-/// The row of `node` in the tree of Objects.
+/// A row in the tree of Objects: that of a form, or of a repeat.
 fn object_row(
-    node: &ifpdf_view_qc::layout::Node,
+    of: Picked,
+    title: Text,
     tree: TreeItem,
     summary: Text,
-    selected: bool,
-    dimmed: bool,
+    (selected, dimmed): (bool, bool),
 ) -> Content {
     use crate::session::objects::{OBJECTS_FOLD, OBJECTS_HIGHLIGHT, OBJECTS_SELECT};
-    let of = json!({ "form": node.form, "placement": node.placement });
-    let title = object_name(node);
+    let (form, placement) = of.key;
+    let of = match of.repeat {
+        true => json!({ "form": form, "placement": placement, "repeat": true }),
+        false => json!({ "form": form, "placement": placement }),
+    };
     let folded = tree.expanded.map(|expanded| !expanded);
     let fold = Content::Fold {
         depth: tree.level.saturating_sub(1),
         folded,
         run: folded.map(|folded| {
-            let settings =
-                json!({ "form": node.form, "placement": node.placement, "folded": !folded });
+            let mut settings = of.clone();
+            if let Some(settings) = settings.as_object_mut() {
+                settings.insert("folded".to_string(), json!(!folded));
+            }
             objects_run(OBJECTS_FOLD, settings)
         }),
         label: folded.map_or_else(
@@ -1395,14 +2168,7 @@ fn object_row(
         tooltip.extend([plain("\n"), key("objects-hidden")]);
     }
     Content::Row {
-        items: vec![
-            fold,
-            Content::Label(title),
-            Content::Cells {
-                texts: vec![summary],
-                original: false,
-            },
-        ],
+        items: vec![fold, Content::Label(title), cell(summary)],
         selected,
         dimmed,
         tooltip: Some(Text::Join(tooltip)),
@@ -1415,11 +2181,6 @@ fn object_row(
         }),
         stop: None,
     }
-}
-
-/// A node's fold with no tree state yet: a group that is not a grid open, any other folded.
-fn default_folded(node: &ifpdf_view_qc::layout::Node) -> bool {
-    crate::session::objects::TreeState::default().folded(node)
 }
 
 /// A row's name: the name the data gives, else the kind; a copy "Item" with data,
@@ -1445,28 +2206,30 @@ fn object_summary(
     unit: units::Units,
 ) -> Text {
     if let Some(grid) = &node.grid {
-        let copies = grid.copies.to_string();
-        return match (grid.across, grid.down) {
-            (Some(across), Some(down)) => message(
-                "objects-grid",
-                vec![
-                    ("across", across.to_string()),
-                    ("down", down.to_string()),
-                    ("number", copies),
-                ],
-            ),
-            _ => message("objects-copies", vec![("number", copies)]),
-        };
+        return grid_summary(grid.across.zip(grid.down), grid.copies as usize);
     }
     if node.kind == ifpdf_view_qc::layout::Kind::Copy {
         let (index, of) = place;
-        return message(
-            "objects-copy",
-            vec![("n", (index + 1).to_string()), ("of", of.to_string())],
-        );
+        return one_of(index + 1, of);
     }
     let [w, h] = node.size();
     units::size(w, h, unit)
+}
+
+/// "4 × 7, 28 copies", or "28 copies" without its columns and rows.
+fn grid_summary(grid: Option<(u32, u32)>, copies: usize) -> Text {
+    let copies = copies.to_string();
+    match grid {
+        Some((across, down)) => message(
+            "objects-grid",
+            vec![
+                ("across", across.to_string()),
+                ("down", down.to_string()),
+                ("number", copies),
+            ],
+        ),
+        None => message("objects-copies", vec![("number", copies)]),
+    }
 }
 
 /// The parts of the page not read, a note each, the first `TREE_CAP`.
@@ -1715,12 +2478,13 @@ pub(crate) fn error_text(error: &Error) -> Text {
 
 
 fn tipped_value(label: Text, value: Text, tip: Text) -> Content {
+    tipped(Text::Join(vec![label, plain(VALUE_GAP), value]), tip)
+}
+
+/// A line elided at its end, with a tooltip.
+fn tipped(line: Text, tip: Text) -> Content {
     Content::Row {
-        items: vec![Content::Label(Text::Join(vec![
-            label,
-            plain(VALUE_GAP),
-            value,
-        ]))],
+        items: vec![Content::Label(line)],
         selected: false,
         dimmed: false,
         tooltip: Some(tip),
@@ -1860,14 +2624,14 @@ fn pages(cx: &PanelView<'_>) -> Content {
         };
         let title = label(key("pages-title-all"));
         rows.push(Content::Line(Box::new(title), Box::new(rail)));
-        rows.push(Content::Thumbnails(pages));
+        rows.push(ViewKind::Thumbnails(pages).into());
     }
     Content::List(rows)
 }
 
 /// The frame's order of View's own panels, whichever extension registers each: a built-in
 /// extension registers after the core, its panels keep their places ([`Registrar::panel`]).
-pub(crate) const ORDER: [&str; 13] = [
+pub(crate) const ORDER: [&str; 14] = [
     OBJECTS,
     PAGES,
     DOCUMENT,
@@ -1882,8 +2646,23 @@ pub(crate) const ORDER: [&str; 13] = [
     // The Quality Control section over the inks it reads.
     crate::session::quality::QUALITY,
     INKS,
+    // What only one of two files compared has, by the inks shown.
+    crate::session::differences::DIFFERENCES,
     LAYERS,
 ];
+
+/// The drawers of [`ORDER`] that have nothing to show in a file of the kind of `document`, by the
+/// kind and never by what the file holds: the page of a drawing of lines has no forms and no
+/// comments, and pages an extension draws have no fonts either.
+pub(crate) fn nothing_in(document: &Document) -> &'static [&'static str] {
+    if document.format().is_some() {
+        &[OBJECTS, FONTS, ifpdf_view_browse::COMMENTS]
+    } else if document.made().is_some_and(|made| made.lines) {
+        &[OBJECTS, ifpdf_view_browse::COMMENTS]
+    } else {
+        &[]
+    }
+}
 
 /// Registers the core's panels, drawers, then sections, each at its place of [`ORDER`]; the
 /// Document, Fonts and Navigator ones are the built-in extensions'.
@@ -1915,13 +2694,14 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
             content: inks,
         },
         Own {
-            spec: || PanelSpec::side(LAYERS),
+            spec: || PanelSpec::side(LAYERS).when(PanelContext::Drawing),
             content: layers,
         },
     ];
     for panel in panels {
         r.panel(Box::new(panel))?;
     }
+    r.panel(Box::new(crate::session::differences::Section))?;
     r.panel(Box::new(TimingPanel::default()))?;
     r.panel(crate::session::debug::panel())?;
     r.panel(crate::session::quality::panel())
@@ -2095,6 +2875,80 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
             (false, false) => "[ -] ",
         }
     }
+    /// The same of a kind of View's own.
+    fn walk_own(texts: &crate::Texts, own: &crate::Own, pad: &str, out: &mut Vec<String>) {
+        match ViewKind::of(own).expect("a kind of View's") {
+            ViewKind::Thumbnails(pages) => out.extend((1..=pages.shapes.0.len()).map(|page| {
+                let label = message("panel-pages-page", vec![("n", page.to_string())]);
+                format!("{pad}[{}]", text(texts, &label))
+            })),
+            ViewKind::Navigator(page) => out.push(format!("{pad}[page] {:?}", page.sides)),
+            ViewKind::ZoomRow { text: zoom, .. } => {
+                out.push(format!("{pad}- + {}", text(texts, zoom)));
+            }
+            ViewKind::Canvas(p) => out.push(format!("{pad}[canvas {}]", p.id)),
+            ViewKind::SubstrateRow { label, .. } => {
+                out.push(format!("{pad}#- {}", text(texts, label)));
+            }
+            ViewKind::Meter { text: shown, area } => match area {
+                Some(area) => out.push(format!(
+                    "{pad}| {} {}",
+                    text(texts, area),
+                    text(texts, shown)
+                )),
+                None => out.push(format!("{pad}| {}", text(texts, shown))),
+            },
+            ViewKind::Ruler {
+                length, caption, ..
+            } => {
+                out.push(format!("{pad}|-{length:.2}-| {}", text(texts, caption)));
+            }
+            ViewKind::Braille { label, cells } => {
+                // The cells as Unicode braille, an unknown or unsure one in brackets.
+                let cells: String = (cells.iter())
+                    .map(|cell| {
+                        let shown = char::from_u32(0x2800 + u32::from(cell.dots & 0x3f));
+                        let shown = shown.unwrap_or('\u{2800}');
+                        match cell.look {
+                            crate::CellLook::Unknown | crate::CellLook::Unsure => {
+                                format!("[{shown}]")
+                            }
+                            _ => shown.to_string(),
+                        }
+                    })
+                    .collect();
+                out.push(format!("{pad}{cells} {}", text(texts, label)));
+            }
+            ViewKind::Places {
+                depth,
+                turn,
+                near,
+                right,
+                copy,
+                ..
+            } => {
+                let word = |key| format!("[{}]", text(texts, &Text::Key(TextKey::message(key))));
+                let turn = turn.iter().flat_map(|turn| {
+                    [
+                        word("place-previous"),
+                        text(texts, &turn.note()),
+                        word("place-next"),
+                    ]
+                });
+                let zoom = word(crate::viewing::zoom_place_name(*near));
+                let right = right
+                    .iter()
+                    .map(|(label, _)| format!("[{}]", text(texts, label)));
+                let copy = copy.iter().map(|_| word("place-copy"));
+                let buttons: Vec<String> = turn.chain([zoom]).chain(right).chain(copy).collect();
+                let indent = "  ".repeat(usize::from(*depth));
+                out.push(format!("{pad}{indent}{}", buttons.join(" ")));
+            }
+            ViewKind::KindMark { tooltip, .. } => {
+                out.push(format!("{pad}~ {}", text(texts, tooltip)));
+            }
+        }
+    }
     fn walk(texts: &crate::Texts, content: &Content, indent: usize, out: &mut Vec<String>) {
         let pad = " ".repeat(indent);
         match content {
@@ -2107,13 +2961,14 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 ));
             }
             Content::Button { label, .. } => out.push(format!("{pad}[{}]", text(texts, label))),
-            Content::Thumbnails(pages) => out.extend((1..=pages.shapes.0.len()).map(|page| {
-                let label = message("panel-pages-page", vec![("n", page.to_string())]);
-                format!("{pad}[{}]", text(texts, &label))
-            })),
             Content::Tool { label, on, .. } => {
                 let pressed = if *on { "(*)" } else { "( )" };
                 out.push(format!("{pad}{pressed} {}", text(texts, label)));
+            }
+            Content::Parts { head, items, foot } => {
+                for item in [head, items, foot].into_iter().flatten() {
+                    walk(texts, item, indent, out);
+                }
             }
             Content::Link { label, tip, .. } => {
                 let (label, tip) = (text(texts, label), text(texts, tip));
@@ -2203,10 +3058,6 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                         out.push(format!("{pad}<{mark}> {}", text(texts, &tool.label)));
                     }
                 }
-            }
-            Content::Navigator(page) => out.push(format!("{pad}[page] {:?}", page.sides)),
-            Content::ZoomRow { text: zoom, .. } => {
-                out.push(format!("{pad}- + {}", text(texts, zoom)));
             }
             Content::Picture(p) => {
                 let sides = p
@@ -2318,9 +3169,6 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 }
             }
             Content::Swatch { label, .. } => out.push(format!("{pad}# {}", text(texts, label))),
-            Content::SubstrateRow { label, .. } => {
-                out.push(format!("{pad}#- {}", text(texts, label)));
-            }
             Content::Row {
                 items, selected, ..
             } => {
@@ -2357,40 +3205,11 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
             Content::Swatches { label, .. } => {
                 out.push(format!("{pad}## {}", text(texts, label)));
             }
-            Content::Meter { text: shown, area } => match area {
-                Some(area) => out.push(format!(
-                    "{pad}| {} {}",
-                    text(texts, area),
-                    text(texts, shown)
-                )),
-                None => out.push(format!("{pad}| {}", text(texts, shown))),
-            },
             Content::Cells { texts: cells, .. } => {
                 let cells: Vec<String> = cells.iter().map(|cell| text(texts, cell)).collect();
                 out.push(format!("{pad}| {}", cells.join(" ")));
             }
             Content::Rule => out.push(format!("{pad}----")),
-            Content::Ruler {
-                length, caption, ..
-            } => {
-                out.push(format!("{pad}|-{length:.2}-| {}", text(texts, caption)));
-            }
-            Content::Braille { label, cells } => {
-                // The cells as Unicode braille, an unknown or unsure one in brackets.
-                let cells: String = (cells.iter())
-                    .map(|cell| {
-                        let shown = char::from_u32(0x2800 + u32::from(cell.dots & 0x3f));
-                        let shown = shown.unwrap_or('\u{2800}');
-                        match cell.look {
-                            crate::CellLook::Unknown | crate::CellLook::Unsure => {
-                                format!("[{shown}]")
-                            }
-                            _ => shown.to_string(),
-                        }
-                    })
-                    .collect();
-                out.push(format!("{pad}{cells} {}", text(texts, label)));
-            }
             Content::Part { text: name, mark } => {
                 let mark = mark
                     .as_ref()
@@ -2441,39 +3260,12 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                 let buttons: Vec<String> = buttons.collect();
                 out.push(format!("{pad}{indent}{}", buttons.join(" ")));
             }
-            Content::Places {
-                depth,
-                turn,
-                near,
-                right,
-                copy,
-                ..
-            } => {
-                let word = |key| format!("[{}]", text(texts, &Text::Key(TextKey::message(key))));
-                let turn = turn.iter().flat_map(|turn| {
-                    [
-                        word("place-previous"),
-                        text(texts, &turn.note()),
-                        word("place-next"),
-                    ]
-                });
-                let zoom = word(crate::viewing::zoom_place_name(*near));
-                let right = right
-                    .iter()
-                    .map(|(label, _)| format!("[{}]", text(texts, label)));
-                let copy = copy.iter().map(|_| word("place-copy"));
-                let buttons: Vec<String> = turn.chain([zoom]).chain(right).chain(copy).collect();
-                let indent = "  ".repeat(usize::from(*depth));
-                out.push(format!("{pad}{indent}{}", buttons.join(" ")));
-            }
             Content::Under { text, .. } => walk(texts, text, indent, out),
+            Content::Own(own) => walk_own(texts, own, &pad, out),
             Content::Note(note) | Content::Whole(note) => {
                 out.push(format!("{pad}{}", text(texts, note)));
             }
             Content::Warning(note) => out.push(format!("{pad}! {}", text(texts, note))),
-            Content::KindMark { tooltip, .. } => {
-                out.push(format!("{pad}~ {}", text(texts, tooltip)));
-            }
             Content::Facts {
                 name,
                 warn,

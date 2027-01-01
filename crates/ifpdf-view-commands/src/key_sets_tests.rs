@@ -10,7 +10,7 @@ use crate::folder_tests::Folder;
 use crate::jobs::Jobs;
 use crate::keys::{Chord, Platform};
 use crate::layout::Layout;
-use crate::layout::tests::{FRENCH, GERMAN, layout};
+use crate::layout::testing::{FRENCH, GERMAN, layout};
 use crate::{
     Arrangement, HAND, Language, METER, MINIMIZE, MIRROR, MenuId, OVERLAP, Registrar, RowId,
     RunContext, Session, TURN_CLOCKWISE, TextKey, ViewExtension, WIREFRAME, WindowId,

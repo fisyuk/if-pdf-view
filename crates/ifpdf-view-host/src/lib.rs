@@ -10,9 +10,10 @@
 //!
 //!
 //!
-//! - G1, the screen fence: only the Window crate `ifpdf-view` depends, in any way, on the
-//!   toolkit, windowing, graphics, accessibility and menu packages (`masonry*`, `winit`, `wgpu`,
-//!   `vello*`, `muda`, `accesskit*`); every other crate builds and tests with no display.
+//! - G1, the screen fence: only the crates of the window, `ifpdf-view` and `ifpdf-window`, of the page,
+//!   `ifpdf-page`, and of the look with its widgets, `ifpdf-ui`, depend, in any way, on the toolkit,
+//!   windowing, graphics, accessibility and menu packages (`masonry*`, `winit`, `wgpu`, `vello*`,
+//!   `muda`, `accesskit*`); every other crate builds and tests with no display.
 //! - G2, the contract stands alone: `ifpdf-view-host` depends on no engine crate and no other
 //!   crate of View.
 //! - G3, foreign types stay inside: no public item names a type of the toolkit, the graphics
@@ -23,8 +24,8 @@
 //!
 //! The contract holds its version [`CONTRACT`], [`Documents`] with documents named at a version
 //! and their digest, C2's loop [`append_rebuilt`], the host "files on a disk" ([`disk`]), the
-//! test host "in memory" ([`memory`]), the suite ([`suite`]) and the looks at a file that another
-//! program may write ([`watch`]).
+//! test host "in memory" ([`memory`]), the suite ([`suite`]), the looks at a file that another
+//! program may write ([`watch`]) and the files beside one on a disk ([`neighbors`]).
 //!
 //!
 //!
@@ -86,6 +87,7 @@ use sha2::{Digest as _, Sha256};
 
 pub mod disk;
 pub mod memory;
+pub mod neighbors;
 mod resources;
 pub mod suite;
 pub mod watch;

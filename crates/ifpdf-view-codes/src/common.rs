@@ -2,7 +2,7 @@
 //! one thing looks and acts the same in each, an extension's
 //! from outside this repository too.
 
-use ifpdf_view_extension::{self as wire, Content, Failure, Invocation, Text};
+use ifpdf_view_extension::{self as wire, Content, Failure, Invocation, Text, kinds};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -200,7 +200,7 @@ pub fn said(held: &wire::Held, rows: Vec<Content>) -> wire::Tag {
 /// The first line of a pop-up among several: the list's triangle, the type and the content; a
 /// press on it runs `run`.
 pub fn popup_line(text: Text, folded: bool, run: wire::Invocation) -> Content {
-    Content::Row {
+    kinds::Row {
         items: vec![
             Content::Fold {
                 depth: 0,
@@ -208,14 +208,10 @@ pub fn popup_line(text: Text, folded: bool, run: wire::Invocation) -> Content {
                 run: Some(run.clone()),
                 label: key("command-barcodes-popup"),
             },
-            Content::Middle(text),
+            kinds::coded(text),
         ],
-        selected: false,
-        dimmed: false,
-        tooltip: None,
         run: Some(run),
-        context: None,
-        tree: None,
-        hover: None,
+        ..Default::default()
     }
+    .into()
 }

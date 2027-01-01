@@ -5,7 +5,8 @@ use std::fmt;
 /// The side of a tile and of a zone, in pixels, as View's tiles are.
 pub const TILE: u32 = 256;
 
-/// The longest side of a raster, in pixels: 5.5 m at 300 ppi, over the 14,400 points of a PDF page.
+/// The longest side of a raster, in pixels: 5.5 m at 300 ppi, 23.1 m at 72 ppi. A page of a PDF may be
+/// longer by its `/UserUnit` (ISO 32000-2, 7.7.3.3).
 pub const MAX_SIDE: u32 = 1 << 16;
 
 /// Which of the two files.

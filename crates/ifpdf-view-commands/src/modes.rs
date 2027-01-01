@@ -16,6 +16,7 @@ use crate::Text;
 use crate::arrangement::Arrangement;
 use crate::extension::{Content, ModeEntry};
 use crate::keys::Chord;
+use crate::registry::SwitchOf;
 use crate::registry::{Command, CommandId, Icon, MenuId, MenuPlace, NoOutput, Spec, ToolbarPlace};
 use crate::texts::TextKey;
 use crate::view::Outlines;
@@ -29,7 +30,10 @@ pub const WIREFRAME: CommandId = CommandId::new("view.wireframe");
 /// The View menu's group of the modes: after Edge Smoothing's, before All Inks'.
 pub const MODE_GROUP: u16 = 4;
 /// The name of the modes' switch on the toolbar, which a screen reader reads: the View menu's.
-const SWITCH: &str = "menu-view";
+const SWITCH: SwitchOf = SwitchOf {
+    owner: "view",
+    name: "menu-view",
+};
 
 /// Preview's icon: the square and the circle of Wireframe's beside it, both filled, a ring between
 /// them. An icon is stroked alone, so a fill is lines closer than their width.
@@ -115,6 +119,9 @@ impl Session {
     /// Sets a window's mode: from Preview to a mode the page boxes go on;
     /// a mode ends a marking check, and no other; leaving a mode changes nothing else.
     pub(crate) fn set_mode(&mut self, window: WindowId, mode: Mode) {
+        if self.is_differences(window) {
+            return;
+        }
         let check = self.view(window).and_then(|view| view.check);
         if mode != Mode::Preview && check.is_some_and(marking_check) {
             self.set_check(window, None);

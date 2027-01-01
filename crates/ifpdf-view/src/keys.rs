@@ -1,77 +1,21 @@
-//! Keys of the toolkit to View's chords:
-//! a key by the letter or the sign it types, under a layout of another alphabet by its place on the
-//! US one. Primary is Command on macOS and Control elsewhere.
+//! The keys of a window before its widgets and beside them: who has them, what a text does not get, the
+//! menus they open. An event as a chord is of [`crate::key_events`].
 
-use ifpdf_view_commands::{Chord, Invocation, Key, KeyEvent, Layout, Mods, Platform, Shortcuts};
+use ifpdf_view_commands::{Chord, Invocation, Key, Layout, Mods, Platform};
 use masonry::app::{RenderRoot, RenderRootSignal};
 use masonry::core::keyboard::{Code, Key as Logical, KeyState, NamedKey};
 use masonry::core::{ErasedAction, KeyboardEvent, Modifiers, TextEvent, WidgetId};
 use masonry::kurbo::Point;
-use masonry_winit::winit::keyboard::KeyCode;
 
+use crate::content::run_of;
 use crate::help_window::Sheet;
+pub(crate) use crate::key_events::*;
 use crate::view::Tree;
-use crate::widgets::ink_row::InkRow;
+use crate::widgets::list_row::ListRow;
 use crate::widgets::menu_bar::Picked;
 use crate::widgets::picker::Picker;
 use crate::widgets::text_edit::{Borrower, MenuAsked, TextEdit};
 use crate::widgets::tool_menu::{Shown, ToolMenu};
-
-/// The chord and the tool's key event of a key press; `None` for a release or a key View does
-/// not name.
-pub(crate) fn of(event: &KeyboardEvent) -> Option<(Chord, KeyEvent)> {
-    if event.state != KeyState::Down {
-        return None;
-    }
-    let key = key(event)?;
-    let mods = mods(event.modifiers);
-    let text = match &event.key {
-        Logical::Character(text) => text.to_string(),
-        _ => String::new(),
-    };
-    Some((Chord::new(mods, key), KeyEvent { key, mods, text }))
-}
-
-/// The keys a layout moves ([`Layout::keys`]), each with the names winit and the toolkit give its
-/// place: one table for the presses, for the three readings of the layout and for the bench.
-pub(crate) const PLACES: [(Key, KeyCode, Code); 36] = [
-    (Key::Q, KeyCode::KeyQ, Code::KeyQ),
-    (Key::W, KeyCode::KeyW, Code::KeyW),
-    (Key::E, KeyCode::KeyE, Code::KeyE),
-    (Key::R, KeyCode::KeyR, Code::KeyR),
-    (Key::T, KeyCode::KeyT, Code::KeyT),
-    (Key::Y, KeyCode::KeyY, Code::KeyY),
-    (Key::U, KeyCode::KeyU, Code::KeyU),
-    (Key::I, KeyCode::KeyI, Code::KeyI),
-    (Key::O, KeyCode::KeyO, Code::KeyO),
-    (Key::P, KeyCode::KeyP, Code::KeyP),
-    (Key::A, KeyCode::KeyA, Code::KeyA),
-    (Key::S, KeyCode::KeyS, Code::KeyS),
-    (Key::D, KeyCode::KeyD, Code::KeyD),
-    (Key::F, KeyCode::KeyF, Code::KeyF),
-    (Key::G, KeyCode::KeyG, Code::KeyG),
-    (Key::H, KeyCode::KeyH, Code::KeyH),
-    (Key::J, KeyCode::KeyJ, Code::KeyJ),
-    (Key::K, KeyCode::KeyK, Code::KeyK),
-    (Key::L, KeyCode::KeyL, Code::KeyL),
-    (Key::Z, KeyCode::KeyZ, Code::KeyZ),
-    (Key::X, KeyCode::KeyX, Code::KeyX),
-    (Key::C, KeyCode::KeyC, Code::KeyC),
-    (Key::V, KeyCode::KeyV, Code::KeyV),
-    (Key::B, KeyCode::KeyB, Code::KeyB),
-    (Key::N, KeyCode::KeyN, Code::KeyN),
-    (Key::M, KeyCode::KeyM, Code::KeyM),
-    (Key::Minus, KeyCode::Minus, Code::Minus),
-    (Key::Equal, KeyCode::Equal, Code::Equal),
-    (Key::BracketLeft, KeyCode::BracketLeft, Code::BracketLeft),
-    (Key::BracketRight, KeyCode::BracketRight, Code::BracketRight),
-    (Key::Comma, KeyCode::Comma, Code::Comma),
-    (Key::Period, KeyCode::Period, Code::Period),
-    (Key::Slash, KeyCode::Slash, Code::Slash),
-    (Key::Semicolon, KeyCode::Semicolon, Code::Semicolon),
-    (Key::Quote, KeyCode::Quote, Code::Quote),
-    (Key::Backslash, KeyCode::Backslash, Code::Backslash),
-];
 
 /// What a key of the window becomes before anything sees it ([`Presses::own`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,65 +298,9 @@ pub(crate) fn asks_menu_by_return(event: &KeyboardEvent, hotkey: bool) -> bool {
     !hotkey && down && key && held(event) == Modifiers::CONTROL
 }
 
-/// Whether a key press moves the row with the focus a place down (`true`) or up its list,
-/// a held key's repeat too: by the system's own keys for a list put
-/// in order, with exactly their modifiers.
-pub(crate) fn moves_item(event: &KeyboardEvent, platform: Platform) -> Option<bool> {
-    let meant = match platform {
-        Platform::MacOs => Modifiers::CONTROL | Modifiers::META,
-        Platform::Windows => Modifiers::ALT | Modifiers::SHIFT,
-        Platform::Linux => Modifiers::ALT,
-    };
-    if event.state != KeyState::Down || held(event) != meant {
-        return None;
-    }
-    match event.key {
-        Logical::Named(NamedKey::ArrowDown) => Some(true),
-        Logical::Named(NamedKey::ArrowUp) => Some(false),
-        _ => None,
-    }
-}
-
-/// The keys of [`moves_item`], up and down, then the one that opens a row's menu ([`asks_menu`]; on
-/// macOS the one a person has not changed), as `platform` writes them.
-pub(crate) fn item_keys(platform: Platform) -> [String; 3] {
-    let (mods, menu) = match platform {
-        Platform::MacOs => {
-            let mods = Mods {
-                primary: true,
-                control: true,
-                ..Mods::NONE
-            };
-            let control = Mods {
-                control: true,
-                ..Mods::NONE
-            };
-            (mods, Chord::new(control, Key::Enter))
-        }
-        Platform::Windows => {
-            let mods = Mods {
-                alt: true,
-                shift: true,
-                ..Mods::NONE
-            };
-            (mods, Chord::new(Mods::SHIFT, Key::F10))
-        }
-        Platform::Linux => {
-            let mods = Mods {
-                alt: true,
-                ..Mods::NONE
-            };
-            (mods, Chord::new(Mods::SHIFT, Key::F10))
-        }
-    };
-    let chords = [Chord::new(mods, Key::Up), Chord::new(mods, Key::Down), menu];
-    // None of them is a sign of the keyboard's layout.
-    let keys = Shortcuts::default();
-    chords.map(|chord| keys.chord_text(chord, platform))
-}
-
 /// The modifiers held at a press, without the locks: as the keyboard has them, whatever system the
 /// program is made for.
+#[cfg(any(target_os = "macos", test))]
 fn held(event: &KeyboardEvent) -> Modifiers {
     event.modifiers & (Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT | Modifiers::META)
 }
@@ -430,7 +318,7 @@ pub(crate) enum MenuKey {
 
 /// The menu key was pressed ([`asks_menu`]): asks for the menu of the text field with the focus or of
 /// the help page ([`TextMenu::Asked`]), else of the row with the focus, brought into view first
-/// ([`InkRow::ask_menu`]).
+/// ([`ListRow::ask_menu`]).
 pub(crate) fn menu_key(root: &mut RenderRoot) -> MenuKey {
     if lent(root).is_some() {
         return MenuKey::Spent;
@@ -446,11 +334,11 @@ pub(crate) fn menu_key(root: &mut RenderRoot) -> MenuKey {
     let Some(id) = root.focused() else {
         return MenuKey::Nothing;
     };
-    if root.look(id, |widget| widget.downcast::<InkRow>().is_some()) != Some(true) {
+    if root.look(id, |widget| widget.downcast::<ListRow>().is_some()) != Some(true) {
         return MenuKey::Spent;
     }
     crate::frame::Focus::show_widget(root, id);
-    root.edit_widget(id, |mut row| InkRow::ask_menu(&mut row.downcast()));
+    root.edit_widget(id, |mut row| ListRow::ask_menu(&mut row.downcast()));
     MenuKey::Opened
 }
 
@@ -513,7 +401,7 @@ impl TextMenu {
             return Some(TextMenu::Shown);
         }
         let picked = action.downcast_ref::<Picked>()?;
-        Edit::of(&picked.0).map(TextMenu::Picked)
+        Edit::of(run_of(&picked.0)?).map(TextMenu::Picked)
     }
 }
 
@@ -578,83 +466,14 @@ pub(crate) fn undoes(root: &RenderRoot) -> [bool; 2] {
     text.map_or([false; 2], |text| text.undoes())
 }
 
-pub(crate) fn mods(modifiers: Modifiers) -> Mods {
-    let (primary, control) = if cfg!(target_os = "macos") {
-        (modifiers.meta(), modifiers.ctrl())
-    } else {
-        (modifiers.ctrl(), modifiers.meta())
+/// Whether a chord is the key that opens a field's list, Alt+Down: the toolkits' and the systems' usual one ([W3C, ARIA
+/// Authoring Practices, Combobox](https://www.w3.org/WAI/ARIA/apg/patterns/combobox/)).
+pub(crate) fn opens_list(chord: Chord) -> bool {
+    let alt = Mods {
+        alt: true,
+        ..Mods::NONE
     };
-    Mods {
-        primary,
-        shift: modifiers.shift(),
-        alt: modifiers.alt(),
-        control,
-    }
-}
-
-/// The key a release lets go of, whatever is held with it; none for a press.
-pub(crate) fn released(event: &KeyboardEvent) -> Option<Key> {
-    (event.state == KeyState::Up).then(|| key(event)).flatten()
-}
-
-/// The numpad's digits are the top row's where they type: with NumLock off they are Home, an arrow
-/// and so on, by the logical key, and name nothing.
-fn key(event: &KeyboardEvent) -> Option<Key> {
-    if let Some((key, _, _)) = PLACES.iter().find(|(_, _, code)| *code == event.code) {
-        return Some(*key);
-    }
-    let types = matches!(event.key, Logical::Character(_));
-    Some(match event.code {
-        Code::Digit0 => Key::Digit0,
-        Code::Digit1 => Key::Digit1,
-        Code::Digit2 => Key::Digit2,
-        Code::Digit3 => Key::Digit3,
-        Code::Digit4 => Key::Digit4,
-        Code::Digit5 => Key::Digit5,
-        Code::Digit6 => Key::Digit6,
-        Code::Digit7 => Key::Digit7,
-        Code::Digit8 => Key::Digit8,
-        Code::Digit9 => Key::Digit9,
-        Code::Numpad0 if types => Key::Digit0,
-        Code::Numpad1 if types => Key::Digit1,
-        Code::Numpad2 if types => Key::Digit2,
-        Code::Numpad3 if types => Key::Digit3,
-        Code::Numpad4 if types => Key::Digit4,
-        Code::Numpad5 if types => Key::Digit5,
-        Code::Numpad6 if types => Key::Digit6,
-        Code::Numpad7 if types => Key::Digit7,
-        Code::Numpad8 if types => Key::Digit8,
-        Code::Numpad9 if types => Key::Digit9,
-        Code::F1 => Key::F1,
-        Code::F2 => Key::F2,
-        Code::F3 => Key::F3,
-        Code::F4 => Key::F4,
-        Code::F5 => Key::F5,
-        Code::F6 => Key::F6,
-        Code::F7 => Key::F7,
-        Code::F8 => Key::F8,
-        Code::F9 => Key::F9,
-        Code::F10 => Key::F10,
-        Code::F11 => Key::F11,
-        Code::F12 => Key::F12,
-        Code::ArrowLeft => Key::Left,
-        Code::ArrowRight => Key::Right,
-        Code::ArrowUp => Key::Up,
-        Code::ArrowDown => Key::Down,
-        Code::PageUp => Key::PageUp,
-        Code::PageDown => Key::PageDown,
-        Code::Home => Key::Home,
-        Code::End => Key::End,
-        Code::Space => Key::Space,
-        Code::Enter | Code::NumpadEnter => Key::Enter,
-        Code::Escape => Key::Escape,
-        Code::Tab => Key::Tab,
-        Code::Backspace => Key::Backspace,
-        Code::Delete => Key::Delete,
-        Code::NumpadSubtract => Key::Minus,
-        Code::NumpadAdd => Key::Equal,
-        _ => return None,
-    })
+    chord == Chord::new(alt, Key::Down)
 }
 
 #[cfg(test)]
@@ -711,6 +530,164 @@ mod tests {
         // The menu's two items: the text as before the cut, then as after it.
         assert_eq!(done(Edit::Undo, "").0, "cd");
         assert_eq!(done(Edit::Redo, "").0, "");
+    }
+
+    /// The menu of the right button in a box: the press on the selection keeps it, elsewhere it
+    /// moves the caret, on the padding too; whatever closes the menu, the text, its selection and the focus
+    /// stand, and the menu is gone. What an input method tells of a focus just given closes nothing.
+    #[test]
+    fn the_menu_of_a_text_in_a_box() {
+        use ifpdf_ui::testing::rect_in;
+        use masonry::core::{
+            Ime, NewWidget, PointerButton, PointerButtonEvent, PointerEvent, PointerState,
+            TextEvent,
+        };
+        use masonry::dpi::PhysicalPosition;
+        use masonry::kurbo::Point;
+        use masonry_testing::{PRIMARY_MOUSE, TestHarness, TestHarnessParams};
+
+        use super::{Edit, TextMenu, edit};
+        use crate::widgets::text_edit::{Borrower, TextBox, TextEdit};
+        use crate::widgets::tool_menu::ToolMenu;
+
+        type Lines = Vec<(String, bool)>;
+        type Bench = TestHarness<TextBox>;
+        // A key by its place alone: a menu asks for no more.
+        let key = |harness: &mut Bench, code: Code| {
+            let event = KeyboardEvent {
+                code,
+                ..KeyboardEvent::default()
+            };
+            harness.process_text_event(TextEvent::Keyboard(event));
+        };
+        let clicked = |harness: &mut Bench, at: Point, button: PointerButton, count: u8| {
+            let state = PointerState {
+                position: PhysicalPosition::new(at.x, at.y),
+                count,
+                ..PointerState::default()
+            };
+            let event = PointerButtonEvent {
+                pointer: PRIMARY_MOUSE,
+                button: Some(button),
+                state,
+            };
+            harness.process_pointer_event(PointerEvent::Down(event.clone()));
+            harness.process_pointer_event(PointerEvent::Up(event));
+        };
+        let (shell, _) = crate::menu::tests::shell();
+        let field = TextBox::new(NewWidget::new(TextEdit::new("ab дом"))).boxed();
+        // Room for a press outside the menu.
+        let params = TestHarnessParams::size_and_padding((400, 300), 4);
+        let mut harness =
+            TestHarness::create_with(crate::testing::default_property_set(), field, params);
+        let id = harness.root_widget().children()[0].id();
+        let text = harness.make_dyn_tag_for_widget(id);
+        harness.focus_on(text);
+        assert!(harness.render_root().focus_on(None));
+        let open = |harness: &Bench| -> Option<Lines> {
+            let text = harness.get_widget(text);
+            let lent = text.downcast::<TextEdit>().expect("our text").lent()?;
+            let Borrower::Menu(menu) = lent else {
+                panic!("{lent:?}");
+            };
+            let menu = harness.get_widget_with_id(menu);
+            let menu = menu.downcast::<ToolMenu>().expect("the menu");
+            let lines = menu.inner().lines().into_iter();
+            Some(lines.map(|(title, on)| (title.to_string(), on)).collect())
+        };
+        // The right button at a point, and what the window does of it.
+        let right = |harness: &mut Bench, at: Point| {
+            clicked(harness, at, PointerButton::Secondary, 1);
+            while let Some((action, widget)) = harness.pop_action_erased() {
+                if let Some(TextMenu::Asked(at)) = TextMenu::of(&action) {
+                    let root = harness.render_root();
+                    crate::menu::open_on_text(root, (widget, at), true, &shell, Platform::Linux);
+                }
+            }
+            // The harness hears what the root asks for: the subwindow, below a copy.
+            harness.edit_root_widget(|_| {});
+        };
+        let now = |harness: &Bench| {
+            let text = harness.get_widget(text);
+            let text = text.downcast::<TextEdit>().expect("our text");
+            let focused = harness.focused_widget_id() == Some(text.id());
+            ((text.text(), text.at()), focused)
+        };
+        let lines = |lit: [bool; 4]| -> Option<Lines> {
+            let titles = ["Cut", "Copy", "Paste", "Select All"].map(str::to_string);
+            Some(titles.into_iter().zip(lit).collect())
+        };
+        let box_id = harness.root_id();
+        let whole = rect_in(&harness, box_id);
+        let word = Point::new(40.0, 14.0);
+
+        // On the padding, the field without the focus: the caret at the nearest point of the text.
+        let padding = Point::new(whole.x0 + 1.0, whole.y0 + 1.0);
+        assert!(!rect_in(&harness, id).contains(padding));
+        right(&mut harness, padding);
+        assert_eq!(open(&harness), lines([false, false, true, true]));
+        assert!(now(&harness).1, "the focus in the text");
+        assert_eq!(now(&harness).0.1, (0, 0));
+        key(&mut harness, Code::Escape);
+        assert_eq!(open(&harness), None);
+
+        // On the selection.
+        clicked(&mut harness, word, PointerButton::Primary, 2);
+        let selected = now(&harness);
+        assert_eq!(selected.0.1, (3, 9), "the word");
+        while harness.pop_action_erased().is_some() {}
+        for close in ["pick", "Escape", "outside", "window"] {
+            right(&mut harness, word);
+            assert_eq!(open(&harness), lines([true; 4]), "{close}");
+            harness.process_text_event(TextEvent::Ime(Ime::Disabled));
+            harness.process_text_event(TextEvent::Ime(Ime::Enabled));
+            assert!(open(&harness).is_some(), "{close}: an input method");
+            // The paste key, and as it comes under Wayland, where the toolkit has no clipboard.
+            for text in ["x", ""] {
+                let paste = TextEvent::ClipboardPaste(text.to_string());
+                harness.process_text_event(paste);
+                assert!(open(&harness).is_some(), "{close}: the paste key {text:?}");
+                assert_eq!(now(&harness), selected, "{close}: the paste key {text:?}");
+            }
+            match close {
+                "pick" => {
+                    for code in [Code::ArrowDown, Code::ArrowDown, Code::Enter] {
+                        key(&mut harness, code);
+                    }
+                    let (action, _) = harness.pop_action_erased().expect("a pick");
+                    let Some(TextMenu::Picked(picked)) = TextMenu::of(&action) else {
+                        panic!("{action:?}");
+                    };
+                    assert_eq!(picked, Edit::Copy);
+                    let root = harness.render_root();
+                    assert!(edit(root, picked, || None));
+                    harness.edit_root_widget(|_| {});
+                    assert_eq!(harness.clipboard_contents(), "дом");
+                }
+                "Escape" => key(&mut harness, Code::Escape),
+                "outside" => {
+                    let outside = Point::new(390.0, 290.0);
+                    clicked(&mut harness, outside, PointerButton::Primary, 1);
+                }
+                _ => {
+                    harness.process_text_event(TextEvent::WindowFocusChange(false));
+                }
+            }
+            assert_eq!(open(&harness), None, "{close}");
+            assert_eq!(now(&harness), selected, "{close}");
+            harness.process_text_event(TextEvent::WindowFocusChange(true));
+            let left = harness.pop_action_erased();
+            assert!(left.is_none(), "{close}: {left:?}");
+        }
+
+        // Beside it, on the first letters.
+        right(&mut harness, Point::new(whole.x0 + 8.0, word.y));
+        assert_eq!(open(&harness), lines([false, false, true, true]));
+        let (state, focused) = now(&harness);
+        assert!(
+            focused && state.1.0 == state.1.1 && state.1.0 <= 2,
+            "{state:?}"
+        );
     }
 
     /// the menu key of macOS where the system has none of its own. Defects: Control+Return taken
@@ -968,5 +945,59 @@ mod tests {
             }
         }
         assert_eq!(boxes, []);
+    }
+
+
+
+    #[test]
+    fn f11_and_f12_are_the_users_keys() {
+        use ifpdf_view_commands::{INK_ALL, Invocation, RowId, TURN_CLOCKWISE, UNITS};
+
+        use crate::frame::tests::inks_bench;
+        use crate::testing::{Bench, chord_strokes};
+
+        let press = |bench: &mut Bench, keys: &str| -> Vec<Invocation> {
+            for event in chord_strokes(Chord::read(keys).expect("a chord")) {
+                bench.key_event(event);
+            }
+            bench.ran()
+        };
+        // The toolkit's inspector tints the widget the pointer comes over.
+        let picture = |bench: &mut Bench| {
+            bench.harness.mouse_move((10.0, 10.0));
+            bench.harness.mouse_move((600.0, 400.0));
+            bench.harness.render()
+        };
+        let (mut bench, _file) = inks_bench(1200, 750);
+        bench.ran();
+        let before = picture(&mut bench);
+        for keys in ["F11", "F12"] {
+            assert_eq!(press(&mut bench, keys), [], "{keys}");
+            assert!(picture(&mut bench) == before, "{keys} changed the picture");
+        }
+
+        let given = [
+            ("F9", TURN_CLOCKWISE.as_str()),
+            ("F11", UNITS.as_str()),
+            ("Shift+F12", INK_ALL.as_str()),
+        ];
+        for (keys, command) in given {
+            crate::shortcuts_tests::give(&mut bench, &RowId::command(command), keys);
+        }
+        for (keys, command) in given {
+            let ran = press(&mut bench, keys);
+            let ran: Vec<_> = ran.iter().map(|run| run.id.as_str()).collect();
+            assert_eq!(ran, [command], "{keys}");
+        }
+
+        // F10 opens the bar's first menu.
+        press(&mut bench, "F10");
+        assert!(crate::frame::lists(&bench.harness, &bench.state), "no menu");
+        let open = picture(&mut bench);
+        for (keys, _) in given {
+            assert_eq!(press(&mut bench, keys), [], "{keys} behind a menu");
+        }
+        assert!(crate::frame::lists(&bench.harness, &bench.state), "no menu");
+        assert!(picture(&mut bench) == open, "behind a menu");
     }
 }

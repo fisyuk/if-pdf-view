@@ -12,34 +12,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::widgets::compare_bar::{ButtonShown, CompareAct, CompareShown};
-use crate::widgets::notice::NoticeShown;
-use crate::widgets::tab_row::{TabAct, TabShown, TabsShown};
+use ifpdf_page::over::OverPage;
+pub(crate) use ifpdf_page::shown::{Linked, Shown};
 use ifpdf_view_commands::display::DisplayColor;
 use ifpdf_view_commands::jobs::{JobHandle, Jobs, Wake};
 use ifpdf_view_commands::timing::Graphics;
 use ifpdf_view_commands::{
-    Aim, Arrangement, BACK, Button, CatchWork, Chord, CommandId, Content, DEEPER_ICON, DeeperShown,
+    Aim, Arrangement, BACK, Button, CanvasParts, CatchWork, Chord, CommandId, Content, DEEPER_ICON,
     Display, DocumentId, Error, FilePermission, FileStatus, HAND, Hands, Icon, Invocation, Key,
     KeyEvent, Language, Layout, MAX_LEVEL, MIN_LEVEL, MIRROR, MenuEntry, Mods, NavigatorAct,
-    Orientation, PAGE_FIELD, PAN, PLACE_NEXT, PLACE_PREVIOUS, PagePoint, PageSheet, PanelPlace,
-    PanelView, Periods, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply,
-    RunContext, SMOOTHING, Session, Shortcuts, Sign, SurfacePoint, TAB_BLINK, TAB_SWAP,
-    TOOL_DEEPER, TOOL_PICK, TabRowId, Tag, Text, TextKey, Texts, Tool, ToolContext, ToolView,
+    PAGE_FIELD, PAN, PANE_CLOSE, PANES, PLACE_NEXT, PLACE_PREVIOUS, PagePoint, PanelLayout,
+    PanelPlace, PanelView, Periods, PointerEvent, PointerKind, PointerShape, Registrar, Reply,
+    RunContext, SMOOTHING, Session, Shortcuts, SurfacePoint, SwitchOf, TAB_BLINK, TAB_DIFFERENCES,
+    TAB_SWAP, TOOL_DEEPER, TOOL_PICK, TabRowId, Text, TextKey, Texts, Tool, ToolContext, ToolView,
     ToolbarPlace, UNITS, UNITS_FIELD, Units, WHEEL_NOTCH, WINDOW_COMPARISON_BAR, WINDOW_DRAWER,
     WindowId, WindowRequest, ZOOM_FIELD, ZOOM_FIT, ZOOM_NATURAL, ZOOM_PIXELS, ZOOM_SET, Zoom,
-    path_refused, visible_drawers, visible_sections,
+    path_refused, visible_sections,
 };
-use ifpdf_view_drawing::{Own, Render, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage};
+use ifpdf_view_drawing::{Own, Render, TILE_CACHE_BYTES, TileCache, TileStore};
 use serde_json::json;
 
 use crate::hold::Pointer;
 use crate::menu::{Item, Menu, Platform, plain_title};
 use crate::picker::{Form, OwnSwatch, PickerInput, PickerShown, PickerState, Step};
 use crate::platform::alt_hold::AltHold;
-use crate::pointer::Look;
 use crate::store::{Store, Unread, Writer};
-use crate::widgets::chain::Linked;
+use crate::view::Tree;
+use crate::widgets::compare_bar::{ButtonShown, CompareAct, CompareShown, PanesShown};
+use crate::widgets::notice::NoticeShown;
+use crate::widgets::panes::{HeadAct, HeadShown};
+use crate::widgets::tab_row::{TabAct, TabId, TabShown, TabsShown};
 
 #[path = "groups.rs"]
 pub(crate) mod groups;
@@ -109,6 +111,9 @@ pub(crate) enum Input {
     CloseNotice,
     /// Why a field did not take the text typed into it.
     Refused(Error),
+    /// A press that a canvas over the page took: it makes its pane the active one, and that is
+    /// all.
+    CanvasPressed,
     /// What a row under the pointer runs as the pointer comes onto it and goes off: as `Run`, but no
     /// command of the person's, so the status bar keeps the word of a save.
     Hover(Invocation),
@@ -128,6 +133,8 @@ pub(crate) enum Input {
     Tab(TabAct),
     /// What was done with the comparison bar.
     Compare(CompareAct),
+    /// What was done with the head of a pane, whose document gets it.
+    Head(HeadAct),
     /// The Linux bar's pick: as a native menu's item, by [`Shell::menu`].
     Menu(Invocation),
     /// The color picker's input: never a command.
@@ -155,6 +162,16 @@ pub(crate) enum Input {
 }
 
 impl Input {
+    /// Whether it makes the pane it is given in the active one: all but the area, a move, the wheel and
+    /// the end of a press.
+    pub(crate) fn activates(&self) -> bool {
+        match self {
+            Input::Area { .. } => false,
+            Input::Pointer(event) => event.kind == PointerKind::Down,
+            _ => true,
+        }
+    }
+
     /// Whether it is a click, or a key that does the same: the frame round the place shown last goes
     /// with it. The second press of a double click belongs to its first.
     fn clicks(&self) -> bool {
@@ -164,6 +181,7 @@ impl Input {
             | Input::Hover(_)
             | Input::Near(_)
             | Input::RowsNear(_)
+            | Input::CanvasPressed
             | Input::Again { .. } => false,
             Input::Pointer(event) => event.kind == PointerKind::Down,
             _ => true,
@@ -263,87 +281,6 @@ pub(crate) fn orientation_check(
     }
 }
 
-/// What the main view shows of a window, taken after every change.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Shown {
-    /// Whether a document is open in the window.
-    pub document: bool,
-    /// The status line: page, zoom, the profile the colors are seen by, the drawing state, the message.
-    pub status: String,
-    /// The bytes of the status line told in the color of a warning.
-    pub status_warning: Option<Range<usize>>,
-    /// The window's last message, as text; empty if none.
-    pub message: String,
-    /// The command for a terminal that mends what the message tells.
-    pub command: Option<String>,
-    /// The pictures, bottom first: the shown image alone
-    /// once it is on screen; while tiles are missing, a coarser level under the tiles in.
-    pub pictures: Vec<Arc<ViewImage>>,
-    /// The view's ppi, and the page's sheet at it, which all of the page stands by, a picture at
-    /// another ppi too; `None`: the page's exact sides.
-    pub ppi: u32,
-    pub sheet: Option<PageSheet>,
-    /// The page is of lines alone: its picture shows pixel for pixel, but where it is finer
-    /// than the window's pixels.
-    pub lines: bool,
-    pub finer: bool,
-    /// Logical pixels per point.
-    pub scale: f64,
-    /// The top left corner of the box the page shows as, in the area, logical pixels.
-    pub origin: [f64; 2],
-    /// How the page is shown.
-    pub orientation: Orientation,
-    /// The page's sides in points, and its color before a picture comes.
-    pub page: Option<[f64; 2]>,
-    pub paper: [u8; 3],
-    /// The page's frame with its copies while it is repeated, points from the page's top left; the
-    /// color of the seam lines while they are shown.
-    pub stage: Option<[f64; 4]>,
-    pub seams: Option<[u8; 3]>,
-    /// Where the seam lines stand, upright then level, points from the page's top left: the own
-    /// frame's edges and its neighbors' within an overlap, none across an axis that does not
-    /// repeat.
-    pub seam_places: [Vec<f64>; 2],
-    /// While the staggered cut is in effect and the seam lines are shown, the cut they follow in
-    /// place of the frame's edges.
-    pub seam_cut: Option<std::sync::Arc<ifpdf_view_drawing::Cut>>,
-    /// The own frame's sides in the hand, drawn under the pointer at once while the picture
-    /// and the stage of their frame come: the frame, points from the page's top left, and the
-    /// sides taken, left, top, right and bottom as the window shows them.
-    pub side: Option<([f64; 4], [bool; 4])>,
-    /// The sides a press at the pointer would take, with none in the hand, drawn wide: the
-    /// frame, points from the page's top left, and those sides. A move of the pointer repaints.
-    pub lit: Option<([f64; 4], [bool; 4])>,
-    /// The area the session knows: width and height in logical pixels, the display scale.
-    pub area: (f64, f64, f64),
-    /// The current page's boxes, while they are shown over it; the crop box alone while the page is
-    /// shown past it and the boxes are not.
-    pub boxes: Option<ifpdf_view_drawing::PageBoxes>,
-    /// The window's unit of length, the boxes' sizes in it.
-    pub units: ifpdf_view_commands::Units,
-    /// The page shown, from 1, and its default user space to the shown box.
-    pub page_number: usize,
-    pub device: Option<[f64; 6]>,
-    /// The active tool's overlay.
-    pub overlay: Vec<ifpdf_view_commands::Mark>,
-    /// The box the active tool keeps over the document.
-    pub popup: Option<Popup>,
-    /// The boxes beside what the active tool found: the same `Arc` while
-    /// nothing in them changes.
-    pub tags: Option<Arc<[Tag]>>,
-    /// The signs at the page that stand, the triangle and the wrench.
-    pub signs: [Option<Sign>; 2],
-    /// The sign of a linked window.
-    pub linked: Option<Linked>,
-    /// The deeper zoom beside the pointer, while it is open.
-    pub deeper: Option<DeeperShown>,
-    /// The pointer's look over the surface.
-    pub look: Look,
-    /// While the window waits for its level past the mark's first 0.3 s, the share of it done,
-    /// 0 to 1: the page area dimmed under the mark.
-    pub preparing: Option<f64>,
-}
-
 /// A button of the toolbar: a command's or a tool's.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ToolbarItem {
@@ -359,10 +296,19 @@ pub(crate) struct ToolbarItem {
     /// Not enabled, the button shows at half opacity and takes no press.
     ///
     pub enabled: bool,
-    /// One of a switch's buttons, which stand side by side: the switch's name.
-    pub switch: Option<String>,
+    /// Its words in place of the icon while the toolbar has the room.
+    pub word: Option<String>,
+    /// One of a switch's buttons, which stand side by side.
+    pub switch: Option<SwitchShown>,
     /// Its rank among the switch's buttons, 0 with no switch.
     pub rank: u8,
+}
+
+/// A switch of the toolbar: which one, and its name for a screen reader.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SwitchShown {
+    pub of: SwitchOf,
+    pub name: String,
 }
 
 /// An entry of the toolbar, in the order of the places: a block's label, a button, the units, the
@@ -427,12 +373,12 @@ pub(crate) fn saved_text(texts: &Texts, language: &Language, name: &str) -> Stri
 /// The zoom text of a percent of the real size (`View::percent`): the status line's and the zoom
 /// field's, "157 %".
 pub(crate) fn zoom_text(texts: &Texts, language: &Language, percent: f64) -> String {
-    let percent = percent.round();
+    let percent = ifpdf_view_commands::units::percent(percent);
     texts
         .get(
             language,
             &TextKey::message("status-zoom"),
-            &[("percent", format!("{percent}"))],
+            &[("percent", percent)],
         )
         .unwrap_or_default()
 }
@@ -443,6 +389,8 @@ pub(crate) struct StripItem {
     pub id: &'static str,
     pub icon: Icon,
     pub title: String,
+    /// What its tab is called in a column; none: its title.
+    pub word: Option<String>,
     pub open: bool,
     pub run: Invocation,
 }
@@ -515,12 +463,19 @@ pub(crate) struct FrameShown {
     /// The comparison bar under it.
     pub compare: Option<CompareShown>,
     pub strip: Vec<StripItem>,
+    /// The drawers stand in a column at the right of the page, with tabs in place of the strip.
+    pub column: bool,
+    /// The width of the open drawer, before it yields to the window.
+    pub drawer_width: f64,
     pub drawer: Option<PanelShown>,
     /// The heading of the drawer, by its text key, the last press of a sign at the page asked for,
     /// and the count of such presses: another count scrolls the drawer to it.
     pub heading: Option<(&'static str, u64)>,
     pub sections: Vec<PanelShown>,
-    pub arrangement: Arrangement,
+    /// The toolbar is shown; its entries are `toolbar`.
+    pub toolbar_shown: bool,
+    /// The layout of the panels in effect.
+    pub arrangement: PanelLayout,
     /// The menus of the window, drawn by the in-window bar on Linux.
     pub menus: Vec<Menu>,
     /// The color picker open in the window, not in a panel's own.
@@ -665,6 +620,8 @@ pub(crate) struct Shell {
     /// next ones: a passing error must not lose them.
     recent_kept: Vec<ifpdf_view_commands::RecentChange>,
     session: Session,
+    /// The parts of the canvases of the panels.
+    canvases: CanvasParts,
     jobs: Jobs,
     tools: HashMap<WindowId, Box<dyn Tool>>,
     /// The tools a pick set aside, by window and id, each with its state: a return to one finds
@@ -843,6 +800,7 @@ impl Shell {
             });
             session.set_reclaim(Some(reclaim));
         }
+        let canvases = registrar.canvas_parts(jobs.waker());
         let mut shell = Shell {
             name: name.to_string(),
             copied: None,
@@ -859,6 +817,7 @@ impl Shell {
             recent_file: None,
             recent_kept: Vec::new(),
             session,
+            canvases,
             jobs,
             tools: HashMap::new(),
             kept: HashMap::new(),
@@ -1060,6 +1019,27 @@ impl Shell {
         self.session.set_layout(layout);
     }
 
+    /// The canvases of a window after its refresh: the new ones get their parts, and the parts called
+    /// from outside are told. The parts whose place is gone go.
+    pub(crate) fn tend_canvases(
+        &self,
+        tree: &mut impl Tree,
+        canvases: impl IntoIterator<Item = masonry::core::WidgetId>,
+    ) {
+        self.tend_canvases_by(tree, canvases, &crate::canvas::Pressing::default());
+    }
+
+    /// [`Shell::tend_canvases`] of a document window, whose canvas over the page may have a press.
+    pub(crate) fn tend_canvases_by(
+        &self,
+        tree: &mut impl Tree,
+        canvases: impl IntoIterator<Item = masonry::core::WidgetId>,
+        pressing: &crate::canvas::Pressing,
+    ) {
+        self.canvases.settle(&self.session);
+        crate::canvas::tend(tree, canvases, &self.canvases, self.platform, pressing);
+    }
+
     pub(crate) fn session(&self) -> &Session {
         &self.session
     }
@@ -1189,6 +1169,18 @@ impl Shell {
     /// The same of the list of licenses ([`crate::licenses`]).
     pub(crate) fn set_licenses(&mut self, present: bool) {
         self.session.set_licenses(present);
+    }
+
+    /// The file at `path` is added to `document`, over which `window` asked for it.
+    pub(crate) fn add_file(
+        &mut self,
+        window: WindowId,
+        document: &ifpdf_view_commands::Source,
+        path: std::path::PathBuf,
+    ) {
+        if let Err(error) = self.session.add_file(window, document, path, &self.jobs) {
+            self.refuse(window, error);
+        }
     }
 
     /// A command refused in `window`, or a failure found after its round:
@@ -1474,21 +1466,35 @@ impl Shell {
                 session.close_window(*window);
             }
         });
-        for window in windows {
-            self.tools.remove(window);
-            self.kept.retain(|(w, _), _| w != window);
-            self.openings.remove(window);
-            self.logged.remove(window);
-            self.to_screen.remove(window);
-            self.pickers.remove(window);
-            self.headings.remove(window);
-            self.lent.remove(window);
-        }
+        self.forget_closed();
         self.wake_if_due();
         // Files opened together with this window's are told of in the next round.
         if !self.together.is_empty() {
             (self.jobs.waker())();
         }
+    }
+
+    /// Drops what is kept by window of each the session has no more: closed here, or by the session,
+    /// which closes the tab Differences with its link or one of its files.
+    fn forget_closed(&mut self) {
+        let open = self.session.windows();
+        self.tools.retain(|window, _| open.contains(window));
+        self.kept.retain(|(window, _), _| open.contains(window));
+        self.openings.retain(|window, _| open.contains(window));
+        self.logged.retain(|window, _| open.contains(window));
+        self.to_screen.retain(|window, _| open.contains(window));
+        self.pickers.retain(|window, _| open.contains(window));
+        self.headings.retain(|window, _| open.contains(window));
+        self.lent.retain(|window, _| open.contains(window));
+    }
+
+    /// Whether anything is kept of `window`.
+    #[cfg(test)]
+    pub(crate) fn keeps(&self, window: WindowId) -> bool {
+        self.tools.contains_key(&window)
+            || self.kept.keys().any(|(of, _)| *of == window)
+            || self.logged.contains_key(&window)
+            || self.headings.contains_key(&window)
     }
 
     /// The part of the tab Controls pressed in the Settings window, the mouse's where `mouse`: a
@@ -1683,8 +1689,7 @@ impl Shell {
 
     /// Whether a document window is empty: it shows no document, and none is being opened in it.
     pub(crate) fn is_empty(&self, window: WindowId) -> bool {
-        let shows = |view: &ifpdf_view_commands::View| view.document().is_some() || view.opening();
-        !self.session.view(window).is_some_and(shows)
+        self.session.is_empty(window)
     }
 
     /// Whether a held key gives `chord` again: of the commands only one that
@@ -1733,7 +1738,7 @@ impl Shell {
         let run = run.filter(|run| !pressed || run.id != TOOL_PICK.as_str());
         if let Some(run) = run.cloned() {
             let swaps = run.id == TAB_SWAP.as_str() && !self.of_menu(chord);
-            let (since, left) = (Instant::now(), self.session.shown_tab(window));
+            let (since, left) = (Instant::now(), self.session.swaps_from(window));
             self.run(window, run);
             if swaps {
                 self.swap_hold = left.and_then(|left| {
@@ -1782,7 +1787,7 @@ impl Shell {
         };
         let late = at.saturating_duration_since(held.since) > SWAP_TAP;
         let stands = self.session.shown_tab(held.left) == Some(held.shown);
-        late && stands && self.session.turn(held.left)
+        late && stands && self.session.glance(held.left)
     }
 
     /// The press came in another window of the program, and so will its release: a swap by it is a
@@ -2146,6 +2151,7 @@ impl Shell {
         }
         match input {
             Input::Open => self.run(window, Invocation::bare(ifpdf_view_commands::OPEN.as_str())),
+            Input::CanvasPressed => {}
             Input::CloseNotice => self.session.close_file_strip(window),
             Input::Copy(text) => self.copied = Some(text),
             Input::Area {
@@ -2185,6 +2191,7 @@ impl Shell {
             }
             Input::Tab(act) => self.tab(window, act),
             Input::Compare(act) => self.compare(window, act),
+            Input::Head(act) => self.head(window, act),
             Input::Menu(invocation) => self.menu(window, invocation),
             Input::Navigate(act) => {
                 // From the view as it is: moves may come faster than the window is refreshed.
@@ -2543,6 +2550,16 @@ impl Shell {
         self.aimed(window)
     }
 
+    /// The window of `was` has another active one: what is told of its focus and its hands is of that
+    /// one from now on, and a version that waited for the hands may come, for `was` can stay in sight
+    /// in a pane.
+    pub(crate) fn turned_from(&mut self, was: WindowId) {
+        self.focus_lost(was);
+        if self.session.set_hands(was, Hands::Off) {
+            self.owe();
+        }
+    }
+
     /// The event loop woke from waiting.
     pub(crate) fn woke(&mut self, at: Instant) {
         self.woke = Some(at);
@@ -2870,7 +2887,7 @@ impl Shell {
     fn tab(&mut self, window: WindowId, act: TabAct) {
         let bare = |id: CommandId| Invocation::bare(id.as_str());
         match act {
-            TabAct::Show(tab) => self.run(window, crate::menu::front(tab)),
+            TabAct::Show(tab) => self.run(window, crate::menu::front(WindowId(tab.0))),
             TabAct::Place(tab, at) => {
                 let to = serde_json::json!({ "tab": tab.0, "to": tab.0, "at": at });
                 let id = ifpdf_view_commands::TAB_MOVE.as_str();
@@ -2878,12 +2895,17 @@ impl Shell {
             }
             // The driver's, which knows the windows of the system.
             TabAct::Away(..) => {}
-            TabAct::Close(tab) => self.run(tab, bare(ifpdf_view_commands::CLOSE_WINDOW)),
-            TabAct::CloseOthers(tab) => {
-                self.run(tab, bare(ifpdf_view_commands::TAB_CLOSE_OTHERS));
+            TabAct::Close(tab) => {
+                self.run(WindowId(tab.0), bare(ifpdf_view_commands::CLOSE_WINDOW))
             }
+            TabAct::CloseOthers(tab) => {
+                self.run(WindowId(tab.0), bare(ifpdf_view_commands::TAB_CLOSE_OTHERS));
+            }
+            TabAct::New => self.run(window, bare(ifpdf_view_commands::TAB_NEW)),
             TabAct::Menu(tab, at) => {
-                let name = self.document_name(tab).unwrap_or(&self.name).to_string();
+                let tab = WindowId(tab.0);
+                let name = self.document_name(tab).map(str::to_string);
+                let name = name.unwrap_or_else(|| self.nameless(tab));
                 let (at, entries) = (at_box(at), crate::menu::tab_entries());
                 self.open_menu(window, at, Some(Text::Plain(name)), entries);
                 if let Some(menu) = self.menus.get_mut(&window) {
@@ -2912,56 +2934,160 @@ impl Shell {
             text.unwrap_or(key.id)
         };
         let pair = self.session.blinking(window);
+        let panes = self.session.panes(window);
         let tab = |tab: &WindowId| {
             let own = names.iter().find(|(id, _)| id == tab);
             let name = own.map(|(_, name)| name.clone()).unwrap_or_default();
-            let whole = self.document_name(*tab).unwrap_or(&self.name);
+            let whole = self.document_name(*tab).unwrap_or(&name);
             let document = self.session.view(*tab).and_then(|view| view.document());
             let path = document.and_then(|id| self.session.source_path(id));
             let folder = path.and_then(|path| path.parent());
             TabShown {
-                document: *tab,
-                tip: match folder {
+                document: TabId(tab.0),
+                tip: match folder.filter(|_| !self.session.is_differences(*tab)) {
                     Some(folder) => format!("{whole}\n{}", folder.display()),
-                    None => whole.to_string(),
+                    None => self.title_name(*tab).unwrap_or_else(|| whole.to_string()),
                 },
                 close: text("tabs-close", &[("name", name.clone())]),
                 name,
                 shown: *tab == window,
-                selected: *tab == window || pair.is_some_and(|pair| pair.contains(tab)),
+                paned: panes.contains(tab),
+                selected: panes.contains(tab) || pair.is_some_and(|pair| pair.contains(tab)),
             }
         };
+        let new = self.said(&TextKey::command_title(ifpdf_view_commands::TAB_NEW));
+        let keys = self.session.shortcuts();
+        let chord = keys.of_command(ifpdf_view_commands::TAB_NEW.as_str());
+        let new_tip = chord.map_or_else(
+            || new.clone(),
+            |chord| {
+                let chord = keys.chord_text(chord, self.platform);
+                text("frame-tooltip", &[("title", new.clone()), ("chord", chord)])
+            },
+        );
         TabsShown {
             tabs: tabs.iter().map(tab).collect(),
             name: text("tabs-name", &[]),
             all: text("tabs-all", &[]),
+            new,
+            new_tip,
         }
     }
 
-    /// The comparison bar of `window`: while the tab shown is linked with another of the
-    /// window and the setting is on. `tooltip` writes a command's title and key.
+    /// The heads of the panes of `window`, from the left; none of one pane.
+    pub(crate) fn heads(&self, window: WindowId) -> Vec<HeadShown> {
+        let panes = self.session.panes(window);
+        if panes.len() < 2 {
+            return Vec::new();
+        }
+        let tabs = self.tabs_shown(window).tabs;
+        let text = |id| {
+            let key = TextKey::message(id);
+            let texts = self.registrar.text_tables();
+            let text = texts.get(&self.session.language(), &key, &[]);
+            text.unwrap_or(key.id)
+        };
+        let head = |pane: &WindowId| {
+            let tab = tabs.iter().find(|tab| tab.document == TabId(pane.0))?;
+            Some(HeadShown {
+                name: tab.name.clone(),
+                tip: Some(tab.tip.clone()),
+                active: tab.shown,
+                alone: text("pane-alone"),
+                close: text("pane-close"),
+            })
+        };
+        panes.iter().filter_map(head).collect()
+    }
+
+    /// What was done with the head of the pane of `window`.
+    fn head(&mut self, window: WindowId, act: HeadAct) {
+        match act {
+            HeadAct::Active => {
+                self.session.turn(window);
+            }
+            HeadAct::Alone => {
+                let settings = serde_json::json!({ "count": 1, "tab": window.0 });
+                self.run(window, crate::menu::run(PANES.as_str(), settings));
+            }
+            HeadAct::Close => {
+                let settings = serde_json::json!({ "tab": window.0 });
+                self.run(window, crate::menu::run(PANE_CLOSE.as_str(), settings));
+            }
+        }
+    }
+
+    /// The pane of `window` was pressed while that of `was` was the active one: it is from now on
+    /// (P.7). A plain Space or Alt held at the press goes along, for the lent Hand is used just now.
+    pub(crate) fn press_in(&mut self, was: WindowId, window: WindowId) {
+        let held = self.lent.get_mut(&was).map_or((false, false), |lent| {
+            (
+                std::mem::take(&mut lent.space),
+                std::mem::take(&mut lent.alt),
+            )
+        });
+        let lent = self.lent.entry(window).or_default();
+        (lent.space, lent.alt) = held;
+        if lent.space && lent.hand.is_none() {
+            lent.hand = self.registrar.make_tool(HAND);
+        }
+        self.session.turn(window);
+    }
+
+    /// Whether the comparison bar of `window` stands: a tab in one of its panes is
+    /// linked with another of the window, and the setting is on.
+    pub(crate) fn compares(&self, window: WindowId) -> bool {
+        let (session, tabs) = (&self.session, self.session.tabs(window));
+        let mut panes = session.panes(window).iter();
+        let linked = |pane: &WindowId| {
+            let with = session.linked_with(*pane);
+            session.can_link(*pane)
+                && with
+                    .iter()
+                    .any(|tab| tabs.contains(tab) && session.can_link(*tab))
+        };
+        session.comparison_bar() && panes.any(linked)
+    }
+
+    /// The comparison bar of `window` ([`Shell::compares`]). `tooltip` writes a command's title and
+    /// key.
     fn compare_shown(
         &self,
         window: WindowId,
         tooltip: &dyn Fn(&str, Option<Chord>) -> String,
     ) -> Option<CompareShown> {
-        if !self.session.comparison_bar() {
+        if !self.compares(window) {
             return None;
         }
-        self.session.other_of(window)?;
         let language = self.session.language();
         let text = |key: TextKey, args: &[(&'static str, String)]| {
             let texts = self.registrar.text_tables();
             texts.get(&language, &key, args).unwrap_or(key.id)
         };
+        let other = self.session.other_of(window).is_some();
         let button = |id: CommandId, on: bool| {
             let title = text(TextKey::command_title(id), &[]);
             ButtonShown {
                 title: tooltip(&title, self.session.shortcuts().of_command(id.as_str())),
                 note: text(TextKey::command_description(id), &[]),
                 on,
+                able: other,
             }
         };
+        let (count, most) = (
+            self.session.panes(window).len(),
+            self.session.tabs(window).len(),
+        );
+        let mut at = 0;
+        let panes = crate::menu::PANES_TEXTS.map(|id| {
+            at += 1;
+            ButtonShown {
+                title: text(TextKey::message(id), &[]),
+                note: text(TextKey::command_description(PANES), &[]),
+                on: at == count,
+                able: at <= most,
+            }
+        });
         let every = self.session.blink_every();
         let seconds = [("seconds", (f64::from(every) / 1000.0).to_string())];
         Some(CompareShown {
@@ -2969,11 +3095,16 @@ impl Shell {
             buttons: [
                 button(TAB_SWAP, false),
                 button(TAB_BLINK, self.session.blinking(window).is_some()),
+                button(TAB_DIFFERENCES, self.session.differences_seen(window)),
             ],
             every,
             seconds: text(TextKey::message("compare-seconds"), &seconds),
             speed: text(TextKey::message("menu-blink-speed"), &[]),
             speed_tip: text(TextKey::message("compare-speed-tip"), &seconds),
+            panes: PanesShown {
+                name: text(TextKey::command_title(PANES), &[]),
+                buttons: panes,
+            },
         })
     }
 
@@ -2983,6 +3114,11 @@ impl Shell {
         match act {
             CompareAct::Swap => self.run(window, bare(TAB_SWAP)),
             CompareAct::Blink => self.run(window, bare(TAB_BLINK)),
+            CompareAct::Differences => self.run(window, bare(TAB_DIFFERENCES)),
+            CompareAct::Panes(count) => {
+                let settings = serde_json::json!({ "count": count });
+                self.run(window, crate::menu::run(PANES.as_str(), settings));
+            }
             CompareAct::Every(every) => {
                 let settings = serde_json::json!({ "every": every });
                 self.run(window, crate::menu::run(TAB_BLINK.as_str(), settings));
@@ -3147,6 +3283,7 @@ impl Shell {
         let asked = self.requests.len();
         let mut changed = self.session.poll(&self.jobs);
         let mut ran = self.after_poll();
+        self.forget_closed();
         changed |= ran || self.requests.len() > asked;
         // The picker closes as Cancel once its window's trial is gone (an opening ended it); the
         // substrate's, which has no trial, once an opening starts; a mark's once its row
@@ -3386,10 +3523,29 @@ impl Shell {
         self.session.view(window)?.document_name()
     }
 
+    /// What `window` is called where it has no [`Shell::document_name`]: an empty tab beside others by
+    /// the command that makes one, a window as the program.
+    pub(crate) fn nameless(&self, window: WindowId) -> String {
+        match self.is_new_tab(window) {
+            true => self.said(&TextKey::command_title(ifpdf_view_commands::TAB_NEW)),
+            false => self.name.clone(),
+        }
+    }
+
+    /// Whether `window` is a tab beside others with no document yet: a file being opened in it does not
+    /// change its name until it is there.
+    pub(crate) fn is_new_tab(&self, window: WindowId) -> bool {
+        let view = self.session.view(window);
+        view.is_some_and(|view| view.document().is_none())
+            && !self.session.is_differences(window)
+            && self.session.tabs(window).len() > 1
+    }
+
     /// What the title of `window` names: its document, or both of two that blink, in the order of the
     /// row, so that a beat changes nothing in it.
     fn title_name(&self, window: WindowId) -> Option<String> {
-        let Some(pair) = self.session.blinking(window) else {
+        let differ = || self.session.compared_files(window);
+        let Some(pair) = self.session.blinking(window).or_else(differ) else {
             return self.document_name(window).map(str::to_string);
         };
         let names = crate::menu::names_by(self, str::to_string);
@@ -3401,6 +3557,13 @@ impl Shell {
         let key = TextKey::message("title-blink");
         let texts = self.registrar.text_tables();
         texts.get(&self.session.language(), &key, &args)
+    }
+
+    /// The text of `key` in the interface's language.
+    pub(crate) fn said(&self, key: &TextKey) -> String {
+        let texts = self.registrar.text_tables();
+        let said = texts.get(&self.session.language(), key, &[]);
+        said.unwrap_or_else(|| key.id.clone())
     }
 
     /// The command or tool `id` is offered and not gray: of what is no place in a menu, the toolbar
@@ -3470,6 +3633,7 @@ impl Shell {
                 } else {
                     title.clone()
                 };
+                let word = spec.words.then(|| plain_title(&title));
                 let item = ToolbarItem {
                     icon,
                     tooltip: tooltip(&named, keys.of_command(spec.id.as_str())),
@@ -3489,8 +3653,11 @@ impl Shell {
                             .checked(spec.id.as_str(), &self.session, window)
                     }) == Some(true),
                     enabled: self.session.command_available(window, spec.id.as_str()),
-                    switch: (spec.switch)
-                        .map(|name| plain_title(&text(&TextKey::message(name), &[]))),
+                    word,
+                    switch: spec.switch.map(|of| SwitchShown {
+                        of,
+                        name: plain_title(&text(&TextKey::message(of.name), &[])),
+                    }),
                     rank: spec.rank,
                 };
                 toolbar.push((place, ToolbarEntry::Button(item)));
@@ -3511,6 +3678,7 @@ impl Shell {
                     twice: self.registrar.tool_twice(tool.id).cloned(),
                     current: tool.id == current,
                     enabled: self.session.tool_available(window, tool.id),
+                    word: None,
                     switch: None,
                     rank: 0,
                 };
@@ -3558,25 +3726,40 @@ impl Shell {
             toolbar.push((PAGE_FIELD, ToolbarEntry::Page));
             toolbar.push((PAGE_FIELD, ToolbarEntry::Count(count)));
         }
-        // Within one place a switch's buttons stand by their rank.
-        toolbar.sort_by_key(|(place, entry)| {
-            let rank = match entry {
-                ToolbarEntry::Button(item) => item.rank,
-                _ => 0,
-            };
-            (place.group, place.order, rank)
-        });
-        // A switch of one button says nothing.
         let switch = |entry: &ToolbarEntry| match entry {
-            ToolbarEntry::Button(item) => item.switch.clone(),
+            ToolbarEntry::Button(item) => item.switch.as_ref().map(|switch| switch.of),
             _ => None,
         };
         let switches: Vec<_> = (toolbar.iter())
             .filter_map(|(_, entry)| switch(entry))
             .collect();
+        // A switch of one button says nothing.
         toolbar.retain(|(_, entry)| {
-            switch(entry).is_none_or(|name| switches.iter().filter(|of| **of == name).count() > 1)
+            switch(entry).is_none_or(|of| switches.iter().filter(|each| **each == of).count() > 1)
         });
+        // Within one place what is of no switch comes first, then each switch whole, as they were
+        // registered, its buttons by their rank: by the rank alone two switches
+        // would lie one through the other.
+        // The units are last, after a group later than Measure too.
+        toolbar.sort_by_key(|(place, entry)| {
+            let of = switch(entry).and_then(|of| switches.iter().position(|each| *each == of));
+            let rank = match entry {
+                ToolbarEntry::Button(item) => item.rank,
+                _ => 0,
+            };
+            let last = matches!(entry, ToolbarEntry::Units(_));
+            (last, place.group, place.order, of, rank)
+        });
+        // Exactly one of a switch is pressed, whatever its commands say.
+        let mut on = Vec::new();
+        for (_, entry) in &mut toolbar {
+            if let (Some(of), ToolbarEntry::Button(item)) = (switch(entry), entry)
+                && item.current
+            {
+                item.current = !on.contains(&of);
+                on.push(of);
+            }
+        }
         // A group's name leaves with its last button.
         let buttons: Vec<_> = (toolbar.iter())
             .filter(|(_, entry)| matches!(entry, ToolbarEntry::Button(_)))
@@ -3586,11 +3769,12 @@ impl Shell {
             !matches!(entry, ToolbarEntry::Name(_)) || buttons.contains(&place.group)
         });
 
-        let arrangement = self
-            .session
-            .arrangement(window)
-            .cloned()
-            .unwrap_or_else(|| self.session.start_arrangement().clone());
+        let arranged =
+            (self.session.arrangement(window)).unwrap_or_else(|| self.session.start_arrangement());
+        let toolbar_shown = arranged.toolbar;
+        let arrangement = (self.session.layout(window))
+            .unwrap_or(&arranged.layout)
+            .clone();
         let panels = self.session.offered_panels();
         let has_document = self
             .session
@@ -3625,15 +3809,17 @@ impl Shell {
             }
         };
         let holding = self.session.holding(window);
-        let drawers = visible_drawers(panels.iter().copied(), holding, self.session.debug_panel());
-        let strip = drawers
-            .iter()
+        let drawers = self.session.drawers_at_hand(window);
+        let stands = self.session.stands_among(window, &drawers);
+        let open = |id: &str| stands == Some(id);
+        let strip = (drawers.iter())
             .filter_map(|spec| match spec.place {
                 PanelPlace::Drawer(icon) => Some(StripItem {
                     id: spec.id,
                     icon,
                     title: text(&TextKey::panel_title(spec.id), &[]),
-                    open: arrangement.drawer.as_deref() == Some(spec.id),
+                    word: spec.word.map(|word| text(&TextKey::message(word), &[])),
+                    open: open(spec.id),
                     run: Invocation {
                         id: WINDOW_DRAWER.as_str().to_string(),
                         settings: json!({ "id": spec.id }),
@@ -3642,10 +3828,7 @@ impl Shell {
                 _ => None,
             })
             .collect();
-        let drawer = drawers
-            .iter()
-            .find(|spec| arrangement.drawer.as_deref() == Some(spec.id))
-            .map(|spec| shown(spec.id, false));
+        let drawer = stands.map(|id| shown(id, false));
         let sections = if arrangement.side {
             visible_sections(&arrangement, panels.iter().copied(), holding)
                 .into_iter()
@@ -3677,6 +3860,7 @@ impl Shell {
                 twice: None,
                 current: on,
                 enabled: true,
+                word: None,
                 switch: None,
                 rank: 0,
             }
@@ -3694,6 +3878,8 @@ impl Shell {
         });
         let tool_menu = tool_menu.map(|menu| menu.shown.clone());
         FrameShown {
+            column: self.session.column(window),
+            drawer_width: self.session.drawer_width(window),
             keys: KeysShown(Arc::clone(keys)),
             title,
             status: shown.status,
@@ -3714,6 +3900,7 @@ impl Shell {
             drawer,
             heading: self.headings.get(&window).copied(),
             sections,
+            toolbar_shown,
             arrangement,
             menus: crate::menu::model(self, window, platform),
             picker: (self.pickers.get(&window))
@@ -3819,10 +4006,6 @@ impl Shell {
     /// Whether anybody sees `window`.
     pub(crate) fn seen(&mut self, window: WindowId, seen: bool) {
         self.session.set_seen(window, seen);
-        // Of two that blink the one behind is drawn, so its file is looked at too.
-        if let Some([_, behind]) = self.session.blinking(window) {
-            self.session.set_seen(behind, seen);
-        }
     }
 
     /// The files of the open documents are looked at from now on: the application's own shell alone.
@@ -3844,6 +4027,7 @@ impl Shell {
             view.display_ppi()
         });
         let display = view.map_or(1.0, |view| view.area().scale);
+        let [least, most] = view.map_or([MIN_LEVEL, MAX_LEVEL], |view| view.levels());
         let mode = |id: CommandId, on: bool| Item::Run {
             title: texts
                 .get(&language, &TextKey::command_title(id), &[])
@@ -3863,7 +4047,7 @@ impl Shell {
             let percent = f64::from(percent);
             let scale = percent / 100.0 * ppi / ifpdf_view_commands::display::ASSUMED;
             // A row never does other than it says: none past the zoom limits.
-            if !(MIN_LEVEL..=MAX_LEVEL).contains(&(scale * display)) {
+            if !(least..=most).contains(&(scale * display)) {
                 continue;
             }
             let title = zoom_text(texts, &language, percent);
@@ -3905,6 +4089,33 @@ impl Shell {
             name: text("sign-link", &[]),
             tip: text(id, &args),
         })
+    }
+
+    /// The canvases of the programs above over the page of `window`, the lowest first.
+    fn over_page(&self, window: WindowId) -> Vec<OverPage> {
+        let (texts, language) = (self.registrar.text_tables(), self.session.language());
+        let canvases = self.session.page_canvases(window);
+        let past = !canvases.is_empty() && self.past_canvases(window);
+        let over = canvases.into_iter().map(|canvas| OverPage {
+            key: canvas.key,
+            name: crate::content::text_in(texts, &language, &canvas.name),
+            past,
+        });
+        over.collect()
+    }
+
+    /// Whether the mouse is the page's where the pointer is, over an area of a canvas too:
+    /// the Hand is lent, the window waits for its
+    /// level, or something of View's or of the tool is there to be taken hold of.
+    fn past_canvases(&self, window: WindowId) -> bool {
+        let claims = |tool: &dyn Tool| {
+            tool.spec().id != HAND && tool.claims(&ToolView::new(&self.session, window))
+        };
+        self.hand_lent(window)
+            || self.session.waiting(window)
+            || self.session.omitted_shape(window).is_some()
+            || self.session.side_shape(window).is_some()
+            || self.tools.get(&window).is_some_and(|tool| claims(&**tool))
     }
 
     /// What the main view of `window` shows.
@@ -3968,6 +4179,10 @@ impl Shell {
             }
             // The link, before what may be long.
             if let Some(part) = self.session.linked_status(window, &names) {
+                status.push(crate::content::text_in(texts, &language, &part));
+            }
+            // Whether two files differ here, where no mark says it.
+            if let Some(part) = self.session.differences_status(window) {
                 status.push(crate::content::text_in(texts, &language, &part));
             }
             // The errors and the warnings about the file, before what stands after them: a narrow
@@ -4133,6 +4348,8 @@ impl Shell {
                 }
                 deeper
             }),
+            canvases: self.over_page(window),
+            page_document: self.session.page_document(window).unwrap_or_default(),
             look: crate::pointer::look(self.shape(window), self.platform),
             preparing: self.session.preparing(window),
             document,
@@ -4147,6 +4364,7 @@ impl Shell {
             message,
             command: self.command(window),
             pictures: self.session.pictures(window),
+            apart: (view.shown_apart()).map(|(image, by)| (std::sync::Arc::clone(image), by)),
             ppi: view.ppi(),
             sheet: self.session.sheet(window),
             lines: view.lines(),
@@ -4262,10 +4480,12 @@ mod tests {
                             bleed: None,
                             trim: None,
                             inks: vec![0],
+                            anchor: [0.0; 2],
                         };
                         let sheets = wire::Sheets {
                             pages: vec![page],
                             inks: vec![ink],
+                            about: None,
                         };
                         let pages = wire::Described::Pages(sheets);
                         Ok(wire::Response::Described(pages))
@@ -4326,9 +4546,11 @@ mod tests {
         shell.set_map(false);
         let window = shell.open_window();
         let mut before = gray(&shell, window);
-        // Reload acts on the document's file: gray only while there is none.
-        let reload = before.iter().position(|one| one == "file.reload {}");
-        before.remove(reload.expect("nothing to reload yet"));
+        // Gray only while the window is empty: nothing to reload, and it is a new tab itself.
+        for id in ["file.reload {}", "window.tab.new {}"] {
+            let at = before.iter().position(|one| one == id);
+            before.remove(at.expect("gray in an empty window"));
+        }
         let path = std::env::temp_dir().join(format!("ifpdf-gray-{}.flat", std::process::id()));
         std::fs::write(&path, b"flat").expect("the file is written");
         shell.open_path(window, &path, OpenFrom::Drop);
@@ -4400,6 +4622,7 @@ mod tests {
                             yields: 1,
                         },
                         icon: wire::Icon::default(),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 };
@@ -4654,6 +4877,7 @@ mod tests {
 
         let mut registrar = Registrar::new();
         (registrar.add(&ViewExtension)).expect("View's extension registers");
+        crate::canvas::tests::empty_cover(&mut registrar);
         let render = Arc::new(Held::default());
         let mut shell = Shell::new("ifPDF View", registrar, render.clone(), None, None)
             .expect("the shell starts");
@@ -4689,9 +4913,13 @@ mod tests {
                 && (shell.session.view(window)).is_some_and(|view| view.shown().is_some())
         });
         assert!(view(&shell), "it waits still");
+        // The mouse is the page's over the areas of a canvas until then.
+        let past = |shell: &Shell| shell.shown(window).canvases[0].past;
+        assert!(past(&shell));
         assert!(!shell.to_screen.contains_key(&window), "the page is told");
         render.free.store(true, SeqCst);
         until(&mut shell, "the wait ends", &|shell| !view(shell));
+        assert!(!past(&shell));
         drop(shell);
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -4814,21 +5042,22 @@ mod tests {
         );
 
 
-        let inside = |shell: &mut Shell, value: &str| {
-            let id = "app.files.inside".to_string();
+        let new = |shell: &mut Shell, value: &str| {
+            let id = "app.files.new".to_string();
             let settings = json!({ "in": value });
             shell.run(window, Invocation { id, settings });
         };
-        inside(&mut shell, "new-window");
+        new(&mut shell, "window");
         pick(&mut shell, true);
-        let paths = vec![lower.clone(), pdf.path().to_path_buf()];
+        let pdf = pdf.path().to_path_buf();
+        let paths = vec![lower.clone(), pdf.clone(), pdf];
         shell.ran.clear();
         let group = shell.group(window, Came::new(paths, OpenFrom::Drop));
         shell.open_here(window, &group);
         assert_eq!(shell.ran, loaded(&lower), "to the window it was dropped on");
-        assert_eq!(group.parts.len(), 1, "the PDF alone beside");
+        assert_eq!(group.parts.len(), 2, "the PDFs alone beside");
         shell.settle();
-        inside(&mut shell, "this-window");
+        new(&mut shell, "tab");
         pick(&mut shell, false);
         let off = dropped(&mut shell, &lower, OpenFrom::Drop);
         assert_eq!(off, opened(&lower), "the tool off");
@@ -4943,7 +5172,7 @@ mod tests {
         let (both, plan) = ("b.both", "d.plan");
         let three = ["a.pdf", "c.pdf", "e.pdf"];
         // From where, on what, the files; what runs in the window, the files of each window of their
-        // own, those left out. By Files from Other Programs = Front Window.
+        // own, those left out. By Open Files from Other Programs = Same.
         type Row<'a> = (
             super::OpenFrom,
             Shows,
@@ -5039,8 +5268,8 @@ mod tests {
             all.sort();
             all
         };
-        let files_in = |shell: &mut Shell, window, word: &str| {
-            let id = "app.files".to_string();
+        let set = |shell: &mut Shell, window, id: &str, word: &str| {
+            let id = id.to_string();
             let settings = json!({ "in": word });
             shell.run(window, Invocation { id, settings });
         };
@@ -5061,21 +5290,15 @@ mod tests {
             .expect("the shell starts");
         let held = pdf.path().with_extension("both");
         std::fs::write(&held, b"held").expect("written");
-        // under either value of File › Open and Drop the same, for none of these rows is one
-        // document brought to a window that shows one: a file with both uses goes to its command.
-        let inside = |shell: &mut Shell, window, value: &str| {
-            let id = "app.files.inside".to_string();
-            let settings = json!({ "in": value });
-            shell.run(window, Invocation { id, settings });
-        };
-        let both_values = ["this-window", "new-window", "new-tab"];
+        // The same under either value of Open Files: a file with both uses goes to its command.
+        let both_values = ["window", "tab"];
         for (value, (from, shows, files, runs, windows, left)) in (both_values.into_iter())
             .flat_map(|value| rows.iter().map(move |row| (value, row.clone())))
         {
             let row = format!("{value}, {from:?}, {shows:?}, {files:?}");
             let window = shell.open_window();
-            files_in(&mut shell, window, "front-window");
-            inside(&mut shell, window, value);
+            set(&mut shell, window, "app.files.outside", "same");
+            set(&mut shell, window, "app.files.new", value);
             let holds = lock.write().expect("the lock");
             match shows {
                 Shows::Nothing => {}
@@ -5104,8 +5327,7 @@ mod tests {
                 (windows, paths(left)),
                 "{row}"
             );
-            let tabs = value == "new-tab" && !from.outside();
-            assert_eq!(group.tabs, tabs, "{row}");
+            assert_eq!(group.tabs, value == "tab", "{row}");
             shell.open_here(window, &group);
             assert_eq!(shell.ran, runs, "{row}");
             drop(holds);
@@ -5158,7 +5380,6 @@ mod tests {
             for (files, path, left, comes) in &rows {
                 let row = format!("opening: {opening}, {files:?}");
                 let window = shell.open_window();
-                inside(&mut shell, window, "this-window");
                 shell.open_path(window, pdf.path(), CommandLine);
                 if !opening {
                     shell.settle();
@@ -5175,8 +5396,8 @@ mod tests {
             }
         }
 
-        // From outside View, by "Files from Other Programs": the files of each window, none for
-        // the front one; the setting speaks of one document.
+        // From outside View, by the two settings: the files of each tab or window of their own, none
+        // for the front one.
         type Parted<'a> = (&'a [&'a str], &'a [&'a [&'a str]], bool);
         let rows: [Parted<'_>; 5] = [
             (&["a.pdf", "c.pdf"], &[&["a.pdf"], &["c.pdf"]], true),
@@ -5196,15 +5417,19 @@ mod tests {
         shell.settle();
         // a tab of its own beside the document shown; an empty window takes one file.
         let values = [
-            ("new-tab", empty, false),
-            ("new-tab", full, true),
-            ("new-window", empty, true),
-            ("front-window", empty, false),
+            ("tab", "new", empty, false),
+            ("tab", "new", full, true),
+            ("tab", "same", full, false),
+            ("window", "new", empty, false),
+            ("window", "new", full, true),
+            ("window", "same", full, false),
         ];
-        for (word, window, own) in values {
-            files_in(&mut shell, window, word);
+        for (new, word, window, own) in values {
+            set(&mut shell, window, "app.files.new", new);
+            set(&mut shell, window, "app.files.outside", word);
+            let word = format!("{new}, {word}");
             let again = shell.group(window, Came::new(Vec::new(), CommandLine));
-            let begins = word == "new-window" && shell.platform != crate::shell::Platform::MacOs;
+            let begins = word == "window, new" && shell.platform != crate::shell::Platform::MacOs;
             assert_eq!(again.parts.len(), usize::from(begins), "{word}, again");
             for (files, windows, several) in rows {
                 let row = format!("{word}, {files:?}, {own}");
@@ -5213,7 +5438,7 @@ mod tests {
                 let windows: Vec<_> = windows.iter().map(|names| paths(names)).collect();
                 let windows = if own || several { windows } else { Vec::new() };
                 assert_eq!(parts(&group), windows, "{row}");
-                assert_eq!(group.tabs, word == "new-tab", "{row}");
+                assert_eq!(group.tabs, new == "tab", "{row}");
             }
         }
     }
@@ -5661,9 +5886,9 @@ mod tests {
             for window in &windows {
                 shell.input(*window, area());
             }
-            // the windows that come back take their files whatever File › Open and Drop says.
-            let id = "app.files.inside".to_string();
-            let settings = json!({ "in": "new-window" });
+            // the windows that come back take their files whatever the setting says.
+            let id = "app.files.new".to_string();
+            let settings = json!({ "in": "window" });
             shell.run(windows[0], Invocation { id, settings });
             shell.reopen(&windows, &again);
             shell.settle();
@@ -5757,6 +5982,17 @@ mod tests {
         let whole = [(vec![one.clone()], one.clone()), three.clone()];
         assert_eq!(rows(&kept), whole);
 
+        // an empty tab does not come back, shown or not; the document last in front is shown.
+        shell.run(tabs[1], Invocation::bare("window.tab.new"));
+        let empty = shell.session.shown_tab(tabs[1]).expect("a tab");
+        assert!(shell.is_new_tab(empty));
+        shell.set_front(empty);
+        assert_eq!(rows(&shell.session().windows_to_reopen(1)), whole);
+        shell.session.turn(tabs[1]);
+        shell.set_front(tabs[1]);
+        assert_eq!(rows(&shell.session().windows_to_reopen(1)), whole);
+        shell.close_window(empty);
+
         // The list of a program without tabs.
         let mut older = written;
         for window in older["windows"].as_array_mut().expect("windows") {
@@ -5796,6 +6032,16 @@ mod tests {
         }
     }
 
+    /// a page of 50 m in a window. Defects: "0 %"; a point in a Russian text.
+    #[test]
+    fn a_percent_under_one_is_told_with_a_digit() {
+        let mut registrar = Registrar::new();
+        (registrar.add(&ifpdf_view_commands::ViewExtension)).expect("View's extension registers");
+        let russian = ifpdf_view_commands::Language::RUSSIAN;
+        let text = super::zoom_text(registrar.text_tables(), &russian, 0.48);
+        assert_eq!(text, "0,5 %");
+    }
+
     /// every place that shows the zoom says the percent of the real size, a row
     /// and a typed percent go as percents, 100 % is Natural Size, and a move across displays lays
     /// the view out once.
@@ -5824,10 +6070,13 @@ mod tests {
             let cx = PanelView::new(shell.session(), window);
             match panel.content(&cx) {
                 Content::List(items) => match items.last() {
-                    Some(Content::ZoomRow {
-                        text: Text::Message { args, .. },
-                        ..
-                    }) => args[0].1.clone(),
+                    Some(Content::Own(own)) => match ifpdf_view_commands::ViewKind::of(own) {
+                        Some(ifpdf_view_commands::ViewKind::ZoomRow {
+                            text: Text::Message { args, .. },
+                            ..
+                        }) => args[0].1.clone(),
+                        other => panic!("a zoom row: {other:?}"),
+                    },
                     other => panic!("a zoom row: {other:?}"),
                 },
                 other => panic!("a list: {other:?}"),

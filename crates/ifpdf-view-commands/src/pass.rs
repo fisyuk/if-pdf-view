@@ -742,7 +742,9 @@ impl Session {
         let page = self.in_work(window, finder);
         let view = self.views.get(&window);
         let of = view.and_then(|view| self.page_run(view, finder, page?));
-        of.is_some_and(|of| matches!(&of.end, Some(End::Failed(error)) if error.of_one_off()))
+        of.is_some_and(
+            |of| matches!(&of.end, Some(End::Failed(error)) if crate::error::of_one_off(error)),
+        )
     }
 
     /// The pages of a document whose pass failed for `of` go on where it stood.

@@ -38,7 +38,7 @@ use crate::session::tests::to_corner;
 use crate::view::Zoom;
 use crate::{
     Around, Check, CheckGroup, CheckSpec, Content, Icon, PanelView, Registrar, RestOrder,
-    RunContext, Text, ViewExtension, ViewWithout,
+    RunContext, Text, ViewExtension, ViewKind, ViewWithout,
 };
 
 /// What the tests ask of Barcodes, by [`CodesHeld`].
@@ -1844,8 +1844,10 @@ fn copies(items: &[Content]) -> Vec<&Invocation> {
                         .filter(|run| run.id == "barcodes.copy"),
                 );
             }
-            Content::Places { right, copy, .. } => {
-                out.extend(right.iter().map(|(_, run)| run).chain(copy));
+            Content::Own(own) => {
+                if let Some(ViewKind::Places { right, copy, .. }) = ViewKind::of(own) {
+                    out.extend(right.iter().map(|(_, run)| run).chain(copy));
+                }
             }
             _ => {}
         }

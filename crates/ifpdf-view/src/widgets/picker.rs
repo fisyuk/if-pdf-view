@@ -60,18 +60,22 @@
 //! a fourth field for it, 56 × 24 at x 128, "%" after it, then the mark of the extension's note.
 //! Tab reaches it after Kind; Up and Down step it, taken before its text area by the frame.
 //!
-//! every form is [`WIDER`] wider than the sizes above, so that
-//! the words over and under the two colors lie inside the box. What stood at the right edge still does:
-//! Cancel, OK and the ready colors go with it, the title, the substrate's Kind, the sources and the
-//! method list reach as far to it as before.
+//!
+//!
+//!
 
 use std::cell::Cell;
 use std::rc::Rc;
 
-use ifpdf_view_commands::ShownKind;
+use ifpdf_ui::look;
+use ifpdf_ui::look::size::{
+    CORNERS, CORNERS_BOX, FIELD_PAD, GAP, GAP_LARGE, GAP_SMALL, HEADER, ICON, ROW, SERVICE_BUTTON,
+    STROKE, TEXT_LINE, by_text, middle,
+};
+use ifpdf_view_commands::{MarkColor, ShownKind};
 use ifpdf_view_drawing::SubstrateKind;
 use masonry::TextAlign;
-use masonry::accesskit::{Action, ActionData, Node, Role};
+use masonry::accesskit::{Action, Node, Role};
 use masonry::core::keyboard::{Key, KeyState, NamedKey};
 use masonry::core::{
     AccessCtx, AccessEvent, ActionCtx, ChildrenIds, ErasedAction, EventCtx, KeyboardEvent,
@@ -97,62 +101,159 @@ use super::tip::{self, Tip};
 use crate::content::SECONDARY;
 use crate::frame::HAIRLINE;
 use crate::picker::{FIELD, Form, Model, OPACITY, PickerInput, PickerShown, rgb_of};
+use crate::widgets::handle::number_of;
 use crate::widgets::text_edit::{AROUND, TextBox, TextEdit};
 
-/// How much wider every form is than its table has it: the room of the longest word beside the two
-/// colors, «Текущий», and a margin after it.
-const WIDER: f64 = 28.0;
-/// The box's size and the room kept from the side panel.
-pub(crate) const BOX: Size = Size::new(384.0 + WIDER, 400.0);
-/// The source column of an ink's picker.
-const SOURCES: (f64, f64) = (264.0, 372.0 + WIDER);
-const GAP: f64 = 8.0;
-const MARGIN: f64 = 4.0;
-pub(crate) const BACK: Color = Color::from_rgb8(0x30, 0x30, 0x30);
-const WRONG: Color = Color::from_rgb8(0xe0, 0x40, 0x40);
+/// The width of the line around the box, its lists and its controls.
+const LINE: f64 = look::size::LINE.get();
+/// The room kept from the side panel, [`GAP`], and from the window's edges.
+const MARGIN: f64 = GAP_SMALL;
+pub(crate) const BACK: Color = look::color::POPUP;
+const WRONG: Color = look::color::picker::WRONG;
 
-/// The parts of the box, in its own coordinates.
-const TITLE: Rect = Rect::new(12.0, 0.0, 284.0 + WIDER, 28.0);
-const SV: Rect = Rect::new(12.0, 36.0, 12.0 + FIELD.0, 36.0 + FIELD.1);
-const HUE: Rect = Rect::new(220.0, 36.0, 236.0, 36.0 + FIELD.1);
-const NEW: Rect = Rect::new(248.0, 52.0, 284.0, 84.0);
-const OLD: Rect = Rect::new(248.0, 84.0, 284.0, 116.0);
-const SWITCH: Rect = Rect::new(12.0, 208.0, 84.0, 232.0);
-const FIELDS: [f64; 3] = [24.0, 104.0, 184.0];
-const LETTERS: [f64; 3] = [12.0, 92.0, 172.0];
-const FIELD_ROW: (f64, f64) = (244.0, 268.0);
-const BUTTONS: [(f64, f64); 3] = [
-    (12.0, 92.0),
-    (132.0 + WIDER, 204.0 + WIDER),
-    (212.0 + WIDER, 284.0 + WIDER),
+/// The box's inner edge; how far one row stands under another; how far under the top of its row a
+/// label begins, one pixel under the middle.
+const EDGE: f64 = GAP_LARGE;
+const PITCH: f64 = ROW + GAP_SMALL;
+const LABEL_TOP: f64 = middle(ROW, TEXT_LINE) + 1.0;
+
+/// The parts of the box, in its own coordinates, from the top down: each is counted from what stands
+/// over it or before it. The title goes as far as the inner edge of the substrate's box.
+const TITLE: Rect = {
+    let top = middle(HEADER, TEXT_LINE) + 1.0;
+    Rect::new(EDGE, top, RIGHT, top + TEXT_LINE)
+};
+const SV: Rect = {
+    let top = HEADER + GAP;
+    Rect::new(EDGE, top, EDGE + FIELD.0, top + FIELD.1)
+};
+const HUE: Rect = Rect::new(SV.x1 + GAP, SV.y0, SV.x1 + GAP + ICON, SV.y1);
+/// The height of the word over the new color and of that under the current one, and the two colors.
+const WORD: f64 = TEXT_LINE - 2.0;
+const COLOR: Size = Size::new(36.0, 32.0);
+const NEW: Rect = {
+    let (x, y) = (HUE.x1 + GAP_LARGE, SV.y0 + WORD);
+    Rect::new(x, y, x + COLOR.width, y + COLOR.height)
+};
+const OLD: Rect = Rect::new(NEW.x0, NEW.y1, NEW.x1, NEW.y1 + COLOR.height);
+/// The width of a box that ends with those words, the substrate's; its inner right edge, where the
+/// title and the buttons of an ink's box end too.
+const NARROW: f64 = NEW.x0 + by_text(72.0) + GAP_SMALL;
+const RIGHT: f64 = NARROW - EDGE;
+const SWITCH: Rect = {
+    let top = SV.y1 + GAP_LARGE;
+    Rect::new(EDGE, top, EDGE + by_text(72.0), top + ROW)
+};
+/// A field's letter, the field after it, and how far one letter stands from the next.
+const LETTER: f64 = by_text(12.0);
+const FIELD_WIDE: f64 = 2.0 * (AROUND.1 + LINE) + by_text(30.0);
+const FIELD_PITCH: f64 = LETTER + FIELD_WIDE + GAP_LARGE;
+const LETTERS: [f64; 3] = [EDGE, EDGE + FIELD_PITCH, EDGE + 2.0 * FIELD_PITCH];
+const FIELDS: [f64; 3] = [
+    LETTERS[0] + LETTER,
+    LETTERS[1] + LETTER,
+    LETTERS[2] + LETTER,
 ];
-const BUTTON_ROW: (f64, f64) = (364.0, 392.0);
+const FIELD_ROW: (f64, f64) = {
+    let top = SWITCH.y1 + GAP_LARGE;
+    (top, top + look::size::FIELD)
+};
 
-const KIND_ROW: (f64, f64) = (276.0, 300.0);
-const KIND: Rect = Rect::new(128.0, 276.0, 256.0, 300.0);
-const LIST: Rect = Rect::new(128.0, 180.0, 256.0, 276.0);
-const LIST_ROW: f64 = 24.0;
+const KIND_ROW: (f64, f64) = (FIELD_ROW.1 + GAP, FIELD_ROW.1 + GAP + ROW);
+const LIST_ROW: f64 = ROW;
+/// How far in the words of a row's button stand; its caret, and the room it takes from the words.
+const INSET: f64 = FIELD_PAD.1;
+const CARET: f64 = 12.0;
+const CARET_ROOM: f64 = CARET + GAP_SMALL;
+/// Where the value of an ink's row begins, after its name, and ends.
+const VALUE: (f64, f64) = {
+    let x = EDGE + by_text(112.0) + GAP_SMALL;
+    (x, x + INSET + by_text(106.0) + CARET_ROOM)
+};
+const KIND: Rect = Rect::new(VALUE.0, KIND_ROW.0, VALUE.1, KIND_ROW.1);
+/// The source column of an ink's picker.
+const SOURCES: (f64, f64) = (VALUE.1 + GAP, VALUE.1 + GAP + by_text(136.0));
 
-const METHOD_ROW: (f64, f64) = (304.0, 328.0);
-const METHOD: Rect = Rect::new(128.0, 304.0, 256.0, 328.0);
-const METHOD_LIST: (f64, f64) = (128.0, 372.0 + WIDER);
+const METHOD_ROW: (f64, f64) = under(KIND_ROW);
+const METHOD: Rect = Rect::new(VALUE.0, METHOD_ROW.0, VALUE.1, METHOD_ROW.1);
+const METHOD_LIST: (f64, f64) = (VALUE.0, SOURCES.1);
 const METHOD_ROWS: usize = 11;
 
 
 const OPACITY_ROW: (f64, f64) = METHOD_ROW;
-const OPACITY_ROOM: f64 = 28.0;
+const OPACITY_ROOM: f64 = PITCH;
 /// That row's field, and what is left before "%" and before the note's mark.
-const PERCENT: Rect = Rect::new(128.0, 304.0, 184.0, 328.0);
+const PERCENT: Rect = {
+    let top = OPACITY_ROW.0 + middle(ROW, look::size::FIELD);
+    let bottom = top + look::size::FIELD;
+    Rect::new(VALUE.0, top, VALUE.0 + FIELD_WIDE, bottom)
+};
 const AFTER: f64 = 6.0;
-/// A wheel notch's travel, the scrolled columns' (`widgets/scroll.rs`).
+/// The Print order row: an arrow at each end of the value, the place between them.
+const ORDER_ROW: (f64, f64) = under(METHOD_ROW);
+const EARLIER: Rect = Rect::new(VALUE.0, ORDER_ROW.0, VALUE.0 + ROW, ORDER_ROW.1);
+const LATER: Rect = Rect::new(VALUE.1 - ROW, ORDER_ROW.0, VALUE.1, ORDER_ROW.1);
+const PLACE: Rect = Rect::new(EARLIER.x1, ORDER_ROW.0, LATER.x0, ORDER_ROW.1);
+/// An ink's buttons, and its box.
+const BUTTON_ROW: (f64, f64) = buttons_from(ORDER_ROW.1 + GAP);
+pub(crate) const BOX: Size = Size::new(SOURCES.1 + EDGE, BUTTON_ROW.1 + GAP);
+
+/// The row under `row`.
+const fn under((top, bottom): (f64, f64)) -> (f64, f64) {
+    (top + PITCH, bottom + PITCH)
+}
+
+/// A label in `row` from `x0` to `x1`: it ends with the row.
+const fn label_in((top, bottom): (f64, f64), x0: f64, x1: f64) -> Rect {
+    Rect::new(x0, top + LABEL_TOP, x1, bottom)
+}
+
+/// The words of a row's button, and its caret.
+const fn words_of(button: Rect) -> Rect {
+    let row = (button.y0, button.y1);
+    label_in(row, button.x0 + INSET, button.x1 - CARET_ROOM)
+}
+
+const fn caret_of(button: Rect) -> Rect {
+    let end = button.x1 - GAP_SMALL;
+    Rect::new(end - CARET, button.y0, end, button.y1)
+}
+
+/// The field of a number of the color, at `x`.
+const fn field_at(x: f64) -> Rect {
+    Rect::new(x, FIELD_ROW.0, x + FIELD_WIDE, FIELD_ROW.1)
+}
+
+/// The buttons' row from `top` down.
+const fn buttons_from(top: f64) -> (f64, f64) {
+    (top, top + SERVICE_BUTTON)
+}
+
+/// Reset at the left edge, then Cancel and OK, which end at `right`.
+const fn buttons_to(right: f64) -> [(f64, f64); 3] {
+    let word = by_text(72.0);
+    let last = right - word;
+    let before = last - GAP;
+    [
+        (EDGE, EDGE + by_text(80.0)),
+        (before - word, before),
+        (last, right),
+    ]
+}
+
+/// A list of `rows` rows that opens upward from `row`, as wide as `across`.
+const fn list_over(row: f64, across: (f64, f64), rows: usize) -> Rect {
+    let top = row - LIST_ROW * rows as f64;
+    Rect::new(across.0, top, across.1, row)
+}
+
+/// A wheel notch's travel, the scrolled columns' (`scroll.rs` of `ifpdf-ui`).
 const WHEEL: f64 = 120.0;
 
 /// The method list's place in the box, `rows` rows long: it opens upward from its row, which lies
 /// `lower` down.
 fn method_list(rows: usize, lower: f64) -> Rect {
-    let bottom = METHOD_ROW.0 + lower;
-    let top = bottom - LIST_ROW * rows.min(METHOD_ROWS) as f64;
-    Rect::new(METHOD_LIST.0, top, METHOD_LIST.1, bottom)
+    list_over(METHOD_ROW.0 + lower, METHOD_LIST, rows.min(METHOD_ROWS))
 }
 
 /// Where the parts that differ between an ink's picker, the substrate's and a mark's
@@ -168,6 +269,8 @@ struct Geometry {
     kinds: bool,
     list: Rect,
     buttons: (f64, f64),
+    /// Where each of them begins and ends.
+    across: [(f64, f64); 3],
     /// The ink's rows: Printing method and Print order.
     order: bool,
     /// How much lower the Opacity row puts them; 0 without it.
@@ -181,47 +284,58 @@ impl Geometry {
     }
 }
 
-/// An ink's picker.
+/// An ink's picker; its list has as many rows as the ink has kinds.
 const FOR_INK: Geometry = Geometry {
     size: BOX,
     title: TITLE.x1,
     kind: KIND,
     kinds: true,
-    list: LIST,
+    list: Rect::ZERO,
     buttons: BUTTON_ROW,
+    across: buttons_to(RIGHT),
     order: true,
     lower: 0.0,
 };
 
-/// The substrate's picker.
-const FOR_SUBSTRATE: Geometry = Geometry {
-    size: Size::new(296.0 + WIDER, 344.0),
-    title: TITLE.x1,
-    kind: Rect::new(112.0, 276.0, 284.0 + WIDER, 300.0),
-    kinds: true,
-    list: Rect::new(112.0, 204.0, 284.0 + WIDER, 276.0),
-    buttons: (308.0, 336.0),
-    order: false,
-    lower: 0.0,
+/// The substrate's picker: its one row is the last.
+const FOR_SUBSTRATE: Geometry = {
+    let across = (EDGE + by_text(96.0) + GAP_SMALL, RIGHT);
+    let buttons = buttons_from(KIND_ROW.1 + GAP);
+    Geometry {
+        size: Size::new(NARROW, buttons.1 + GAP),
+        title: TITLE.x1,
+        kind: Rect::new(across.0, KIND_ROW.0, across.1, KIND_ROW.1),
+        kinds: true,
+        list: list_over(KIND_ROW.0, across, SubstrateKind::ALL.len()),
+        buttons,
+        across: buttons_to(RIGHT),
+        order: false,
+        lower: 0.0,
+    }
 };
 
-/// A mark's picker.
-const FOR_MARK: Geometry = Geometry {
-    size: Size::new(296.0 + WIDER, 356.0),
-    title: 292.0 + WIDER,
-    kind: Rect::new(130.0 + WIDER, 276.0, 284.0 + WIDER, 300.0),
-    kinds: false,
-    list: Rect::ZERO,
-    buttons: (320.0, 348.0),
-    order: false,
-    lower: 0.0,
+/// A mark's picker: the ready colors end at its inner right edge, and it is wider than the
+/// substrate's where their row is.
+const FOR_MARK: Geometry = {
+    let ready = CHOICE.width * MarkColor::READY.len() as f64;
+    let row = EDGE + by_text(108.0) + GAP_SMALL + ready + EDGE;
+    let width = NARROW.max(row);
+    let right = width - EDGE;
+    let buttons = buttons_from(KIND_ROW.1 + GAP + GAP_LARGE);
+    Geometry {
+        size: Size::new(width, buttons.1 + GAP),
+        title: width - GAP_SMALL,
+        kind: Rect::new(right - ready, KIND_ROW.0, right, KIND_ROW.1),
+        kinds: false,
+        list: Rect::ZERO,
+        buttons,
+        across: buttons_to(right),
+        order: false,
+        lower: 0.0,
+    }
 };
-const ORDER_ROW: (f64, f64) = (332.0, 356.0);
-const EARLIER: Rect = Rect::new(128.0, 332.0, 152.0, 356.0);
-const PLACE: Rect = Rect::new(152.0, 332.0, 232.0, 356.0);
-const LATER: Rect = Rect::new(232.0, 332.0, 256.0, 356.0);
 /// An arrow that cannot act.
-const DISABLED: Color = Color::from_rgba8(0xe6, 0xe6, 0xe6, 0x50);
+const DISABLED: Color = look::color::INK_OFF;
 
 /// What a field says to the picker.
 #[derive(Clone, Debug, PartialEq)]
@@ -244,8 +358,8 @@ impl PickerField {
     fn new(area: NewWidget<TextEdit>) -> PickerField {
         // Above and below as in the panels' number fields: the toolkit's padding is for a taller box.
         let padding = Padding {
-            top: 3.0.px(),
-            bottom: 3.0.px(),
+            top: FIELD_PAD.0.px(),
+            bottom: FIELD_PAD.0.px(),
             ..Padding::horizontal(AROUND.1.px())
         };
         PickerField {
@@ -308,8 +422,8 @@ impl Widget for PickerField {
         _cross_length: Option<Length>,
     ) -> Length {
         match axis {
-            Axis::Horizontal => 56.0.px(),
-            Axis::Vertical => (FIELD_ROW.1 - FIELD_ROW.0).px(),
+            Axis::Horizontal => FIELD_WIDE.px(),
+            Axis::Vertical => look::size::FIELD.px(),
         }
     }
 
@@ -409,8 +523,7 @@ fn marked(shown: &PickerShown) -> usize {
 
 /// An ink's Kind list: its rows open upward from the button.
 fn ink_list(shown: &PickerShown) -> Rect {
-    let height = LIST_ROW * shown.kinds.len() as f64;
-    Rect::new(LIST.x0, KIND.y0 - height, LIST.x1, KIND.y0)
+    list_over(KIND_ROW.0, VALUE, shown.kinds.len())
 }
 
 /// The geometry of the picker shown.
@@ -471,8 +584,8 @@ impl Widget for KindList {
             let row = self.rows.iter().position(|&shown| shown == name);
             ctx.set_stashed(label, row.is_none());
             if let Some(row) = row {
-                ctx.run_layout(label, Size::new(self.size.width - 16.0, 16.0));
-                ctx.place_child(label, Point::new(8.0, LIST_ROW * row as f64 + 4.0));
+                ctx.run_layout(label, Size::new(self.size.width - 2.0 * GAP, TEXT_LINE));
+                ctx.place_child(label, Point::new(GAP, LIST_ROW * row as f64 + LABEL_TOP));
             }
         }
     }
@@ -482,9 +595,9 @@ impl Widget for KindList {
         painter.fill(area, BACK).draw();
         let y = LIST_ROW * self.marked as f64;
         let marked = Rect::new(area.x0, y, area.x1, y + LIST_ROW);
-        painter.fill(marked.inset(-1.0), CURRENT).draw();
+        painter.fill(marked.inset(-LINE), CURRENT).draw();
         painter
-            .stroke(area.inset(-0.5), &Stroke::new(1.0), HAIRLINE)
+            .stroke(area.inset(-LINE / 2.0), &Stroke::new(LINE), HAIRLINE)
             .draw();
     }
 
@@ -639,9 +752,9 @@ impl Widget for MethodList {
             let shown = (first..first + METHOD_ROWS).contains(&at);
             ctx.set_stashed(row, !shown);
             if shown {
-                ctx.run_layout(row, Size::new(size.width - 16.0, 16.0));
-                let y = LIST_ROW * (at - first) as f64 + 4.0;
-                ctx.place_child(row, Point::new(8.0, y));
+                ctx.run_layout(row, Size::new(size.width - 2.0 * GAP, TEXT_LINE));
+                let y = LIST_ROW * (at - first) as f64 + LABEL_TOP;
+                ctx.place_child(row, Point::new(GAP, y));
             }
         }
     }
@@ -654,7 +767,7 @@ impl Widget for MethodList {
         if let Some(row) = marked.filter(|&row| row < METHOD_ROWS) {
             let y = LIST_ROW * row as f64;
             let marked = Rect::new(area.x0, y, area.x1, y + LIST_ROW);
-            painter.fill(marked.inset(-1.0), CURRENT).draw();
+            painter.fill(marked.inset(-LINE), CURRENT).draw();
         }
         if self.rows.len() > METHOD_ROWS {
             let of = area.height() / self.rows.len() as f64;
@@ -663,7 +776,7 @@ impl Widget for MethodList {
             painter.fill(thumb.to_rounded_rect(1.5), HAIRLINE).draw();
         }
         painter
-            .stroke(area.inset(-0.5), &Stroke::new(1.0), HAIRLINE)
+            .stroke(area.inset(-LINE / 2.0), &Stroke::new(LINE), HAIRLINE)
             .draw();
     }
 
@@ -755,18 +868,6 @@ impl ShadeSlider {
             this.widget.said = said;
             this.ctx.request_accessibility_update();
         }
-    }
-}
-
-/// The number a screen reader sets: a number, or a text with or without its unit.
-pub(super) fn number_of(data: Option<&ActionData>) -> Option<f64> {
-    match data? {
-        ActionData::NumericValue(number) => Some(*number),
-        ActionData::Value(text) => {
-            let text = text.trim().trim_end_matches(['%', '°']).trim_end();
-            text.replace(',', ".").parse().ok()
-        }
-        _ => None,
     }
 }
 
@@ -1159,17 +1260,17 @@ impl Picker {
             count: shown.count,
         };
         let rows = [
-            Label::new(texts.kind),
-            Label::new(texts.order),
-            Label::new(if shown.form == Form::Ink {
+            look::label(texts.kind),
+            look::label(texts.order),
+            look::label(if shown.form == Form::Ink {
                 name.clone()
             } else {
                 String::new()
             }),
-            Label::new(place).with_text_alignment(TextAlign::Center),
-            Label::new(texts.method_label),
-            Label::new(texts.opacity_label),
-            Label::new(texts.live.opacity),
+            look::label(place).with_text_alignment(TextAlign::Center),
+            look::label(texts.method_label),
+            look::label(texts.opacity_label),
+            look::label(texts.live.opacity),
         ]
         .into_iter()
         .enumerate()
@@ -1185,7 +1286,7 @@ impl Picker {
         let list = KindList {
             labels: kinds
                 .iter()
-                .map(|name| NewWidget::new(Label::new(name.clone())).to_pod())
+                .map(|name| NewWidget::new(look::label(name.clone())).to_pod())
                 .collect(),
             rows: list_rows(&shown),
             marked: marked(&shown),
@@ -1193,10 +1294,10 @@ impl Picker {
         };
         let mut labels: Vec<WidgetPod<Label>> = [new, current, rgb, lab]
             .into_iter()
-            .map(|text| NewWidget::new(Label::new(text)).to_pod())
+            .map(|text| NewWidget::new(look::label(text)).to_pod())
             .collect();
         for letter in letters(shown.model) {
-            labels.push(NewWidget::new(Label::new(letter)).to_pod());
+            labels.push(NewWidget::new(look::label(letter)).to_pod());
         }
         let mut areas = Vec::new();
         let mut names = letters(shown.model).into_iter().chain([opacity.as_str()]);
@@ -1216,7 +1317,7 @@ impl Picker {
             false => ([cancel, ok], 2),
         };
         let buttons = ([reset].into_iter().chain(pair))
-            .map(|text| NewWidget::new(Button::with_text(text)).to_pod())
+            .map(|text| NewWidget::new(Button::new(NewWidget::new(look::label(text)))).to_pod())
             .collect();
         let [kind, place, method] = texts.live.sources;
         let sources = [kind.clone(), place, method, kind]
@@ -1484,7 +1585,7 @@ impl Picker {
     /// The button of the row at `x` of the box.
     #[cfg(test)]
     pub(crate) fn button_at(&self, x: f64) -> WidgetId {
-        let mut row = self.buttons.iter().zip(BUTTONS);
+        let mut row = self.buttons.iter().zip(geometry(&self.shown).across);
         let button = row.find(|(_, (x0, x1))| (*x0..*x1).contains(&x));
         button.expect("a button").0.id()
     }
@@ -1644,7 +1745,7 @@ impl Picker {
                 (square, *self.ready_ids.get(self.ready_at)?)
             }
             Stop::Button(at) => {
-                let (x0, x1) = *BUTTONS.get(at)?;
+                let (x0, x1) = *geometry.across.get(at)?;
                 let (top, bottom) = geometry.buttons;
                 (Rect::new(x0, top, x1, bottom), self.buttons.get(at)?.id())
             }
@@ -1967,34 +2068,34 @@ impl Widget for Picker {
                 ctx.place_child(&mut $pod, rect.origin() + o);
             }};
         }
-        put!(self.title, Rect::new(TITLE.x0, 6.0, geometry.title, 22.0));
+        let title = geometry.title;
+        put!(self.title, Rect { x1: title, ..TITLE });
         put!(self.field, SV);
         put!(self.hue, HUE);
         let right = geometry.size.width - MARGIN;
         let label_rects = [
-            Rect::new(NEW.x0, 36.0, right, NEW.y0),
-            Rect::new(OLD.x0, OLD.y1, right, OLD.y1 + 16.0),
+            Rect::new(NEW.x0, NEW.y0 - WORD, right, NEW.y0),
+            Rect::new(OLD.x0, OLD.y1, right, OLD.y1 + WORD),
         ];
         for (label, rect) in self.labels.iter_mut().zip(label_rects) {
             put!(*label, rect);
         }
         // The switch's words in the middle of their halves, both ways.
-        let middle = SWITCH.center().x;
-        let half = Size::new(middle - SWITCH.x0, SWITCH.height());
-        for (label, x) in self.labels.iter_mut().skip(2).zip([SWITCH.x0, middle]) {
+        let second = SWITCH.center().x;
+        let half = Size::new(second - SWITCH.x0, SWITCH.height());
+        for (label, x) in self.labels.iter_mut().skip(2).zip([SWITCH.x0, second]) {
             let word = ctx.compute_size(label, SizeDef::fit(half), half.into());
             let at = Rect::from_origin_size((x, SWITCH.y0), half).center();
             put!(*label, Rect::from_center_size(at, word));
         }
         for (letter, x) in self.labels.iter_mut().skip(4).zip(LETTERS) {
-            put!(
-                *letter,
-                Rect::new(x, FIELD_ROW.0 + 4.0, x + 12.0, FIELD_ROW.1)
-            );
+            let top = FIELD_ROW.0 + middle(look::size::FIELD, TEXT_LINE) + 1.0;
+            put!(*letter, Rect::new(x, top, x + LETTER, FIELD_ROW.1));
         }
         for (field, x) in self.fields.iter_mut().zip(FIELDS) {
-            ctx.run_layout(field, Size::new(56.0, FIELD_ROW.1 - FIELD_ROW.0));
-            ctx.place_child(field, Point::new(x, FIELD_ROW.0) + o);
+            let at = field_at(x);
+            ctx.run_layout(field, at.size());
+            ctx.place_child(field, at.origin() + o);
         }
         let entered = self.shown.entry.is_some();
         if let Some(field) = self.fields.get_mut(OPACITY) {
@@ -2004,7 +2105,7 @@ impl Widget for Picker {
             }
         }
         let (top, bottom) = geometry.buttons;
-        for (at, (button, (x0, x1))) in self.buttons.iter_mut().zip(BUTTONS).enumerate() {
+        for (at, (button, (x0, x1))) in self.buttons.iter_mut().zip(geometry.across).enumerate() {
             let hidden = at == 0 && !geometry.kinds;
             ctx.set_stashed(button, hidden);
             if hidden {
@@ -2014,35 +2115,20 @@ impl Widget for Picker {
             ctx.place_child(button, Point::new(x0, top) + o);
         }
         let kind = geometry.kind;
-        let name = Rect::new(kind.x0 + 6.0, KIND_ROW.0 + 4.0, kind.x1 - 16.0, KIND_ROW.1);
+        let name = words_of(kind);
+        let named = |row: (f64, f64)| label_in(row, EDGE, VALUE.0 - GAP_SMALL);
         let row_rects = [
-            Rect::new(12.0, KIND_ROW.0 + 4.0, kind.x0 - 4.0, KIND_ROW.1),
-            geometry.lowered(Rect::new(
-                12.0,
-                ORDER_ROW.0 + 4.0,
-                EARLIER.x0 - 4.0,
-                ORDER_ROW.1,
-            )),
+            label_in(KIND_ROW, EDGE, kind.x0 - GAP_SMALL),
+            geometry.lowered(named(ORDER_ROW)),
             name,
-            geometry.lowered(Rect::new(
-                PLACE.x0,
-                ORDER_ROW.0 + 4.0,
-                PLACE.x1,
-                ORDER_ROW.1,
-            )),
-            geometry.lowered(Rect::new(
-                12.0,
-                METHOD_ROW.0 + 4.0,
-                METHOD.x0 - 4.0,
-                METHOD_ROW.1,
-            )),
-            Rect::new(12.0, OPACITY_ROW.0 + 4.0, KIND.x0 - 4.0, OPACITY_ROW.1),
+            geometry.lowered(label_in(ORDER_ROW, PLACE.x0, PLACE.x1)),
+            geometry.lowered(named(METHOD_ROW)),
+            named(OPACITY_ROW),
             // Under the kind's name, or after the field.
-            Rect::new(
+            label_in(
+                OPACITY_ROW,
                 if entered { PERCENT.x1 + AFTER } else { name.x0 },
-                OPACITY_ROW.0 + 4.0,
                 name.x1,
-                OPACITY_ROW.1,
             ),
         ];
         // The substrate's picker and a mark's: no rows of an ink's; the substrate's kind's name cut
@@ -2061,9 +2147,9 @@ impl Widget for Picker {
             && let Some(percent) = self.rows.get_mut(6)
         {
             let x = PERCENT.x1 + AFTER;
-            let row = Size::new(name.x1 - x, OPACITY_ROW.1 - OPACITY_ROW.0);
+            let row = Size::new(name.x1 - x, ROW);
             let percent = ctx.compute_size(percent, SizeDef::fit(row), row.into());
-            let y = OPACITY_ROW.0 + (row.height - tip::SIDE) / 2.0;
+            let y = OPACITY_ROW.0 + middle(ROW, tip::SIDE);
             let at = Point::new(x + percent.width + AFTER, y);
             put!(
                 *tip,
@@ -2076,22 +2162,13 @@ impl Widget for Picker {
         }
         ctx.set_stashed(&mut self.method, !ink);
         if ink {
-            let (top, bottom) = METHOD_ROW;
-            put!(
-                self.method,
-                geometry.lowered(Rect::new(
-                    METHOD.x0 + 6.0,
-                    top + 4.0,
-                    METHOD.x1 - 16.0,
-                    bottom
-                ))
-            );
+            put!(self.method, geometry.lowered(words_of(METHOD)));
         }
         ctx.set_stashed(&mut self.order, !geometry.order);
         if geometry.order {
             put!(self.order, geometry.lowered(PLACE));
         }
-        let source = |(top, bottom): (f64, f64)| Rect::new(SOURCES.0, top + 4.0, SOURCES.1, bottom);
+        let source = |row: (f64, f64)| label_in(row, SOURCES.0, SOURCES.1);
         let rows = [
             Some(source(KIND_ROW)),
             Some(geometry.lowered(source(ORDER_ROW))),
@@ -2132,12 +2209,13 @@ impl Widget for Picker {
         let at = |rect: Rect| rect + o;
         let rgb = |[r, g, b]: [u8; 3]| Color::from_rgb8(r, g, b);
         let geometry = geometry(&self.shown);
-        let frame = RoundedRect::from_rect(Rect::from_origin_size(self.origin, geometry.size), 6.0);
+        let frame = Rect::from_origin_size(self.origin, geometry.size);
+        let frame = frame.to_rounded_rect(CORNERS_BOX);
         painter.fill(frame, BACK).draw();
         painter
             .stroke(
-                frame.rect().inset(-0.5).to_rounded_rect(6.0),
-                &Stroke::new(1.0),
+                (frame.rect().inset(-LINE / 2.0)).to_rounded_rect(CORNERS_BOX),
+                &Stroke::new(LINE),
                 HAIRLINE,
             )
             .draw();
@@ -2146,15 +2224,11 @@ impl Widget for Picker {
         let [h, s, v] = self.shown.hsv;
         let field = at(SV);
         painter.fill(field, rgb(rgb_of([h, 1.0, 1.0]))).draw();
-        let white = Gradient::new_linear((field.x0, field.y0), (field.x1, field.y0)).with_stops([
-            Color::from_rgba8(255, 255, 255, 255),
-            Color::from_rgba8(255, 255, 255, 0),
-        ]);
+        let white = Gradient::new_linear((field.x0, field.y0), (field.x1, field.y0))
+            .with_stops([Color::WHITE, Color::WHITE.with_alpha(0.0)]);
         painter.fill(field, &white).draw();
-        let black = Gradient::new_linear((field.x0, field.y0), (field.x0, field.y1)).with_stops([
-            Color::from_rgba8(0, 0, 0, 0),
-            Color::from_rgba8(0, 0, 0, 255),
-        ]);
+        let black = Gradient::new_linear((field.x0, field.y0), (field.x0, field.y1))
+            .with_stops([Color::TRANSPARENT, Color::BLACK]);
         painter.fill(field, &black).draw();
         let ring = Point::new(field.x0 + s * FIELD.0, field.y0 + (1.0 - v) * FIELD.1);
         painter
@@ -2178,7 +2252,11 @@ impl Widget for Picker {
             painter.fill(at(OLD), rgb(current)).draw();
         }
         painter
-            .stroke(at(NEW.union(OLD)).inset(-0.5), &Stroke::new(1.0), INK)
+            .stroke(
+                at(NEW.union(OLD)).inset(-LINE / 2.0),
+                &Stroke::new(LINE),
+                INK,
+            )
             .draw();
         // The switch: the model's half filled.
         let switch = at(SWITCH);
@@ -2187,25 +2265,25 @@ impl Widget for Picker {
             Model::Lab => Rect::new(switch.center().x, switch.y0, switch.x1, switch.y1),
         };
         painter
-            .fill(RoundedRect::from_rect(half, 4.0), CURRENT)
+            .fill(RoundedRect::from_rect(half, CORNERS), CURRENT)
             .draw();
         painter
             .stroke(
-                RoundedRect::from_rect(switch.inset(-0.5), 4.0),
-                &Stroke::new(1.0),
+                RoundedRect::from_rect(switch.inset(-LINE / 2.0), CORNERS),
+                &Stroke::new(LINE),
                 HAIRLINE,
             )
             .draw();
         // A wrong field outlined red; OK drawn as the default.
         for (x, invalid) in FIELDS.into_iter().zip(self.shown.invalid) {
             if invalid {
-                let rect = at(Rect::new(x, FIELD_ROW.0, x + 56.0, FIELD_ROW.1)).inflate(1.5, 1.5);
-                painter.stroke(rect, &Stroke::new(1.5), WRONG).draw();
+                let rect = at(field_at(x)).inflate(STROKE, STROKE);
+                painter.stroke(rect, &Stroke::new(STROKE), WRONG).draw();
             }
         }
         if self.shown.entry.as_ref().is_some_and(|entry| entry.invalid) {
-            let rect = at(PERCENT).inflate(1.5, 1.5);
-            painter.stroke(rect, &Stroke::new(1.5), WRONG).draw();
+            let rect = at(PERCENT).inflate(STROKE, STROKE);
+            painter.stroke(rect, &Stroke::new(STROKE), WRONG).draw();
         }
         // The Kind button: a 1-px border and "▾"; the arrows, dim at the ends.
         let arrow = |rect: Rect, up: bool, half: f64| {
@@ -2225,18 +2303,18 @@ impl Widget for Picker {
         if geometry.kinds {
             let kind = geometry.kind;
             painter
-                .stroke(at(kind).inset(-0.5), &Stroke::new(1.0), HAIRLINE)
+                .stroke(at(kind).inset(-LINE / 2.0), &Stroke::new(LINE), HAIRLINE)
                 .draw();
-            let caret = Rect::new(kind.x1 - 16.0, kind.y0, kind.x1 - 4.0, kind.y1);
-            painter.fill(arrow(at(caret), false, 3.5), INK).draw();
+            let caret = at(caret_of(kind));
+            painter.fill(arrow(caret, false, 3.5), INK).draw();
         }
         if geometry.order {
             let method = geometry.lowered(METHOD);
             painter
-                .stroke(at(method).inset(-0.5), &Stroke::new(1.0), HAIRLINE)
+                .stroke(at(method).inset(-LINE / 2.0), &Stroke::new(LINE), HAIRLINE)
                 .draw();
-            let caret = Rect::new(method.x1 - 16.0, method.y0, method.x1 - 4.0, method.y1);
-            painter.fill(arrow(at(caret), false, 3.5), INK).draw();
+            let caret = at(caret_of(method));
+            painter.fill(arrow(caret, false, 3.5), INK).draw();
             let (place, count) = (self.shown.place, self.shown.count);
             let earlier = if place > 1 { INK } else { DISABLED };
             let later = if place < count { INK } else { DISABLED };
@@ -2247,13 +2325,12 @@ impl Widget for Picker {
                 .fill(arrow(at(geometry.lowered(LATER)), false, 4.5), later)
                 .draw();
         }
-        let [_, second, third] = BUTTONS;
+        let [_, second, third] = geometry.across;
         let (x0, x1) = if self.ok == 1 { second } else { third };
         let (top, bottom) = geometry.buttons;
-        let ok = at(Rect::new(x0, top, x1, bottom)).inflate(1.5, 1.5);
-        painter
-            .stroke(RoundedRect::from_rect(ok, 6.0), &Stroke::new(1.5), CURRENT)
-            .draw();
+        let ok = at(Rect::new(x0, top, x1, bottom)).inflate(STROKE, STROKE);
+        let ok = RoundedRect::from_rect(ok, CORNERS_BOX);
+        painter.stroke(ok, &Stroke::new(STROKE), CURRENT).draw();
     }
 
     /// The ring of the control with the focus, over the controls.

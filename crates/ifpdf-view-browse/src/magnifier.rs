@@ -24,7 +24,7 @@ pub const MAGNIFIER_ICON: &str =
     "M10 3C14 3 17 6 17 10C17 14 14 17 10 17C6 17 3 14 3 10C3 6 6 3 10 3ZM15 15L21 21";
 
 /// The toolbar's group of what moves about the document, View's first.
-pub const NAVIGATE: u16 = 1;
+pub const NAVIGATE: u16 = ToolbarPlace::navigate().group;
 
 /// A release within this many logical pixels of the press on both axes is a click, and before that
 /// no rectangle is drawn: a toolkit's default distance for the start of a drag.
@@ -171,12 +171,7 @@ impl Guest for Magnifier {
                     key: "Z".to_string(),
                 }),
                 icon: Icon(MAGNIFIER_ICON.to_string()),
-                toolbar: Some(ToolbarPlace {
-                    group: NAVIGATE,
-                    order: 1,
-                    apart: false,
-                    yields: 0,
-                }),
+                toolbar: Some(ToolbarPlace::navigate()),
                 shape: PointerShape::Lens,
                 aim: false,
                 twice: Some(Invocation {

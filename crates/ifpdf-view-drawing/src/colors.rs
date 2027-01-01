@@ -1,29 +1,51 @@
 //! The profiles a document's plates and picture are made by:
 //! the CMYK profile of the file's output intent
 //! ([`ifpdf_view_document::Document::intent_profile`]) where it is fit, else the engine's built-in
-//! ISO Coated v2. A profile an extension gives stands in the place of the file's.
-//! One set serves every document of one profile, for as long as one of them lives.
+//! ISO Coated v2. A profile an extension gives stands in the place of the file's,
+//! one of five to seven inks for the picture alone, whose plates
+//! stay the file's. So the two are asked apart: [`plates`]
+//! tells what the plates are made by, [`picture`] what the picture goes through. One set serves every
+//! document of one profile, for as long as one of them lives.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 use std::thread;
 
 use ifpdf_icc::{ErrorKind, Intent, Limits, Model, Options, Precalc, Profile, Transform};
-use ifpdf_preview::{ScreenLink, SpotColour, wide_profile};
-use ifpdf_render::{Error, Profiles};
+use ifpdf_preview::{ScreenLink, Show, SpotColour, wide_profile};
+use ifpdf_render::{Bits, Error, Plane, Plates, Profiles, Samples};
 use ifpdf_view_document::{Document, GivenProfile, IntentProfile, NotUsed, ProfileRefused};
 
+use crate::channels::{self, Channels};
 use crate::{DrawError, Plate, Render, WideColor, preview_error, refused};
 
-/// What a document's plates and picture are made by.
-pub(crate) struct Colors {
+/// What a CMYK profile gives: the plates and the picture.
+struct Colors {
     /// Into the profile's inks: the objects of a page in RGB, Lab and ICC colors.
-    pub(crate) profiles: Profiles,
+    profiles: Profiles,
+    picture: Arc<Picture>,
+}
+
+/// What a picture goes through.
+pub(crate) struct Picture {
     /// From the profile's inks to the wide RGB of the page's picture, on the calling thread: the
     /// tiles are split over threads by their job.
     pub(crate) screen: ScreenLink,
-    /// The inks' colors by [`Colors::table`].
+    /// The inks' colors by [`Picture::table`].
     tables: Mutex<HashMap<[u16; 4], OwnColor>>,
+    /// The channels a spot ink of a page may be, those of a profile of five to seven inks beyond the
+    /// four of process, in their order.
+    further: Vec<Further>,
+}
+
+/// A channel of a profile beyond Cyan, Magenta, Yellow and Black.
+pub(crate) struct Further {
+    /// Its number, from 0.
+    pub(crate) channel: usize,
+    /// The ink it is of, as the profile names it.
+    name: String,
+    /// Its 256 tones, the other channels 0: the ink's square is so its pixel on the page.
+    pub(crate) tones: OwnColor,
 }
 
 /// The color of a spot ink by its table of 256 tones, from paper to the solid; a clone shares it.
@@ -99,12 +121,44 @@ const TABLES: usize = 1024;
 impl Colors {
     /// The profiles with their link, some 50 ms.
     fn new(profiles: Profiles) -> Result<Colors, Error> {
-        let screen = ScreenLink::new(&profiles, 1)?;
-        Ok(Colors {
-            profiles,
+        let picture = Arc::new(Picture {
+            screen: ScreenLink::new(&profiles, 1)?,
+            tables: Mutex::default(),
+            further: Vec::new(),
+        });
+        Ok(Colors { profiles, picture })
+    }
+}
+
+impl Picture {
+    /// The link of a profile of five to seven inks with its further channels, 0.1 to 0.2 s.
+    fn wide(profile: &[u8], channels: Channels) -> Result<Picture, Error> {
+        let screen = ScreenLink::with_profile(profile, channels.process, 1)?;
+        let further = (channels.further.into_iter())
+            .filter_map(|(channel, name)| Some((channel, name?)))
+            .map(|(channel, name)| {
+                let tones = tones(&screen, channel)?;
+                Ok(Further {
+                    channel,
+                    name,
+                    tones,
+                })
+            })
+            .collect::<Result<_, Error>>()?;
+        Ok(Picture {
             screen,
             tables: Mutex::default(),
+            further,
         })
+    }
+
+    /// Which of the `plates` of a tile, all of them, are channels of the profile: each by its place
+    /// there, no two one channel.
+    pub(crate) fn channels(&self, plates: &[Plate]) -> Vec<(usize, &Further)> {
+        let names = plates.iter().map(|plate| plate.name.as_str());
+        (self.further.iter())
+            .filter_map(|of| Some((channels::plate_of(names.clone(), &of.name)?, of)))
+            .collect()
     }
 
     /// The color of an ink by its CMYK `equivalent`, its tints straight to it: of one the file gives
@@ -125,6 +179,30 @@ impl Colors {
         tables.insert(equivalent, table.clone());
         Ok(table)
     }
+}
+
+/// The tones of `channel` alone through `screen`, from paper to the solid.
+fn tones(screen: &ScreenLink, channel: usize) -> Result<OwnColor, Error> {
+    let row = Plates {
+        width: 256,
+        height: 1,
+        bits: Bits::Eight,
+        capacity: 0,
+        free: 0,
+        planes: vec![Plane {
+            name: ifpdf_model::Name::new(b"tones"),
+            samples: Samples::U8((0..=u8::MAX).collect()),
+            equivalent: None,
+        }],
+        shared: None,
+    };
+    let mut words = [0; 4 * 256];
+    screen.compose(&row, &[Show::Channel(channel)], &mut words)?;
+    let mut tints = [[0; 3]; 256];
+    for (tint, [red, green, blue, _]) in tints.iter_mut().zip(words.as_chunks().0) {
+        *tint = [*red, *green, *blue];
+    }
+    Ok(OwnColor::of_tints(tints))
 }
 
 /// Between Lab D50 and the wide RGB, for the colors a person picks and the Lab of an ink: one pair
@@ -193,19 +271,40 @@ pub enum PictureProfile {
     /// The one an extension gave, by its name, and what is shown without it, `Own` or `BuiltIn`.
     Given {
         name: String,
+        /// Of five to seven inks: the picture alone goes through it, while the plates and the ink
+        /// values are by `file`.
+        picture_alone: bool,
         file: Box<PictureProfile>,
     },
 }
 
-/// The profile an extension hands over, read and with every link built, some 50 ms: for a job's
-/// thread. The links stay for as long as it is held.
+impl PictureProfile {
+    /// The profile the document's plates are made by, whose the ink values are.
+    pub fn of_plates(&self) -> &PictureProfile {
+        match self {
+            PictureProfile::Given {
+                picture_alone: true,
+                file,
+                ..
+            } => file,
+            all => all,
+        }
+    }
+}
+
+/// The profile an extension hands over, read and with every link built, some 50 ms, one of five to
+/// seven inks 0.1 to 0.2 s: for a job's thread. The links stay for as long as it is held.
 pub fn given(name: &str, bytes: Arc<[u8]>) -> Result<Arc<GivenProfile>, ProfileRefused> {
     let given = GivenProfile::read(name, bytes)?;
-    own_colors(&given.profile).map_err(|unfit| match unfit {
-        Unfit::TooLarge => ProfileRefused::TooLarge,
-        Unfit::Damaged => ProfileRefused::Damaged,
-        Unfit::NoLink => ProfileRefused::NoConversion,
-    })?;
+    if given.picture_alone() {
+        wide_picture(&given)?;
+    } else {
+        own_colors(&given.profile).map_err(|unfit| match unfit {
+            Unfit::TooLarge => ProfileRefused::TooLarge,
+            Unfit::Damaged => ProfileRefused::Damaged,
+            Unfit::NoLink => ProfileRefused::NoConversion,
+        })?;
+    }
     Ok(Arc::new(given))
 }
 
@@ -217,10 +316,27 @@ pub(crate) fn in_force(document: &Document) -> Option<&Arc<GivenProfile>> {
     (given.profile.sha256 != file_sha256(document)).then_some(given)
 }
 
-/// The SHA-256 of the given profile `document` is drawn by, which [`crate::Drawn::output`] has for
-/// it; none while the file's own profile is in force.
+/// The given profile in force that the plates of `document` are made by; none under one of the
+/// picture alone.
+fn given_to_plates(document: &Document) -> Option<&Arc<GivenProfile>> {
+    in_force(document).filter(|given| !given.picture_alone())
+}
+
+/// The given profile in force that the picture of `document` alone goes through.
+pub(crate) fn picture_alone(document: &Document) -> Option<&Arc<GivenProfile>> {
+    in_force(document).filter(|given| given.picture_alone())
+}
+
+/// The SHA-256 of the given profile the picture of `document` goes through, which
+/// [`crate::Drawn::output`] has for it; none while the file's own profile is in force.
 pub fn output_key(document: &Document) -> Option<[u8; 32]> {
     in_force(document).map(|given| given.profile.sha256)
+}
+
+/// That of the given profile its plates are made by: for what depends on the plates and not on the
+/// picture. None while the file's own makes them, under a given one of the picture alone too.
+pub fn plates_key(document: &Document) -> Option<[u8; 32]> {
+    given_to_plates(document).map(|given| given.profile.sha256)
 }
 
 /// Builds the links of the document's picture, some 50 ms for a profile new to the process, and tells
@@ -230,12 +346,13 @@ pub fn prepare(document: &Document) -> PictureProfile {
     let file = prepare_own(document);
     match in_force(document) {
         Some(given) => {
-            if let Err(error) = colors(document) {
+            if let Err(error) = picture(document) {
                 // Every picture says so too.
                 tracing::warn!(%error, "no links for the given profile");
             }
             PictureProfile::Given {
                 name: given.name.clone(),
+                picture_alone: given.picture_alone(),
                 file: Box::new(file),
             }
         }
@@ -264,9 +381,26 @@ fn prepare_own(document: &Document) -> PictureProfile {
     PictureProfile::BuiltIn(reason)
 }
 
-/// What the document's plates and picture are made by: called for every tile and swatch.
-pub(crate) fn colors(document: &Document) -> Result<Arc<Colors>, DrawError> {
-    if let Some(given) = in_force(document) {
+/// What the document's plates are made by. Under a given profile of the picture alone it is the very
+/// set of the file's own state: the engine's store compares sets by pointer, and another one would
+/// have it read each page again.
+pub(crate) fn plates(document: &Document) -> Result<Profiles, DrawError> {
+    Ok(cmyk_colors(document)?.profiles.clone())
+}
+
+/// What the document's picture goes through: called for every tile and swatch.
+pub(crate) fn picture(document: &Document) -> Result<Arc<Picture>, DrawError> {
+    match picture_alone(document) {
+        // As in `cmyk_colors`.
+        Some(given) => wide_picture(given)
+            .map_err(|reason| refused("draw.link", format!("the given profile: {reason:?}"))),
+        None => Ok(Arc::clone(&cmyk_colors(document)?.picture)),
+    }
+}
+
+/// The colors of the CMYK profile the document's plates are made by.
+fn cmyk_colors(document: &Document) -> Result<Arc<Colors>, DrawError> {
+    if let Some(given) = given_to_plates(document) {
         // Its links were built before it was given: never the file's picture in its place.
         return own_colors(&given.profile)
             .map_err(|unfit| refused("draw.link", format!("the given profile: {unfit:?}")));
@@ -280,6 +414,12 @@ pub(crate) fn colors(document: &Document) -> Result<Arc<Colors>, DrawError> {
 /// The SHA-256 of the document's simulation profile: the one its plates are made by. A CMYK object
 /// with these very bytes keeps its numbers.
 pub fn simulation_sha256(document: &Document) -> [u8; 32] {
+    plates_key(document).unwrap_or_else(|| file_sha256(document))
+}
+
+/// That of the profile its picture goes through: another one only under a given profile of the
+/// picture alone.
+pub fn picture_sha256(document: &Document) -> [u8; 32] {
     output_key(document).unwrap_or_else(|| file_sha256(document))
 }
 
@@ -292,9 +432,9 @@ pub fn file_sha256(document: &Document) -> [u8; 32] {
 
 /// The SHA-256 of the output intent's profile whose objects keep their numbers under a given one,
 /// though it is not the simulation profile then: read as `DeviceCMYK`, as they are under their own.
-/// None while the file's profile is in force.
+/// None while the plates are made by the file's profile.
 pub fn kept_intent(document: &Document) -> Option<[u8; 32]> {
-    in_force(document)?;
+    given_to_plates(document)?;
     let own = document.intent_profile().and_then(Result::ok)?;
     Some(own.sha256)
 }
@@ -303,7 +443,7 @@ pub fn kept_intent(document: &Document) -> Option<[u8; 32]> {
 /// nothing holds for the plates made by it and no others, so under another given profile the
 /// information is asked again.
 pub fn output_profile(document: &Document) -> &[u8] {
-    if let Some(given) = in_force(document) {
+    if let Some(given) = given_to_plates(document) {
         return &given.profile.bytes;
     }
     own_in_use(document).map_or(built_in_profiles().bytes().output, |own| &own.bytes)
@@ -324,9 +464,9 @@ impl Conversion {
     /// None for a profile that gives no such conversion. Some 40 ms: off the interface's thread.
     pub fn new(document: &Document, profile: &[u8]) -> Option<Conversion> {
         let limits = Limits::default();
-        let colors = colors(document).ok()?;
+        let plates = plates(document).ok()?;
         let from = Profile::from_bytes(profile, &limits).ok()?;
-        let to = Profile::from_bytes(colors.profiles.bytes().output, &limits).ok()?;
+        let to = Profile::from_bytes(plates.bytes().output, &limits).ok()?;
         let options = Options {
             intent: Intent::RelativeColorimetric,
             black_point_compensation: true,
@@ -391,20 +531,35 @@ impl Unfit {
 /// A profile's colors, or why it is not used.
 type Outcome = Result<Arc<Colors>, Unfit>;
 
-/// A profile in use, by its bytes' SHA-256.
-struct Entry {
+/// A profile in use, by its bytes' SHA-256, with what is made of it.
+struct Entry<T> {
     sha256: [u8; 32],
     /// The readings of the documents that use it: with the last one gone the entry goes at the
     /// next profile new to the table.
     users: Vec<Weak<IntentProfile>>,
-    outcome: Arc<OnceLock<Outcome>>,
+    outcome: Arc<OnceLock<T>>,
 }
 
-static OWN: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+type Table<T> = Mutex<Vec<Entry<T>>>;
+
+static OWN: Table<Outcome> = Mutex::new(Vec::new());
+
+/// The given profiles of the picture alone.
+static WIDE: Table<Result<Arc<Picture>, ProfileRefused>> = Mutex::new(Vec::new());
 
 fn own_colors(own: &Arc<IntentProfile>) -> Outcome {
+    kept(&OWN, own, || build(&own.bytes))
+}
+
+/// The picture of a profile of five to seven inks.
+fn wide_picture(given: &GivenProfile) -> Result<Arc<Picture>, ProfileRefused> {
+    kept(&WIDE, &given.profile, || build_wide(given))
+}
+
+/// What `table` has of the profile `own`, made by `build` at the first call.
+fn kept<T: Clone>(table: &Table<T>, own: &Arc<IntentProfile>, build: impl FnOnce() -> T) -> T {
     let outcome = {
-        let mut table = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut table = table.lock().unwrap_or_else(PoisonError::into_inner);
         match table.iter_mut().find(|entry| entry.sha256 == own.sha256) {
             Some(entry) => {
                 if !(entry.users.iter()).any(|user| std::ptr::eq(user.as_ptr(), Arc::as_ptr(own))) {
@@ -426,7 +581,26 @@ fn own_colors(own: &Arc<IntentProfile>) -> Outcome {
         }
     };
     // Outside the table's lock: another profile's documents do not wait for this one's link.
-    outcome.get_or_init(|| build(&own.bytes)).clone()
+    outcome.get_or_init(build).clone()
+}
+
+/// The picture of the profile, once the engine takes its tables and its channels are told.
+fn build_wide(given: &GivenProfile) -> Result<Arc<Picture>, ProfileRefused> {
+    let bytes = &given.profile.bytes;
+    let refused = |error: Error| {
+        tracing::info!(%error, "a profile is not used");
+        match error {
+            Error::Limit { .. } => ProfileRefused::TooLarge,
+            _ => ProfileRefused::NoConversion,
+        }
+    };
+    let Some(channels) = channels::channels(bytes)? else {
+        // What the engine refuses goes first: a cut table is no unclear order.
+        ScreenLink::with_profile(bytes, [0, 1, 2, 3], 1).map_err(refused)?;
+        return Err(ProfileRefused::UnknownInks(given.inks));
+    };
+    let picture = Picture::wide(bytes, channels).map_err(refused)?;
+    Ok(Arc::new(picture))
 }
 
 /// The profile's colors, once the profile gives every link of the plates and the picture.
@@ -498,12 +672,12 @@ pub(crate) mod tests {
 
     use ifpdf_host::Cancel;
     use ifpdf_view_document::testing::{
-        Embedded, black_points_pdf, cmyk_profile, converted_pdf, fields_for_pdf, fields_pdf,
-        icc_stream, intents_page_pdf, pale_cmyk_profile, printed_pdf, profile_of, profile_of_black,
-        separation, stream,
+        Embedded, WIDE_INKS, black_points_pdf, cmyk_profile, converted_pdf, fields_for_pdf,
+        fields_pdf, icc_stream, intents_page_pdf, pale_cmyk_profile, printed_pdf, profile_of,
+        profile_of_black, separation, stream, wide_profile as made_wide_profile,
     };
 
-    use super::*;
+    use super::{wide_profile as wide_rgb, *};
     use crate::{
         Composite, Drawn, EngineRender, ObjectProfiles, PageNotes, PlatesRequest, Region, Render,
         ShownInk, ShownInks, Tile, TileCache, WideColor, fetch, tile_cells,
@@ -601,11 +775,6 @@ pub(crate) mod tests {
             let beside = scope.spawn(|| drawn(&twin));
             (ours.join().expect("ours"), beside.join().expect("beside"))
         });
-        let samples = |tile: &Tile| -> Vec<(String, Vec<u8>)> {
-            (tile.plates.iter())
-                .map(|plate| (plate.name.clone(), plate.samples.to_vec()))
-                .collect()
-        };
         assert_eq!(samples(&ours.0), samples(&before.0));
         // A pixel of each half.
         for at in [50 * 200 + 50, 50 * 200 + 150] {
@@ -823,6 +992,157 @@ pub(crate) mod tests {
         assert_eq!(output_key(&same), None);
         assert_eq!(tile_of(&same, 200), tile_of(&file, 200));
         assert_eq!(prepare(&same), prepare(&file));
+        // Under a profile of the picture alone the plates are the file's, this object's too.
+        let wide = file.under(Some(given_of(&wide("Tagged, six inks"))));
+        let same = samples(&tile_of(&wide, 200)) == samples(&tile_of(&file, 200));
+        assert!(same, "the plates under a profile of the picture alone");
+    }
+
+    /// A profile of the six inks of [`WIDE_INKS`], named.
+    pub(crate) fn wide(description: &str) -> Vec<u8> {
+        made_wide_profile(description, &WIDE_INKS, true)
+    }
+
+    fn samples(tile: &Tile) -> Vec<(String, Vec<u8>)> {
+        (tile.plates.iter())
+            .map(|plate| (plate.name.clone(), plate.samples.to_vec()))
+            .collect()
+    }
+
+
+
+
+    #[test]
+    fn a_profile_of_six_inks_is_of_the_picture_alone() {
+        let [own, third] = [
+            cmyk_profile("Six inks, the file's"),
+            profile_of_black("Six inks, a third", 0.5),
+        ];
+        let resources = format!(
+            "<< /ColorSpace << /P [/ICCBased 5 0 R] /S {} /V {} >> \
+             /ExtGState << /Over << /op true /OP true /OPM 1 >> >> >>",
+            separation("Spot", [0.0, 0.6, 0.9, 0.0]),
+            separation("Varnish", [0.3, 0.0, 0.0, 0.2]),
+        );
+        let fields = [
+            "0.2 0.4 0.6 0.1 k",
+            "0.2 0.5 0.8 rg",
+            "/P cs 0.2 0.4 0.6 0.1 sc",
+            // Over the DeviceCMYK that lies under it.
+            "/Over gs /V cs 0.6 scn",
+            "/V cs 1 scn",
+            "/S cs 1 scn",
+        ];
+        let mut content = "0.2 0.4 0.6 0.1 k 90 0 30 100 re f ".to_string();
+        for (at, paint) in fields.iter().enumerate() {
+            content += &format!("q {paint} {} 0 30 100 re f Q ", 30 * at);
+        }
+        let intent = [("GTS_PDFX", "Custom", Embedded::Profile(own))];
+        let pdf = intents_page_pdf(&intent, &resources, &content, vec![icc_stream(&third)]);
+        let file = Document::open(pdf).expect("the file opens");
+        let press = wide("Six inks");
+        let under = file.under(Some(given_of(&press)));
+
+        let [(plain, of_file), (tile, notes)] =
+            [&file, &under].map(|document| noted_as(document, 200, Drawn::default()));
+        assert!(samples(&tile) == samples(&plain), "the plates");
+        assert_eq!(notes.profiles(), of_file.profiles());
+        assert!(!notes.profiles().is_empty(), "the tagged object is told");
+
+        // The words in the order of the profile's channels: Violet, Black, Cyan, Yellow, Magenta,
+        // Varnish.
+        let limits = Limits::default();
+        let [from, to] =
+            [&press, wide_rgb()].map(|bytes| Profile::from_bytes(bytes, &limits).expect("reads"));
+        let options = Options {
+            intent: Intent::RelativeColorimetric,
+            black_point_compensation: true,
+            precalc: Precalc::Off,
+        };
+        let link = Transform::from_inks(&from, &to, Model::Rgb, &options, &limits).expect("links");
+        let through = |inks: [f64; 6]| {
+            let mut words = [0; 3];
+            let inks = inks.map(|ink| (ink * 65535.0).round() as u16);
+            link.apply(&inks, &mut words).expect("a color");
+            words
+        };
+        let pictured = |varnish: Option<WideColor>| {
+            let inks = tile.plates.iter().map(|plate| ShownInk {
+                name: plate.name.clone(),
+                color: varnish.filter(|_| plate.name == "Varnish"),
+                kind: crate::InkKind::Normal,
+                opacity: 0,
+            });
+            let shown = ShownInks {
+                inks: inks.collect(),
+                black: false,
+                back: false,
+                substrate: crate::Substrate::default(),
+                overlay: crate::Overlay::Simple,
+            };
+            let picture = EngineRender.composite(&under, &tile, &shown);
+            let picture = picture.expect("the picture");
+            // The pixel at the middle of each field.
+            [0, 1, 2, 3, 4, 5].map(|field| {
+                let at = 4 * (50 * 200 + 30 * field + 15);
+                [picture.rgba[at], picture.rgba[at + 1], picture.rgba[at + 2]]
+            })
+        };
+        let near = |a: [u16; 3], b: [u16; 3]| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 257);
+        let picture = pictured(None);
+        for (what, pixel, inks) in [
+            ("DeviceCMYK", picture[0], [0.0, 0.1, 0.2, 0.6, 0.4, 0.0]),
+            (
+                "Varnish over it",
+                picture[3],
+                [0.0, 0.1, 0.2, 0.6, 0.4, 0.6],
+            ),
+            ("Varnish alone", picture[4], [0.0, 0.0, 0.0, 0.0, 0.0, 1.0]),
+            ("Spot", picture[5], [0.0, 0.0, 0.0, 0.9, 0.6, 0.0]),
+        ] {
+            let wanted = through(inks);
+            assert!(near(pixel, wanted), "{what}: {pixel:?}, not {wanted:?}");
+        }
+        let square = tile.plates.iter().find(|plate| plate.name == "Varnish");
+        let square = square.and_then(Plate::own).expect("its tones").solid();
+        assert!(near(square.words(), picture[4]), "{square:?}: its square");
+
+        let red = WideColor::from_srgb([220, 30, 30]);
+        let picked = pictured(Some(red));
+        assert!(
+            near(picked[4], red.words()),
+            "a picked color: {:?}",
+            picked[4]
+        );
+        assert_eq!(picked[0], picture[0]);
+    }
+
+
+
+    #[test]
+    fn an_unclear_order_of_inks_is_told_apart_from_a_cut_table() {
+        let mut inks = WIDE_INKS;
+        inks[5].1 = [55.0, 70.0, 5.0];
+        let two_magentas = made_wide_profile("Two magentas", &inks, false);
+        let mut cut = made_wide_profile("Cut", &WIDE_INKS, false);
+        // The nodes of `A2B0`, from the second half on, and the curves behind them.
+        let table = cut
+            .windows(4)
+            .position(|name| name == b"mft1")
+            .expect("a table");
+        let nodes = table + 48 + 6 * 256;
+        let end = nodes + 3 * 64;
+        cut[nodes + 3 * 32..end].fill(0);
+        for (what, profile, reason) in [
+            ("two magentas", two_magentas, ProfileRefused::UnknownInks(6)),
+            ("a cut table", cut, ProfileRefused::NoConversion),
+        ] {
+            assert_eq!(
+                given(what, Arc::from(profile)).err(),
+                Some(reason),
+                "{what}"
+            );
+        }
     }
 
     /// The engine, counting the cells asked of it.
@@ -905,15 +1225,13 @@ pub(crate) mod tests {
     pub(crate) const PPI: u32 = 216;
     pub(crate) const ALL: std::ops::Range<u32> = 0..600;
 
-    /// The smoothed tiles of `columns` through `cache`, in the order of their cells.
-    pub(crate) fn asked_of(
-        cache: &TileCache,
-        render: &Asked,
+    /// The request of [`asked_of`].
+    pub(crate) fn request_of(
         document: &Document,
         profiles: ObjectProfiles,
         columns: std::ops::Range<u32>,
-    ) -> Vec<Arc<Tile>> {
-        let request = PlatesRequest {
+    ) -> PlatesRequest {
+        PlatesRequest {
             page: 1,
             ppi: PPI,
             region: Region {
@@ -933,11 +1251,23 @@ pub(crate) mod tests {
             spots: None,
             ceiling: 4,
             rough: false,
-        };
+        }
+    }
+
+    /// The smoothed tiles of `columns` through `cache`, in the order of their cells.
+    pub(crate) fn asked_of(
+        cache: &TileCache,
+        render: &Asked,
+        document: &Document,
+        profiles: ObjectProfiles,
+        columns: std::ops::Range<u32>,
+    ) -> Vec<Arc<Tile>> {
+        let request = request_of(document, profiles, columns);
         let mut tiles = fetch(cache, render, document, &request).expect("the tiles");
         tiles.sort_unstable_by_key(|tile| (tile.key.row, tile.key.column));
         tiles
     }
+
 
 
 
@@ -952,6 +1282,8 @@ pub(crate) mod tests {
             profile_of_black("Taken over, a third", 0.7),
         ];
         let [p, q] = [&first, &second].map(|profile| Some(given_of(profile)));
+        // The page's ink Varnish is a channel of it.
+        let w = Some(given_of(&wide("Taken over, six inks")));
         let plain = "0.1 0.2 0.3 0.4 k 0 0 200 100 re f 0.5 g 20 20 90 60 re f";
         let tagged = "0.1 0.2 0.3 0.4 k 0 0 200 100 re f /P cs 0.9 0.9 0.7 0.4 sc 20 5 160 90 re f";
         let logo = format!("{TWO_SPOTS} 0.2 0.5 0.8 rg 176 5 15 90 re f");
@@ -964,6 +1296,10 @@ pub(crate) mod tests {
             ("a third", tagged, &third, Ignored, [&None, &p], whole, 0),
             ("of P", tagged, &first, Ignored, [&p, &q], whole, 6),
             ("of the file", tagged, &own, Used, [&p, &None], whole, 6),
+            // Asked whole, the cell drawn for the colors would have another mark than its twin.
+            ("six inks", &logo, &third, Used, [&None, &w], apart, 1),
+            ("back", &logo, &third, Used, [&w, &None], apart, 1),
+            ("P to six inks", &logo, &third, Used, [&p, &w], apart, 2),
         ] {
             let page = page_for(&own, tag, content);
             let [from, to] = [from, to].map(|given| page.under(given.clone()));
@@ -1018,7 +1354,7 @@ pub(crate) mod tests {
         };
         let miss = |name: &str| {
             let other = document(Some(cmyk_profile(name)));
-            colors(&other).expect("the colors of another profile");
+            cmyk_colors(&other).expect("the colors of another profile");
         };
         let [first, second] = [(); 2].map(|()| document(Some(cmyk_profile("T4"))));
         let sha256 = first
@@ -1026,17 +1362,23 @@ pub(crate) mod tests {
             .expect("a PDF")
             .expect("its profile")
             .sha256;
-        let set = colors(&first).expect("the colors");
+        let set = cmyk_colors(&first).expect("the colors");
         assert!(!Arc::ptr_eq(&set, &built_in().expect("the built-in")));
         for _ in 0..5 {
             for document in [&first, &second] {
-                assert!(Arc::ptr_eq(&set, &colors(document).expect("the colors")));
+                assert!(Arc::ptr_eq(
+                    &set,
+                    &cmyk_colors(document).expect("the colors")
+                ));
             }
         }
         assert_eq!(readings(sha256), Some(2));
         drop(first);
         miss("T4, a second profile");
-        assert!(Arc::ptr_eq(&set, &colors(&second).expect("the colors")));
+        assert!(Arc::ptr_eq(
+            &set,
+            &cmyk_colors(&second).expect("the colors")
+        ));
         drop(second);
         miss("T4, a third profile");
         assert_eq!(readings(sha256), None);

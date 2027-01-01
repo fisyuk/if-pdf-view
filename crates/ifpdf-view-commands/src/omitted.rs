@@ -165,6 +165,12 @@ const CONVERTED: Cause = Cause {
     tip: "profiles-mark-tip",
     heading: REMARKS_TITLE,
 };
+const KEPT_OFF: Cause = Cause {
+    level: Level::Warning,
+    name: "layers-kept-off-mark",
+    tip: "layers-kept-off-mark-tip",
+    heading: REMARKS_TITLE,
+};
 /// The wrench's one cause.
 const MENDED: Cause = Cause {
     level: Level::Warning,
@@ -174,14 +180,15 @@ const MENDED: Cause = Cause {
 };
 
 /// What the triangle stands for, the worst first, whose color, name and heading it has: the worst
-/// remark about the file is of the level `file`, an object of the page is `missing`, and one is
-/// `converted` by its embedded profile.
-fn causes(file: Level, missing: bool, converted: bool) -> Vec<&'static Cause> {
+/// remark about the file is of the level `file`, an object of the page is `missing`, one is
+/// `converted` by its embedded profile, and a layer the file keeps off is or may be on it, `kept_off`.
+fn causes(file: Level, missing: bool, converted: bool, kept_off: bool) -> Vec<&'static Cause> {
     let causes = [
         (file == Level::Error).then_some(&FILE_ERRORS),
         missing.then_some(&MISSING),
         (file == Level::Warning).then_some(&FILE_WARNINGS),
         converted.then_some(&CONVERTED),
+        kept_off.then_some(&KEPT_OFF),
     ];
     causes.into_iter().flatten().collect()
 }
@@ -962,7 +969,8 @@ impl Session {
         let missing = (self.omitted(window)).is_some_and(|omitted| omitted.any());
         let page = self.view(window).map_or(0, View::page);
         let converted = self.converted_on(window, page);
-        let causes = causes(remarks::worst(self.remarks(window)), missing, converted);
+        let file = remarks::worst(self.remarks(window));
+        let causes = causes(file, missing, converted, self.kept_off_here(window));
         let mended = (self.repaired(window)).is_some_and(|repaired| !repaired.rows.is_empty());
         let place = (!causes.is_empty() || mended).then(|| self.sign_place(window));
         let Some(([left, top], width)) = place.flatten() else {
@@ -1880,10 +1888,11 @@ pub(crate) fn marked_page(
     omitted: &Omitted,
     repaired: Option<&Repaired>,
     converted: bool,
+    kept_off: bool,
 ) -> Option<Signs> {
     let missing = omitted.any();
     let mended = repaired.is_some_and(|repaired| !repaired.rows.is_empty());
-    let mut all = causes(file, missing, converted);
+    let mut all = causes(file, missing, converted, kept_off);
     let triangle = all.first().copied();
     all.extend(mended.then_some(&MENDED));
     if all.is_empty() {
@@ -1896,7 +1905,7 @@ pub(crate) fn marked_page(
     ];
     Some(Signs {
         marks: marks.into_iter().flatten().collect(),
-        tip: match (file, missing && mended && !converted) {
+        tip: match (file, missing && mended && !converted && !kept_off) {
             (Level::Note, true) => key("omitted-repaired-mark-tip"),
             _ => sentences(&all),
         },

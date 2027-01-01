@@ -46,8 +46,8 @@ pub(crate) fn cut(region: Region, most: usize, threads: usize) -> Vec<Region> {
 /// The answer of `call` for the region `whole` through its `parts` ([`cut`]) at once, the first on
 /// the calling thread, `threads` shared among them; one part: one call. Once every part has ended:
 /// - all well: what they drew, in their order, and the strips made;
-/// - one canceled: canceled; one refused for its spot planes: that refusal, for the caller to ask
-///   the whole again;
+/// - one canceled: canceled; one refused for its spot planes or for the size of an image: that
+///   refusal, for the caller to ask the whole again under another limit;
 /// - one refused for anything else: the whole in one call at `threads`, its answer the call's and
 ///   no strips, unless the request is `canceled` by then;
 /// - a panic goes on in the calling thread with its own message.
@@ -84,16 +84,16 @@ pub(crate) fn run<T: Send>(
         count: parts.len(),
         each: took / parts.len() as u32,
     };
-    let (mut drawn, mut spots, mut refused) = (Vec::with_capacity(parts.len()), None, false);
+    let (mut drawn, mut again, mut refused) = (Vec::with_capacity(parts.len()), None, false);
     for (answer, _) in ended {
         match answer {
             Ok(part) => drawn.push(part),
             Err(Failure::Other(DrawError::Canceled)) => return (stopped(), None),
-            Err(error @ Failure::Spots(_)) => spots = Some(error),
+            Err(error @ (Failure::Spots(_) | Failure::Image(..))) => again = Some(error),
             Err(Failure::Other(_)) => refused = true,
         }
     }
-    match spots {
+    match again {
         Some(error) => (Err(error), None),
         None if !refused => (Ok(drawn), Some(strips)),
         None if canceled() => (stopped(), None),

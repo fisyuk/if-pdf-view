@@ -5,9 +5,11 @@
 //! The zoom row's place and percent come from what the window shows ([`Shows`]).
 
 use ifpdf_view_extension::{
-    Answer, Content, Declaration, Failure, Guest, PanelDecl, PanelPlace, Query, Reach, Request,
-    Response, Shows, Text,
+    Answer, Content, Declaration, Failure, Guest, PanelDecl, PanelFace, PanelPlace, Query, Reach,
+    Request, Response, Shows, Text,
 };
+
+use ifpdf_view_guests::units;
 
 use crate::{about, out_of_place, shows};
 
@@ -52,7 +54,7 @@ fn section(reach: &mut dyn Reach, window: u64) -> Result<Content, Failure> {
             None => Content::Label(Text::Key("view-empty".to_string())),
         });
     };
-    let percent = format!("{}", shows.percent.round());
+    let percent = units::percent(shows.percent);
     Ok(Content::List(vec![
         Content::Navigator,
         Content::ZoomRow {
@@ -69,14 +71,10 @@ impl Guest for Navigator {
     fn declare(&self) -> Declaration {
         Declaration {
             about: about(NAVIGATOR, "panel-view-navigator"),
-            panels: vec![PanelDecl {
-                id: NAVIGATOR.to_string(),
-                place: PanelPlace::Side,
-                contexts: Vec::new(),
-                full_mode: false,
-                title: "panel-view-navigator".to_string(),
-                window: None,
-            }],
+            panels: vec![PanelDecl::new(
+                NAVIGATOR,
+                PanelPlace::Detail(PanelFace::default()),
+            )],
             ..Default::default()
         }
     }

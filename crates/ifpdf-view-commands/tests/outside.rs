@@ -177,11 +177,13 @@ fn a_file_by_an_outside_guest() {
             bleed: None,
             trim: None,
             inks: vec![0, 1],
+            anchor: [0.0; 2],
         }],
         inks: vec![
             ink("Magenta", None),
             ink("Varnish", Some([0, 500, 1000, 0])),
         ],
+        about: None,
     };
     let samples = SIZE[0] * SIZE[1];
     let plates = [3, 7].map(|step| (0..samples).map(|at| (at * step % 256) as u8).collect());

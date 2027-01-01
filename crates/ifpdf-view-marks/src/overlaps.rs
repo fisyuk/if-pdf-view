@@ -11,7 +11,7 @@ use std::fmt;
 
 use ifpdf_view_extension::{
     About, Content, Declaration, Failure, Field, Guest, Icon, MarkColors, MarkLook, MarkPass,
-    Marking, Reach, Reply, Request, Response, Text, Treatment,
+    Marking, Reach, Reply, Request, Response, Text, Treatment, kinds,
 };
 use ifpdf_view_guests::look::{self, ColorName, FadingSettings, Look, READY, fading_line, swatch};
 use schemars::JsonSchema;
@@ -382,16 +382,12 @@ fn row<const N: usize>((on, color): (bool, [u8; 3]), inks: &Value, rest: [Conten
 }
 
 fn line(items: Vec<Content>, run: Option<ifpdf_view_extension::Invocation>) -> Content {
-    Content::Row {
+    kinds::Row {
         items,
-        selected: false,
-        dimmed: false,
-        tooltip: None,
         run,
-        context: None,
-        tree: None,
-        hover: None,
+        ..Default::default()
     }
+    .into()
 }
 
 /// "Any": its name in the place of a number, nothing that removes it.

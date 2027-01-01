@@ -1146,6 +1146,8 @@ impl Session {
         name: &str,
     ) {
         let report = self.report_mut();
+        // The service refuses a report whose `report.json` and field name two products.
+        report.draft.facts.product = (service.as_ref()).map_or(PRODUCT, |service| service.product);
         report.service = service;
         report.page = page;
         report.name = name.to_string();

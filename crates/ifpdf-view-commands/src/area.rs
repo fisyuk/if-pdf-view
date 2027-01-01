@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use ifpdf_view_document::{Document, GivenProfile};
 
+use super::file_shares::Weighs;
 use super::meter::MeterMark;
 use super::thumbnails::AT_ONCE;
 use super::{
@@ -19,14 +20,16 @@ use super::{
 use crate::extension::PagePoint;
 use crate::history::Spot;
 
-/// What an opening's end needs of its window: how much a kept store may hold, whether the window
-/// wishes the whole media box, and the profile given for its document, which the first picture of
-/// that document made anew or read again is drawn by.
+/// What an opening's end needs of its window: how much a kept store may hold beside files of a usual
+/// length, whether the window wishes the whole media box, by what its file is weighed, and the
+/// profile given for its document, which the first picture of that document made anew or read again
+/// is drawn by.
 #[derive(Clone)]
 pub(crate) struct Shows {
     pub limit: u64,
     pub whole: bool,
     pub given: Option<Arc<GivenProfile>>,
+    pub weighs: Weighs,
 }
 
 /// `document` by the area wished, `whole` the media box; as it is where that would read the boxes of
@@ -124,14 +127,29 @@ impl View {
 }
 
 impl Session {
-    /// What an opening's end needs of `window`.
-    pub(super) fn shows(&self, window: WindowId) -> Shows {
+    /// What an opening needs of `window`, the other files counted `beside` its own.
+    pub(super) fn shows(&self, window: WindowId, beside: bool) -> Shows {
         let view = self.views.get(&window);
         Shows {
             limit: self.kept_limit,
             whole: view.is_some_and(|view| view.whole_media),
             given: (view.and_then(View::given)).map(|gift| Arc::clone(&gift.profile)),
+            weighs: Weighs {
+                shares: self.file_shares.clone(),
+                memory: self.machine_memory,
+                own: self.own_hold(window),
+                beside,
+            },
         }
+    }
+
+    /// The hold of the document `window` shows on its file's share, where no other window shows it.
+    fn own_hold(&self, window: WindowId) -> Option<u64> {
+        let id = self.views.get(&window)?.document?;
+        let elsewhere =
+            (self.views.iter()).any(|(other, view)| *other != window && view.document == Some(id));
+        let open = self.documents.get(&id).filter(|_| !elsewhere)?;
+        Some(open.hold.number())
     }
 
     /// Shows the document of `window` by the area the window wishes, where that is another one
@@ -210,6 +228,7 @@ impl Session {
             pages: document.page_count(),
             means: document.format().is_some(),
             lines: document.made().is_some_and(|made| made.lines),
+            anchors: Arc::default(),
             boxes: Some(
                 guarded(|| self.render.boxes(&document, page)).map_err(|error| draw_error(&error)),
             ),
@@ -238,7 +257,7 @@ impl Session {
             match size {
                 Ok(size) => {
                     view.size = Some(size);
-                    self.stay(window, place);
+                    self.stay(window, place, None);
                     self.drop_outside(window);
                 }
                 Err(error) => refuse_page(view, &error),
@@ -256,6 +275,7 @@ impl Session {
         if !self.views.get(&window).is_some_and(View::comes) {
             self.document_line(window, None);
         }
+        self.differences_go_over(window, true);
         self.asks_anew(window, Some(asked));
         self.tell_guests(window, |window| ifpdf_view_extension::Request::Opened {
             window,

@@ -10,8 +10,8 @@ use ifpdf_view_commands::{
     Chord, Command, CommandId, Content, ENGLISH_TEXTS, ERROR_CODES, Error, Extension, GuestMaker,
     HAND, Icon, Key, Language, MINIMIZE, MIRROR, Mods, NoOutput, NoSettings, Offer, Panel,
     PanelContext, PanelSpec, PanelView, Platform, PointerEvent, PointerShape, RUSSIAN_TEXTS,
-    Registrar, Registry, Reply, RunContext, Session, Shortcuts, Spec, TextKey, Tool, ToolContext,
-    ToolSpec, ViewExtension,
+    Registrar, Registry, Reply, RunContext, Session, Shortcuts, Spec, TextKey, Texts, Tool,
+    ToolContext, ToolSpec, ViewExtension,
 };
 use ifpdf_view_extension as wire;
 use schemars::JsonSchema;
@@ -475,9 +475,10 @@ fn settings_are_checked_against_the_schema() {
 }
 
 /// every number a Russian message shows is in `NUMBER()`, which gives it the comma.
-/// By the text of the table: an argument right before a unit; the arguments with decimals that no
-/// unit follows, listed here (but `panel-timing-times`, which `the_timing_drawer_rows` reads); and
-/// no two numbers are parted by a comma, which would run them together.
+/// By the text of both tables, the program's and the commands': an argument right before a unit; the
+/// arguments with decimals that no unit follows, listed here (but `panel-timing-times`, which
+/// `the_timing_drawer_rows` reads); and no two numbers are parted by a comma, which would run them
+/// together.
 #[test]
 fn every_russian_number_has_the_comma() {
     const UNITS: [&str; 14] = [
@@ -520,7 +521,7 @@ fn every_russian_number_has_the_comma() {
         ("profiles-black", &["c", "m", "y", "k"]),
         ("source-host-value", &["value"]),
     ];
-    let ftl = include_str!("../texts/ru.ftl");
+    let ftl = RUSSIAN_TEXTS;
     // Each message's text, its blanks dropped inside the braces.
     let mut messages: std::collections::BTreeMap<&str, String> = Default::default();
     let mut id = "";
@@ -611,15 +612,16 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        476,
-        "fifteen built-in commands, among them five of the help, the swap and the blinking of two files, twenty-five of viewing, three of the linked windows, three of edge smoothing, twenty-six of \
-         the application's settings, six of the debug panel, nineteen of the \
-         frame, three of the information, thirteen of the inks, six of the layers, one of the embedded profiles, four of the \
+        496,
+        "eighteen built-in commands, among them New Tab, five of the help, the swap and the blinking of two files, their tab Differences with \
+         its fading and its marks on the files, the files side by side and the pane closed, twenty-five of viewing, three of the linked windows, three of edge smoothing, twenty-six of \
+         the application's settings, six of the debug panel, twenty of the \
+         frame, three of the information, thirteen of the inks, seven of the layers, one of the embedded profiles, four of the \
          substrate, seven of the meter and twenty-two of quality control, eight of the barcodes, thirteen of the repeat, \
          four of the tape, twelve of the gauge, three of the deeper zoom, the size of the help's text and four of \
          the timing log, eight of \
          the report of a problem and ten of what the engine left out and repaired, of its notes, of the remarks and their places, and of the copy of a row of them, three of the modes, \
-         four of the Objects tree, four of the comments, the background and the unit of DXF drawings, the opacity of an ink and of a \
+         five of the Objects tree, four of the comments, the background and the unit of DXF drawings, the opacity of an ink and of a \
          printing method, each a title and a description"
     );
     for (_, spec) in r.tools() {
@@ -631,9 +633,9 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        476 + 12 + 13,
+        496 + 12 + 14,
         "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
-         description, and thirteen panels, the navigator one, Ink Details, Fonts and Comments"
+         description, and fourteen panels, the navigator one, Ink Details, Fonts, Annotations and Differences"
     );
     for (_, check) in r.checks() {
         keys.push(TextKey::check_title(check.spec().id));
@@ -1000,6 +1002,7 @@ fn every_text_is_in_english_and_russian() {
         "info-unused-no-profile",
         "info-unused-external",
         "info-unused-space",
+        "info-unused-class",
         "info-unused-large",
         "info-unused-damaged",
         "info-spaces-title",
@@ -1129,6 +1132,12 @@ fn every_text_is_in_english_and_russian() {
         // The linked windows: their menu, their sign, the status line.
         "menu-link-with",
         "menu-blink-speed",
+        // The files side by side: their submenu, the bar's buttons, a pane's head.
+        "panes-one",
+        "panes-two",
+        "panes-three",
+        "pane-alone",
+        "pane-close",
         "menu-blink-every",
         "title-blink",
         "menu-unlink",
@@ -1137,6 +1146,17 @@ fn every_text_is_in_english_and_russian() {
         "sign-link-tip-many",
         "sign-link-tip-alone",
         "sign-link-tip-alone-many",
+        // The tab Differences: its section, the status line.
+        "differences-only",
+        "differences-fading",
+        "differences-on-files",
+        "differences-unsure",
+        "differences-beyond",
+        "differences-ppi",
+        "status-differences-looking",
+        "status-differences-none",
+        "status-differences-failed",
+        "status-differences-large",
         "status-linked",
         "status-linked-many",
         "status-linked-alone",
@@ -1166,16 +1186,17 @@ fn every_text_is_in_english_and_russian() {
         "settings-wheel-pages",
         "settings-wheel-off",
         "settings-note-wheel",
-        "settings-files",
+        "settings-files-new",
         "settings-files-new-tab",
         "settings-files-new-window",
-        "settings-files-front-window",
-        "settings-note-files",
-        "settings-files-inside",
-        "settings-files-inside-new-tab",
-        "settings-files-inside-this-window",
-        "settings-files-inside-new-window",
-        "settings-note-files-inside",
+        "settings-note-files-new",
+        "settings-files-outside",
+        "settings-files-outside-same-tab",
+        "settings-files-outside-new-tab",
+        "settings-files-outside-same-window",
+        "settings-files-outside-new-window",
+        "settings-note-files-outside-tab",
+        "settings-note-files-outside-window",
         "settings-disk-location",
         "settings-disk-location-system",
         "settings-disk-location-beside",
@@ -1231,9 +1252,8 @@ fn every_text_is_in_english_and_russian() {
         "about-author",
         // Told by View when the system opens no browser.
         "error-browser-open",
-        // Told by View of an extension's address, and of a file chosen for a document gone.
+        // Told by View of an extension's address, and of files chosen for a document gone.
         "error-browser-site",
-        "error-window-another",
         "error-window-another-several",
         // Told by View when it opens none for a report's link.
         "error-browser-report",
@@ -1261,6 +1281,8 @@ fn every_text_is_in_english_and_russian() {
         "save-kept",
         "pdf-why-bomb-advice",
         "pdf-why-large",
+        "pdf-why-memory",
+        "pdf-why-memory-beside",
         "open-many-title",
         "open-many-text",
         "open-many-text-tabs",
@@ -1548,14 +1570,24 @@ fn dropping_the_pool_stops_jobs_and_does_not_wait() {
     );
 }
 
-/// every `Error::new("…")` literal of the crate's sources is in `ERROR_CODES`, so every
-/// code a person can meet has its texts.
+/// every `Error::new("…")` literal of the crate's sources and of `ifpdf-program`'s is in
+/// `ERROR_CODES`, so every code a person can meet has its texts. A code of `ifpdf-program` is
+/// told by its own tables too, for a program without the commands.
 #[test]
 fn every_error_literal_is_listed() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let program = root.join("../ifpdf-program/src");
+    let mut own = Texts::new();
+    for (language, table) in [
+        (Language::ENGLISH, ifpdf_program::texts::ENGLISH_TEXTS),
+        (Language::RUSSIAN, ifpdf_program::texts::RUSSIAN_TEXTS),
+    ] {
+        own.add("program", &language, table).expect("its table");
+    }
     let mut unlisted = Vec::new();
-    let mut found = 0;
-    let mut folders = vec![dir];
+    let mut untold = Vec::new();
+    let (mut found, mut of_program) = (0, 0);
+    let mut folders = vec![root.join("src"), program.clone()];
     let mut paths = Vec::new();
     while let Some(folder) = folders.pop() {
         for entry in std::fs::read_dir(&folder).expect("the sources are readable") {
@@ -1582,10 +1614,27 @@ fn every_error_literal_is_listed() {
             if !ERROR_CODES.contains(&code) {
                 unlisted.push(format!("{}: {code}", path.display()));
             }
+            if path.starts_with(&program) {
+                of_program += 1;
+                let key = TextKey::error(code);
+                if ![Language::ENGLISH, Language::RUSSIAN]
+                    .iter()
+                    .all(|l| own.has(l, &key))
+                {
+                    untold.push(code.to_string());
+                }
+            }
         }
     }
-    assert!(found > 0, "the search finds the literals");
+    assert!(
+        found > of_program && of_program > 0,
+        "the search finds the literals of both"
+    );
     assert!(unlisted.is_empty(), "not in ERROR_CODES: {unlisted:#?}");
+    assert!(
+        untold.is_empty(),
+        "not in the tables of ifpdf-program: {untold:#?}"
+    );
 }
 
 /// Every code `ifpdf_view_updates::Error::code` gives is in `ERROR_CODES` too: the crate passes

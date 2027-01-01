@@ -212,6 +212,36 @@ fn both_forms_give_the_comments_of_a_review() {
     }
 }
 
+/// The place counts every item of the file, listed or not.
+#[test]
+fn a_comment_is_the_nth_of_its_file() {
+    let file = |annots, objects: [&str; 4]| {
+        fdf_of(annots, objects.into_iter().map(|o| o.as_bytes().to_vec()))
+    };
+    let objects = [
+        "(nothing)",
+        "<< /Type /Annot /Subtype /Text /Page 7 /Rect [0 0 9 9] /Contents (Elsewhere) >>",
+        "<< /Type /Annot /Subtype /Text /Page 0 /Rect [0 0 9 9] /Contents (Third) >>",
+        "<< /Type /Annot /Subtype /Popup /Page 0 /Rect [0 0 9 9] >>",
+    ];
+    let xfdf = xfdf_of(
+        "<text rect='0,0,9,9'/><text page='7' rect='0,0,9,9'><contents>Elsewhere</contents></text>\
+         <text page='0' rect='0,0,9,9'><contents>Third</contents></text>",
+    );
+    let cases = [
+        (BesideForm::Xfdf, xfdf.into_bytes(), 3),
+        (BesideForm::Fdf, file("2 0 R 3 0 R 4 0 R", objects), 3),
+        (BesideForm::Fdf, file("5 0 R 5 0 R 3 0 R 4 0 R", objects), 4),
+    ];
+    for (form, bytes, nth) in cases {
+        let read = one(&comments_pdf(), form, &bytes).expect("it is read");
+        let found: Vec<_> = (read.items.iter())
+            .map(|item| (item.comment.text.as_str(), item.nth))
+            .collect();
+        assert_eq!(found, [("Third", nth)], "{form:?}");
+    }
+}
+
 /// What is told of a comment or a reply, for the prefixes.
 type Told = (usize, CommentKind, Option<String>, String);
 
@@ -332,7 +362,8 @@ fn what_many_share_is_bounded() {
         .expect("it is read")
         .pages
         .remove(&0)
-        .expect("page 1");
+        .expect("page 1")
+        .annots;
     assert_eq!(made.len(), FILES);
     for item in &made {
         let dict = item.as_dict().expect("a dictionary");

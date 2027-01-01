@@ -403,7 +403,7 @@ fn set_by_hand(bench: &mut Bench, version: &Version) {
             "layer.visible",
             json!({ "layer": format!("{} 0", version.layer(1)), "on": false }),
         ),
-        ("layer.fold", json!({ "node": "0", "folded": true })),
+        ("layer.fold", json!({ "node": "0", "folded": false })),
         ("view.info.whole", json!({ "list": "fonts", "whole": true })),
         ("check.pick", json!({ "id": "view.coverage" })),
         ("tool.pick", json!({ "id": "view.magnifier" })),
@@ -1639,9 +1639,11 @@ fn an_own_write_is_the_same_document() {
         assert_eq!(bench.session.linked_with(two), linked);
     }
 
-    // A layer in the first place: the one hidden is the one that was.
+    // A layer in the first place: the one hidden is the one that was, and the one chosen.
     let old = shown(&bench, one);
     let hidden = first.layer(1);
+    let choice = json!({ "layer": format!("{hidden} 0") });
+    bench.run("layer.select", choice);
     let listed = format!("31 0 R {} 0 R {hidden} 0 R", first.layer(0));
     let catalog = format!(
         "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [{listed}] \
@@ -1659,6 +1661,9 @@ fn an_own_write_is_the_same_document() {
         .map(|item| layers.items[item].id[0])
         .collect();
     assert_eq!(hides, [hidden]);
+    let chosen = bench.view().layers().chosen();
+    let chosen = chosen.map(|item| layers.items[item].id[0]);
+    assert_eq!(chosen, Some(hidden));
 
     // A page more: no longer page for page the same.
     let old = shown(&bench, one);

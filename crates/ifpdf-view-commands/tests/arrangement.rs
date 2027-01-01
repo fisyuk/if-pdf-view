@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
-    Arrangement, Content, Error, Extension, Holding, Icon, Panel, PanelContext, PanelSpec,
-    PanelView, Registrar, RunContext, SectionState, Session, ViewExtension, visible_sections,
+    Arrangement, Content, Error, Extension, Holding, Icon, Panel, PanelContext, PanelLayout,
+    PanelSpec, PanelView, Registrar, RunContext, SectionState, Session, ViewExtension,
+    visible_sections,
 };
 use serde_json::{Value, json};
 
@@ -32,9 +33,9 @@ fn visible_sections_follow_the_tool_and_the_order() {
         PanelSpec::side("test.b").when(PanelContext::Tool("test.t1")),
         PanelSpec::side("test.d"),
     ];
-    let mut a = Arrangement::defaults(&panels);
+    let mut a = PanelLayout::defaults(&panels);
     a.sections = vec![state("test.d"), state("test.a"), state("test.b")];
-    let shown = |a: &Arrangement, tool: &str| -> Vec<&str> {
+    let shown = |a: &PanelLayout, tool: &str| -> Vec<&str> {
         visible_sections(a, &panels, Holding::tool(tool))
             .iter()
             .map(|spec| spec.id)
@@ -67,30 +68,36 @@ fn stored_arrangements_merge_and_read_back() {
     let mut folded = state("test.c");
     folded.folded = true;
     let stored = Arrangement {
-        drawer: Some("test.gone".to_string()),
-        side_width: 9000.0,
-        sections: vec![state("test.x"), folded, state("test.a")],
+        layout: PanelLayout {
+            drawer: Some("test.gone".to_string()),
+            side_width: 9000.0,
+            sections: vec![state("test.x"), folded, state("test.a")],
+            ..PanelLayout::defaults(&[])
+        },
         ..Arrangement::defaults(&[])
     };
     let merged = stored.merge(&panels);
     assert_eq!(
-        ids(&merged.sections),
+        ids(&merged.layout.sections),
         ["test.x", "test.b", "test.c", "test.a"],
         "a new section stands before the one registered after it"
     );
     let last = Arrangement {
-        sections: vec![state("test.x"), state("test.b"), state("test.a")],
+        layout: PanelLayout {
+            sections: vec![state("test.x"), state("test.b"), state("test.a")],
+            ..PanelLayout::defaults(&[])
+        },
         ..Arrangement::defaults(&[])
     };
     assert_eq!(
-        ids(&last.merge(&panels).sections),
+        ids(&last.merge(&panels).layout.sections),
         ["test.x", "test.b", "test.a", "test.c"],
         "with none registered after it, at the end"
     );
-    assert_eq!(merged.section("test.b"), Some(&state("test.b")));
-    assert!(merged.section("test.c").is_some_and(|c| c.folded));
-    assert_eq!(merged.drawer, None);
-    assert_eq!(merged.side_width, 480.0);
+    assert_eq!(merged.layout.section("test.b"), Some(&state("test.b")));
+    assert!(merged.layout.section("test.c").is_some_and(|c| c.folded));
+    assert_eq!(merged.layout.drawer, None);
+    assert_eq!(merged.layout.side_width, 480.0);
 
     let text = merged.to_json();
     assert_eq!(Arrangement::from_json(&text), Ok(merged));
@@ -129,17 +136,27 @@ fn a_form_from_before_the_move_is_read() {
     let merged = Arrangement::from_json(stored)
         .expect("the stored form reads")
         .merge(session.panels());
-    let shown: Vec<&str> = visible_sections(&merged, session.panels(), Holding::tool("view.hand"))
-        .iter()
-        .map(|spec| spec.id)
-        .collect();
-    assert_eq!(
-        shown,
-        ["view.navigator", "view.quality", "view.layers", "view.inks"]
+    let shown: Vec<&str> =
+        visible_sections(&merged.layout, session.panels(), Holding::tool("view.hand"))
+            .iter()
+            .map(|spec| spec.id)
+            .collect();
+    assert_eq!(shown, ["view.navigator", "view.quality", "view.inks"]);
+    assert!(
+        merged
+            .layout
+            .section("view.layers")
+            .is_some_and(|s| s.folded)
     );
-    assert!(merged.section("view.layers").is_some_and(|s| s.folded));
-    assert!(merged.section("view.document").is_some_and(|s| s.full));
-    assert_eq!(merged.drawer, None);
+    let place = |id| merged.layout.sections.iter().position(|s| s.id == id);
+    assert!(place("view.layers") < place("view.inks"), "its kept place");
+    assert!(
+        merged
+            .layout
+            .section("view.document")
+            .is_some_and(|s| s.full)
+    );
+    assert_eq!(merged.layout.drawer, None);
     assert!(
         !merged.prepare,
         "Prepare on Open is off in a form without it"
@@ -187,20 +204,66 @@ fn a_store_that_names_the_tools_that_left_is_read() {
     let merged = Arrangement::from_json(stored)
         .expect("the store reads")
         .merge(session.panels());
-    assert_eq!(merged.drawer, None, "a drawer nobody has");
-    let own = (merged.side_width, merged.meter_ppi, merged.language.clone());
+    assert_eq!(merged.layout.drawer, None, "a drawer nobody has");
+    let own = (
+        merged.layout.side_width,
+        merged.meter_ppi,
+        merged.language.clone(),
+    );
     let kept = (333.0, 600, "ru".to_string());
     assert_eq!(own, kept, "the user's own settings");
 
     let before: Value = serde_json::from_str(stored).unwrap();
     let written: Value = serde_json::from_str(&merged.to_json()).unwrap();
-    assert!(merged.section("view.fold").is_some_and(|s| s.folded));
+    assert!(merged.layout.section("view.fold").is_some_and(|s| s.folded));
     for key in ["extensions", "extension_settings"] {
         assert_eq!(written[key], before[key], "{key}: kept for who has them");
     }
     for key in ["braille_page", "braille_popups", "braille_language"] {
         assert!(written.get(key).is_none(), "{key}: written again");
     }
+}
+
+/// a form as a build from before the layout was a type of
+/// its own wrote it: read and written it is the same text, key for key, and has no new key.
+#[test]
+fn the_stored_form_is_written_as_before() {
+    let stored = r#"{
+  "version": 1,
+  "toolbar": false,
+  "side": true,
+  "drawer": "view.pages",
+  "drawer_width": 300.5,
+  "side_width": 333.0,
+  "sections": [
+    {
+      "id": "view.inks",
+      "open": true,
+      "folded": true,
+      "full": false
+    },
+    {
+      "id": "view.navigator",
+      "open": false,
+      "folded": false,
+      "full": false
+    },
+    {
+      "id": "test.full",
+      "open": true,
+      "folded": false,
+      "full": true
+    }
+  ],
+  "meter_dpi": 600,
+  "language": "ru",
+  "tile_memory_mib": 4096,
+  "choices_only": true,
+  "choices_only_all": true,
+  "modes_parted": true
+}"#;
+    let read = Arrangement::from_json(stored).expect("it reads");
+    assert_eq!(read.to_json(), stored);
 }
 
 
@@ -250,7 +313,7 @@ fn the_full_mode_is_kept_with_the_arrangement() {
         let mut cx = RunContext::new(session, Some(window), &jobs);
         registrar.registry().run_json(&mut cx, id, settings)
     };
-    let full = |a: &Arrangement| a.section("test.full").is_some_and(|s| s.full);
+    let full = |a: &Arrangement| a.layout.section("test.full").is_some_and(|s| s.full);
     run(
         &mut session,
         "window.section.full",
@@ -280,4 +343,90 @@ fn the_full_mode_is_kept_with_the_arrangement() {
     assert_eq!(error.code, "panel.unknown");
     run(&mut session, "window.arrangement.reset", json!({})).expect("the reset runs");
     assert!(!full(session.arrangement(window).expect("a frame")));
+}
+
+/// A section, a section of a tool, a drawer and another, for `panel.show`.
+struct ShownExtension;
+
+struct ShownPanel(PanelSpec);
+
+impl Panel for ShownPanel {
+    fn spec(&self) -> PanelSpec {
+        self.0.clone()
+    }
+
+    fn content(&self, _: &PanelView<'_>) -> Content {
+        Content::List(Vec::new())
+    }
+}
+
+impl Extension for ShownExtension {
+    fn name(&self) -> &'static str {
+        "test"
+    }
+
+    fn register(&self, r: &mut Registrar) -> Result<(), Error> {
+        for spec in [
+            PanelSpec::side("test.section"),
+            PanelSpec::side("test.taped").when(PanelContext::Tool("view.tape")),
+            PanelSpec::drawer("test.drawer", Icon("")),
+            PanelSpec::drawer("test.other", Icon("")),
+        ] {
+            r.panel(Box::new(ShownPanel(spec)))?;
+        }
+        Ok(())
+    }
+}
+
+/// `panel.show` brings a panel whatever its form and whatever hid it, and `in_sight` says what is on
+/// the screen: of a section the side panel, its place open and unfolded, of both that the window offers
+/// them now.
+#[test]
+fn a_panel_is_brought_whatever_hid_it() {
+    let mut registrar = Registrar::new();
+    (registrar.add(&ViewExtension)).expect("View's extension registers");
+    (registrar.add(&ShownExtension)).expect("the test's extension registers");
+    let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+    (registrar.give_points(&mut session)).expect("the points hold");
+    let jobs = Jobs::new(1, None);
+    let window = session.open_window();
+    let mut run = |id: &str, settings: Value, seen: &str| {
+        let mut cx = RunContext::new(&mut session, Some(window), &jobs);
+        let ran = registrar.registry().run_json(&mut cx, id, settings);
+        ran.map(|_| session.in_sight(window, seen))
+    };
+    let (section, drawer) = ("test.section", "test.drawer");
+
+    for (id, hides) in [
+        ("window.side", json!({ "shown": false })),
+        ("window.section", json!({ "id": section, "open": false })),
+        (
+            "window.section.fold",
+            json!({ "id": section, "folded": true }),
+        ),
+    ] {
+        assert_eq!(run(id, hides, section), Ok(false), "{id}");
+        let shown = run("panel.show", json!({ "id": section }), section);
+        assert_eq!(shown, Ok(true), "{id}");
+    }
+    let away = json!({ "id": section, "shown": false });
+    assert_eq!(run("panel.show", away, section), Ok(false));
+
+    for _ in 0..2 {
+        let shown = run("panel.show", json!({ "id": drawer }), drawer);
+        assert_eq!(shown, Ok(true), "shown twice it stays");
+    }
+    let other = json!({ "id": "test.other", "shown": false });
+    assert_eq!(run("panel.show", other, drawer), Ok(true), "not the open");
+    let away = json!({ "id": drawer, "shown": false });
+    assert_eq!(run("panel.show", away, drawer), Ok(false));
+
+    let refused = run("panel.show", json!({ "id": "test.none" }), drawer);
+    assert_eq!(refused.expect_err("no panel").code, "panel.unknown");
+
+    let of_tool = "test.taped";
+    let shown = run("panel.show", json!({ "id": of_tool }), of_tool);
+    assert_eq!(shown, Ok(false), "its tool is not in hand");
+    let taken = run("tool.pick", json!({ "id": "view.tape" }), of_tool);
+    assert_eq!(taken, Ok(true));
 }

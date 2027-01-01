@@ -1,8 +1,12 @@
-//! ifPDF View, the application: windows side by side, the document surface, menus and hot keys
-//! from the command registry, drops; it draws the tools' overlays and the panels' content of the
-//! extension points (`ifpdf_view_commands`). It is the only crate that holds the toolkit
-//! (Masonry), the windowing, the graphics layer, accessibility and native menus (G1), and no
-//! public item of it names one of their types (G3).
+//! ifPDF View, the application: windows side by side, the page in the middle of each (`ifpdf_page`),
+//! menus and hot keys from the command registry, drops; it builds the tools' boxes over the page and
+//! the panels' content of the extension points (`ifpdf_view_commands`). It alone holds the windowing,
+//! the graphics layer, accessibility and native menus, and shares the toolkit (Masonry) with the look
+//! and its widgets, `ifpdf_ui`, the page, `ifpdf_page`, and the window of a program without a document,
+//! `ifpdf_window` (G1); no public item of it names one of their types (G3).
+//!
+//! The builder of declared content stands in `ifpdf_window`; what View adds to it, its own kinds and the
+//! messages of its controls, is in `view_kinds`, which the rest of View calls as `content`.
 //!
 //! It never does the work of the other crates: commands, jobs and the session live in
 //! `ifpdf_view_commands`, documents in `ifpdf_view_document`, pictures in `ifpdf_view_drawing`,
@@ -11,18 +15,21 @@
 //!
 //!
 //!
-//! - G1, the screen fence: only the Window crate `ifpdf-view` depends, in any way, on the
-//!   toolkit, windowing, graphics, accessibility and menu packages (`masonry*`, `winit`, `wgpu`,
-//!   `vello*`, `muda`, `accesskit*`); every other crate builds and tests with no display.
+//! - G1, the screen fence: only the crates of the window, `ifpdf-view` and `ifpdf-window`, of the page,
+//!   `ifpdf-page`, and of the look with its widgets, `ifpdf-ui`, depend, in any way, on the toolkit,
+//!   windowing, graphics, accessibility and menu packages (`masonry*`, `winit`, `wgpu`, `vello*`,
+//!   `muda`, `accesskit*`); every other crate builds and tests with no display.
 //! - G2, the contract stands alone: `ifpdf-view-host` depends on no engine crate and no other
 //!   crate of View.
 //! - G3, foreign types stay inside: no public item names a type of the toolkit, the graphics
 //!   layer or the platform; types of `serde`, `serde_json` and `schemars` are the allowed data
-//!   border.
+//!   border. Between the crates that hold the toolkit its types may pass; nothing a program above is
+//!   given names one, so no item of `ifpdf-ui` is handed on publicly.
 //! - G4, lints and panics: no `unsafe`; outside tests no `unwrap`, `expect`, `panic!` or
 //!   indexing that can panic; panics unwind, and the job and command borders catch them.
 //!   This crate denies `unsafe` rather than forbids it: platform code that needs it takes a
 //!   local `allow` with a `SAFETY` note.
+//!
 //!
 //!
 //!
@@ -67,22 +74,24 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ifpdf_view_commands::updates::UpdateCommands;
-use ifpdf_view_commands::{ENGLISH_TEXTS, RUSSIAN_TEXTS, TextKey, Texts};
-use ifpdf_view_commands::{Error, Extension, Language, Registrar, Values, ViewWithout};
-use ifpdf_view_help::{Added, Help};
-use ifpdf_view_updates::{Source, System, replace};
-
 pub use callout::Target;
 pub use export::ExportError;
+use ifpdf_page::{body, surface};
+use ifpdf_view_commands::updates::UpdateCommands;
+use ifpdf_view_commands::{
+    ENGLISH_TEXTS, Error, Extension, Language, RUSSIAN_TEXTS, Registrar, TextKey, Texts, Values,
+    ViewWithout,
+};
 pub use ifpdf_view_help::site::Stamp;
+use ifpdf_view_help::{Added, Help};
+use ifpdf_view_updates::{Source, System, replace};
 pub use scene::{Look, Picture, SceneError, draw_scene};
 
 mod about_window;
 mod app;
 mod callout;
+mod canvas;
 mod clipboard;
-mod content;
 mod copies;
 mod dialog;
 mod ending;
@@ -94,15 +103,17 @@ mod hang_tests;
 mod help_pictures;
 mod help_select;
 mod help_window;
-mod hold;
 mod keys;
 mod licenses;
 mod log_window;
 mod logo;
 mod menu;
+mod middle;
 #[cfg(test)]
 mod notice_tests;
 mod open_picker;
+mod page_fields;
+mod page_ties;
 mod panel_window;
 mod picker;
 mod platform;
@@ -112,26 +123,30 @@ mod question;
 mod renderer;
 mod report_shot;
 mod report_window;
-mod reticle;
+#[cfg(test)]
+mod rows_tests;
 mod scene;
 mod settings_window;
 mod shell;
 mod shortcuts_page;
 #[cfg(test)]
 mod shortcuts_tests;
-mod sizes;
 #[cfg(test)]
 mod source;
 mod start_error;
 mod store;
-mod surface;
-mod tags;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 mod update_window;
 mod view;
+mod view_kinds;
 mod widgets;
 mod windows;
+
+pub(crate) use ifpdf_window::inner::{
+    content as builder, fields, focus, hold, key_events, panel_root, second_press, shown,
+};
+pub(crate) use view_kinds as content;
 
 /// What the example `displays` prints: each display
 /// winit lists, as View describes it. Not an interface of the library.

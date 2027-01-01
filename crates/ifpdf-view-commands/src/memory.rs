@@ -92,7 +92,7 @@ impl Session {
         Memory {
             tiles: self.cache.stats().bytes,
             stores: self.kept_held(),
-            finders: self.finders_held() + self.check_bytes(),
+            finders: self.finders_held() + self.check_bytes() + self.differences_bytes(),
             small: self.small_held() + small.sum::<u64>(),
             composites: composites.bytes,
             pictures: pictures.bytes,

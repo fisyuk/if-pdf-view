@@ -158,7 +158,7 @@ pub(super) fn call_log(value: &(dyn std::any::Any + Send)) -> Option<CallLog> {
 fn sums_of(treatment: Option<&Treatment>) -> Option<&PageSums> {
     match &treatment?.marking.as_ref()?.marks {
         Marks::Over(over) => over.sums.as_ref(),
-        Marks::Weak(_) | Marks::Overlap(_) => None,
+        Marks::Weak(_) | Marks::Overlap(_) | Marks::Differ(_) => None,
     }
 }
 
@@ -221,14 +221,26 @@ impl Session {
         })
     }
 
-    /// Whether a call of the check flies that was not let go.
+    /// Whether a call of the check, or of a comparison of two pages, flies that was not let go.
     pub(crate) fn check_flying(&self) -> bool {
-        !self.coverage.flights.is_empty()
+        !self.coverage.flights.is_empty() || self.differences_flying()
     }
 
-    /// Whether the work after the check waits for it: one is due in a window or flies.
+    /// Whether the work after the check waits for it, or for a comparison: one is due in a window or
+    /// flies.
     pub(crate) fn check_waited(&self) -> bool {
-        self.check_flying() || (self.windows.iter()).any(|window| self.check_due(*window))
+        self.check_flying()
+            || (self.windows.iter()).any(|window| self.check_due(*window))
+            || self.differences_waited()
+    }
+
+    /// Whether the check goes before the comparison of the tab `tab`: one flies, or is due in a window
+    /// not behind it.
+    pub(super) fn check_before(&self, tab: WindowId) -> bool {
+        !self.coverage.flights.is_empty()
+            || (self.windows.iter()).any(|window| {
+                self.check_due(*window) && self.front_place(*window) >= self.front_place(tab)
+            })
     }
 
     /// Lets go and stops every call of the check: its block is asked again at the next rest.
@@ -410,6 +422,9 @@ impl Session {
         let place = |of: &WindowId| self.front.iter().position(|front| front == of);
         let due = (self.windows.iter().copied()).filter(|window| self.check_due(*window));
         let window = due.max_by_key(place)?;
+        if self.differences_before(window) {
+            return None;
+        }
         let key = self.check_key(window)?;
         let flies = |flight: &Flight| flight.key == key;
         (self.coverage.flights.iter().all(flies)).then_some((window, key))

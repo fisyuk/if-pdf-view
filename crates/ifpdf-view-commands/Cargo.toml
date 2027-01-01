@@ -8,12 +8,14 @@ license.workspace = true
 
 [dependencies]
 ifpdf-host = { workspace = true }
+ifpdf-program = { path = "../ifpdf-program" }
 ifpdf-view-barcodes = { path = "../ifpdf-view-barcodes" }
 ifpdf-view-document = { path = "../ifpdf-view-document" }
 ifpdf-view-drawing = { path = "../ifpdf-view-drawing" }
 ifpdf-view-extension = { path = "../ifpdf-view-extension" }
 ifpdf-view-browse = { path = "../ifpdf-view-browse" }
 ifpdf-view-codes = { path = "../ifpdf-view-codes" }
+ifpdf-view-compare = { path = "../ifpdf-view-compare" }
 ifpdf-view-dxf = { path = "../ifpdf-view-dxf" }
 ifpdf-view-gauge = { path = "../ifpdf-view-gauge" }
 ifpdf-view-guests = { path = "../ifpdf-view-guests" }
@@ -31,7 +33,6 @@ ifpdf-view-shapes = { path = "../ifpdf-view-shapes" }
 ifpdf-view-updates = { path = "../ifpdf-view-updates" }
 crc32fast = { workspace = true }
 flate2 = { workspace = true }
-fluent-bundle = { workspace = true }
 fluent-syntax = { workspace = true }
 same-file = "1.0.6"
 schemars = { workspace = true }
@@ -41,6 +42,7 @@ sha2 = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+ifpdf-program = { path = "../ifpdf-program", features = ["testing"] }
 ifpdf-view-barcodes = { path = "../ifpdf-view-barcodes", features = ["testing"] }
 ifpdf-view-drawing = { path = "../ifpdf-view-drawing", features = ["testing"] }
 ifpdf-view-document = { path = "../ifpdf-view-document", features = ["testing"] }

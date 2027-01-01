@@ -7,6 +7,7 @@
 //! its upper right corner (the sheen); Normal: nothing. Its tooltip is its accessible
 //! description, as a row's.
 
+use ifpdf_ui::look;
 use ifpdf_view_commands::ShownKind;
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
@@ -22,10 +23,10 @@ use tracing::{Span, trace_span};
 use super::icon::INK;
 
 /// The mark's box in the row, and the mark's place in the box.
-const BOX: f64 = 24.0;
-const AT: Vec2 = Vec2::new(2.0, 4.0);
+const BOX: f64 = look::size::ROW;
+const AT: Vec2 = Vec2::new(2.0, look::size::middle(BOX, 16.0));
 /// The side panel's background: the varnish's sheen.
-const PANEL: Color = Color::from_rgb8(0x29, 0x29, 0x29);
+const PANEL: Color = look::color::GROUND;
 
 pub(crate) struct KindMark {
     kind: ShownKind,

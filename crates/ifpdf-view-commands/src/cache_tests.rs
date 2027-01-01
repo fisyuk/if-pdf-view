@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use ifpdf_view_drawing::{
     FREED_AT_ONCE, Plate, Region, TILE_DISK_BYTES, Tile, TileCache, TileKey, TileStore, ViewImage,
@@ -292,6 +293,12 @@ fn unlimited_is_shared_with_the_kept_stores() {
     ifpdf_view_drawing::testing::fill_kept(&kept, 40_000_000);
     bench.session.poll(&bench.jobs);
     assert_eq!(cache.bound(), 64 * GIB - 110_000_000);
+
+    // The bytes of its file, once it counts as a long one.
+    bench.session.file_shares.set_least(0);
+    bench.session.poll(&bench.jobs);
+    let file = bench.session.documents[&id].document.bytes();
+    assert_eq!(cache.bound(), 64 * GIB - 110_000_000 - file);
 }
 
 /// The bytes of a view's pictures by its own fields, each buffer once, whether two of them hold one,
@@ -969,13 +976,16 @@ impl ifpdf_view_drawing::AccessLists for PlainFiles {
 /// what a session wrote next to a file is found by another one, with a system folder of
 /// its own and nothing chosen, before its first picture; not where View does not look there unasked
 /// (macOS). A host's document has no file to be next to: its tiles are in the system's folder.
+/// The engine draws meanwhile; here each of its calls, one to a tile, goes on until it is stopped, so
+/// the page is on screen by those tiles alone: nothing remains of the pass, and no call is counted.
+///
 #[test]
 fn a_second_session_opens_from_beside() {
     for looks in [true, false] {
         let folder = Folder::new(&format!("cache-beside-{looks}"));
         let one = folder.file("one.pdf", &pdf(&[[595, 842]]));
-        let session = |name: &str| {
-            let stub = Stub::new(A4, false);
+        let session = |name: &str, gated: bool| {
+            let stub = Stub::new(A4, gated);
             let mut bench = Bench::new(stub.clone(), 1);
             let tiles = folder.0.join(name);
             let store = TileStore::open(&tiles, TILE_DISK_BYTES).expect("the store opens");
@@ -985,7 +995,7 @@ fn a_second_session_opens_from_beside() {
             (bench.session).set_tile_cache(TileCache::new(GIB, Some(store.clone())));
             (stub, bench, store, tiles)
         };
-        let (stub, mut bench, store, tiles) = session("first");
+        let (stub, mut bench, store, tiles) = session("first", false);
         bench.run("app.cache.disk.location", json!({ "in": "beside" }));
         let window = bench.window;
         show(&mut bench, &stub, window, &one);
@@ -1005,9 +1015,47 @@ fn a_second_session_opens_from_beside() {
         let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
         assert_eq!(on_disk(&store, &tiles), [hash]);
 
-        let (stub, mut bench, ..) = session("second");
+        let (stub, mut bench, ..) = session("second", looks);
         let window = bench.window;
-        show(&mut bench, &stub, window, &one);
-        assert_eq!(stub.calls() == 0, looks);
+        if !looks {
+            show(&mut bench, &stub, window, &one);
+            assert!(stub.calls() > 0);
+            continue;
+        }
+        bench.session.set_call_rule(crate::CallRule::Tiles);
+        stub.mode.store(5, Ordering::SeqCst);
+        bench.session.set_area(window, 800.0, 600.0, 1.0);
+        bench.session.set_timing(true);
+        let path = json!({ "path": one.to_str().unwrap() });
+        bench.run_in(window, "file.open", path);
+        let start = crate::hang_tests::start();
+        loop {
+            // A gate opens only for a call that was stopped.
+            for call in (0..stub.calls()).filter(|call| stub.canceled(*call)) {
+                stub.open(call);
+            }
+            bench.session.poll(&bench.jobs);
+            if !bench.session.busy() {
+                break;
+            }
+            start.check("the tiles beside end the calls");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let view = &bench.session.views[&window];
+        let held = view.held.as_ref().expect("a pass");
+        assert!(
+            !bench.session.pictures(window).is_empty()
+                && held.complete()
+                && held.remaining.is_empty()
+        );
+        assert!(held.tiles.len() > 1 && held.calls.is_empty());
+        let events = bench.session.timing().since(0).0;
+        let sharp = |event: &Arc<crate::timing::Event>| {
+            event.name == "milestone" && event.text("name") == Some("sharp")
+        };
+        assert!(events.iter().any(sharp), "the log tells a page from disk");
+        let open = &bench.session.documents[&view.document.unwrap()];
+        let marks = |marks: &crate::split::Marks| format!("{marks:?}");
+        assert_eq!(marks(&open.marks), marks(&crate::split::Marks::default()));
     }
 }

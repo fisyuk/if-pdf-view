@@ -7,7 +7,8 @@
 //!   [`Overview`] of each page), in a turn, or as set by hand.
 //! - A [`Plan`] fixes what is compared with what ([`Mode`], the caller's [`Pair`]s of inks) and cuts the pages into
 //!   zones; the [`ZoneJob`] of a zone gives a [`ZoneFound`] with its [`Cell`]s. A pixel is compared by the
-//!   [`Kernel`], by the tolerance of [`Settings`].
+//!   [`Kernel`], by the tolerance of [`Settings`]. The pixels themselves come beside the cells as a [`ZoneUnlike`]; an
+//!   [`Unlike`] joins those of all zones and gives them as a mask of either page.
 
 mod align;
 mod kept;
@@ -18,6 +19,7 @@ mod place;
 mod plan;
 mod settings;
 mod sheet;
+mod unlike;
 mod vote;
 mod want;
 
@@ -30,5 +32,6 @@ pub use place::{ByTrim, MM, Placed, Placement, Trimmed, Trust, Turn, by_trim, un
 pub use plan::{CELL, Cell, Half, InPlanes, Mode, Plan, ZoneFound, ZoneJob, join};
 pub use settings::{MAX_TOLERANCE, Settings, of_delta, of_percent};
 pub use sheet::{Fault, Ink, InkKind, MAX_SIDE, Sheet, Side, TILE, Tile, tile_size};
+pub use unlike::{Unlike, ZoneUnlike};
 pub use vote::{Page, by_picture};
 pub use want::{By, Place, Want, find_place};

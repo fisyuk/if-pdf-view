@@ -378,6 +378,8 @@ enum Said {
     TakeBack(String),
     /// The save it was asked for does not take place.
     Stay,
+    /// The arrangement of its own the window has from now on, or the usual one.
+    Arrange(Option<String>),
 }
 
 impl Attending<'_> {
@@ -418,6 +420,22 @@ impl Attending<'_> {
     /// line, for the failure was.
     pub fn take_back(&mut self, window: WindowId, code: &str) {
         self.said.push((window, Said::TakeBack(code.to_string())));
+    }
+
+    /// `window` has this arrangement of the extension's from now on, `None`: the usual one. Done as the
+    /// call returns. Say it when it changes and when a person asks for it, not at each round: said again
+    /// of the tab shown, it brings its panels, which a turn to another pane, X and blinking leave those
+    /// of the tab they were of.
+    ///
+    /// The word is of the tab: it goes with it to another window and stays over a reload and with
+    /// another document there. View keeps it no longer than the tab, and no longer than the extension is
+    /// on: it is said anew after a start, after [`News::On`] and for a new tab. The word said last
+    /// stands, whoever said it; `None` takes back only a word of the same extension. An arrangement the
+    /// extension has not declared is passed by with a line in the log; so is, without one, a word of an
+    /// extension that is off, of a window gone and of the tab Differences, which has the usual one.
+    pub fn arrange(&mut self, window: WindowId, arrangement: Option<&str>) {
+        let arrangement = arrangement.map(str::to_string);
+        self.said.push((window, Said::Arrange(arrangement)));
     }
 
     /// Keeps the files its extension holds open with `document`, which no save replaces from then on:
@@ -666,6 +684,8 @@ pub(super) struct Attendance {
     answers: Vec<Answered>,
     /// An extension said [`Attending::stay`] since [`Session::take_stay`].
     stays: Vec<WindowId>,
+    /// Another drawer stands since the attendants were called last ([`Session::settle_drawers`]).
+    owed: bool,
 }
 
 /// What the person answered about the unsaved work on the document of a window, one for a window.
@@ -1116,13 +1136,21 @@ impl Session {
         self.asked() > 0 || self.stopped_to_end().next().is_some() || self.news_wait()
     }
 
-    /// The end of a job or news that some attendant was not told yet.
+    /// The attendants are to be called once more.
+    pub(super) fn owe_attendants(&mut self) {
+        self.attendance.owed = true;
+    }
+
+    /// The end of a job or news that some attendant was not told yet, or another drawer that stands.
     fn news_wait(&self) -> bool {
         let mut called = (self.attendance.entries.iter())
             .filter(|entry| self.is_called(entry))
             .peekable();
         if called.peek().is_none() {
             return false;
+        }
+        if self.attendance.owed {
+            return true;
         }
         let now = self.seen();
         called.any(|entry| {
@@ -1287,6 +1315,7 @@ impl Session {
     /// that it changed, the availability is asked anew, for what it found counts in the same round.
     /// Those stopped in the step are ended at its end. Whether anything shown changed.
     pub(super) fn attend(&mut self, jobs: &Jobs) -> bool {
+        self.attendance.owed = false;
         if self.attendance.entries.is_empty() {
             return false;
         }
@@ -1556,6 +1585,13 @@ impl Session {
                     };
                     if self.attendance.answers.iter().any(asked) {
                         self.attendance.stays.push(window);
+                    }
+                    false
+                }
+                Said::Arrange(arrangement) => {
+                    // The poll answers that something shown changed, whatever call it came from.
+                    if self.arrange_as(window, entry.border.id, arrangement.as_deref()) {
+                        waker();
                     }
                     false
                 }

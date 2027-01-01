@@ -1,15 +1,18 @@
 //! Commands of ifPDF View: the one registry of everything the application can do (principle 4),
 //! hot keys, the texts of the interface, the job layer for long work and the extension points
-//! through which View's own features and an extension register.
+//! through which View's own features and an extension register. Errors, texts, keys, jobs and the
+//! plain data of declared content are those of `ifpdf-program`, the crate of every program of the
+//! family, handed on here.
 //!
 //! It never depends on the toolkit (G1), so an extension's commands run on a server. It takes the
 //! host, document and drawing crates for the session's documents and pictures.
 //!
 //!
 //!
-//! - G1, the screen fence: only the Window crate `ifpdf-view` depends, in any way, on the
-//!   toolkit, windowing, graphics, accessibility and menu packages (`masonry*`, `winit`, `wgpu`,
-//!   `vello*`, `muda`, `accesskit*`); every other crate builds and tests with no display.
+//! - G1, the screen fence: only the crates of the window, `ifpdf-view` and `ifpdf-window`, of the page,
+//!   `ifpdf-page`, and of the look with its widgets, `ifpdf-ui`, depend, in any way, on the toolkit,
+//!   windowing, graphics, accessibility and menu packages (`masonry*`, `winit`, `wgpu`, `vello*`,
+//!   `muda`, `accesskit*`); every other crate builds and tests with no display.
 //! - G2, the contract stands alone: `ifpdf-view-host` depends on no engine crate and no other
 //!   crate of View.
 //! - G3, foreign types stay inside: no public item names a type of the toolkit, the graphics
@@ -48,10 +51,14 @@ mod guest;
 mod history;
 mod info;
 mod inks;
-pub mod jobs;
-mod keys;
+/// Long work off the window's thread, of `ifpdf-program`.
+pub mod jobs {
+    pub use ifpdf_program::jobs::{
+        Job, JobError, JobHandle, JobResult, JobStop, Jobs, ReclaimHandle, Wake,
+    };
+    pub(crate) use ifpdf_program::jobs::{STACK, finish, panic_message};
+}
 mod layers;
-mod layout;
 mod link;
 pub mod log_rows;
 mod map;
@@ -72,26 +79,30 @@ mod split;
 mod substrate;
 mod tabs;
 mod tape;
-mod texts;
 pub mod units;
 pub mod updates;
 mod view;
+mod view_kinds;
 mod viewing;
+
+use ifpdf_program::{keys, layout, texts};
 
 pub use around::{Around, RestOrder};
 pub use arrangement::{
-    ARRANGEMENT_RESET, Arrangement, BLINK_EVERY, DRAWER_WIDTH, HELP_TEXT, HELP_TEXT_SIZE,
-    HELP_TEXT_STEPS, HelpTextStep, LANGUAGES, PAGE_GO, PIECE_SIZES, SECTION_FOLD, SECTION_FULL,
-    SECTION_MOVE, SIDE_WIDTH, SectionState, THUMBNAIL_SIZE, THUMBNAILS_SIZE, TILE_DISK_GIB,
-    TILE_MEMORY_MIB, TOOL_PICK, WINDOW_COMPARISON_BAR, WINDOW_DRAWER, WINDOW_SECTION, WINDOW_SIDE,
-    WINDOW_TOOLBAR, WINDOW_WIDTH, visible_drawers, visible_sections,
+    ARRANGEMENT_RESET, Arrangement, BLINK_EVERY, COLUMN_WIDTH, DRAWER_SHOWN, DRAWER_WIDTH,
+    HELP_TEXT, HELP_TEXT_SIZE, HELP_TEXT_STEPS, HelpTextStep, LANGUAGES, NamedLayout, PAGE_GO,
+    PANEL_SHOW, PIECE_SIZES, PanelLayout, SECTION_FOLD, SECTION_FULL, SECTION_MOVE, SIDE_WIDTH,
+    SectionState, THUMBNAIL_SIZE, THUMBNAILS_SIZE, TILE_DISK_GIB, TILE_MEMORY_MIB, TOOL_PICK,
+    WINDOW_COMPARISON_BAR, WINDOW_DRAWER, WINDOW_SECTION, WINDOW_SIDE, WINDOW_TOOLBAR,
+    WINDOW_WIDTH, visible_sections,
 };
 pub use availability::{AbsentRow, Action, Availability, Gray, Offer, Unavailable};
 pub use builtin::{
     ABOUT, BUILT_IN, BuiltIn, CLOSE_ALL_TABS, CLOSE_WINDOW, ENGLISH_TEXTS, HELP_LICENSES,
     HELP_NEWS, HELP_SHORTCUTS, HELP_SHOW, HELP_SITE, HelpSettings, MERGE_WINDOWS, MINIMIZE,
-    NEW_WINDOW, QUIT, RUSSIAN_TEXTS, TAB_BLINK, TAB_CLOSE_OTHERS, TAB_MOVE, TAB_NEXT, TAB_PREVIOUS,
-    TAB_SWAP, ViewExtension, ViewWithout, WINDOW_FRONT,
+    NEW_WINDOW, PANE_CLOSE, PANES, QUIT, RUSSIAN_TEXTS, TAB_BLINK, TAB_CLOSE_OTHERS,
+    TAB_DIFFERENCES, TAB_MOVE, TAB_NEW, TAB_NEXT, TAB_PREVIOUS, TAB_SWAP, ViewExtension,
+    ViewWithout, WINDOW_FRONT,
 };
 pub use display::{
     APP_DISPLAY_SIZE, DISPLAY_CALIBRATE, Display, DisplayShown, DisplaySizeSettings, KeptDisplay,
@@ -108,13 +119,13 @@ use {
 };
 
 pub use extension::{
-    Aim, BrailleCell, Button, CellLook, Check, CheckGroup, CheckSpec, Content, EntryRow, EntryTab,
-    EntryTabs, ExtSelection, Extension, Fact, Graph, GraphLine, GraphMark, Holding, Hover,
-    Invocation, KeyEvent, Lead, LengthField, Lines, Mark, MenuEntry, NOTE_FIELD, Overlay,
-    PagePoint, PageRect, PaletteGroup, PaletteItem, Panel, PanelContext, PanelPlace, PanelSpec,
-    PanelView, PickOption, PlaceTurn, PointerEvent, PointerKind, PointerShape, Popup, Registrar,
-    Reply, Selection, SelectionKind, SettingNote, Shape, Space, Style, SurfacePoint, Tag, Takes,
-    Text, ThingMenu, Tool, ToolContext, ToolFactory, ToolGate, ToolSpec, ToolView, TreatmentPart,
+    Aim, Button, Check, CheckGroup, CheckSpec, Content, EntryRow, EntryTab, EntryTabs,
+    ExtSelection, Extension, Fact, Graph, GraphLine, GraphMark, Holding, Hover, Invocation,
+    KeyEvent, Lead, LengthField, Lines, Mark, MenuEntry, NOTE_FIELD, Overlay, Own, PagePoint,
+    PageRect, PaletteGroup, PaletteItem, Panel, PanelContext, PanelPlace, PanelSpec, PanelView,
+    PickOption, PointerEvent, PointerKind, PointerShape, Popup, Registrar, Reply, Selection,
+    SelectionKind, SettingNote, Shape, Space, Stands, Style, SurfacePoint, Tag, Takes, Text,
+    ThingMenu, Tool, ToolContext, ToolFactory, ToolGate, ToolSpec, ToolView, TreatmentPart,
     TreeItem, TreeNode,
 };
 pub use gauge::{
@@ -130,8 +141,8 @@ pub use inks::{
 };
 pub use keys::{Chord, HELP_COPY, HELP_SELECT_ALL, Key, Mods, Platform, primary_name};
 pub use layers::{
-    LAYER_ALL, LAYER_ALONE, LAYER_CONFIGURATION, LAYER_FOLD, LAYER_PRINTED, LAYER_VISIBLE,
-    StatusPart, ViewLayers, path_text,
+    LAYER_ALL, LAYER_ALONE, LAYER_CONFIGURATION, LAYER_FOLD, LAYER_PRINTED, LAYER_SELECT,
+    LAYER_VISIBLE, StatusPart, ViewLayers, path_text,
 };
 pub use layout::Layout;
 pub use methods::{KeptMethod, MethodKind, MethodName, built_in_methods};
@@ -144,7 +155,7 @@ pub use prepare::{PREPARE_CALL_BYTES, PREPARE_CALLS, PREPARE_SIDE, Prepare};
 pub use recent::{RECENT_MOST, Recent, RecentChange};
 pub use registry::{
     APPLICATION, Command, CommandId, Effect, Icon, MenuId, MenuPlace, NoOutput, NoSettings,
-    Registry, Spec, ToolbarPlace,
+    Registry, Spec, SwitchOf, ToolbarPlace,
 };
 pub use session::attend::{
     Answer, Attendant, Attending, JobId, JobOf, JobWhen, News, Start, Turn, Unsaved, Values,
@@ -153,6 +164,9 @@ pub use session::barcodes::{
     BARCODES, BARCODES_COPY, BARCODES_LIST, BARCODES_POPUPS, BARCODES_ROWS, BARCODES_SHOW,
 };
 pub use session::breaks::{BREAK, BREAK_COLOR};
+pub use session::canvas::{
+    CanvasAt, CanvasKey, CanvasMaker, CanvasPart, CanvasParts, PageCanvas, PanelCanvas,
+};
 pub use session::catch::{CatchCounts, CatchWork};
 pub use session::changed::{FileStatus, Hands, Strip};
 pub use session::comments::CommentsState;
@@ -172,6 +186,7 @@ pub use session::key_sets::{
     KEYS_SET, KeySet, KeysBackSettings, KeysGiveSettings, KeysNote, KeysRenameSettings,
     KeysSetSettings, STANDARD,
 };
+pub use session::panes::PANES_MOST;
 /// The least width of a value's column beside the Inkspector's Original.
 pub const CELL_ORIGINAL: f64 = ifpdf_view_meter::POPUP_ORIGINAL;
 pub use session::file_question::{FileNumber, FileQuestion};
@@ -202,10 +217,10 @@ pub use session::repeat::{
 pub use session::rows::{PanelRows, ROW_HEIGHT, RowsHeld, RowsMoved, RowsNear, ShowRow};
 pub use session::settings::{
     APP_CACHE_CLEAR, APP_CACHE_DISK, APP_CACHE_DISK_LOCATION, APP_CACHE_FREE, APP_CACHE_FREE_DISK,
-    APP_CACHE_MEMORY, APP_CHANGED, APP_EXTENSION, APP_EXTENSIONS, APP_FILES, APP_FILES_INSIDE,
+    APP_CACHE_MEMORY, APP_CHANGED, APP_EXTENSION, APP_EXTENSIONS, APP_FILES_NEW, APP_FILES_OUTSIDE,
     APP_LANGUAGE, APP_LINEWEIGHT, APP_OVERLAY, APP_PIECE, APP_SETTINGS, APP_WHEEL, CacheIn,
-    CacheInSettings, ChangedSettings, DiskGib, FileChanged, FilesIn, FilesInside,
-    FilesInsideSettings, FilesSettings, LanguageChoice, LineWidth, MemoryMib, OverlayMode,
+    CacheInSettings, ChangedSettings, DiskGib, FileChanged, FilesNew, FilesNewSettings,
+    FilesOutside, FilesOutsideSettings, LanguageChoice, LineWidth, MemoryMib, OverlayMode,
     PieceSize, Refused, SettingsPage, SettingsTab, WheelDoes, WheelHeld, WheelSettings, gib_bytes,
 };
 pub use session::smoothing::{
@@ -232,6 +247,7 @@ pub use tape::{
 pub use texts::{Language, TextKey, Texts};
 pub use units::Units;
 pub use view::{Area, DocumentId, DrawState, MAX_LEVEL, MIN_LEVEL, Orientation, View, Zoom};
+pub use view_kinds::{BrailleCell, CellLook, PlaceTurn, ViewKind};
 pub use viewing::{
     AreaPoint, BACK, BackSettings, COPY_ICON, DRAW_STOP, FactorSettings, HAND, HAND_ICON, LINK,
     LINK_ALONE, MAGNIFIER, MAGNIFIER_ICON, MIRROR, MirrorSettings, NEXT_ICON, NaturalSettings,

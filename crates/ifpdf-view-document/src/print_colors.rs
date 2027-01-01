@@ -46,10 +46,10 @@ impl FileInfo {
     /// what the walk of the pages found, none until it is done. `None` for a file not meant for CMYK
     /// print, and for a refused report.
     ///
-    /// Meant for CMYK print is a file with a CMYK profile in an output intent, a space of four
-    /// components, or a painted spot ink or `All`. Process inks do
-    /// not count, for RGB paints them too; nor does an intent that only names its condition, for a name
-    /// does not tell the space.
+    /// Meant for CMYK print is a file with a CMYK profile of any class in an output intent, used or
+    /// not, a space of four components, or a painted spot ink or `All`. Process inks do not count,
+    /// for RGB paints them too; nor does an intent that only names its condition, for a name does not
+    /// tell the space.
     pub fn print_colors(
         &self,
         used: Option<&[u8; 32]>,

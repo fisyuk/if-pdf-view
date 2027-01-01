@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
+use ifpdf_ui::look;
+use ifpdf_ui::look::size::by_text;
 use ifpdf_view_commands::log_rows::{LogRows, RowText};
 use masonry::accesskit::{Node, Role};
 use masonry::core::{
@@ -20,11 +22,11 @@ use masonry::kurbo::{Affine, Axis, Rect, Size};
 use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::parley::{FontContext, GenericFamily, Layout, LayoutContext, StyleProperty};
 use masonry::peniko::Color;
-use masonry::{TextAlign, TextAlignOptions, theme};
+use masonry::{TextAlign, TextAlignOptions};
 use tracing::{Span, trace_span};
 
 /// A row's height.
-pub(crate) const ROW: f64 = 20.0;
+pub(crate) const ROW: f64 = look::size::TEXT_LINE + 2.0;
 /// The scroll bar's width.
 const BAR: f64 = 10.0;
 /// The rows formatted around the view, so a scroll or a taller window finds their texts.
@@ -32,18 +34,18 @@ pub(crate) const MARGIN: usize = 64;
 
 /// The columns' left edges and widths but the last (time, kind, what, lasts); details take
 /// the rest.
-const TIME: f64 = 78.0;
-const KIND: f64 = 96.0;
-const LASTS: f64 = 78.0;
-const PAD: f64 = 8.0;
+const TIME: f64 = PAD + by_text(70.0);
+const KIND: f64 = PAD + by_text(88.0);
+const LASTS: f64 = PAD + by_text(70.0);
+pub(crate) const PAD: f64 = look::size::GAP;
 
-const TEXT: Color = Color::from_rgb8(0xdd, 0xdd, 0xdd);
-const WHITE: Color = Color::from_rgb8(0xff, 0xff, 0xff);
-const ACTION: Color = Color::from_rgb8(0x30, 0x3a, 0x4a);
-const SLOW: Color = Color::from_rgb8(0xff, 0x8a, 0x65);
-const DETAILS: Color = Color::from_rgb8(0x88, 0x88, 0x88);
-const RULE: Color = Color::from_rgb8(0x3a, 0x3a, 0x3a);
-const THUMB: Color = Color::from_rgb8(0x55, 0x55, 0x55);
+const TEXT: Color = look::color::TEXT;
+const WHITE: Color = look::color::log::ON_ACTION;
+const ACTION: Color = look::color::log::ACTION;
+const SLOW: Color = look::color::log::SLOW;
+const DETAILS: Color = look::color::NOTE;
+const RULE: Color = look::color::log::RULE;
+const THUMB: Color = look::color::log::THUMB;
 
 /// The list told the driver its view moved: the rows near it are formatted again.
 #[derive(Debug)]
@@ -289,8 +291,8 @@ impl LogList {
         text: &str,
         monospace: bool,
     ) -> Layout<BrushIndex> {
-        let mut styles = StyleSet::new(theme::TEXT_SIZE_NORMAL);
-        theme::default_text_styles(&mut styles);
+        let mut styles = StyleSet::new(look::size::TEXT);
+        look::text_styles(&mut styles);
         let mut builder = layout.ranged_builder(font, text, 1.0, true);
         for style in styles.inner().values() {
             builder.push_default(style.to_owned());

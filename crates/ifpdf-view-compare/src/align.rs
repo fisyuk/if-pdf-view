@@ -60,7 +60,8 @@ impl Overview {
         let squares =
             sheet.raster.0.div_ceil(square) as usize * sheet.raster.1.div_ceil(square) as usize;
         let (columns, rows) = tiles_of(sheet.raster);
-        // At 25 ppi a page of 4 x 4 m; more only a resolution under it can ask for.
+        // Squares of about 1 mm: a page of 4 x 4 m. A longer one is a page with a `/UserUnit`
+        // (ISO 32000-2, 7.7.3.3): at 72 ppi one 1.6 m wide stops at 11.7 m.
         if squares > 1 << 24 {
             return Err(Fault::TooLarge);
         }

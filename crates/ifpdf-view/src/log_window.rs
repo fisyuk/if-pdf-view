@@ -4,6 +4,8 @@
 //! does not wrap), and the table's header, and lays out the list (`widgets/log_list.rs`) below.
 //! The bar's controls are the window's own view state, no commands but Save….
 
+use ifpdf_ui::look;
+use ifpdf_ui::look::size::by_text;
 use ifpdf_view_commands::log_rows::{Kind, Row, RowText};
 use ifpdf_view_commands::timing::Timing;
 use ifpdf_view_commands::{Language, TextKey, Texts};
@@ -18,35 +20,37 @@ use masonry::kurbo::{Affine, Axis, Rect, RoundedRect, Size, Stroke};
 use masonry::layout::{AsUnit, LenReq, Length};
 use masonry::parley::{FontContext, Layout, LayoutContext};
 use masonry::peniko::Color;
-use masonry::{TextAlign, TextAlignOptions, theme};
+use masonry::{TextAlign, TextAlignOptions};
 use tracing::{Span, trace_span};
 
 use crate::view::Tree;
-use crate::widgets::log_list::{LogList, columns};
+use crate::widgets::log_list::{LogList, PAD, columns};
 
 /// The window's first inner size and its least.
-pub(crate) const SIZE: (f64, f64) = (900.0, 480.0);
-pub(crate) const MIN_SIZE: (f64, f64) = (560.0, 240.0);
+pub(crate) const SIZE: (f64, f64) = (by_text(900.0), 480.0);
+pub(crate) const MIN_SIZE: (f64, f64) = (by_text(560.0), 240.0);
 
 pub(crate) const ROOT: WidgetTag<LogRoot> = WidgetTag::named("log window");
 pub(crate) const LIST: WidgetTag<LogList> = WidgetTag::named("log list");
 
 /// A bar row's height, an item's, the header's.
-const BAR_ROW: f64 = 34.0;
-const ITEM: f64 = 24.0;
-const HEADER: f64 = 24.0;
-const MARGIN: f64 = 8.0;
+const BAR_ROW: f64 = ITEM + 10.0;
+const ITEM: f64 = look::size::BUTTON;
+const HEADER: f64 = look::size::ROW;
+const MARGIN: f64 = look::size::PANEL_MARGIN;
 const GAP: f64 = 6.0;
 const ITEM_PAD: f64 = 10.0;
+/// The width of a line.
+const LINE: f64 = look::size::LINE.get();
 
 /// The layout's colors.
-const WINDOW: Color = Color::from_rgb8(0x26, 0x26, 0x26);
-const TEXT: Color = Color::from_rgb8(0xdd, 0xdd, 0xdd);
-const RULE: Color = Color::from_rgb8(0x3a, 0x3a, 0x3a);
-const HEADER_TEXT: Color = Color::from_rgb8(0x99, 0x99, 0x99);
-const CHIP_BORDER: Color = Color::from_rgb8(0x55, 0x55, 0x55);
-const CHIP_ON: Color = Color::from_rgb8(0x3d, 0x5f, 0x9e);
-const WHITE: Color = Color::from_rgb8(0xff, 0xff, 0xff);
+const WINDOW: Color = look::color::log::GROUND;
+const TEXT: Color = look::color::TEXT;
+const RULE: Color = look::color::log::RULE;
+const HEADER_TEXT: Color = look::color::log::HEAD;
+const CHIP_BORDER: Color = look::color::BORDER;
+const CHIP_ON: Color = look::color::CHOSEN;
+const WHITE: Color = look::color::ON_CHOSEN;
 
 /// What a click on the bar asks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -167,8 +171,8 @@ impl LogRoot {
         layout: &mut LayoutContext<BrushIndex>,
         text: &str,
     ) -> Layout<BrushIndex> {
-        let mut styles = StyleSet::new(theme::TEXT_SIZE_NORMAL);
-        theme::default_text_styles(&mut styles);
+        let mut styles = StyleSet::new(look::size::TEXT);
+        look::text_styles(&mut styles);
         let mut builder = layout.ranged_builder(font, text, 1.0, true);
         for style in styles.inner().values() {
             builder.push_default(style.to_owned());
@@ -397,7 +401,9 @@ impl Widget for LogRoot {
                     painter.fill(shape, CHIP_ON).draw();
                     color = WHITE;
                 }
-                painter.stroke(shape, &Stroke::new(1.0), CHIP_BORDER).draw();
+                painter
+                    .stroke(shape, &Stroke::new(LINE), CHIP_BORDER)
+                    .draw();
             }
             let pad = if *item == Item::Status { 0.0 } else { ITEM_PAD };
             let y = rect.y0 + (rect.height() - f64::from(text.height())) / 2.0;
@@ -411,7 +417,7 @@ impl Widget for LogRoot {
         }
         let bar = self.bar_rows as f64 * BAR_ROW;
         let rule = |painter: &mut Painter<'_>, y: f64| {
-            painter.fill_rect(Rect::new(0.0, y - 1.0, size.width, y), RULE);
+            painter.fill_rect(Rect::new(0.0, y - LINE, size.width, y), RULE);
         };
         rule(painter, bar);
         let header = self.header.iter().zip(columns(size.width)).enumerate();
@@ -419,9 +425,9 @@ impl Widget for LogRoot {
             let y = bar + (HEADER - f64::from(text.height())) / 2.0;
             // The time and lasts right-aligned, as their rows.
             let left = if column == 0 || column == 3 {
-                x + width - 4.0 - f64::from(text.width())
+                x + width - PAD / 2.0 - f64::from(text.width())
             } else {
-                x + 4.0
+                x + PAD / 2.0
             };
             render_text(
                 painter,
@@ -462,31 +468,12 @@ mod tests {
     use ifpdf_view_commands::log_rows::Kind;
     use ifpdf_view_commands::timing::{Event, Value};
     use ifpdf_view_commands::{Language, Registrar, ViewExtension};
-    use masonry::core::{FromDynWidget, PointerButton, Widget, WidgetId, WidgetMut, WidgetTag};
-    use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
+    use masonry::core::PointerButton;
+    use masonry_testing::{TestHarness, assert_render_snapshot};
 
     use super::{BarTexts, Item, LIST, LogAct, LogRoot, ROOT, act, format, root};
-    use crate::testing::default_property_set;
+    use crate::testing::{default_property_set, on_ground};
     use crate::widgets::log_list::LogList;
-
-    impl crate::view::Tree for TestHarness<LogRoot> {
-        fn edit<W: Widget + FromDynWidget + ?Sized, R>(
-            &mut self,
-            tag: WidgetTag<W>,
-            f: impl FnOnce(WidgetMut<'_, W>) -> R,
-        ) -> R {
-            self.edit_widget(tag, f)
-        }
-
-        fn edit_id<R>(
-            &mut self,
-            id: WidgetId,
-            f: impl FnOnce(WidgetMut<'_, dyn Widget>) -> R,
-        ) -> Option<R> {
-            self.try_get_widget_with_id(id)?;
-            Some(self.edit_widget_with_id(id, f))
-        }
-    }
 
     fn event(t: f64, name: &'static str, fields: Vec<(&'static str, Value)>) -> Arc<Event> {
         Arc::new(Event { t, name, fields })
@@ -599,7 +586,7 @@ mod tests {
     }
 
     fn harness(width: u32, texts: &ifpdf_view_commands::Texts) -> TestHarness<LogRoot> {
-        let mut params = TestHarnessParams::default();
+        let mut params = on_ground();
         params.window_size = (width, 480).into();
         params.max_screenshot_size = 160 * 1024;
         let bar = BarTexts::new(texts, &Language::RUSSIAN);

@@ -14,7 +14,7 @@ use ifpdf_host::Cancel;
 use ifpdf_view_document::Document;
 use ifpdf_view_extension::{LINES_COLOR, LINES_CORNERS, LINES_DASH, LINES_TAG};
 
-use crate::colors::colors;
+use crate::colors::plates;
 use crate::{DrawError, Region, engine_error, engine_of, page_of, preview_options, refused};
 
 /// A gap shorter than this is not drawn, device pixels: a level dash covers every pixel it touches,
@@ -392,8 +392,8 @@ pub(crate) fn samples(
         width: side(width),
         height: side(height),
     };
-    let colors = colors(document)?;
-    let options = preview_options((false, 72), region, None, cancel, &colors.profiles, 2)?;
+    let profiles = plates(document)?;
+    let options = preview_options((false, 72), region, None, cancel, &profiles, 2)?;
     let page = page_of(&swatches, 1)?;
     let preview = ifpdf_preview::preview_plates_max_k(engine_of(&swatches)?, &page, &options, 1)
         .map_err(engine_error)?;

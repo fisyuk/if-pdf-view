@@ -3,6 +3,7 @@ installing
 opening-a-file
   dxf-unit
 the-window
+  differences
 navigate
   hand-and-magnifier
   zoom-and-pages

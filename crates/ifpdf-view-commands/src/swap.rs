@@ -111,6 +111,8 @@ pub(super) struct Blink {
     held: bool,
     /// The last look at all of it.
     looked: Option<Instant>,
+    /// The panes its window had before it, which it gets back.
+    panes: Vec<WindowId>,
 }
 
 impl Blink {
@@ -135,17 +137,46 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
 impl Session {
     /// The other file of the window `window` stands in, to the one it shows: among the tabs
     /// linked with that one, the one shown last before it, else the next of them. A tab that cannot
-    /// be linked is never it and has none.
+    /// be linked is never it and has none. To the tab Differences it is the file that one stands for.
+    ///
     pub fn other_of(&self, window: WindowId) -> Option<WindowId> {
         let shown = self.shown_tab(window).filter(|tab| self.can_link(*tab))?;
+        if let Some(file) = self.tabs.file_of(shown) {
+            return Some(file).filter(|file| self.can_link(*file));
+        }
         let linked = self.linked_with(shown);
         (self.tabs).other(shown, |tab| linked.contains(&tab) && self.can_link(tab))
     }
 
+    /// The tab whose pane X gives to the other file: the one shown in the window of `window`, but where
+    /// that is the tab Differences beside one of its files alone, that file.
+    pub fn swaps_from(&self, window: WindowId) -> Option<WindowId> {
+        let shown = self.shown_tab(window)?;
+        let beside = self.tabs.compared(shown).and_then(|of| {
+            let panes = self.panes(shown);
+            let mut seen = of.files().into_iter().filter(|file| panes.contains(file));
+            seen.next().filter(|_| seen.next().is_none())
+        });
+        beside.or(Some(shown))
+    }
+
     /// Shows the other file of the window `window` stands in; nothing where there is none.
     fn swap(&mut self, window: WindowId) {
+        let from = self.swaps_from(window);
+        if let Some(file) = from.filter(|file| self.shown_tab(window) != Some(*file)) {
+            let tab = self.shown_tab(window);
+            let of = tab.and_then(|tab| self.tabs.compared(tab));
+            let other = of.and_then(|of| of.files().into_iter().find(|other| *other != file));
+            self.telling_tabs(|session| {
+                session.glance(file);
+                if let Some(other) = other.filter(|other| session.can_link(*other)) {
+                    session.glance(other);
+                }
+            });
+            return;
+        }
         if let Some(other) = self.other_of(window) {
-            self.turn(other);
+            self.glance(other);
         }
     }
 
@@ -164,6 +195,17 @@ impl Session {
         Some([self.shown_tab(window)?, self.drawn_tab(window)?])
     }
 
+    /// The panes of the window `window` stands in; while two files blink there those it had before and
+    /// gets back, without the tabs that left it since: of the two one alone has a pane at a beat.
+    pub(super) fn panes_kept(&self, window: WindowId) -> Vec<WindowId> {
+        let Some(row) = self.row(window) else {
+            return Vec::new();
+        };
+        let panes = (self.blinks.get(&row)).map_or(self.tabs.panes(row), |blink| &blink.panes);
+        let own = |tab: &WindowId| self.tabs.of(*tab) == Some(row);
+        panes.iter().copied().filter(own).collect()
+    }
+
     /// `window.tab.blink`: the two files of the window blink from now on or no more; the other way
     /// with no `on`. The one shown stays until the first beat.
     fn blink(&mut self, window: WindowId, on: Option<bool>) {
@@ -175,6 +217,10 @@ impl Session {
             self.stop_blinking(window);
             return;
         }
+        // Two files blink, never the tab Differences.
+        if let Some(file) = (self.shown_tab(window)).and_then(|tab| self.tabs.file_of(tab)) {
+            self.glance(file);
+        }
         let shown = self.shown_tab(window).zip(self.row(window));
         let Some(((shown, row), other)) = shown.zip(self.other_of(window)) else {
             return;
@@ -184,9 +230,16 @@ impl Session {
             Some(color) => self.colors.insert(other, color),
             None => self.colors.remove(&other),
         };
+        let panes = self.tabs.panes(row).to_vec();
+        self.tabs.close_pane(other);
         self.tabs.draw(other);
         self.settle_tabs();
-        self.blinks.insert(row, Blink::default());
+        self.panes_changed();
+        let blink = Blink {
+            panes,
+            ..Blink::default()
+        };
+        self.blinks.insert(row, blink);
     }
 
     /// The blinking in the window `window` stands in ends, and the file seen stays: called first in
@@ -204,11 +257,15 @@ impl Session {
     }
 
     pub(super) fn stop_blinking_in(&mut self, row: RowId) -> bool {
-        self.blinks.remove(&row);
+        let blink = self.blinks.remove(&row);
         let blinks = self.tabs.drawn(row).is_some();
         if blinks {
             self.tabs.undraw(row);
+            if let Some(blink) = blink {
+                self.tabs.give_back(row, blink.panes);
+            }
             self.settle_tabs();
+            self.panes_changed();
         }
         blinks
     }

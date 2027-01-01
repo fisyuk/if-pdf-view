@@ -563,16 +563,14 @@ impl Bench {
         bench
     }
 
-    /// The long lists of `window` have places for the rows `rows`: a panel makes those alone.
+    /// The long list of `window` has places for the rows `rows`: a panel makes those alone.
     fn near(&mut self, window: WindowId, rows: std::ops::Range<u32>) {
-        for panel in [crate::panels::LAYERS, crate::panels::OBJECTS] {
-            let near = crate::RowsNear {
-                panel: panel.to_string(),
-                id: crate::panels::TREE.to_string(),
-                ranges: vec![rows.clone()],
-            };
-            self.session.set_rows_near(window, near);
-        }
+        let near = crate::RowsNear {
+            panel: crate::panels::OBJECTS.to_string(),
+            id: crate::panels::TREE.to_string(),
+            ranges: vec![rows],
+        };
+        self.session.set_rows_near(window, near);
     }
 
     /// Puts a pool of `workers` in place, before any job runs, whose wake counts the results as
@@ -941,6 +939,110 @@ fn fit_is_of_a_whole_ppi() {
 fn zoom_factor(bench: &mut Bench, factor: f64, [x, y]: [f64; 2]) {
     let settings = json!({ "factor": factor, "at": { "x": x, "y": y } });
     bench.run("view.zoom.set", settings);
+}
+
+/// a page 50 m long is seen whole and goes in as far as the engine draws it.
+/// Defects: a level clamped as an ordinary page's at either end; tiles asked anew at each step of
+/// zoom for the same pixels; "0 %" in the Navigator.
+#[test]
+fn a_page_of_50_m_is_seen_whole() {
+    const SIDES: [f64; 2] = [4_535.43, 141_732.28];
+    let folder = Folder::new("long-page");
+    let stub = Stub::new(SIDES, false);
+    let mut bench = Bench::new(stub.clone(), 2);
+    let w = bench.window;
+    bench.session.set_area(w, 1900.0, 900.0, 1.0);
+    bench.open(&folder.file("long.pdf", &pdf(&[[595, 842]])));
+    bench.drain(&stub);
+
+    let fit = bench.view().scale();
+    assert!(close(SIDES[1] * fit, 900.0), "all of it: {fit}");
+    let mut panels = bench.registrar.panels();
+    let (_, panel) =
+        (panels.find(|(_, panel)| panel.spec().id == crate::NAVIGATOR)).expect("the navigator");
+    let content = panel.content(&crate::PanelView::new(&bench.session, w));
+    let crate::Content::List(items) = content else {
+        panic!("a list: {content:?}");
+    };
+    let last = items.last().and_then(|item| match item {
+        crate::Content::Own(own) => crate::ViewKind::of(own),
+        _ => None,
+    });
+    let Some(crate::ViewKind::ZoomRow { text, .. }) = last else {
+        panic!("the zoom row: {items:?}");
+    };
+    let crate::extension::Text::Message { args, .. } = text else {
+        panic!("the percent: {text:?}");
+    };
+    // 900 pixels of 141,732.28, a point a pixel at 100 % here: 0.635 %.
+    assert_eq!(args[..], [("percent", "0.6".to_string())]);
+    drop(panels);
+
+    let picture = bench.view().picture_of();
+    bench.run("view.zoom.out", json!({}));
+    assert_eq!(bench.view().scale(), fit, "no further out");
+    bench.run("view.zoom.in", json!({}));
+    assert!(bench.view().scale() > 1.5 * fit && 72.0 * bench.view().level() < 1.0);
+    assert_eq!(bench.view().picture_of(), picture, "one set of tiles");
+    bench.run("view.zoom.set", json!({ "scale": 1000.0 }));
+    assert_eq!(bench.view().ppi(), 4228);
+    bench.drain(&stub);
+}
+
+/// a zoom neither stops the call that decodes an image over the engine's limit
+/// nor asks beside it; it ends, its picture shows, and the last zoom is asked. A turn of the page
+/// stops it. Defects: a decode of half a minute lost at each step of the wheel; the page left behind
+/// that holds the window.
+#[test]
+fn a_zoom_lets_the_decode_of_a_large_image_end() {
+    let folder = Folder::new("large-image");
+    let file = folder.file("a.pdf", &pdf(&[[595, 842], [595, 842]]));
+    let opened = || {
+        let stub = Stub::new(A4, true);
+        let mut bench = Bench::new(stub.clone(), 2);
+        bench.session.set_area(bench.window, 800.0, 600.0, 1.0);
+        bench.open(&file);
+        bench.poll_until(|_| stub.calls() > 0);
+        let kept = stub.calls.lock().unwrap()[0].kept.clone();
+        (bench, stub, kept.expect("the document's store"))
+    };
+    let polls = |bench: &mut Bench| {
+        for _ in 0..20 {
+            bench.session.poll(&bench.jobs);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+
+    let (mut bench, stub, kept) = opened();
+    let turn = ifpdf_view_drawing::testing::alone(&kept, 1);
+    for _ in 0..3 {
+        zoom_factor(&mut bench, 1.5, [400.0, 300.0]);
+        polls(&mut bench);
+    }
+    assert_eq!(stub.calls(), 1, "nothing beside it");
+    assert!(!stub.canceled(0), "it goes on");
+    drop(turn);
+    polls(&mut bench);
+    assert!(stub.calls() == 1 && !stub.canceled(0), "to its very end");
+    bench.release(&stub, 0);
+    let window = bench.window;
+    bench.poll_until(|session| {
+        let mut pictures = session.own_pictures(window).into_iter();
+        stub.calls() > 1 && pictures.any(|picture| picture.ppi == stub.call(0).1)
+    });
+    let (page, ppi, _) = stub.call(1);
+    assert_eq!((page, ppi), (1, bench.view().ppi()), "the last zoom");
+    polls(&mut bench);
+    assert_eq!(stub.calls(), 2, "one call follows");
+    bench.drain(&stub);
+
+    let (mut bench, stub, kept) = opened();
+    let turn = ifpdf_view_drawing::testing::alone(&kept, 1);
+    bench.run("view.page.next", json!({}));
+    polls(&mut bench);
+    assert!(stub.canceled(0), "another page");
+    drop(turn);
+    bench.drain(&stub);
 }
 
 /// a step of zoom from 24 ppi up ends where its picture stands pixel for pixel,
@@ -1642,7 +1744,9 @@ fn bench_in_flight(stub: &Stub) -> bool {
 fn opened(path: &Path, name: &str) -> Box<Opened> {
     let document = Document::open(std::fs::read(path).unwrap()).unwrap();
     let kept = Kept::new(&document, KEPT_BYTES);
+    let hold = super::FileShares::default().take_unweighed(document.bytes(), None);
     Box::new(Opened {
+        hold,
         name: name.to_string(),
         handle: ifpdf_view_host::Handle::new(name),
         version: ifpdf_view_host::watch::look(path).unwrap(),
@@ -1653,6 +1757,7 @@ fn opened(path: &Path, name: &str) -> Box<Opened> {
         remarks: Vec::new(),
         answer: None,
         about: None,
+        reader: None,
     })
 }
 
@@ -2008,6 +2113,7 @@ fn frame_commands_at_their_edges() {
     };
     let order = |bench: &Bench| -> Vec<String> {
         arrangement(bench)
+            .layout
             .sections
             .iter()
             .map(|section| section.id.clone())
@@ -2016,10 +2122,16 @@ fn frame_commands_at_their_edges() {
 
     bench.run("window.drawer", json!({ "id": "view.objects" }));
     bench.run("window.drawer", json!({ "id": "view.pages" }));
-    assert_eq!(arrangement(&bench).drawer.as_deref(), Some("view.pages"));
+    assert_eq!(
+        arrangement(&bench).layout.drawer.as_deref(),
+        Some("view.pages")
+    );
     bench.run("window.drawer", json!({ "id": "view.pages" }));
-    assert_eq!(arrangement(&bench).drawer, None);
+    assert_eq!(arrangement(&bench).layout.drawer, None);
 
+    // A drawing of lines, which has its layers in a section.
+    bench.open(&folder.file("a.dxf", LINE_DRAWING.as_bytes()));
+    bench.drain(&stub);
     let first = order(&bench);
     // The last is the test drawer's entry, no section: never moved, never stepped past.
     assert_eq!(
@@ -2028,6 +2140,7 @@ fn frame_commands_at_their_edges() {
             "view.navigator",
             "view.quality",
             "view.inks",
+            "view.differences",
             "view.layers",
             "test.full"
         ]
@@ -2042,6 +2155,7 @@ fn frame_commands_at_their_edges() {
             "view.quality",
             "view.navigator",
             "view.inks",
+            "view.differences",
             "view.layers",
             "test.full"
         ]
@@ -2052,6 +2166,7 @@ fn frame_commands_at_their_edges() {
         [
             "view.quality",
             "view.inks",
+            "view.differences",
             "view.layers",
             "view.navigator",
             "test.full"
@@ -2074,12 +2189,13 @@ fn frame_commands_at_their_edges() {
             "view.layers",
             "view.quality",
             "view.inks",
+            "view.differences",
             "test.full"
         ]
     );
 
     bench.run("window.width", json!({ "place": "side", "width": 50.0 }));
-    assert_eq!(arrangement(&bench).side_width, 200.0);
+    assert_eq!(arrangement(&bench).layout.side_width, 200.0);
 
     for _ in 0..2 {
         bench.run("window.toolbar", json!({}));
@@ -2101,6 +2217,8 @@ fn frame_commands_at_their_edges() {
     let nope = json!({ "id": "nope" });
     assert_eq!(refused(&mut bench, "tool.pick", nope), "tool.unknown");
 
+    bench.open(&three);
+    bench.drain(&stub);
     bench.run("view.page.go", json!({ "page": 3 }));
     assert_eq!(bench.view().page(), 3);
     for page in [0, 4] {
@@ -2637,7 +2755,7 @@ fn comments_are_read_of_the_documents_shown() {
         let tables = bench.registrar.text_tables();
         Some(part.words(Some(tables), &crate::Language::ENGLISH))
     };
-    assert_eq!(said(&bench).as_deref(), Some("Comments: 9"));
+    assert_eq!(said(&bench).as_deref(), Some("Annotations: 9"));
     assert_eq!(refused(&mut bench, json!({ "n": 99 })), "comments.number");
 
     // Page 2 has the place with a side of 1e9.
@@ -2684,26 +2802,24 @@ fn comments_are_read_of_the_documents_shown() {
     assert_eq!(commented(&bench.session, last), Some(9));
 
     let english = [
-        "is set to print: a RIP that prints annotations prints it. Ink readings here leave comments \
-         out.",
-        "are set to print: a RIP that prints annotations prints them. Ink readings here leave \
-         comments out.",
+        "is set to print: a RIP may output it. Ink readings here leave annotations out.",
+        "are set to print: a RIP may output them. Ink readings here leave annotations out.",
     ];
     let russian = [
-        "стоит отметка «Печатать»: RIP, который выводит аннотации, выведет и его. В замеры красок \
-         замечания не входят.",
-        "стоит отметка «Печатать»: RIP, который выводит аннотации, выведет и их. В замеры красок \
-         замечания не входят.",
+        "стоит отметка «Печатать»: RIP может вывести её на печать. В замеры красок \
+         аннотации не входят.",
+        "стоит отметка «Печатать»: RIP может вывести их на печать. В замеры красок \
+         аннотации не входят.",
     ];
     for (print, all, en, ru) in [
-        (1, 3, ("1 of 3 comments", 0), ("У 1 замечания из 3", 0)),
+        (1, 3, ("1 of 3 annotations", 0), ("У 1 аннотации из 3", 0)),
         (
             21,
             30,
-            ("21 of 30 comments", 1),
-            ("У 21 замечания из 30", 1),
+            ("21 of 30 annotations", 1),
+            ("У 21 аннотации из 30", 1),
         ),
-        (1, 1, ("The comment", 0), ("У замечания", 0)),
+        (1, 1, ("The annotation", 0), ("У аннотации", 0)),
     ] {
         folder.file("comments.pdf", &printing_pdf(print, all));
         bench.run_in(two, "file.reload", json!({}));
@@ -2947,6 +3063,8 @@ fn the_words_name_the_profile_of_the_picture() {
         .map(|n| ("GTS_PDFA1", rgb(format!("Screen {n}"))))
         .chain([("GTS_PDFX", rgb("Press".to_string()))])
         .collect();
+    let mut scanner = cmyk_profile("Scanner");
+    scanner[12..16].copy_from_slice(b"scnr");
     let mut bench = Bench::new(Stub::new(A4, false), 2);
     (bench.registrar.give_points(&mut bench.session)).expect("View's points hold");
     let one = bench.window;
@@ -2973,6 +3091,20 @@ fn the_words_name_the_profile_of_the_picture() {
                 "-",
                 "  ISO Coated v2 (built-in)",
                 "Output intent not used: damaged",
+                "----",
+            ],
+        ),
+        (
+            "scanner.pdf",
+            printed_pdf(Some(scanner)),
+            "status-preview",
+            Simulation::BuiltIn {
+                reason: Some(IntentUnused::Class("scnr".into())),
+            },
+            [
+                "-",
+                "  ISO Coated v2 (built-in)",
+                "Output intent not used: not an output profile",
                 "----",
             ],
         ),
@@ -7678,6 +7810,11 @@ fn store_bench(
     (bench, stub, folder, store)
 }
 
+/// In inches, a slanted line across a page near A4.
+const LINE_DRAWING: &str = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n\
+                            0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n8\n21\n11\n\
+                            0\nENDSEC\n0\nEOF\n";
+
 /// `app.lineweight` draws a drawing again and no ordinary page, Auto by the display of
 /// the window; a point on a drawing is read from the picture shown, again when the zoom, the choice or
 /// the display changes it, and an area at the setting's ppi by the thinnest lines. Defects: an ordinary
@@ -7686,11 +7823,7 @@ fn store_bench(
 #[test]
 fn the_line_weight_is_of_drawings_alone() {
     let folder = Folder::new("line-weight");
-    // In inches, a slanted line across a page near A4.
-    let drawing = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n\
-                   0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0\n20\n0\n11\n8\n21\n11\n\
-                   0\nENDSEC\n0\nEOF\n";
-    let drawing = folder.file("a.dxf", drawing.as_bytes());
+    let drawing = folder.file("a.dxf", LINE_DRAWING.as_bytes());
     let ordinary = folder.file("a.pdf", &pdf(&[[595, 842]]));
     let stub = Stub::new(A4, false);
     let mut bench = Bench::new(stub.clone(), 1);
@@ -7965,6 +8098,16 @@ fn a_far_drawing_is_drawn_finer() {
     bench.session.set_prepare(crate::Prepare::Off);
     bench.drain(&stub);
     assert_eq!(asked(from), BTreeSet::from([(low, 2, 16)]), "a level ahead");
+
+    // One of 50 m, whose Fit is under 1 ppi, the least the engine draws.
+    let stub = Stub::new([4_535.43, 141_732.28], false);
+    let mut bench = Bench::new(stub.clone(), 1);
+    (bench.registrar.give_points(&mut bench.session)).expect("View's points hold");
+    let w = bench.window;
+    open_in(&mut bench, &stub, w, &drawing);
+    let view = bench.view();
+    assert!(view.lines() && 72.0 * view.level() < 0.5);
+    assert!(view.finer() && view.ppi() == 1, "shrunk smoothly");
 }
 
 /// a Piece Size choice redraws the window from scratch, serving no tile it did
@@ -8396,10 +8539,7 @@ fn the_debug_setting() {
     bench.registrar.give_points(&mut bench.session).unwrap();
     let w = bench.window;
     let drawers = |bench: &Bench| -> Vec<&'static str> {
-        let tool = bench.session.tool(w).expect("the window's tool");
-        let debug = bench.session.debug_panel();
-        crate::visible_drawers(bench.session.panels(), crate::Holding::tool(tool), debug)
-            .iter()
+        (bench.session.drawers_offered(w).iter())
             .map(|spec| spec.id)
             .collect()
     };
@@ -9295,6 +9435,28 @@ fn the_status_goes_by_what_the_window_shows() {
     bench.drain(&stub);
     assert_eq!(bench.view().draw_status(), None);
     assert_eq!(bench.view().shown_k(), 2);
+}
+
+/// Stop Drawing is told while the window is drawn, and not over a finished picture.
+#[test]
+fn a_stop_is_told_where_something_was_drawn() {
+    let (mut bench, stub, _folder) = tiles_bench_at("status-stop", &[[595, 842]], Some("off"));
+    let stop = |bench: &mut Bench| bench.run("view.draw.stop", json!({}));
+    stop(&mut bench);
+    assert_eq!(bench.view().draw_status(), None, "the page is drawn");
+
+    bench.run("view.zoom.set", json!({ "scale": 8.0 }));
+    bench.session.poll(&bench.jobs);
+    assert_eq!(bench.view().draw_status(), Some("status-drawing"));
+    stop(&mut bench);
+    assert_eq!(bench.view().draw_status(), Some("status-stopped"));
+    stop(&mut bench);
+    assert_eq!(bench.view().draw_status(), Some("status-stopped"), "twice");
+
+    bench.run("view.pan", json!({ "dy": -10.0 }));
+    bench.drain(&stub);
+    stop(&mut bench);
+    assert_eq!(bench.view().draw_status(), None, "drawn again");
 }
 
 /// the k the engine drew at, where it is lower than the
@@ -10898,8 +11060,11 @@ fn the_wait_ends_by_esc_and_a_failed_block_and_refuses_moves() {
     let (low, _) = level_ppis(&bench);
     let raster = a4_raster(low);
     let count = (raster.0.div_ceil(TILE_SIDE) * raster.1.div_ceil(TILE_SIDE)) as usize;
-    poll_but(&mut bench, &stub, low, |_, stub| {
-        !calls_at(stub, (1, low)).is_empty()
+    // The window's own pass flies beside the level's blocks and is let through here: it lands first,
+    // or it may meet the failure meant for the block, and a page not drawn ends the wait.
+    poll_but(&mut bench, &stub, low, |session, stub| {
+        let landed = session.view(w).is_some_and(|view| view.in_flight.is_none());
+        landed && !calls_at(stub, (1, low)).is_empty()
     });
     let before = bench.view().prepare.share();
     stub.mode.store(6, Ordering::SeqCst);
@@ -11516,47 +11681,137 @@ fn a_sandbox_names_only_an_application_id() {
     }
 }
 
-/// a file a byte longer than a PDF may be is refused as such by
-/// a job stopped before it began, so nothing of the file was read: the read looks at the stop first.
+/// a file a byte longer than the bound is refused as such by a
+/// job stopped before it began, so nothing of the file was read: the read looks at the stop first.
+/// On a machine whose memory lets it in it goes on to its reading, which the stop ends.
 #[cfg(unix)]
 #[test]
 fn a_file_too_long_is_refused_unread() {
     let name = format!("ifpdf-view-long-file-{}.pdf", std::process::id());
     let path = std::env::temp_dir().join(name);
     let file = std::fs::File::create(&path).expect("a file");
-    (file.set_len(ifpdf_view_document::LONGEST_PDF as u64 + 1)).expect("a sparse file");
+    let length = ifpdf_view_document::LONGEST_PDF as u64 + 1;
+    file.set_len(length).expect("a sparse file");
     let readers = crate::guest::Readers::new(0, crate::guest::IDLE);
     let stop = JobStop::new();
     stop.stop();
-    let source = super::Source::Path(path.clone());
     let beside = super::Beside {
         disk: std::sync::Arc::new(super::DiskHost::new()),
         store: None,
     };
-    let opened = super::open_job(
-        &beside,
-        (
-            &[],
-            &readers,
-            &std::collections::HashMap::new(),
-            ifpdf_view_document::Guard::On,
-        ),
-        (None, &std::sync::OnceLock::new()),
-        source,
-        super::area::Shows {
+    let opened = |memory| {
+        let shows = super::area::Shows {
             limit: 0,
             whole: false,
             given: None,
-        },
-        &stop,
-    );
+            weighs: super::Weighs {
+                shares: super::FileShares::default(),
+                memory: Some(memory),
+                own: None,
+                beside: true,
+            },
+        };
+        let by = (
+            &[][..],
+            &readers,
+            &super::MakerSettings::default(),
+            ifpdf_view_document::Guard::On,
+        );
+        let source = super::Source::Path(path.clone());
+        let lacks = std::sync::OnceLock::new();
+        super::open_job(&beside, by, (None, &lacks), source, shows, &stop)
+    };
+    let (less, enough) = (opened(3 * length - 1), opened(3 * length));
     std::fs::remove_file(&path).expect("the file goes");
-    let Err(crate::jobs::JobError::Failed(error)) = opened else {
+    let Err(crate::jobs::JobError::Failed(error)) = less else {
         panic!("refused, not stopped");
     };
     assert_eq!(error.code, "open.pdf");
+    assert_eq!(error.get("why"), Some("memory"));
+    assert!(matches!(enough, Err(crate::jobs::JobError::Stopped)));
 }
 
+/// a file is weighed beside the other files of the session, from its reading to
+/// the end of its document. One whose opening is replaced counts no more, nor does the window's own
+/// document, and at a reload no other file does.
+#[test]
+fn the_files_open_are_weighed_together() {
+    let folder = Folder::new("files-weighed");
+    let small = pdf(&[[595, 842]]);
+    let least = small.len() as u64;
+    // Longer by a comment behind its end, which tells the versions apart too.
+    let long = |mark: u8| {
+        let mut bytes = pdf(&[[595, 842]]);
+        bytes.extend([b"\n%".as_slice(), &[mark; 400]].concat());
+        bytes
+    };
+    let a = folder.file("a.pdf", &long(b'a'));
+    let b = folder.file("b.pdf", &small);
+    let c = folder.file("c.pdf", &long(b'c'));
+    let stub = Stub::new(A4, false);
+    let mut bench = Bench::new(stub.clone(), 2);
+    bench.session.file_shares.set_least(least);
+    let memory = 3 * long(b'a').len() as u64;
+    bench.session.set_machine_memory(Some(memory));
+    let w = bench.window;
+    let shows = |bench: &Bench, window, name: &str| {
+        let view = bench.session.view(window).expect("a view");
+        assert_eq!(view.document_name(), Some(name), "{:?}", view.message());
+    };
+
+    // Replaced before any poll, its bytes read already.
+    bench.open(&a);
+    bench.all_sent(&stub);
+    bench.open(&c);
+    bench.all_sent(&stub);
+    bench.session.settle(&bench.jobs);
+    shows(&bench, w, "c.pdf");
+    // The window's own document goes.
+    bench.open(&a);
+    bench.session.settle(&bench.jobs);
+    shows(&bench, w, "a.pdf");
+
+    let (beside, third) = (bench.session.open_window(), bench.session.open_window());
+    let open_in = |bench: &mut Bench, window, path: &Path| {
+        bench.run_in(window, "file.open", json!({ "path": path }));
+        bench.session.settle(&bench.jobs);
+    };
+    open_in(&mut bench, beside, &b);
+    shows(&bench, beside, "b.pdf");
+    open_in(&mut bench, third, &c);
+    let refused = bench.session.view(third).and_then(View::message);
+    let why = refused.and_then(|error| error.get("why"));
+    assert_eq!(why, Some("memory-beside"), "{refused:?}");
+
+    // Another version of it, as long: the small file beside does not count.
+    let before = bench.view().document();
+    std::fs::write(&a, long(b'n')).expect("the file is written");
+    bench.run("file.reload", json!({}));
+    bench.session.settle(&bench.jobs);
+    assert_ne!(bench.view().document(), before, "it is reloaded");
+
+    bench.session.close_window(beside);
+    open_in(&mut bench, w, &c);
+    shows(&bench, w, "c.pdf");
+}
+
+/// beside a long file the kept stores have what it and the least of the tiles
+/// leave of a half of the memory, at most the quarter and at least 1 GiB.
+#[test]
+fn a_long_file_narrows_the_kept_stores() {
+    const GIB: u64 = 1 << 30;
+    let stores =
+        |memory: u64, long| super::kept_beside(super::kept_limit(Some(memory)), Some(memory), long);
+    assert_eq!(stores(16 * GIB, 0), 4 * GIB, "no long file");
+    assert_eq!(stores(16 * GIB, 2 * GIB + 1), 4 * GIB, "more is left");
+    let longest = 16 * GIB / 3;
+    let left = stores(16 * GIB, longest);
+    assert_eq!(longest + left + super::settings::TILES_LEAST, 8 * GIB);
+    assert_eq!(stores(8 * GIB, 8 * GIB / 3), GIB, "never less");
+}
+
+#[path = "differences_tests.rs"]
+mod differences;
 #[path = "swap_tests.rs"]
 mod swap;
 #[path = "thumbnails_tests.rs"]
@@ -12738,7 +12993,14 @@ mod linked {
             view.opening_generation += 1;
             let generation = view.opening_generation;
             if anew {
-                bench.session.remaking.insert(one, (generation, None));
+                bench.session.remaking.insert(
+                    one,
+                    crate::session::Remaking {
+                        generation,
+                        answer: None,
+                        again: crate::guest::Again::default(),
+                    },
+                );
             }
             assert!((bench.session).apply_opening(one, generation, Ok(made(size))));
         };

@@ -6,6 +6,9 @@
 use std::path::PathBuf;
 use std::sync::PoisonError;
 
+pub use ifpdf_program::OPEN;
+use ifpdf_program::input::{NOTCH_ROUNDING, notches};
+pub use ifpdf_program::input::{WHEEL_NOTCH, wheel_pixels};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -26,7 +29,6 @@ use crate::session::settings::{WheelDoes, WheelHeld};
 use crate::session::{RunContext, Session, Source, WindowId, WindowRequest};
 use crate::view::{DocumentId, Orientation, Zoom};
 
-pub const OPEN: CommandId = CommandId::new("file.open");
 /// File › Open Recent › Clear Menu.
 pub const RECENT_CLEAR: CommandId = CommandId::new("file.recent.clear");
 /// File › Reload: the file of the document shown, read again.
@@ -71,7 +73,8 @@ pub const ZOOM_FIELD: ToolbarPlace = ToolbarPlace::new(ToolbarPlace::NAVIGATE, 6
 /// The toolbar's page field and the page count after it, between Previous Page and Next
 /// Page: at the order of Previous Page, which stands before them for it comes first.
 pub const PAGE_FIELD: ToolbarPlace = ToolbarPlace::new(ToolbarPlace::NAVIGATE, 8);
-/// The toolbar's units, the last of the Measure block: a tool added later comes before it.
+/// The toolbar's units, the last of the Measure block: a tool added later comes before
+/// it, and a later group too, for the toolbar puts the units after every group.
 pub const UNITS_FIELD: ToolbarPlace = ToolbarPlace::new(ToolbarPlace::MEASURE, u16::MAX);
 /// The toolbar's icons, our own simple line icons: a folder; four corners; a sheet with
 /// "1"; a grid of pixels; a lens with a minus and with a plus; arrows left and right.
@@ -500,6 +503,17 @@ fn above_one(factor: f64) -> Result<(), String> {
     }
 }
 
+/// `file.open` of `source`, asked for again.
+pub(crate) fn open_source(source: &Source) -> Invocation {
+    match source {
+        Source::Path(path) => Invocation::open_path(&path.to_string_lossy()),
+        Source::Handle(handle) => Invocation {
+            id: OPEN.as_str().to_string(),
+            settings: json!({ "handle": handle.as_str() }),
+        },
+    }
+}
+
 /// `file.open`.
 struct OpenFile;
 
@@ -531,8 +545,9 @@ impl Command for OpenFile {
                 return Ok(NoOutput {});
             }
         };
+        let window = cx.session_and_jobs().0.opens_in(window);
         if !cx.session().unsaved_work(window).is_empty() {
-            let then = Invocation::open_source(&source);
+            let then = open_source(&source);
             cx.request(WindowRequest::Leave { window, then });
             return Ok(NoOutput {});
         }
@@ -739,32 +754,6 @@ pub(crate) fn wheel_on(cx: &ToolContext<'_>, e: &PointerEvent, mac: bool) -> Rep
     }
 }
 
-/// The logical pixels a wheel's event scrolls by for one line. On Windows and Linux a notch of
-/// the mouse wheel is one line; on macOS it is not ([`notches`]).
-pub const WHEEL_NOTCH: f64 = 40.0;
-/// What parts of a notch may add up short by: far under the smallest part a system sends
-/// (Windows: 1/120 of a notch, `WHEEL_DELTA`).
-const NOTCH_ROUNDING: f64 = 1e-3;
-
-/// The notches a wheel's `turn` in lines, logical pixels, stands for. macOS (`mac`) gives an
-/// event for a notch, its size the system's acceleration, about 0.1 of a line for a slow one:
-/// an event with a turn is one notch by its sign, and a trackpad comes in
-/// pixels. Windows and Linux give lines, and a part of a line is a part of a notch.
-fn notches(turn: f64, mac: bool) -> f64 {
-    if mac && turn != 0.0 {
-        turn.signum()
-    } else {
-        turn / WHEEL_NOTCH
-    }
-}
-
-/// The logical pixels a wheel's event of `lines` stands for in a panel, where the event is passed on
-/// in pixels: [`WHEEL_NOTCH`] a notch, a notch as over the page. `mac`,
-/// macOS.
-pub fn wheel_pixels(lines: f64, mac: bool) -> f64 {
-    notches(lines * WHEEL_NOTCH, mac) * WHEEL_NOTCH
-}
-
 /// The part of a notch the wheel's Pages has not yet turned a page by: gathered in one
 /// window on one document, dropped at a change of direction, of the page by another way, of the
 /// window or of the document.
@@ -860,17 +849,3 @@ impl Tool for Hand {
 /// The Magnifier's icon: the zoom buttons' lens and handle with nothing inside; View's pointer
 /// shows it for the shape `Lens`.
 pub const MAGNIFIER_ICON: Icon = Icon(ifpdf_view_browse::MAGNIFIER_ICON);
-
-#[cfg(test)]
-mod tests {
-    use super::wheel_pixels;
-
-    /// a slow notch on macOS, 0.1 of a line, is a whole one over the Navigator and a
-    /// picture too, by its sign; a part of a line elsewhere is a part of a notch.
-    #[test]
-    fn a_notch_is_a_notch_in_a_panel() {
-        assert_eq!(wheel_pixels(0.1, true), 40.0);
-        assert_eq!(wheel_pixels(-0.1, true), -40.0);
-        assert_eq!(wheel_pixels(0.5, false), 20.0);
-    }
-}

@@ -933,7 +933,7 @@ mod tests {
             .session()
             .panels()
             .iter()
-            .filter(|spec| spec.is_side())
+            .filter(|spec| spec.is_side() && shell.session().has_section(spec, w))
             .map(|spec| {
                 let title = shell
                     .texts()

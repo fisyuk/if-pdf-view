@@ -7,9 +7,10 @@
 //!
 //!
 //!
-//! - G1, the screen fence: only the Window crate `ifpdf-view` depends, in any way, on the
-//!   toolkit, windowing, graphics, accessibility and menu packages (`masonry*`, `winit`, `wgpu`,
-//!   `vello*`, `muda`, `accesskit*`); every other crate builds and tests with no display.
+//! - G1, the screen fence: only the crates of the window, `ifpdf-view` and `ifpdf-window`, of the page,
+//!   `ifpdf-page`, and of the look with its widgets, `ifpdf-ui`, depend, in any way, on the toolkit,
+//!   windowing, graphics, accessibility and menu packages (`masonry*`, `winit`, `wgpu`, `vello*`,
+//!   `muda`, `accesskit*`); every other crate builds and tests with no display.
 //! - G2, the contract stands alone: `ifpdf-view-host` depends on no engine crate and no other
 //!   crate of View.
 //! - G3, foreign types stay inside: no public item names a type of the toolkit, the graphics
@@ -88,12 +89,16 @@ pub use color_walk::{
     WalkEnd, WalkProfile, WalkStop,
 };
 pub use file_info::{Claims, FileInfo, Refused};
-pub use format::{FormatError, FormatFile, FormatInfo, FormatInk, FormatPage, format_hash};
+pub use format::{
+    FormatError, FormatFile, FormatInfo, FormatInk, FormatPage, format_hash, pages_hash,
+};
 pub use given_profile::{GivenProfile, ProfileRefused};
 pub use ifpdf_conform::{Carrier, Claim};
 pub use ifpdf_info as info;
 pub use inks::{DocumentInk, Ink, InkKind, PROCESS, definitions_told, inks};
-pub use intent_profile::{IntentProfile, MANY_PROFILES, NotUsed, ProfilesUnread};
+pub use intent_profile::{
+    ChosenProfile, IntentProfile, MANY_PROFILES, NotUsed, ProfilesUnread, choose_profile,
+};
 pub use layers::{InkSteps, Layer, Layers, Node, Step};
 pub use made::MadeOf;
 pub use print_colors::{Differing, PrintColors};
@@ -307,8 +312,7 @@ impl Document {
 /// View's parse limits for a file of `length` bytes. The engine's defaults are bounds for an
 /// unattended reader; View opens the files a person chose, and production files of packaging and
 /// large catalogs pass them. A very large file may be heavy, but it opens: none of the bounds
-/// raised here has a ceiling of its own below [`LONGEST_PDF`]. The fields not named here stay the
-/// engine's.
+/// raised here has a ceiling of its own. The fields not named here stay the engine's.
 ///
 /// What stops a small file that declares or unpacks to far more than it carries is the engine's:
 /// its two shares by the file's length ([`ifpdf_model::Limits::by_length`]), one of the memory of
@@ -325,10 +329,11 @@ fn limits(length: usize, guard: Guard) -> ifpdf_model::Limits {
 
     let objects = length / 4;
     let guarded = ifpdf_model::Limits {
-        // The file itself, up to [`LONGEST_PDF`]; the engine refuses a longer one. The same bound
-        // caps what a file can make the engine copy or hold (names and strings of annotations and
-        // output intents, the labels of the layer tree, edits).
-        file_bytes: length.clamp(engine.file_bytes, LONGEST_PDF),
+        // The file itself, whatever its length: how long a file may be was asked before it was read
+        // ([`length_refused`]). The same bound caps what a file can make the engine copy or hold
+        // (names and strings of annotations and output intents, the labels of the layer tree,
+        // edits).
+        file_bytes: length.max(engine.file_bytes),
         entries: engine.entries.max(objects),
         // Four full sections, the engine's ratio to `entries`.
         chain_entries: engine.chain_entries.max(4 * objects),
@@ -395,14 +400,14 @@ const NESTED: &str = "nested too deeply";
 /// overflows.
 const UNBOUNDED: usize = 1 << 40;
 
-/// The longest PDF View opens, in bytes: 2 GiB, the largest one a problem report sends.
+/// The longest PDF that opens on any machine, whatever its memory, and the longest one an extension
+/// makes, in bytes: 2 GiB.
 pub const LONGEST_PDF: usize = 2 << 30;
 
 /// The engine's error for a PDF of `length` bytes that it refuses by its length alone, told before
-/// the file is read; none for one of at most [`LONGEST_PDF`].
-pub fn length_refused(length: u64) -> Option<ifpdf_model::Error> {
-    let fits = usize::try_from(length).is_ok_and(|length| length <= LONGEST_PDF);
-    (!fits)
+/// the file is read; none for one of at most `longest`.
+pub fn length_refused(length: u64, longest: u64) -> Option<ifpdf_model::Error> {
+    (length > longest)
         .then(|| ifpdf_model::Error::new(ifpdf_model::ErrorKind::Limit, "file size limit exceeded"))
 }
 
@@ -418,12 +423,12 @@ mod tests {
 
     use ifpdf_model::{Error, ErrorKind};
 
-    use super::{Document, Guard, LONGEST_PDF, UNBOUNDED, length_refused, limits, refused};
+    use super::{Document, Guard, UNBOUNDED, length_refused, limits, refused};
     use crate::testing::{deep_pdf, info_pdf, many_entries_pdf};
 
     /// A small file keeps the engine's defaults but for the two ceilings its shares by the length
     /// stand under; a larger one gets each count the engine's falls short of, by its length, with no
-    /// ceiling up to the longest file View opens.
+    /// ceiling.
     #[test]
     fn limits_go_by_the_files_length() {
         let engine = ifpdf_model::Limits {
@@ -444,11 +449,13 @@ mod tests {
                 ..engine
             }
         );
-        let objects = LONGEST_PDF / 4;
+        // A roll of 20 m, well over what any machine opens.
+        let long = 4_464_022_973;
+        let objects = long / 4;
         assert_eq!(
-            limits(LONGEST_PDF),
+            limits(long),
             ifpdf_model::Limits {
-                file_bytes: LONGEST_PDF,
+                file_bytes: long,
                 entries: objects,
                 chain_entries: 4 * objects,
                 items: objects,
@@ -528,9 +535,8 @@ mod tests {
     /// refuse it, in the engine's own words.
     #[test]
     fn a_file_is_refused_by_its_length_as_the_engine_does() {
-        let longest = LONGEST_PDF as u64;
-        assert!(length_refused(longest).is_none());
-        let ours = length_refused(longest + 1).expect("one byte more is refused");
+        assert!(length_refused(5, 5).is_none());
+        let ours = length_refused(6, 5).expect("one byte more is refused");
         let small = ifpdf_model::Limits {
             file_bytes: 5,
             ..ifpdf_model::Limits::default()

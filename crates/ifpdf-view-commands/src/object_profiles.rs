@@ -15,8 +15,9 @@ use ifpdf_view_document::info::{Context, Pages};
 use ifpdf_view_document::{ColorFacts, ColorWalk, Document, FileInfo, NotRead, UnreadProfile};
 use ifpdf_view_drawing::{
     Conversion, Drawn, ImageFilter, LayerChoice, LineWeight, ObjectProfiles, PaintsOut, TileCache,
-    kept_intent, output_key, simulation_sha256,
+    kept_intent, output_key, plates_key, simulation_sha256,
 };
+use ifpdf_view_extension as wire;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -124,7 +125,7 @@ pub(crate) fn walked(
 
 /// What the gathering of a document's information gives of its profiles.
 pub(crate) struct Gathered {
-    /// The [`output_key`] they were read by.
+    /// The [`plates_key`] they were read by.
     pub output: Option<[u8; 32]>,
     pub read: Vec<Read>,
     /// Those the walk of the pages found, read by the same, where it had ended.
@@ -239,7 +240,7 @@ pub(crate) struct Known {
     /// The digest of the output intent's under a given one ([`kept_intent`]): on the list only where
     /// the engine says that it converts an object.
     intent: Option<[u8; 32]>,
-    /// The [`output_key`] of the document.
+    /// The [`plates_key`] of the document.
     output: Option<[u8; 32]>,
     /// The one [`Known::read`] was read by, once it was, a failure too; and the one of
     /// [`Known::walked`], once the walk has ended.
@@ -272,7 +273,7 @@ impl Known {
     pub fn under(&mut self, document: &Document) {
         self.simulation = Some(simulation_sha256(document));
         self.intent = kept_intent(document);
-        self.output = output_key(document);
+        self.output = plates_key(document);
         self.join();
     }
 
@@ -532,7 +533,7 @@ impl Session {
     }
 
     /// Takes or leaves the profiles in `window`: a changed choice draws the view again, as another
-    /// choice of layers does ([`Session::relayer`]).
+    /// choice of layers does ([`Session::relayer`]), and the guests are told of it.
     pub(crate) fn use_profiles(&mut self, window: WindowId, used: ObjectProfiles) {
         if self
             .views
@@ -542,6 +543,7 @@ impl Session {
             return;
         }
         self.draw_anew(window, |view| view.profiles = used);
+        self.tell_guests(window, |window| wire::Request::Simulation { window });
     }
 
     /// The setting's choice, by which a document opens.

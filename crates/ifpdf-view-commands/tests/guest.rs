@@ -10,7 +10,7 @@ use ifpdf_view_commands::{
     Attendant, Attending, Content, Error, Invocation, Language, Mark, MenuEntry, Mode, Mods,
     Origin, Overlay, PagePoint, PanelView, PointerEvent, PointerKind, Registrar, Reply, RunContext,
     SETTINGS_MAX, Session, SettingsTab, Shape, Space, Style, SurfacePoint, Text, TextKey,
-    ToolContext, ToolView, Turn, ViewExtension, WindowId,
+    ToolContext, ToolView, Turn, ViewExtension, ViewKind, WindowId,
 };
 use ifpdf_view_extension as wire;
 use serde_json::{Value, json};
@@ -1028,7 +1028,7 @@ fn an_extension_off_is_offered_nowhere() {
     }
 
     let offered = |session: &Session, id: &str| session.offered_panels().iter().any(|p| p.id == id);
-    let sections = session.start_arrangement().sections.clone();
+    let sections = session.start_arrangement().layout.sections.clone();
     for (extension, panels) in [
         ("view.navigator", &["view.navigator"][..]),
         ("view.document", &["view.document", "view.fonts"]),
@@ -1058,7 +1058,11 @@ fn an_extension_off_is_offered_nowhere() {
         run(&mut session, "app.extension", on).expect("on");
         assert!(panels.iter().all(|id| offered(&session, id)), "{extension}");
     }
-    assert_eq!(session.start_arrangement().sections, sections, "kept");
+    assert_eq!(
+        session.start_arrangement().layout.sections,
+        sections,
+        "kept"
+    );
 
     let stored = session.start_arrangement().to_json();
     let mut next = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
@@ -3390,7 +3394,18 @@ fn a_panel_shows_the_cores_navigator_and_nothing_else_does() {
     let Content::List(core) = content(&asked, "view.navigator") else {
         panic!("the Navigator's rows");
     };
-    assert!(matches!(core[0], Content::Navigator(_)), "{:?}", core[0]);
+    fn own(item: &Content) -> Option<&ViewKind> {
+        match item {
+            Content::Own(own) => ViewKind::of(own),
+            _ => None,
+        }
+    }
+    let page = own(&core[0]);
+    assert!(
+        matches!(page, Some(ViewKind::Navigator(_))),
+        "{:?}",
+        core[0]
+    );
     assert_eq!(
         content(&asked, "probe.overview"),
         Content::List(vec![core[0].clone()])
@@ -3401,10 +3416,10 @@ fn a_panel_shows_the_cores_navigator_and_nothing_else_does() {
     };
     assert_eq!(shows.fit, Some(shows.scale));
     assert_eq!(shows.limit * shows.display, ifpdf_view_commands::MAX_LEVEL);
-    let Content::ZoomRow {
+    let Some(ViewKind::ZoomRow {
         text: Text::Message { args, .. },
         ..
-    } = &core[1]
+    }) = own(&core[1])
     else {
         panic!("the zoom row: {:?}", core[1]);
     };
@@ -4372,7 +4387,10 @@ fn a_picture_and_a_slider_out_of_place_stop_the_guest() {
         let mut r = view();
         let tab = origin == Origin::Module;
         // A picture has no JSON: from outside it comes as it is, to View's own refusal.
-        let bare = matches!(content, wire::Content::Picture { .. });
+        let bare = matches!(
+            content,
+            wire::Content::Picture { .. } | wire::Content::Canvas { .. }
+        );
         let guest = Box::new(Placing { content, tab });
         let registers = match bare {
             true => r.guest(origin, guest),
@@ -4423,6 +4441,31 @@ fn a_picture_and_a_slider_out_of_place_stop_the_guest() {
     assert!(stopped(&r, "probe").is_some(), "a tab of the settings");
     let outside = in_panel(Origin::Outside, picture(1.0));
     assert_eq!(outside, (nothing.clone(), true), "from outside");
+
+    // A canvas stands where a picture may, its id one among both.
+    let canvas = || wire::Content::Canvas {
+        id: "p".to_string(),
+        ratio: 1.0,
+        name: plain(),
+    };
+    let both = wire::Content::List(vec![picture(1.0), canvas()]);
+    for (origin, content, bar, reason) in [
+        (Origin::Module, canvas(), false, "nobody registered"),
+        (Origin::Module, both, false, "two pictures or canvases `p`"),
+        (Origin::Outside, canvas(), false, "an outside extension"),
+        (Origin::Module, canvas(), true, "out of a panel"),
+    ] {
+        let (r, session, window) = asked(origin, content);
+        if bar {
+            let tool = r.make_tool("probe.dot").expect("the tool is made");
+            assert_eq!(tool.options(&ToolView::new(&session, window)), None);
+        } else {
+            let panel = r.find_panel("probe.tree").expect("the panel");
+            assert_eq!(panel.content(&PanelView::new(&session, window)), nothing);
+        }
+        let why = stopped(&r, "probe").expect(reason);
+        assert!(why.contains(reason), "{reason}: {why}");
+    }
 
     for origin in any {
         for (given, knob) in [(7.0, 1.0), (-1.0, 0.0), (0.25, 0.25)] {
@@ -4617,6 +4660,94 @@ fn a_hostile_entry_is_refused() {
         assert_eq!(stop.is_some(), refused, "{what}: {stop:?}");
         assert_eq!(matches!(shown, Content::Entry { .. }), !refused, "{what}");
     }
+}
+
+/// a guest's field of several lines comes out as View's in a section and in a panel's
+/// own window; on a tab of Settings and in a row, one of a long list too, it stops the guest.
+#[test]
+fn a_field_of_several_lines_stands_in_a_panel() {
+    let lines = |focus| wire::Content::Lines {
+        label: wire::Text::Plain("Remark".to_string()),
+        value: "one\ntwo".to_string(),
+        run: wire::Invocation {
+            id: "probe.go".to_string(),
+            settings: json!({ "note": 3 }),
+        },
+        key: "text".to_string(),
+        focus,
+    };
+    let own = |focus| Content::Lines {
+        label: Text::Plain("Remark".to_string()),
+        value: "one\ntwo".to_string(),
+        run: Invocation {
+            id: "probe.go".to_string(),
+            settings: json!({ "note": 3 }),
+        },
+        key: "text".to_string(),
+        focus,
+    };
+    let asked = |guest: Box<dyn wire::Guest>| {
+        let mut r = view();
+        register(&mut r, Origin::Module, guest).expect("the guest registers");
+        let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+        r.give_points(&mut session).expect("the points hold");
+        let window = session.open_window();
+        (r, session, window)
+    };
+    for focus in [true, false] {
+        let content = lines(focus);
+        let (r, session, window) = asked(Box::new(Placing { content, tab: true }));
+        let panel = r.find_panel("probe.tree").expect("the panel");
+        assert_eq!(panel.content(&PanelView::new(&session, window)), own(focus));
+        let shown = session.window_content(window, "probe.tree");
+        assert_eq!(shown.above, Some(own(focus)));
+        assert_eq!(stopped(&r, "probe"), None);
+        session.settings_content(SettingsTab::Module("probe.tab"), None);
+        let reason = stopped(&r, "probe").expect("a tab of Settings stops it");
+        assert!(reason.contains("out of a panel"), "{reason}");
+    }
+
+    let row = wire::Content::Row {
+        items: vec![lines(false)],
+        selected: false,
+        dimmed: false,
+        tooltip: None,
+        run: None,
+        context: None,
+        tree: None,
+        hover: None,
+    };
+    let content = wire::Content::List(vec![row.clone()]);
+    let (r, session, window) = asked(Box::new(Placing {
+        content,
+        tab: false,
+    }));
+    let panel = r.find_panel("probe.tree").expect("the panel");
+    panel.content(&PanelView::new(&session, window));
+    let reason = stopped(&r, "probe").expect("a row stops it");
+    assert!(reason.contains("out of a panel"), "{reason}");
+
+    let list = wire::Content::Rows {
+        id: "l".to_string(),
+        count: 1,
+        height: 24.0,
+        show: None,
+    };
+    let (r, mut session, window) = asked(Box::new(Listing {
+        place: wire::PanelPlace::Drawer(wire::Icon::default()),
+        content: wire::Content::List(vec![list]),
+        rows: vec![Some(row)],
+    }));
+    let near = ifpdf_view_commands::RowsNear {
+        panel: "probe.tree".to_string(),
+        id: "l".to_string(),
+        ranges: std::iter::once(0..1).collect(),
+    };
+    session.set_rows_near(window, near);
+    let panel = r.find_panel("probe.tree").expect("the panel");
+    panel.content(&PanelView::new(&session, window));
+    let reason = stopped(&r, "probe").expect("a row of a long list stops it");
+    assert!(reason.contains("out of a panel"), "{reason}");
 }
 
 /// a guest's tree is View's, node for node, at
@@ -4852,6 +4983,75 @@ fn rows_out_of_place_stop_the_guest() {
             "{what}: {stop:?}"
         );
     }
+}
+
+/// A panel of each place, its content the long list of [`Listing`].
+struct Roles;
+
+impl Roles {
+    fn panels() -> [(&'static str, wire::PanelPlace); 5] {
+        let face = || wire::PanelFace::new("M4 4h16v16H4z");
+        [
+            ("probe.side", wire::PanelPlace::Side),
+            ("probe.drawer", wire::PanelPlace::Drawer(face().icon)),
+            ("probe.source", wire::PanelPlace::Source(face())),
+            ("probe.detail", wire::PanelPlace::Detail(face())),
+            ("probe.work", wire::PanelPlace::Work(face())),
+        ]
+    }
+}
+
+impl wire::Guest for Roles {
+    fn declare(&self) -> wire::Declaration {
+        let mut declaration = Treeing(Vec::new()).declare();
+        for table in &mut declaration.texts {
+            for (id, _) in Roles::panels() {
+                table.ftl += &format!("panel-{} = Panel\n", id.replace('.', "-"));
+            }
+        }
+        declaration.panels = (Roles::panels().into_iter())
+            .map(|(id, place)| wire::PanelDecl::new(id, place))
+            .collect();
+        declaration
+    }
+
+    fn handle(
+        &mut self,
+        _reach: &mut dyn wire::Reach,
+        request: wire::Request,
+    ) -> Result<wire::Response, wire::Failure> {
+        Ok(match request {
+            wire::Request::Panel { .. } => {
+                wire::Response::Content(Some(wire::kinds::Rows::new("l", 9).into()))
+            }
+            _ => wire::Response::Done,
+        })
+    }
+}
+
+/// A panel's role stands where the older place of its kind does: a source and a work as a drawer with
+/// its icon, a detail as a side section; and a long list shows in the first two and stops the extension
+/// in the third.
+#[test]
+fn a_role_stands_where_the_older_place_does() {
+    let asked = |id: &str| {
+        let mut r = view();
+        register(&mut r, Origin::BuiltIn, Box::new(Roles)).expect("the guest registers");
+        let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+        r.give_points(&mut session).expect("the points hold");
+        let window = session.open_window();
+        let panel = r.find_panel(id).expect("the panel");
+        let content = panel.content(&PanelView::new(&session, window));
+        let list = matches!(content, Content::Rows(_));
+        (panel.spec().place, list, stopped(&r, "probe").is_some())
+    };
+    let [side, drawer] = ["probe.side", "probe.drawer"].map(asked);
+    assert_eq!((drawer.1, drawer.2), (true, false), "a list in a drawer");
+    assert_eq!((side.1, side.2), (false, true), "a list in a section");
+    assert_ne!(side.0, drawer.0);
+    assert_eq!(asked("probe.source"), drawer);
+    assert_eq!(asked("probe.work"), drawer);
+    assert_eq!(asked("probe.detail"), side);
 }
 
 /// A guest with a drawer and in it the long list `l` of a row for each of `keys`: what its answers say,
@@ -5244,15 +5444,19 @@ fn a_place_that_is_none_stops_the_guest() {
         let panel = r.find_panel("probe.tree").expect("the panel");
         let shown = panel.content(&PanelView::new(&session, window));
         assert_eq!(stopped(&r, "probe").is_some(), stops, "{what}");
-        match shown {
-            Content::Places { zoom, near, .. } => {
+        let own = match &shown {
+            Content::Own(own) => ViewKind::of(own),
+            _ => None,
+        };
+        match own {
+            Some(ViewKind::Places { zoom, near, .. }) => {
                 assert_eq!(
                     (zoom.id.as_str(), &zoom.settings),
                     ("view.zoom.place", &place)
                 );
                 assert!(!near && !stops, "{what}");
             }
-            shown => assert!(stops && shown == Content::List(Vec::new()), "{what}"),
+            _ => assert!(stops && shown == Content::List(Vec::new()), "{what}"),
         }
     }
 }

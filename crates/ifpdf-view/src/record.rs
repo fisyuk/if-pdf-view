@@ -14,7 +14,7 @@ pub(crate) struct Together {
     pub(super) file: Option<CommandFile>,
     /// The names left out, each by its place.
     pub(super) left: Vec<(usize, String)>,
-    /// The window a single document given a window beside it was opened in
+    /// The window a single document given a window or a tab beside it was opened in
     /// ([`super::groups::Group::beside`]).
     pub(super) opened_in: Option<WindowId>,
 }
@@ -132,7 +132,7 @@ impl Together {
 impl Shell {
     /// Keeps the record of files opened together where they answer for each other: several
     /// documents, a command file beside its document, or a file left out; and of a document given a
-    /// window beside the one it was opened in, which answers to that one.
+    /// window or a tab beside the one it was opened in, which answers to that one.
     pub(crate) fn keep(&mut self, together: Together) {
         let documents = together.documents.len();
         let pair = documents > 0 && together.file.is_some();
@@ -370,7 +370,7 @@ pub(crate) mod tests {
                 bench.open(0, "c.pdf");
                 bench.shell.settle();
             }
-            bench.inside("this-window");
+            bench.set("app.files.new", "window");
             bench
         }
 
@@ -442,9 +442,10 @@ pub(crate) mod tests {
             shell.keep(together);
         }
 
-        /// File › Open and Drop set to `value`.
-        fn inside(&mut self, value: &str) {
-            let id = "app.files.inside".to_string();
+        /// A setting of where files go: Open Files, which begins here as windows, or Open Files
+        /// from Other Programs.
+        fn set(&mut self, id: &str, value: &str) {
+            let id = id.to_string();
             let settings = json!({ "in": value });
             (self.shell).run(self.windows[0], Invocation { id, settings });
         }
@@ -689,102 +690,153 @@ pub(crate) mod tests {
         }
     }
 
-    /// where one document from View itself goes, by File › Open, Open Recent and a drop, by
-    /// what the window shows and by File › Open and Drop; one that does not open leaves no window
-    /// behind and is told in the window it was opened in, whatever is in front by then. Defects: a
-    /// setting not read on one way, a document replaced or a window left empty.
+    /// one document from View itself that does not open, by each way: told in the window it was
+    /// opened in, whatever is in front by then, and the document there stays. Defects: a document lost
+    /// for a file that is none, the word told where nobody opened anything.
     #[test]
-    fn a_document_from_view_by_way_window_and_value() {
-        let ways = [OpenFrom::Dialog, OpenFrom::Recent, OpenFrom::Drop];
-        for value in ["this-window", "new-window"] {
-            for way in ways {
-                for shows in [false, true] {
-                    let row = format!("{value}, {way:?}, on a document {shows}");
-                    let beside = value == "new-window" && shows;
+    fn a_document_from_view_that_does_not_open() {
+        for way in [OpenFrom::Dialog, OpenFrom::Recent, OpenFrom::Drop] {
+            for shows in [false, true] {
+                for wrong in ["b.pdf", "gone.pdf"] {
+                    let row = format!("{way:?}, on a document {shows}, {wrong}");
                     let mut bench = Bench::new(shows);
-                    bench.inside(value);
-                    bench.way(way, "a.pdf");
-                    let left: Vec<_> = (0..=usize::from(beside)).map(|at| (at, None)).collect();
-                    assert_eq!(bench.end(), left, "{row}");
-                    let kept = (bench.shows(0), bench.windows.get(1).map(|_| bench.shows(1)));
-                    let meant = match beside {
-                        true => (Some("c.pdf"), Some(Some("a.pdf"))),
-                        false => (Some("a.pdf"), None),
-                    };
-                    assert_eq!(kept, meant, "{row}");
-
-                    for wrong in ["b.pdf", "gone.pdf"] {
-                        let mut bench = Bench::new(shows);
-                        bench.inside(value);
-                        let told = bench.alone(wrong);
-                        bench.way(way, wrong);
-                        // The person turns to another window meanwhile.
-                        let other = bench.shell.open_window();
-                        bench.shell.set_front(other);
-                        assert_eq!(bench.end(), [(0, told)], "{row}, {wrong}");
-                        let shown = shows.then_some("c.pdf");
-                        assert_eq!(bench.shows(0), shown, "{row}, {wrong}");
-                        let view = bench.shell.session().view(other).expect("the other");
-                        assert_eq!(view.message(), None, "{row}, {wrong}");
-                    }
+                    let told = bench.alone(wrong);
+                    bench.way(way, wrong);
+                    // The person turns to another window meanwhile.
+                    let other = bench.shell.open_window();
+                    bench.shell.set_front(other);
+                    assert_eq!(bench.end(), [(0, told)], "{row}");
+                    assert_eq!(bench.shows(0), shows.then_some("c.pdf"), "{row}");
+                    let view = bench.shell.session().view(other).expect("the other");
+                    assert_eq!(view.message(), None, "{row}");
                 }
             }
         }
     }
 
-    /// documents that come as tabs, from View and from outside it: right of the one
-    /// shown, the first of them shown and in front; an empty window takes the first itself. Dropped on
-    /// the row of the tabs they are tabs whatever is set.
-    /// Defects: a document replaced, a tab opened hidden in front of the one shown.
+
+
+
+
     #[test]
-    fn documents_that_come_as_tabs() {
-        use OpenFrom::{Dialog, Drop, OpenUrls, Recent};
-        for (from, set, on_row) in [
-            (Dialog, "new-tab", false),
-            (Drop, "new-tab", false),
-            (OpenUrls, "new-tab", false),
-            (Recent, "new-tab", false),
-            (Drop, "new-window", true),
-            (Drop, "this-window", true),
+    fn where_files_go() {
+        use OpenFrom::{CommandLine, Dialog, Drop, DropOutside, OpenUrls, Recent};
+        let (one, two): (&[&str], &[&str]) = (&["a.pdf"], &["a.pdf", "e.pdf"]);
+        let (news, outs): (&[&str], &[&str]) = (&["tab", "window"], &["same", "new"]);
+        let (tab, window): (&[&str], &[&str]) = (&["tab"], &["window"]);
+        let outside = &[CommandLine, DropOutside, OpenUrls][..];
+        // From where, on the row of the tabs; the files; Open Files, Open Files from Other
+        // Programs; the windows, each by its tabs, on the document `c` and on an empty tab beside it.
+        for (ways, on_row, files, news, outs, document, empty_tab) in [
+            (
+                &[Dialog, Recent, Drop][..],
+                false,
+                one,
+                news,
+                outs,
+                "a",
+                "c a",
+            ),
+            (&[Dialog, Drop], false, two, tab, outs, "c a e", "c a e"),
+            (
+                &[Dialog, Drop],
+                false,
+                two,
+                window,
+                outs,
+                "c | a | e",
+                "c a | e",
+            ),
+            (&[Drop], true, one, news, outs, "c a", "c a"),
+            (&[Drop], true, two, news, outs, "c a e", "c a e"),
+            (outside, false, one, news, &["same"], "a", "c a"),
+            (outside, false, one, tab, &["new"], "c a", "c a"),
+            (outside, false, one, window, &["new"], "c | a", "c a"),
+            (outside, false, two, tab, outs, "c a e", "c a e"),
+            (outside, false, two, window, outs, "c | a | e", "c a | e"),
         ] {
-            for shows in [false, true] {
-                if on_row && !shows {
-                    continue;
-                }
-                for files in [&["a.pdf"][..], &["a.pdf", "e.pdf", "f.pdf"]] {
-                    if from == Recent && files.len() > 1 {
+            let empty = empty_tab.strip_prefix("c ").expect("the document");
+            let cases = ways.iter().flat_map(|way| {
+                let sets = news
+                    .iter()
+                    .flat_map(|new| outs.iter().map(move |out| (new, out)));
+                sets.map(move |(new, out)| (*way, *new, *out))
+            });
+            for (way, new, out) in cases {
+                for (on, meant) in [
+                    ("empty", empty),
+                    ("c", document),
+                    ("c, empty tab", empty_tab),
+                ] {
+                    if on_row && on == "empty" {
                         continue;
                     }
-                    let row = format!("{from:?}, {set}, on a document {shows}, {files:?}");
-                    let mut bench = Bench::new(shows);
-                    bench.inside(set);
-                    for name in &files[1..] {
-                        std::fs::copy(bench.path("a.pdf"), bench.path(name)).expect("a copy");
+                    let row = format!("{way:?}, row {on_row}, {files:?}, {new}, {out}, on {on}");
+                    let mut bench = Bench::new(on != "empty");
+                    std::fs::copy(bench.path("a.pdf"), bench.path("e.pdf")).expect("a copy");
+                    bench.set("app.files.new", new);
+                    bench.set("app.files.outside", out);
+                    if on == "c, empty tab" {
+                        let first = bench.windows[0];
+                        bench.shell.run(first, Invocation::bare("window.tab.new"));
+                        let tab = bench.shell.session().shown_tab(first).expect("a tab");
+                        assert_ne!(tab, first, "{row}");
+                        bench.windows[0] = tab;
                     }
-                    let given = bench.windows[0];
-                    if from == Recent {
-                        bench.way(from, files[0]);
+                    if way == Recent {
+                        bench.way(way, files[0]);
                     } else {
                         let paths = files.iter().map(|name| bench.path(name)).collect();
-                        let mut came = Came::new(paths, from);
+                        let mut came = Came::new(paths, way);
                         came.on_row = on_row;
+                        let given = bench.windows[0];
                         let group = bench.shell.group(given, came);
                         bench.open_group(given, &group);
                     }
                     bench.shell.settle();
                     let session = bench.shell.session();
-                    let name = |window: &WindowId| session.view(*window)?.document_name();
-                    let tabs: Vec<_> = session.tabs(given).iter().filter_map(name).collect();
-                    let before = shows.then_some("c.pdf");
-                    let meant: Vec<_> = before.into_iter().chain(files.iter().copied()).collect();
-                    assert_eq!(tabs, meant, "{row}");
-                    let shown = session.shown_tab(given).expect("a tab");
-                    assert_eq!(name(&shown), Some(files[0]), "{row}");
-                    assert_eq!(session.windows_by_front().last(), Some(&shown), "{row}");
-                    assert_eq!(session.rows().len(), 1, "{row}: no window made");
+                    let name = |window: &WindowId| {
+                        let name = session.view(*window).and_then(|view| view.document_name());
+                        name.and_then(|name| name.strip_suffix(".pdf"))
+                            .unwrap_or("-")
+                    };
+                    let windows: Vec<String> = (session.rows().into_iter())
+                        .map(|row| {
+                            let tabs: Vec<_> = session.row_tabs(row).iter().map(name).collect();
+                            tabs.join(" ")
+                        })
+                        .collect();
+                    assert_eq!(windows.join(" | "), meant, "{row}");
+                    let shown: Vec<_> = (session.rows().into_iter())
+                        .filter_map(|row| session.row_shown(row))
+                        .map(|tab| name(&tab))
+                        .collect();
+                    assert!(shown.contains(&"a"), "{row}: {shown:?}");
                 }
             }
         }
+    }
+
+    /// An empty tab behind the document takes the file that would get a tab of its own.
+    #[test]
+    fn an_empty_tab_behind_takes_the_new_file() {
+        let mut bench = Bench::new(true);
+        bench.set("app.files.new", "tab");
+        let first = bench.windows[0];
+        bench.shell.run(first, Invocation::bare("window.tab.new"));
+        bench.shell.session_mut().turn(first);
+        assert_eq!(bench.shell.session().shown_tab(first), Some(first));
+        let came = Came::new(vec![bench.path("a.pdf")], OpenFrom::OpenUrls);
+        let group = bench.shell.group(first, came);
+        bench.open_group(first, &group);
+        let names = crate::menu::names_by(&bench.shell, str::to_string);
+        let names: Vec<_> = names.iter().map(|(_, name)| name.as_str()).collect();
+        assert_eq!(names, ["c.pdf", "New Tab"], "while the file is read");
+        bench.shell.settle();
+        let session = bench.shell.session();
+        assert_eq!(session.tabs(first).len(), 2);
+        let shown = session.shown_tab(first).and_then(|tab| session.view(tab));
+        assert_eq!(shown.and_then(|view| view.document_name()), Some("a.pdf"));
     }
 
     /// of three files as tabs the hidden second does not open, then the first, which is
@@ -806,7 +858,7 @@ pub(crate) mod tests {
             (["b.pdf", "d.pdf", "e.pdf"], &["c.pdf", "e.pdf"], "c.pdf"),
         ] {
             let mut bench = Bench::new(true);
-            bench.inside("new-tab");
+            bench.set("app.files.new", "tab");
             std::fs::copy(bench.path("a.pdf"), bench.path("e.pdf")).expect("a copy");
             bench.drop(&files, &[]);
             let told: Vec<_> = (bench.end().into_iter())
@@ -824,57 +876,61 @@ pub(crate) mod tests {
         }
     }
 
-    /// what File › Open and Drop leaves as it was, on a window with a document: files from
-    /// outside View, a command file, several documents, a document with its command file (both to
-    /// the new window), Reload.
+    /// one file that comes as a tab, from outside View and dropped on the row of the tabs, by
+    /// what the window shows: one that does not open, for its content or refused before it begins,
+    /// leaves no tab and is told in the tab shown before; where the window is empty, in it.
     #[test]
-    fn what_file_open_and_drop_does_not_change() {
-        use OpenFrom::{CommandLine, Drop, DropOutside, OpenUrls};
-        let parted = |value: &str, from, files: &[&str]| {
-            let mut bench = Bench::new(true);
-            bench.inside(value);
-            let paths = files.iter().map(|name| bench.path(name)).collect();
-            let group = bench.shell.group(bench.windows[0], Came::new(paths, from));
-            let names = |items: &[crate::shell::groups::Item]| -> Vec<_> {
-                items.iter().map(|item| item.path.clone()).collect()
-            };
-            let parts: Vec<_> = group.parts.iter().map(|part| names(part)).collect();
-            (names(&group.here), parts)
-        };
-        for from in [CommandLine, DropOutside, OpenUrls] {
-            let [this, new] = ["this-window", "new-window"].map(|v| parted(v, from, &["a.pdf"]));
-            // The folders differ, the files do not.
-            let names = |(here, parts): &(Vec<PathBuf>, Vec<Vec<PathBuf>>)| {
-                let name = |path: &PathBuf| path.file_name().map(ToOwned::to_owned);
-                let here: Vec<_> = here.iter().map(name).collect();
-                let parts: Vec<Vec<_>> =
-                    parts.iter().map(|p| p.iter().map(name).collect()).collect();
-                (here, parts)
-            };
-            assert_eq!(names(&this), names(&new), "{from:?}");
+    fn one_file_as_a_tab_that_does_not_open_leaves_none() {
+        for (from, on_row, shows) in [
+            (OpenFrom::OpenUrls, false, false),
+            (OpenFrom::OpenUrls, false, true),
+            (OpenFrom::Drop, true, true),
+        ] {
+            for (file, opens) in [("a.pdf", true), ("b.pdf", false), ("gone.pdf", false)] {
+                let row = format!("{from:?}, {file}, on a document {shows}");
+                let mut bench = Bench::new(shows);
+                bench.set("app.files.new", "tab");
+                let told = (!opens).then(|| bench.alone(file)).flatten();
+                let given = bench.windows[0];
+                let mut came = Came::new(vec![bench.path(file)], from);
+                came.on_row = on_row;
+                let group = bench.shell.group(given, came);
+                bench.open_group(given, &group);
+                let left = bench.end();
+                let session = bench.shell.session();
+                let made = usize::from(opens && shows);
+                assert_eq!(session.tabs(given).len(), 1 + made, "{row}");
+                let meant: Vec<_> = (0..=made).map(|at| (at, told.clone())).collect();
+                assert_eq!(left, meant, "{row}");
+                let shown = session.shown_tab(given).expect("a tab");
+                let name = session.view(shown).and_then(|view| view.document_name());
+                let before = shows.then_some("c.pdf");
+                let meant = if opens { Some(file) } else { before };
+                assert_eq!(name, meant, "{row}");
+            }
         }
-        for value in ["this-window", "new-window"] {
-            let (here, parts) = parted(value, Drop, &["p.plan"]);
-            assert_eq!((here.len(), parts.len()), (1, 0), "{value}: a command file");
-            let (here, parts) = parted(value, Drop, &["a.pdf", "c.pdf"]);
-            assert_eq!((here.len(), parts.len()), (0, 2), "{value}: several");
+    }
 
+    /// what Open Files has no say in, on a window with a document: a command file, a
+    /// document with its command file, which both go there, Reload.
+    #[test]
+    fn what_open_files_does_not_change() {
+        for value in ["tab", "window"] {
             let mut bench = Bench::new(true);
-            bench.inside(value);
+            bench.set("app.files.new", value);
+            let (_, group) = bench.group(&["p.plan"], &[]);
+            assert_eq!((group.here.len(), group.parts.len()), (1, 0), "{value}");
+
             bench.drop(&["a.pdf", "p.plan"], &[]);
-            let new = value == "new-window";
-            let left: Vec<_> = (0..=usize::from(new)).map(|at| (at, None)).collect();
-            assert_eq!(bench.end(), left, "{value}");
+            assert_eq!(bench.end(), [(0, None)], "{value}");
             assert_eq!(bench.given.load(Ordering::SeqCst), 1, "{value}");
-            assert_eq!(bench.shows(usize::from(new)), Some("a.pdf"), "{value}");
+            assert_eq!(bench.shows(0), Some("a.pdf"), "{value}");
 
             let first = bench.windows[0];
-            let id = "file.reload".to_string();
-            let settings = json!({});
-            bench.shell.run(first, Invocation { id, settings });
+            (bench.shell).run(first, Invocation::bare("file.reload"));
             assert!(bench.shell.take_beside().is_empty(), "{value}: Reload");
             bench.shell.settle();
-            assert_eq!(bench.shell.session().windows().len(), 1 + usize::from(new));
+            assert_eq!(bench.shell.session().windows().len(), 1, "{value}");
         }
     }
 

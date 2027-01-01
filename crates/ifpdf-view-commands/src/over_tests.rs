@@ -729,7 +729,7 @@ fn the_marking_is_the_windows() {
         let marking = marking(bench.session.view(window)?)?;
         match &marking.marks {
             Marks::Weak(weak) => weak.inks.first().and_then(|(_, dot)| *dot),
-            Marks::Over(_) | Marks::Overlap(_) => None,
+            Marks::Over(_) | Marks::Overlap(_) | Marks::Differ(_) => None,
         }
     };
     let weak = |bench: &Bench, shows: &str| {
@@ -1941,7 +1941,7 @@ fn strip_bench(name: &str) -> (Bench, Arc<Stub>, Arc<Strip>, Folder) {
 fn sums(bench: &Bench) -> bool {
     marking(bench.view()).is_some_and(|marking| match &marking.marks {
         Marks::Over(over) => over.sums.is_some(),
-        Marks::Weak(_) | Marks::Overlap(_) => false,
+        Marks::Weak(_) | Marks::Overlap(_) | Marks::Differ(_) => false,
     })
 }
 
@@ -2371,6 +2371,8 @@ fn the_check_that_does_not_go_on() {
     };
     let quiet = |bench: &mut Bench, at: &str| {
         let from = stub.calls();
+        // What flew before ends first, however slow the machine.
+        bench.drain(&stub);
         for _ in 0..10 {
             stub.open_all();
             bench.session.poll(&bench.jobs);

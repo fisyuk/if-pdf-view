@@ -505,6 +505,11 @@ pub(crate) struct CallLog {
     pub region: Option<Region>,
     pub kept: Option<usize>,
     pub dropped: Option<usize>,
+    /// The tiles that came from next to the file during a plates call, and whether they ended it;
+    /// the k of the ppi's record there where it is not `k`.
+    pub came: Option<usize>,
+    pub ended: bool,
+    pub record_k: Option<u8>,
     pub megapixels: f64,
     pub store: Option<(KeptCounts, KeptCounts)>,
     pub in_flight: Option<usize>,
@@ -1763,6 +1768,9 @@ impl Session {
                 )
                 .maybe("engine_ms", call.engine)
                 .maybe("k", call.k)
+                .maybe("record_k", call.record_k)
+                .maybe("came", call.came)
+                .maybe("ended", call.ended.then_some(1usize))
                 .maybe("region", call.region)
                 .maybe("kept", call.kept)
                 .maybe(
@@ -2223,6 +2231,7 @@ impl Session {
             Kind::Map => "map",
             Kind::Search => "search",
             Kind::Coverage => "coverage",
+            Kind::Differences => "differences",
             Kind::Codes => "codes",
             Kind::Frame => "frame",
             Kind::Geometry => "geometry",
@@ -2256,7 +2265,8 @@ impl Session {
                 Kind::CommentLayers => Kind::Map,
                 Kind::Map => Kind::Search,
                 Kind::Search => Kind::Coverage,
-                Kind::Coverage => Kind::Codes,
+                Kind::Coverage => Kind::Differences,
+                Kind::Differences => Kind::Codes,
                 Kind::Codes => Kind::Frame,
                 Kind::Frame => Kind::Geometry,
                 Kind::Geometry => Kind::Widths,
@@ -3802,6 +3812,11 @@ impl Timing {
                 }
             }
         }
+        self.release(document);
+    }
+
+    /// Releases the log of a document a window has left, unless another one shows it.
+    fn release(&mut self, document: Option<u64>) {
         if let Some(hash) = document
             && !self.shown().contains(&hash)
             && let Some(disk) = &mut self.disk
@@ -3936,12 +3951,21 @@ impl Session {
             Arc::clone(&self.timing.keep),
         ));
         for window in self.windows.clone() {
-            if !matches!(self.timing.routes.get(&window), Some(Route::Opening { .. })) {
-                let route = self
-                    .document_key(window)
-                    .map_or(Route::Application, Route::Document);
-                self.timing.routes.insert(window, route);
-            }
+            self.timing_follows(window);
+        }
+    }
+
+    /// The events of `window` go to the log of the document it shows now, which no opening of its
+    /// own brought there. An opening under way there goes on: its own events wait for its document,
+    /// and refused, it leaves the window with this one.
+    pub(crate) fn timing_follows(&mut self, window: WindowId) {
+        let now = self.document_key(window);
+        if let Some(Route::Opening { shown, .. }) = self.timing.routes.get_mut(&window) {
+            let left = std::mem::replace(shown, now);
+            self.timing.release(left);
+        } else {
+            let route = self.document_route(window);
+            self.timing.set_route(window, Some(route));
         }
     }
 

@@ -11,6 +11,7 @@ ifpdf-geometry = { workspace = true }
 ifpdf-host = { workspace = true }
 ifpdf-info = { workspace = true }
 ifpdf-model = { workspace = true }
+ifpdf-view-compare = { path = "../ifpdf-view-compare" }
 ifpdf-view-document = { path = "../ifpdf-view-document" }
 ifpdf-view-drawing = { path = "../ifpdf-view-drawing" }
 ifpdf-view-shapes = { path = "../ifpdf-view-shapes" }

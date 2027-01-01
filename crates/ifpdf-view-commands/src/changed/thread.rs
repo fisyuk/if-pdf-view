@@ -15,6 +15,7 @@ use ifpdf_view_host::disk::DiskHost;
 use ifpdf_view_host::watch::{self, Look, Mark, Periods, Rest, Step};
 use ifpdf_view_host::{Digest, DocumentInfo, Handle, HostError, Stop, VersionTag};
 
+use super::super::file_shares::{Stopper, Weighs};
 use super::super::{FileRead, Source, Unread, read_file};
 use super::Taken;
 use super::beside::{BesideRead, Neighbors};
@@ -54,6 +55,7 @@ impl Ops {
         disk: &DiskHost,
         formats: &[Format],
         source: Source,
+        weighs: &Weighs,
         stop: &Stop,
     ) -> Result<FileRead, Unread> {
         let path = |handle: &Handle| disk.path(handle).ok_or(HostError::NotFound);
@@ -78,7 +80,8 @@ impl Ops {
             tags.extend(disk.names(handle, info.length));
             (self.read)(&path(handle)?, &tags, 0..to, stop)
         };
-        read_file(disk, formats, source, &describe, &read)
+        let by = (weighs, Stopper::Reading(stop.clone()));
+        read_file(disk, formats, source, &describe, &read, by)
     }
 }
 

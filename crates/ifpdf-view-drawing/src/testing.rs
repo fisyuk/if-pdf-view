@@ -177,6 +177,28 @@ pub fn fill_kept(kept: &crate::Kept, bytes: u64) {
     }
 }
 
+/// A call of `page` that decodes an image over the engine's limit, the program's turn with it until
+/// it is dropped.
+pub struct Alone<'a> {
+    _alone: Option<crate::large::Alone<'a>>,
+}
+
+/// The turn of the program for a call of `page` by `kept`, whose page is marked for it.
+pub fn alone(kept: &crate::Kept, page: usize) -> Alone<'_> {
+    kept.large.mark(page, u64::MAX);
+    let call = crate::large::Call {
+        page,
+        drawn: &crate::Drawn::default(),
+        region: crate::tile_region(0, 0, (1, 1)),
+        raster: (1, 1),
+    };
+    let (turn, counts) = (&crate::large::TURN, || kept.counts());
+    let alone = (kept.large).wait(&call, turn, counts, &ifpdf_host::Cancel::new());
+    Alone {
+        _alone: alone.ok().flatten(),
+    }
+}
+
 /// The names of the paints of `page` in their order, a `Do` before what it draws, by a walk set as a
 /// drawing's own (the rustdoc of `ifpdf_content::PaintName`).
 pub fn paint_names(document: &ifpdf_view_document::Document, page: usize) -> Vec<PaintName> {

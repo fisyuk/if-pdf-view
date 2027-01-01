@@ -10,8 +10,11 @@ use serde_json::{Value, json};
 use super::super::Kind;
 use super::super::held_frame::Finder;
 use super::{A4, Bench, Folder, Stub, pdf};
-use crate::extension::PageRect;
-use crate::{Around, BARCODE, COVERAGE, HAND, METER, Mode, Pressure, Session, WindowId};
+use crate::extension::{Content, PageRect, Panel, PanelSpec, PanelView};
+use crate::{Around, BARCODE, COVERAGE, HAND, Icon, METER, Mode, Pressure, Session, WindowId};
+
+#[path = "panes_tests.rs"]
+mod panes;
 
 impl Bench {
     /// A turn whose picture is on the screen, as the application shows it in the same round.
@@ -193,7 +196,7 @@ fn the_tool_and_the_check_go_along_with_a_turn() {
     _ = bench.session.take_arrangement_change();
     bench.turn(b);
     assert_eq!(s(&bench, b).as_deref(), Some(BARCODE));
-    assert!(bench.session.arrangement(b).is_some_and(|a| !a.side));
+    assert!(bench.session.arrangement(b).is_some_and(|a| !a.layout.side));
     assert_eq!(bench.session.take_arrangement_change(), None);
     bench.run_tab(b, "tool.pick", json!({ "id": HAND }));
     bench.turn(a);
@@ -527,4 +530,116 @@ fn the_tab_shown_longest_ago_gives_its_picture_up() {
     bench.window = c;
     bench.drain(&stub);
     assert!(bench.view().shown().is_some());
+}
+
+/// A drawer to work in, of nobody's guest: it gives an arrangement the column.
+struct Worked;
+
+impl Panel for Worked {
+    fn spec(&self) -> PanelSpec {
+        PanelSpec::drawer("view.worked", Icon::NONE).worked_in()
+    }
+
+    fn content(&self, _: &PanelView<'_>) -> Content {
+        Content::List(Vec::new())
+    }
+}
+
+/// what fills a drawer goes by the one that stands, with nothing stored too.
+#[test]
+fn what_fills_a_drawer_goes_by_the_one_that_stands() {
+    use crate::panels::OBJECTS;
+    let folder = Folder::new("turn-stands");
+    let stub = Stub::inks();
+    let file = folder.file("stands.pdf", &inks_pdf());
+    type Reads = fn(&Session, WindowId) -> bool;
+    let readers: [(&str, Reads); 3] = [
+        (crate::PAGES, |session, window| session.pages_open(window)),
+        (OBJECTS, |session, window| {
+            session.objects_key(window).is_some()
+        }),
+        (crate::MESSAGES, |session, window| {
+            session.messages_open(window)
+        }),
+    ];
+    for (first, reads) in readers {
+        let mut bench = Bench::new(stub.clone(), 2);
+        bench.registrar.panel(Box::new(Worked)).expect("registers");
+        bench
+            .registrar
+            .give_points(&mut bench.session)
+            .expect("they hold");
+        let drawers = bench
+            .session
+            .panels()
+            .iter()
+            .filter(|panel| panel.is_drawer());
+        let hidden = drawers
+            .map(|panel| panel.id.to_string())
+            .filter(|id| id != first && id != "view.worked");
+        let hidden = hidden.collect();
+        bench
+            .registrar
+            .arrangement("view.work", hidden)
+            .expect("registers");
+        bench
+            .registrar
+            .give_points(&mut bench.session)
+            .expect("they hold");
+        bench.open(&file);
+        bench.drain(&stub);
+        let window = bench.window;
+        assert!(
+            !reads(&bench.session, window),
+            "{first} in the usual arrangement"
+        );
+        bench.session.words.insert(window, "view.work");
+        bench.drain(&stub);
+        assert_eq!(
+            bench.session.layout(window).expect("its layout").drawer,
+            None
+        );
+        assert!(reads(&bench.session, window), "{first}");
+    }
+}
+
+/// New Tab with no window, in an empty one, on one document, with an empty tab there already
+/// and on two documents. Defects: a second empty tab, an empty one beside an empty window, the tab
+/// at the end of the row and not right of the one shown.
+#[test]
+fn a_new_tab_is_empty_and_one() {
+    const NEW: &str = "window.tab.new";
+    let folder = Folder::new("turn-new-tab");
+    let stub = Stub::inks();
+    let mut bench = Bench::new(stub.clone(), 2);
+    let mut cx = crate::RunContext::new(&mut bench.session, None, &bench.jobs);
+    let refused = (bench.registrar.registry()).run_json(&mut cx, NEW, json!({}));
+    assert_eq!(refused.expect_err("no window").code, "command.window");
+
+    let a = bench.window;
+    assert!(!bench.session.command_available(a, NEW), "gray");
+    bench.run(NEW, json!({}));
+    assert_eq!(bench.session.tabs(a), [a], "an empty window");
+
+    let (mut bench, [a, b]) = two(&stub, &folder, &inks_pdf());
+    bench.session.close_window(b);
+    assert!(bench.session.command_available(a, NEW));
+    bench.run(NEW, json!({}));
+    let [first, empty] = bench.session.tabs(a)[..] else {
+        panic!("two tabs");
+    };
+    assert_eq!((first, bench.session.shown_tab(a)), (a, Some(empty)));
+    assert!(bench.session.is_empty(empty));
+    bench.run_tab(empty, NEW, json!({}));
+    assert_eq!(bench.session.shown_tab(a), Some(empty), "shown already");
+    bench.turn(a);
+    bench.run_tab(a, NEW, json!({}));
+    assert_eq!(bench.session.tabs(a), [a, empty], "the one there is");
+    assert_eq!(bench.session.shown_tab(a), Some(empty));
+
+    let (mut bench, [a, b]) = two(&stub, &folder, &inks_pdf());
+    bench.run_tab(a, NEW, json!({}));
+    let shown = bench.session.shown_tab(a).expect("a tab");
+    assert_eq!(bench.session.tabs(a), [a, shown, b]);
+    assert!(bench.session.is_empty(shown));
 }

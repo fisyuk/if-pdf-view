@@ -6,21 +6,26 @@
 use std::fmt;
 use std::sync::Arc;
 
+pub use ifpdf_program::Invocation;
+pub use ifpdf_program::content::{
+    Content, EntryRow, EntryTab, EntryTabs, Fact, Graph, GraphLine, GraphMark, Hover, Lead,
+    LengthField, NOTE_FIELD, Own, PaletteGroup, PaletteItem, PickOption, SettingNote, Stands,
+    Takes, Text, TreeItem, TreeNode,
+};
+pub use ifpdf_program::input::{Button, KeyEvent};
 pub use ifpdf_view_extension::Lines;
 use ifpdf_view_extension::{Level, Place, PlacePoint};
 use serde_json::Value;
 
 use crate::Error;
-use crate::inks::ShownKind;
 use crate::keys::{Chord, Key, Mods};
 use crate::registry::{
     APPLICATION, Checker, Command, Icon, Registry, Runner, Spec, ToolbarPlace, is_id,
 };
 use crate::session::attend::Whose;
-use crate::session::omitted::at_least;
+use crate::session::canvas::CanvasOf;
 use crate::session::{Session, WindowId};
 use crate::texts::{Language, TextKey, Texts};
-use crate::units::Units;
 use crate::view::Treatment;
 
 /// A set of commands, tools, panels, kinds of selection and texts that registers as one.
@@ -28,54 +33,6 @@ pub trait Extension {
     /// The extension's name, which errors use to name it.
     fn name(&self) -> &'static str;
     fn register(&self, r: &mut Registrar) -> Result<(), Error>;
-}
-
-/// A command to run: its id and its settings as a JSON object. A tool or a panel changes
-/// nothing itself: it returns an invocation, so every change goes through the registry and can
-/// be a step of an action.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Invocation {
-    pub id: String,
-    pub settings: Value,
-}
-
-impl Invocation {
-    /// The command `id` with no settings: a chord's or a button's way to run a command.
-    pub fn bare(id: impl Into<String>) -> Invocation {
-        Invocation {
-            id: id.into(),
-            settings: Value::Object(serde_json::Map::new()),
-        }
-    }
-
-    /// `file.open` of a local path: the Window's way for a path from the file dialog, a drop,
-    /// "open with" or the command line, so the Window never builds settings itself.
-    pub fn open_path(path: &str) -> Invocation {
-        Invocation {
-            id: crate::OPEN.as_str().to_string(),
-            settings: serde_json::json!({ "path": path }),
-        }
-    }
-
-    /// `file.open` of `source`, asked for again.
-    pub(crate) fn open_source(source: &crate::Source) -> Invocation {
-        match source {
-            crate::Source::Path(path) => Invocation::open_path(&path.to_string_lossy()),
-            crate::Source::Handle(handle) => Invocation {
-                id: crate::OPEN.as_str().to_string(),
-                settings: serde_json::json!({ "handle": handle.as_str() }),
-            },
-        }
-    }
-
-    /// [`Invocation::open_path`] of a file brought to the window's document: the Window gives it for
-    /// one that both a command takes and a format opens.
-    pub fn open_onto_document(path: &str) -> Invocation {
-        Invocation {
-            id: crate::OPEN.as_str().to_string(),
-            settings: serde_json::json!({ "path": path, "onto_document": true }),
-        }
-    }
 }
 
 /// A point of a page in its default user space, in points. While Simulate Seamless Print is on it
@@ -97,16 +54,6 @@ pub struct PageRect {
     pub bottom: f64,
     pub right: f64,
     pub top: f64,
-}
-
-/// A line of a [`Content::Pick`]'s list: its name, its note at the right end; not `enabled`, it is
-/// gray and runs nothing.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PickOption {
-    pub name: Text,
-    pub note: Text,
-    pub enabled: bool,
-    pub run: Invocation,
 }
 
 /// A point of the document surface, in logical pixels from its top left corner.
@@ -147,14 +94,6 @@ pub enum PointerKind {
     },
 }
 
-/// A pointer button.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Button {
-    Primary,
-    Secondary,
-    Middle,
-}
-
 /// An event of the pointer over the document surface.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PointerEvent {
@@ -164,15 +103,6 @@ pub struct PointerEvent {
     pub surface: SurfacePoint,
     /// Over a page: the page and the point in its default user space.
     pub page: Option<PagePoint>,
-}
-
-/// A key pressed while a tool is active.
-#[derive(Clone, Debug, PartialEq)]
-pub struct KeyEvent {
-    pub key: Key,
-    pub mods: Mods,
-    /// The text the key typed, empty if none.
-    pub text: String,
 }
 
 /// What a tool did with an event.
@@ -249,6 +179,17 @@ pub enum PointerShape {
     /// The same across a line from upper left to lower right: the system's resize from upper right
     /// to lower left.
     EdgeFalling,
+}
+
+impl PointerShape {
+    /// Whether it says that a press takes hold of something ([`Tool::claims`]).
+    pub(crate) fn takes_hold(self) -> bool {
+        use PointerShape::*;
+        matches!(
+            self,
+            Hand | HandClosed | Move | EdgeLevel | EdgeUpright | EdgeRising | EdgeFalling
+        )
+    }
 }
 
 /// What a tool is: its id (the form of a command id), the chord that picks it, its icon, its
@@ -366,6 +307,13 @@ pub trait Tool: Send {
     /// drawing. A tool that answers gets the deeper zoom with its switch and its key.
     fn aim(&self, _cx: &ToolView<'_>) -> Aim {
         Aim::Never
+    }
+    /// Whether a press where the pointer is now is the tool's, whatever else lies there:
+    /// asked while an extension has the mouse in areas
+    /// over the page. By default the pointer's shape says it: a hand, the arrows of a move and those
+    /// of an edge take hold of something. Pure, as [`Tool::aim`].
+    fn claims(&self, cx: &ToolView<'_>) -> bool {
+        self.shape(cx).takes_hold()
     }
     /// The boxes beside the things the tool found on the page: the Window
     /// places them. The same `Arc` until something in them changes; none by default.
@@ -540,864 +488,6 @@ impl Overlay {
     }
 }
 
-/// A text of a panel: a message of the texts, a message with its arguments, or a value as it is
-/// (a name from the document).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Text {
-    Key(TextKey),
-    Message {
-        key: TextKey,
-        args: Vec<(&'static str, String)>,
-    },
-    Plain(String),
-    /// The texts one after another: a message inside a sentence ("spot · pages 1–3").
-    Join(Vec<Text>),
-}
-
-impl Text {
-    /// The words of the text in `language` by `texts`; of a message they lack, or with no texts, its
-    /// key's id.
-    pub fn words(&self, texts: Option<&Texts>, language: &Language) -> String {
-        let of = |key: &TextKey, args: &[(&'static str, String)]| {
-            (texts.and_then(|texts| texts.get(language, key, args)))
-                .unwrap_or_else(|| key.id.clone())
-        };
-        match self {
-            Text::Key(key) => of(key, &[]),
-            Text::Message { key, args } => of(key, args),
-            Text::Plain(text) => text.clone(),
-            Text::Join(parts) => (parts.iter())
-                .map(|part| part.words(texts, language))
-                .collect(),
-        }
-    }
-}
-
-/// A row's place in a tree for a screen reader: its level from 1 (as ARIA's), and
-/// whether it is expanded, `None` for a row with no children.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TreeItem {
-    pub level: u32,
-    pub expanded: Option<bool>,
-    /// In a long list the index of the row's parent, where the list's maker gives it.
-    pub parent: Option<u32>,
-}
-
-/// A cell of a [`Content::Braille`]: its raised dots, bits 0 to 5 for dots 1 to 6, and what stands
-/// under it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BrailleCell {
-    pub dots: u8,
-    pub under: String,
-    pub look: CellLook,
-    /// A thin red frame stands around it.
-    pub framed: bool,
-}
-
-/// How a braille cell is shown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CellLook {
-    /// Its letter under it; an empty cell, nothing.
-    Letter,
-    /// An indicator, its mark under it in gray: "#", "⇧".
-    Sign,
-    /// A cell the language does not know: its dots in red, nothing under it.
-    Unknown,
-    /// An unsure cell: its dots in red, "?" under it.
-    Unsure,
-}
-
-/// A node of a tree of a panel.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TreeNode {
-    pub content: Content,
-    pub children: Vec<TreeNode>,
-}
-
-/// The declarative content of a panel; the Window builds widgets from it. A panel is limited to
-/// what `Content` can say: when it needs more, the point grows in View.
-// Equal contents keep their widgets: a `Sortable`'s `run` compared by address at worst rebuilds
-// its rows once.
-#[allow(unpredictable_function_pointer_comparisons)]
-#[derive(Clone, Debug, PartialEq)]
-pub enum Content {
-    Label(Text),
-    Value {
-        label: Text,
-        value: Text,
-    },
-    /// A checkbox with its label. Not `enabled`: it shows its state, takes no click and no key,
-    /// and is accessible as disabled.
-    Toggle {
-        label: Text,
-        on: bool,
-        run: Invocation,
-        enabled: bool,
-        /// Told by a mark beside it, as an amount's note is.
-        hint: Option<Text>,
-    },
-    /// A text button. Not `enabled`: no click and no key, accessible as disabled. Its `tip`
-    /// is shown under a resting pointer, whether it is on or off, and a screen reader hears
-    /// it after the label.
-    Button {
-        label: Text,
-        run: Invocation,
-        enabled: bool,
-        tip: Option<Text>,
-    },
-    /// A field bound to the setting `key` of `run`: Enter, or the focus leaving with a typed text,
-    /// runs it with the new value, a number where `run` holds one (left with no number, nothing);
-    /// Escape shows `value` again.
-    Field {
-        label: Text,
-        value: Value,
-        run: Invocation,
-        key: String,
-    },
-    /// A field of a text of several lines bound to the setting `key` of `run`, under its
-    /// label and as wide as its place, three lines high to eight by its text, then scrolled. Enter
-    /// makes a new line; the focus leaving with a changed text, or Enter with Command, on Windows and
-    /// Linux with Ctrl, runs `run` with the text as typed; Escape shows `value` again. Another `value`
-    /// alone, in `run` too, is set in place: a text being typed stays, and the new value shows when its
-    /// edit ends.
-    Lines {
-        label: Text,
-        value: String,
-        run: Invocation,
-        key: String,
-    },
-    List(Vec<Content>),
-    /// The page in small with a frame around what the window shows,
-    /// set in place: a drag in it outlives every change of its content.
-    Navigator(crate::Navigator),
-    /// The pages of a document in small, set in place: a press on
-    /// one goes to it.
-    Thumbnails(crate::Thumbnails),
-    /// A picture an extension draws, set in place as the
-    /// navigator is; what the person does with it goes to [`crate::Attendant::picture`].
-    Picture(crate::PanelPicture),
-    /// A slider, the zoom row's form: its two ends text buttons naming
-    /// and running `ends`, its knob at `at`, 0 to 1, `text` at the right; set in place. A drag
-    /// runs `run` with the knob's place times `max` at `key` (a percent: `max` 100); `label` is
-    /// its accessible name.
-    Slider {
-        label: Text,
-        at: f64,
-        text: Text,
-        ends: [(Text, Invocation); 2],
-        run: Invocation,
-        key: String,
-        max: f64,
-    },
-    /// A slider in a line, set in place: its knob at `at`, 0 to 1; `label` and `text`
-    /// are its accessible name and value. A drag or its keys run `run` with the whole number
-    /// `range[0] × (range[1] / range[0])^place` at `key`.
-    Rail {
-        label: Text,
-        text: Text,
-        at: f64,
-        run: Invocation,
-        key: String,
-        range: [f64; 2],
-    },
-    /// An [`Content::Amount`] whose field steps the number typed in it, else the value in effect:
-    /// with the focus in it, Up and Down by `step[0]`, with Shift by
-    /// `step[1]`, each running the field's command; everything else is the field's own. Of its
-    /// `range` a step stops at the end, of none at 0, and runs nothing where it comes to the value in
-    /// effect.
-    Stepped {
-        amount: Box<Content>,
-        step: [f64; 2],
-    },
-    /// The zoom under the navigator: minus, a slider with its knob at `at`, 0 to 1, plus,
-    /// then the zoom as a text; set in place.
-    ZoomRow {
-        at: f64,
-        text: Text,
-    },
-    Tree(Vec<TreeNode>),
-    /// A long list of a panel, its rows made as it scrolls, set in
-    /// place.
-    Rows(crate::PanelRows),
-    /// A 16 × 16 square of `color` with a hairline border, then the label; `None`: an empty
-    /// outlined square. With `run`, a click on the square runs it.
-    /// In a row, with an empty label, this square and
-    /// that of [`Content::Swatches`] take their own width, 16, and name nothing.
-    Swatch {
-        color: Option<[u8; 3]>,
-        label: Text,
-        run: Option<Invocation>,
-    },
-    /// Items left to right. A left click on the row's free area runs `run`; a right click
-    /// anywhere on the row, its items included, runs `context` (on macOS a Control-click as
-    /// well); `selected` draws the selection background, `dimmed` the items at half opacity.
-    /// A row holding [`Content::Swatches`] is a list's summary: a hairline under it.
-    Row {
-        items: Vec<Content>,
-        selected: bool,
-        dimmed: bool,
-        tooltip: Option<Text>,
-        run: Option<Invocation>,
-        context: Option<Invocation>,
-        /// With `Some`, the row is an item of a tree for a screen reader.
-        tree: Option<TreeItem>,
-        /// With `Some`, the window runs `enter` when the pointer comes onto the row and `leave`
-        /// when it goes off it or the row goes away.
-        hover: Option<Hover>,
-        /// Whether Tab comes to the row, one of its list or its tree: set over a finished content by
-        /// [`Content::mark_stops`]. With `None` no arrow leads to the row.
-        stop: Option<bool>,
-    },
-    /// The first line of a section whose tool gives no number: its name with the note
-    /// as its (i), at the right a state in the secondary color, set in place, and a text button.
-    Heading {
-        text: Text,
-        tip: Option<Text>,
-        right: Option<Text>,
-        button: Option<(Text, Invocation)>,
-    },
-    /// A label cut with "…" in its middle, so that its end stays, under a resting pointer whole.
-    Middle(Text),
-    /// A label cut with "…" at its end where it does not fit, `tip` under a resting pointer.
-    /// Across
-    /// the width it is offered, a slot of 24 at its right end, always there, holding `remove`, a
-    /// control, while it is `Some`.
-    Tipped {
-        label: Text,
-        tip: Text,
-        remove: Option<Box<Content>>,
-    },
-    /// The name of a thing in a column of 86, in the secondary color.
-    Name(Text),
-    /// A line under an open row: a name in that column, wider where a name of the list's is, its
-    /// value wrapped and never cut, in red while `wrong`.
-    Detail {
-        name: Text,
-        value: Text,
-        wrong: bool,
-    },
-    /// One or two text buttons on a line of 24 of a list, `depth` steps of 16 in, as a [`Content::Fold`];
-    /// where both do not fit whole, the second under the first.
-    Buttons {
-        depth: u8,
-        first: (Text, Invocation),
-        second: Option<(Text, Invocation)>,
-    },
-    /// The buttons under an open row that leads to places, `depth`
-    /// steps of 16 in: icon buttons at the left, the worded ones of `right` at the right edge, and
-    /// at the right edge of the first line the icon button of `copy`.
-    Places {
-        depth: u8,
-        turn: Option<PlaceTurn>,
-        /// `view.zoom.place` of the place the row is at.
-        zoom: Invocation,
-        /// The next press gives the zoom before back: the window's state, not the row's.
-        near: bool,
-        right: Vec<(Text, Invocation)>,
-        /// `None` where the row has nothing to copy.
-        copy: Option<Invocation>,
-    },
-    /// The eye: a framed cell with an eye in it while `on`, empty else; a 24 × 24 hit box whose
-    /// left click runs `run`; `label` is its accessible name. Not `enabled`: at half opacity, no
-    /// click, accessible as disabled.
-    Eye {
-        label: Text,
-        on: bool,
-        run: Invocation,
-        enabled: bool,
-    },
-    /// A tree row's indent and fold: 16 × `depth` (0-based), then a 16-wide slot
-    /// with a triangle while `folded` is `Some` (`true`: folded); a click on it runs `run`;
-    /// `label` is the triangle's accessible name.
-    Fold {
-        depth: u32,
-        folded: Option<bool>,
-        run: Option<Invocation>,
-        label: Text,
-    },
-    /// A 16 × 16 icon of ours with an accessible name; [`Icon::NONE`] an empty slot.
-    /// In a row, a first `Mark` of [`Icon::NONE`] stands for a missing eye (24 wide), and a last
-    /// `Mark` keeps 8 to the row's right edge. `level` is its color, of the panel's own: of an
-    /// error red, of a warning yellow, else that of the text.
-    ///
-    Mark {
-        icon: Icon,
-        label: Text,
-        level: Level,
-    },
-    /// A swatch's square cut into quadrants of up to four colors, then the label.
-    Swatches {
-        colors: Vec<[u8; 3]>,
-        label: Text,
-    },
-    /// A right-aligned value of the ink meter's area; with `area`, the covered area
-    /// drawn right-aligned before it, as wide as it needs.
-    Meter {
-        text: Text,
-        area: Option<Text>,
-    },
-    /// A row's values in right-aligned columns, each 52 wide, wider where its text needs it.
-    ///
-    Cells {
-        texts: Vec<Text>,
-        /// The first column stands in the secondary color, and each is wider, 72: the Inkspector's
-        /// Original.
-        original: bool,
-    },
-    /// A hairline across.
-    Rule,
-    /// The line a ruler is held to: an end mark at each end,
-    /// their centers `length` logical pixels apart, `caption` under its middle. It starts at the
-    /// column of a setting's values where that has `room` for a line, else it stands in the middle.
-    Ruler {
-        length: f64,
-        room: f64,
-        caption: Text,
-    },
-    /// A part of a list: `text` in the secondary color, a
-    /// hairline to the right edge, and `mark`, an icon with its accessible name, at its end.
-    Part {
-        text: Text,
-        mark: Option<(Icon, Text)>,
-    },
-    /// A line of braille's cells: each
-    /// cell its six places and what stands under it, as many cells to a line as the width holds,
-    /// the rest going on below, indented by half a cell. `label` is its accessible name, the
-    /// line's text.
-    Braille {
-        label: Text,
-        cells: Vec<BrailleCell>,
-    },
-    /// A line of the panel's secondary text, wrapping at the panel's width; the
-    /// first and the last lines of the ink meter's pop-up.
-    Note(Text),
-    /// A text in the primary color, wrapped at the panel's width, a word wider than it broken inside,
-    /// and never cut.
-    Whole(Text),
-    /// The text of the row above it: a press on it runs `run`, what the row runs;
-    /// for a screen reader and the keyboard the row alone is the control.
-    Under {
-        text: Box<Content>,
-        run: Invocation,
-    },
-    /// A [`Content::Note`] in the warning yellow.
-    ///
-    Warning(Text),
-    /// The 16 × 16 mark of an ink's kind right of its name,
-    /// `tooltip` its rule; Normal has none.
-    KindMark {
-        kind: ShownKind,
-        tooltip: Text,
-    },
-    /// The substrate's row: an ink row with no eye, its
-    /// swatch of `colors` (one, or a clear film's checker as four quadrants, left to right, top
-    /// to bottom) running `run` on a click, `label` beside it, `tooltip` the row's, a hairline
-    /// under it as under a list's summary. Never dragged.
-    SubstrateRow {
-        colors: Vec<[u8; 3]>,
-        label: Text,
-        tooltip: Text,
-        run: Invocation,
-    },
-    /// A block of facts: an ink of Ink
-    /// Details, a font of Fonts. A head of 24: `lead`, `name` cut with "…", in the warning color
-    /// where `warn`, `right` at the right end in the secondary color; then `lines`. Asks for all
-    /// the width there is. Nothing in it is pressed.
-    Facts {
-        lead: Lead,
-        name: Text,
-        warn: bool,
-        right: Option<Text>,
-        lines: Vec<Fact>,
-    },
-    /// Rows the user reorders by dragging: `keys[i]` names
-    /// `rows[i]`; the list, not a row, knows the gaps, and a drop runs `run(key, to)`, `to` the
-    /// 1-based place the row takes after its removal.
-    Sortable {
-        rows: Vec<Content>,
-        keys: Vec<String>,
-        run: fn(&str, usize) -> Invocation,
-    },
-    /// A line like a section's header without its close button, bound to `run`, with `side` at
-    /// its right end; unfolded, `content` below it, indented. A pointer resting on a `title` cut
-    /// with "…" shows the whole.
-    Group {
-        title: Text,
-        folded: bool,
-        run: Invocation,
-        side: Option<Box<Content>>,
-        content: Box<Content>,
-    },
-    /// A segmented control: the options as adjoining
-    /// buttons, the chosen one marked; a click on an option runs its invocation. Accessible as a
-    /// radio group named `label`.
-    Choice {
-        label: Text,
-        options: Vec<(Text, Invocation)>,
-        chosen: Option<usize>,
-    },
-    /// The tools of a palette: an icon button each, in their
-    /// order, a hairline between two groups, wrapping to further rows at the width there is.
-    Palette(Vec<PaletteGroup>),
-    /// A tool's button in a panel, its icon drawn as the
-    /// toolbar draws a tool's, pressed while `on` (the window's tool), `tip` under a resting
-    /// pointer, then `label`; a click runs `run`, its `tool.pick`.
-    Tool {
-        icon: Icon,
-        label: Text,
-        tip: Text,
-        on: bool,
-        run: Invocation,
-    },
-    /// Two contents on one line: the first at its own width at
-    /// the left, the second to the right edge, after a button close to it; where both do
-    /// not fit whole, the second under the first.
-    Line(Box<Content>, Box<Content>),
-    /// A line of a tool's settings: `label` left, a number field at least 44 wide
-    /// near the right edge, `unit` after it; with `tip`, a small (i) after the label shows it on
-    /// hover. The field takes digits with at most `decimals` after a point or a comma, either side
-    /// of it may be empty (`.4`); with `length`, a length as [`Takes::Length`] says. Enter, the
-    /// focus leaving with a typed text and a chord taken from the field run `run` with the number
-    /// at `key`, a whole one as an integer; Escape drops the text. It shows the value in
-    /// effect again at each. Not `enabled`: it shows its value, takes no focus and runs nothing.
-    Amount {
-        label: Text,
-        value: f64,
-        decimals: u8,
-        unit: Text,
-        tip: Option<Text>,
-        run: Invocation,
-        key: String,
-        enabled: bool,
-        /// A length: the field reads a unit typed after the number.
-        length: Option<LengthField>,
-        /// The least and the most it takes: a number typed outside runs nothing. With a
-        /// least below 0 a "-" or "−" may stand before the number, and the field is wide enough for
-        /// the longest number of the range. With a `length` it is not read.
-        range: Option<[f64; 2]>,
-        /// A checkbox in the label's place, the label its own:
-        /// on or not, and what a click on it runs; with nothing to run it is disabled and shows
-        /// its state, the field as `enabled` says.
-        check: Option<(bool, Option<Invocation>)>,
-    },
-    /// A number among a row's items: a field at least 44 wide
-    /// showing `value`, `unit` after it; `label` is its accessible name. Enter, the focus leaving
-    /// with a typed text and a chord taken from the field run `run` with the trimmed words at `key`,
-    /// unless they are empty or `value`: what a number is, the command says; Escape drops the text.
-    /// It shows `value` again as an [`Content::Amount`]'s field does. In a row it takes the free
-    /// width.
-    Count {
-        label: Text,
-        value: String,
-        unit: Text,
-        run: Invocation,
-        key: String,
-    },
-    /// An icon that is a button: 16 in a box of 24 × 24, `label` its tooltip and
-    /// its accessible name; a click runs `run`. `on` is drawn and read as the current tool is; not
-    /// `enabled`, it is at half opacity and runs nothing. It takes the focus as a button does, and
-    /// Space or Enter with the focus on it presses it.
-    Press {
-        icon: Icon,
-        label: Text,
-        run: Invocation,
-        on: bool,
-        enabled: bool,
-    },
-    /// A graph with marks to drag, set in place: a drag in it
-    /// outlives every change of its content.
-    Graph(Graph),
-    /// A choice of a color among a tool's settings: a square
-    /// of each color, the `chosen` one ringed, none where there is no such one. Each has `label`
-    /// and its color's name for a screen reader and what a click on it runs. A mark's color in View
-    /// is one swatch of this form, made by
-    /// `ifpdf_view_guests::look::swatch`: one option, none ringed, its run opening the picker of
-    /// [`MARK_PICKER`](crate::MARK_PICKER).
-    Colors {
-        label: Text,
-        /// A control in the label's place, the label then for a screen reader alone.
-        before: Option<Box<Content>>,
-        options: Vec<(Text, [u8; 3], Invocation)>,
-        chosen: usize,
-    },
-    /// A choice of one in a list that a click opens: `label` left, the `chosen` option's name
-    /// right of it, with a chevron.
-    Pick {
-        label: Text,
-        options: Vec<PickOption>,
-        chosen: usize,
-    },
-    /// The toolbar's zoom field, 104 wide, for a tool, 68 for
-    /// [`Takes::Angle`]. `value` is
-    /// what is in effect ("Free", "1.20 mm", a name); where it is empty the field shows `label` in
-    /// gray. Enter, the focus leaving with a typed text and a chord taken from the field run `run`
-    /// with what was typed at `key`, unless it is `value` or is not what the field `takes`; Escape
-    /// and a press on the chevron drop the text; each shows `value` again. The chevron,
-    /// named `list`, opens the rows, a line between two groups; a row runs its own. With no rows,
-    /// no chevron. `tabs` stand last in the list: a line, their places, the chosen one's rows.
-    Entry {
-        label: Text,
-        list: Text,
-        value: Text,
-        takes: Takes,
-        rows: Vec<Vec<EntryRow>>,
-        tabs: Option<EntryTabs>,
-        run: Invocation,
-        key: String,
-        /// [`NOTE_FIELD`] wide in place of 104: a note's.
-        wide: bool,
-        /// The key its settings carry `true` under when Enter ended the input; Enter then runs it
-        /// also with the text shown.
-        entered: Option<String>,
-        /// The field takes the focus when it appears in a tab of the Settings window, for an
-        /// extension's; anywhere else it gives no focus.
-        focus: bool,
-    },
-    /// A tool's options in rows: after the tool's name,
-    /// the items of `needed` on as many rows of 32 as they take, rows from the second on over the
-    /// document; `last` after them on their row, cut at the bar's edge; `under` on a plate under
-    /// the rows, from the first field of `needed` that takes a length ([`Takes::Length`]) where it
-    /// fits whole there, else from the bar's left edge; with no such field, from that edge. `last`
-    /// stands 12 after the rest; a `Line` of colors and an amount there has a short form, the amount
-    /// without its visible name, which stands where the whole one would be cut and it is whole. A
-    /// `Toggle` has a short form too, in `needed` or as `last`: the checkbox alone, its name for a
-    /// screen reader and as its tooltip. The last needed item stands short where the whole one with `last` whole
-    /// after it would not fit, so before `last` takes its own; an earlier one where the whole one,
-    /// with what follows it on its row at its least, would not fit and the short one with them
-    /// would. A plate of nothing but labels lets
-    /// the pointer through to the page.
-    Bar {
-        needed: Vec<Content>,
-        last: Option<Box<Content>>,
-        under: Vec<Content>,
-    },
-    /// A link: `label` in the links' blue, underlined, a small arrow out of a frame
-    /// after it; `tip`, where it leads, its tooltip. It takes the focus, Enter and Space as a
-    /// button does, and a click runs `run`.
-    Link {
-        label: Text,
-        tip: Text,
-        run: Invocation,
-    },
-    /// One row of a settings form: `label` right-aligned in a column, `control` beside
-    /// it (a `List` laid out as a row), `note` where its kind says.
-    Setting {
-        label: Text,
-        control: Box<Content>,
-        note: Option<SettingNote>,
-    },
-    /// A line of a tab of the settings that says what the tab lists, the rest of it, `about`, under
-    /// the icon at its end.
-    Explained {
-        text: Text,
-        about: Text,
-    },
-}
-
-/// What a row of the settings says beside its control.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SettingNote {
-    /// What the setting does, the same whatever its state: in the Settings window under an icon after
-    /// the control. An extension's note is of this kind.
-    About(Text),
-    /// The same as the note of the row before, which alone has its icon: the control is described by
-    /// it too.
-    Shared(Text),
-    /// A state, or what the hands do meanwhile: a line under the control, always in sight.
-    InSight(Text),
-}
-
-impl SettingNote {
-    /// Its words.
-    pub fn text(&self) -> &Text {
-        match self {
-            SettingNote::About(text) | SettingNote::Shared(text) | SettingNote::InSight(text) => {
-                text
-            }
-        }
-    }
-}
-
-/// The place of its row a [`Content::Places`] is at: `at`, from 1, of `count`, and `more` where there
-/// may be others past them: "1 of 128+".
-#[derive(Clone, Debug, PartialEq)]
-pub struct PlaceTurn {
-    pub at: u32,
-    pub count: u32,
-    pub more: bool,
-    pub previous: Invocation,
-    pub next: Invocation,
-}
-
-impl PlaceTurn {
-    /// "2 of 5".
-    pub fn note(&self) -> Text {
-        place_at(&self.at.to_string(), &self.of())
-    }
-
-    fn of(&self) -> String {
-        at_least(self.count as usize, self.more)
-    }
-
-    /// The notes no other of the row's is wider than: a digit's width is the font's.
-    pub fn widest(&self) -> Vec<Text> {
-        let digits = self.count.to_string().len();
-        let widest = |digit: char| place_at(&digit.to_string().repeat(digits), &self.of());
-        ('0'..='9').map(widest).collect()
-    }
-}
-
-/// The turn of an open row, `at` of `count`.
-pub(crate) fn place_at(at: &str, count: &str) -> Text {
-    Text::Message {
-        key: TextKey::message("place-at"),
-        args: vec![("at", at.to_string()), ("count", count.to_string())],
-    }
-}
-
-impl Content {
-    /// Gives each tree among the rows of this content its one stop of Tab, and one to all its other
-    /// rows that take the keys, whatever stands between them: the first
-    /// selected row, else the first. The rows of one tree are those with `tree` and no other row
-    /// between them. A long list's rows are at hand in part alone: its widget knows which are in view.
-    pub fn mark_stops(&mut self) {
-        Content::mark_all([self]);
-    }
-
-    /// The same over the parts of one panel.
-    pub fn mark_all<'a>(parts: impl IntoIterator<Item = &'a mut Content>) {
-        fn mark(rows: &mut [&mut Content]) {
-            let selected = |row: &&mut Content| matches!(row, Content::Row { selected: true, .. });
-            let first = rows.iter().position(selected).unwrap_or(0);
-            for (at, row) in rows.iter_mut().enumerate() {
-                if let Content::Row { stop, .. } = row {
-                    *stop = Some(at == first);
-                }
-            }
-        }
-        let mut rows = Vec::new();
-        for part in parts {
-            part.rows(&mut rows);
-        }
-        let of_tree = |row: &&mut Content| matches!(row, Content::Row { tree: Some(_), .. });
-        for tree in rows.split_mut(|row| !of_tree(row)) {
-            mark(tree);
-        }
-        rows.retain(|row| !of_tree(row) && row.takes_keys());
-        mark(&mut rows);
-    }
-
-    /// Whether it is a row that takes the keys: with a command, of a tree, or with an eye that can be
-    /// pressed.
-    pub fn takes_keys(&self) -> bool {
-        match self {
-            Content::Row {
-                items, run, tree, ..
-            } => run.is_some() || tree.is_some() || items.iter().any(|item| item.eye().is_some()),
-            _ => false,
-        }
-    }
-
-    /// What an eye runs, where it can be pressed.
-    pub fn eye(&self) -> Option<&Invocation> {
-        match self {
-            Content::Eye { run, enabled, .. } => enabled.then_some(run),
-            _ => None,
-        }
-    }
-
-    /// The rows of this list, those of the lists and the unfolded groups in it among them: a folded
-    /// group's are not built.
-    fn rows<'a>(&'a mut self, out: &mut Vec<&'a mut Content>) {
-        match self {
-            Content::List(items) => items.iter_mut().for_each(|item| item.rows(out)),
-            Content::Group { folded: true, .. } => {}
-            Content::Group { content, .. } => content.rows(out),
-            Content::Sortable { rows, .. } => rows.iter_mut().for_each(|row| row.rows(out)),
-            Content::Row { .. } => out.push(self),
-            _ => {}
-        }
-    }
-
-    /// This text as that of the row above it, which runs `run`.
-    pub(crate) fn under(self, run: &Invocation) -> Content {
-        Content::Under {
-            text: Box::new(self),
-            run: run.clone(),
-        }
-    }
-
-    /// The content itself: of a [`Content::Under`] its text.
-    pub fn told(&self) -> &Content {
-        match self {
-            Content::Under { text, .. } => text,
-            other => other,
-        }
-    }
-}
-
-/// A number field that takes a length: a number in `shown`, the unit of a bare number, or
-/// in the unit typed after it; at most `decimals` digits after the point in each unit of
-/// [`Units::ALL`]; in inches a fraction too. The typed unit goes out at `key`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LengthField {
-    pub shown: Units,
-    pub decimals: [u8; 3],
-    pub key: String,
-}
-
-/// The width of a [`Content::Entry`] that is `wide`, a note's.
-pub const NOTE_FIELD: f64 = 250.0;
-
-/// What a [`Content::Entry`] takes.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Takes {
-    /// A length in `unit`, the one shown, or in the unit typed after it: the interface's word, `mm`,
-    /// `in`, `pt`, or `"` for inches. At most three digits after a point or a comma in inches, two
-    /// else, either side of the point may be empty (`.4`); in inches a fraction too, `1/16`,
-    /// `1 1/2`, `1-1/2`. The number goes out at the field's key, its unit at `unit`.
-    ///
-    Length { unit: Units },
-    /// Any words, none too.
-    Words,
-    /// An angle in degrees, −180 to 180: a "-" or "−" before the number, at most two digits after
-    /// a point or a comma, a "°" after it. The text
-    /// emptied runs `empty` by Enter alone; left by the focus it runs nothing.
-    Angle { empty: Invocation },
-}
-
-/// What a row runs as the pointer comes onto it and goes off it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Hover {
-    pub enter: Invocation,
-    pub leave: Invocation,
-}
-
-/// A row of a [`Content::Entry`]'s list: its name, what stands at its right, whether it is the one
-/// in effect, and what it runs.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EntryRow {
-    pub label: Text,
-    pub note: Option<Text>,
-    pub chosen: bool,
-    pub run: Invocation,
-}
-
-/// The places that end a [`Content::Entry`]'s list:
-/// a row of them, as a switch's, then the rows of the `chosen` one. A click on a place, Left and
-/// Right run its `run`; the list stays open. Its width is that of the widest row of all, so that
-/// the box does not change under the pointer.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EntryTabs {
-    pub tabs: Vec<EntryTab>,
-    pub chosen: usize,
-}
-
-/// A place of [`EntryTabs`]: its name, what a click on it runs, its rows.
-#[derive(Clone, Debug, PartialEq)]
-pub struct EntryTab {
-    pub label: Text,
-    pub run: Invocation,
-    pub rows: Vec<EntryRow>,
-}
-
-/// [`Content::Graph`]: a line over two axes in percent, both from 0 to `most`, and its marks.
-/// Data alone.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Graph {
-    /// The accessible name.
-    pub label: Text,
-    /// What stands along the axis across and the axis up.
-    pub axes: [Text; 2],
-    pub most: f64,
-    /// The line's points, from left to right.
-    pub line: Vec<[f64; 2]>,
-    /// As many at every number: a mark with no place has `shown` false.
-    pub marks: Vec<GraphMark>,
-    /// Points drawn as dots on the line, across and up in percent.
-    ///
-    pub dots: Vec<[f64; 2]>,
-    /// In the place of `line`, lines with names, listed under the graph in this order; pointing at
-    /// a name shows its line.
-    pub lines: Vec<GraphLine>,
-}
-
-/// A line of a [`Graph`] with a name.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GraphLine {
-    pub name: Text,
-    pub color: [u8; 3],
-    /// Its points, from left to right.
-    pub at: Vec<[f64; 2]>,
-}
-
-/// A mark of a [`Graph`]: dragged, it runs `run` with each new tenth of a percent under the
-/// pointer at the setting `key`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GraphMark {
-    /// Across and up, in percent.
-    pub at: [f64; 2],
-    /// Moved up and down, else across.
-    pub up: bool,
-    /// The limits of a drag; `least` is at most `most` for a shown mark alone.
-    pub least: f64,
-    pub most: f64,
-    /// Not shown, it is not drawn and not taken.
-    pub shown: bool,
-    pub run: Invocation,
-    pub key: String,
-}
-
-/// A group of the tools of [`Content::Palette`], `label` its name for a screen reader. A `joined`
-/// group keeps to the group before it: the two go to a new row together where they do not fit
-/// whole in the rest of a row.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PaletteGroup {
-    pub label: Text,
-    pub items: Vec<PaletteItem>,
-    pub joined: bool,
-}
-
-/// A button of [`Content::Palette`]: its icon, its name (the tooltip and the accessible name),
-/// whether it is on, and what a click runs; a `note` stands under the name in its tooltip and
-/// after the group's name in its description for a screen reader. One not `enabled` is
-/// dimmed at its place and takes no press.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PaletteItem {
-    pub icon: Icon,
-    pub label: Text,
-    pub on: bool,
-    pub run: Invocation,
-    pub note: Option<Text>,
-    pub enabled: bool,
-}
-
-/// What stands before a [`Content::Facts`]'s name.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Lead {
-    /// An ink's swatch, its color `None` while unknown.
-    Swatch(Option<[u8; 3]>),
-    /// Nothing: the name starts the head.
-    Bare,
-}
-
-/// A line of [`Content::Facts`].
-#[derive(Clone, Debug, PartialEq)]
-pub enum Fact {
-    /// A [`Content::Detail`]'s line without its indent: the name in the block's column of names,
-    /// as wide as the widest of them and never under 86, the value wrapped and broken inside a
-    /// word too, in the warning color where `warn`. Where the room beside the column is under
-    /// 86 every line of the block has its name on a row of its own and its value under it.
-    /// A line whose name is an empty text is a remark: no name row in either form.
-    Line { name: Text, value: Text, warn: bool },
-    /// A table: `heads` in the secondary color, wrapped where the column is narrow, then each of
-    /// `rows` with a hairline over it, its values whole; a row of one cell takes the whole width.
-    Table {
-        heads: Vec<Text>,
-        rows: Vec<Vec<Text>>,
-    },
-}
-
 /// What a panel sees while it builds its content.
 pub struct PanelView<'a> {
     session: &'a Session,
@@ -1424,7 +514,7 @@ impl<'a> PanelView<'a> {
     pub fn full(&self) -> bool {
         self.panel.is_some_and(|id| {
             self.session
-                .arrangement(self.window)
+                .layout(self.window)
                 .and_then(|a| a.section(id))
                 .is_some_and(|section| section.full)
         })
@@ -1440,12 +530,15 @@ impl<'a> PanelView<'a> {
 }
 
 /// Where a panel stands: a section of the side panel, or a drawer on the left whose button on
-/// the strip shows the icon.
+/// the strip shows the icon, or a tab of the column ([`Session::column`]); or in a drawer of View's.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PanelPlace {
     Side,
     Drawer(Icon),
+    /// In the drawer Objects, in place of its list of Structure: a built-in or a module's guest's alone,
+    /// one in the program ([`ifpdf_view_extension::PanelPlace::Structure`]).
+    Structure,
 }
 
 
@@ -1457,6 +550,11 @@ pub enum PanelContext {
     /// While the panel's guest answers that it is offered
     /// ([`ifpdf_view_extension::Request::Offered`]).
     Asked,
+    /// On a tab Differences and on the tabs of its two files.
+    Compared,
+    /// Where the document is a drawing of lines an extension makes: it keeps its layers in a section
+    /// of their own.
+    Drawing,
 }
 
 /// What holds in a window for its panels' contexts.
@@ -1466,12 +564,18 @@ pub struct Holding<'a> {
     pub tool: &'a str,
     /// The session and the window a panel's guest is asked through ([`Session::holding`]).
     pub(crate) asks: Option<(&'a Session, WindowId)>,
+    /// No guest is asked: one that View has not stopped is taken to say yes ([`Session::in_sight`]).
+    pub(crate) unasked: bool,
 }
 
 impl<'a> Holding<'a> {
     /// The tool alone: with nobody to ask, no panel offered by its guest's answer is.
     pub fn tool(tool: &'a str) -> Holding<'a> {
-        Holding { tool, asks: None }
+        Holding {
+            tool,
+            asks: None,
+            unasked: false,
+        }
     }
 }
 
@@ -1491,6 +595,13 @@ pub struct PanelSpec {
     /// The section's header has a button before its ×, Show in Its Own Window, running this
     /// command.
     pub window: Option<&'static str>,
+    /// A drawer the person works in for a while: an arrangement by name it belongs to has the column
+    /// ([`Session::column`]).
+    pub work: bool,
+    /// The message with the one word its tab has; none, its title.
+    pub word: Option<&'static str>,
+    /// It is read in a wide column.
+    pub wide: bool,
 }
 
 impl PanelSpec {
@@ -1503,6 +614,9 @@ impl PanelSpec {
             full_mode: false,
             debug_only: false,
             window: None,
+            work: false,
+            word: None,
+            wide: false,
         }
     }
 
@@ -1515,6 +629,9 @@ impl PanelSpec {
             full_mode: false,
             debug_only: false,
             window: None,
+            work: false,
+            word: None,
+            wide: false,
         }
     }
 
@@ -1528,6 +645,24 @@ impl PanelSpec {
     ///
     pub fn with_window(mut self, command: &'static str) -> PanelSpec {
         self.window = Some(command);
+        self
+    }
+
+    /// The drawer is one to work in ([`PanelSpec::work`]).
+    pub fn worked_in(mut self) -> PanelSpec {
+        self.work = true;
+        self
+    }
+
+    /// The drawer's tab has the message `word` in place of its title.
+    pub fn with_word(mut self, word: &'static str) -> PanelSpec {
+        self.word = Some(word);
+        self
+    }
+
+    /// The drawer is read in a wide column.
+    pub fn read_wide(mut self) -> PanelSpec {
+        self.wide = true;
         self
     }
 
@@ -1546,11 +681,28 @@ impl PanelSpec {
     /// The panel shows in what holds: it names no context, or one of its contexts holds. Its guest
     /// is asked at an [`PanelContext::Asked`] alone.
     pub fn holds(&self, holding: Holding<'_>) -> bool {
+        // On the tab Differences there are View's own alone.
+        let off = (holding.asks).is_some_and(|(session, window)| {
+            session.is_differences(window) && session.of_another(self.id)
+        });
+        if off {
+            return false;
+        }
         self.contexts.is_empty()
             || self.contexts.iter().any(|context| match context {
                 PanelContext::Tool(id) => *id == holding.tool,
-                PanelContext::Asked => (holding.asks)
-                    .is_some_and(|(session, window)| session.guest_offers(window, self.id)),
+                PanelContext::Asked => {
+                    (holding.asks).is_some_and(|(session, window)| match holding.unasked {
+                        true => session.guest_runs(self.id),
+                        false => session.guest_offers(window, self.id),
+                    })
+                }
+                PanelContext::Compared => {
+                    (holding.asks).is_some_and(|(session, window)| session.compares(window))
+                }
+                PanelContext::Drawing => {
+                    (holding.asks).is_some_and(|(session, window)| session.layers_aside(window))
+                }
             })
     }
 
@@ -1558,6 +710,21 @@ impl PanelSpec {
     pub fn is_side(&self) -> bool {
         self.place == PanelPlace::Side
     }
+
+    /// A drawer, with its button on the strip.
+    pub fn is_drawer(&self) -> bool {
+        matches!(self.place, PanelPlace::Drawer(_))
+    }
+
+    /// It stands in the view Structure of the drawer Objects.
+    pub fn in_structure(&self) -> bool {
+        self.place == PanelPlace::Structure
+    }
+}
+
+/// The refusal of `panel` of `source` in the place [`PanelPlace::Structure`].
+pub(crate) fn no_place(panel: &str, source: &str) -> Error {
+    (Error::new("panel.place").arg("panel", panel)).arg("source", source)
 }
 
 /// A panel beside the document.
@@ -1681,6 +848,15 @@ pub(crate) trait Switch: Send + Sync {
 pub(crate) struct SwitchEntry {
     pub source: &'static str,
     pub switch: Arc<dyn Switch>,
+}
+
+/// An arrangement of the panels by name as registered: its extension and what it hides.
+#[derive(Clone)]
+pub(crate) struct ArrangementEntry {
+    pub source: &'static str,
+    pub id: &'static str,
+    /// The drawers and sections not shown until the person shows them.
+    pub hidden: Vec<String>,
 }
 
 /// A field's owner as registered: its extension, its field and the owner.
@@ -1877,9 +1053,11 @@ pub struct Registrar {
     /// The modes of the window beside Preview.
     modes: Vec<ModeEntry>,
     switches: Vec<SwitchEntry>,
+    arrangements: Vec<ArrangementEntry>,
     formats: Vec<crate::guest::Format>,
     finders: Vec<crate::session::held_frame::FinderEntry>,
     picks: Vec<crate::session::quality::PickEntry>,
+    canvases: Vec<Arc<crate::session::canvas::Maker>>,
     reads: Vec<ReadEntry>,
     kinds: Vec<(&'static str, SelectionKind)>,
     guests: Vec<Arc<crate::guest::Hosted>>,
@@ -1915,7 +1093,7 @@ impl Default for Registrar {
             current: APPLICATION,
             extensions: Vec::new(),
             registry: Registry::new(),
-            texts: Texts::new(),
+            texts: crate::builtin::first_texts(),
             program: None,
             tools: Vec::new(),
             panels: Vec::new(),
@@ -1923,9 +1101,11 @@ impl Default for Registrar {
             fields: Vec::new(),
             modes: Vec::new(),
             switches: Vec::new(),
+            arrangements: Vec::new(),
             formats: Vec::new(),
             finders: Vec::new(),
             picks: Vec::new(),
+            canvases: Vec::new(),
             reads: Vec::new(),
             kinds: Vec::new(),
             guests: Vec::new(),
@@ -1998,6 +1178,87 @@ impl Registrar {
                 .arg("id", self.current)
                 .arg("reason", "an attendant outside of an own part")),
         }
+    }
+
+    /// Registers who makes the parts of the canvas `id` in `panel`, one of the guest's whose own part
+    /// registers now ([`crate::OwnPart`]): one part for each place the panel's content names the canvas
+    /// in, a section and an own window apart. `extension.failed` outside of an own part and for a panel
+    /// the guest does not declare, `point.taken` for a second of one panel and id.
+    pub fn canvas(
+        &mut self,
+        panel: &'static str,
+        id: &'static str,
+        make: crate::CanvasMaker,
+    ) -> Result<(), Error> {
+        let border = self.canvas_border()?;
+        let its = |entry: &PanelEntry| entry.source == border.id && entry.spec.id == panel;
+        if !self.panels.iter().any(its) {
+            let reason = format!("the canvas `{id}` of `{panel}`, no panel it declares");
+            return Err(Error::new("extension.failed")
+                .arg("id", border.id)
+                .arg("reason", reason));
+        }
+        let of = CanvasOf::Panel { panel, id };
+        self.add_canvas(format!("{panel}/{id}"), border, of, None, make)
+    }
+
+    /// Registers who makes the parts of the canvas over the page of the guest whose own part registers
+    /// now ([`crate::OwnPart`]): one part for each document window, which shows one page. `name` is what
+    /// a screen reader calls it. `extension.failed` outside of an own part, `point.taken` for a second of
+    /// one extension: its layers do what two canvases would.
+    ///
+    /// It lies over the page's picture and under what View and the tools draw there; those of several
+    /// extensions lie in the order of the registration, the first lowest. It stands while its window
+    /// shows a document and its extension is on, and has the mouse in the areas it names alone
+    /// ([`ifpdf_view_extension::canvas::Canvas::areas`]). What is printed, exported and shown in small
+    /// has nothing of it, and every tool of View's reads the page: **under a picture that covers the
+    /// page the densitometer, the ruler and the lens say and show what the page has**, so a program does
+    /// not promise its own values there. The module [`ifpdf_view_extension::canvas`] has an example.
+    pub fn page_canvas(&mut self, name: Text, make: crate::CanvasMaker) -> Result<(), Error> {
+        let border = self.canvas_border()?;
+        let of = CanvasOf::Page(border.id);
+        self.add_canvas(border.id.to_string(), border, of, Some(name), make)
+    }
+
+    /// The border of the own part that registers now, for a canvas of it.
+    fn canvas_border(&self) -> Result<crate::guest::Border, Error> {
+        let border = self.border.clone().or_else(|| self.part.clone());
+        border.ok_or_else(|| {
+            Error::new("extension.failed")
+                .arg("id", self.current)
+                .arg("reason", "a canvas outside of an own part")
+        })
+    }
+
+    /// Adds a canvas, `called` so where it is a second one.
+    fn add_canvas(
+        &mut self,
+        called: String,
+        border: crate::guest::Border,
+        of: CanvasOf,
+        name: Option<Text>,
+        make: crate::CanvasMaker,
+    ) -> Result<(), Error> {
+        if let Some(first) = self.canvases.iter().find(|canvas| canvas.of == of) {
+            return Err(Error::new("point.taken")
+                .arg("point", "canvas")
+                .arg("name", called)
+                .arg("second", border.id)
+                .arg("first", first.border.id));
+        }
+        self.canvases.push(Arc::new(crate::session::canvas::Maker {
+            border,
+            of,
+            name,
+            make,
+        }));
+        Ok(())
+    }
+
+    /// The canvases registered with no part made yet, for the thread of the windows; `wake` wakes its
+    /// loop, as it does for the attendants ([`crate::jobs::Jobs::waker`]).
+    pub fn canvas_parts(&self, wake: crate::jobs::Wake) -> crate::CanvasParts {
+        crate::CanvasParts::new(self.canvases.clone(), wake)
     }
 
     /// Registers an attendant of the whole program, beside no guest, under an id of its own: it is
@@ -2316,6 +1577,9 @@ impl Registrar {
             spec.id,
             self.panels.iter().map(|p| (p.source, p.spec.id)),
         )?;
+        if spec.place == PanelPlace::Structure {
+            self.structure_free(spec.id, self.current)?;
+        }
         let taken: Vec<_> = (self.panels.iter())
             .map(|p| (p.spec.id, &p.stand, true))
             .collect();
@@ -2331,6 +1595,15 @@ impl Registrar {
             },
         );
         Ok(())
+    }
+
+    /// Refuses `panel` of `source` where another holds the place [`PanelPlace::Structure`].
+    pub(crate) fn structure_free(&self, panel: &str, source: &str) -> Result<(), Error> {
+        let taken = |p: &PanelEntry| p.spec.place == PanelPlace::Structure;
+        match self.panels.iter().any(taken) {
+            true => Err(no_place(panel, source)),
+            false => Ok(()),
+        }
     }
 
     /// Registers a quality control tool; refuses an id outside the form and an id taken. The
@@ -2405,6 +1678,30 @@ impl Registrar {
             switch,
         });
         Ok(())
+    }
+
+    /// Registers an arrangement of the panels by name; refuses an id
+    /// outside the form and an id taken.
+    pub(crate) fn arrangement(
+        &mut self,
+        id: &'static str,
+        hidden: Vec<String>,
+    ) -> Result<(), Error> {
+        let taken = self.arrangements.iter().map(|a| (a.source, a.id));
+        self.check_name("arrangement", id, taken)?;
+        self.arrangements.push(ArrangementEntry {
+            source: self.current,
+            id,
+            hidden,
+        });
+        Ok(())
+    }
+
+    /// The extension whose arrangement is `id`, if any.
+    pub(crate) fn arrangement_source(&self, id: &str) -> Option<&'static str> {
+        (self.arrangements.iter())
+            .find(|entry| entry.id == id)
+            .map(|entry| entry.source)
     }
 
     /// The extension whose switch is `id`, if any.
@@ -2665,9 +1962,11 @@ impl Registrar {
         session.set_fields(self.fields.clone());
         session.set_modes(self.modes.clone());
         session.set_switches(self.switches.clone());
+        session.set_arrangements(&self.arrangements);
         session.set_formats(self.formats_that_lead()?);
         session.set_finders(self.finders.clone());
         session.set_picks(self.picks.clone());
+        session.set_canvases(self.canvases.clone());
         session.set_reads(self.reads.clone());
         let extension = |source: &str| self.extensions.iter().find(|e| **e == source).copied();
         let owners = (self.registry.specs())

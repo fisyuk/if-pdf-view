@@ -11,67 +11,45 @@ use std::time::Instant;
 
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::{
-    Chord, Content, Hands, Invocation, KeyEvent, MARK_PICKER, NavigatorAct, PanelPicture, Session,
-    Text, Texts, WindowContent, WindowId as SessionId,
+    Chord, Content, DocumentId, Hands, Invocation, KeyEvent, MARK_PICKER, PanelCanvas,
+    PanelPicture, Session, Text, Texts, WindowContent, WindowId as SessionId,
 };
-use masonry::accesskit::{Node, Role};
-use masonry::core::{
-    AccessCtx, ActionCtx, ChildrenIds, ErasedAction, EventCtx, KeyboardEvent, LayoutCtx,
-    MeasureCtx, NewWidget, PaintCtx, PointerEvent, PropertiesMut, PropertiesRef, QueryCtx,
-    RegisterCtx, Subwindow, TextEvent, Widget, WidgetId, WidgetMut, WidgetPod, WidgetRef,
-    WidgetTag, find_widget_under_pointer,
-};
-use masonry::imaging::Painter;
-use masonry::kurbo::{Axis, Point, Rect, Size};
-use masonry::layout::{AsUnit, LenReq, Length};
-use masonry::peniko::Color;
-use masonry::properties::types::CrossAxisAlignment;
-use masonry::properties::{Gap, Padding};
-use masonry::widgets::{Flex, Label, SizedBox};
-use tracing::{Span, trace_span};
+use masonry::core::{ErasedAction, KeyboardEvent, NewWidget, WidgetId};
+use masonry::widgets::{Label, SizedBox};
 
-use crate::content::{self, Bound, Read, Stood};
+use crate::canvas::{CanvasRun, CanvasView};
+use crate::content::{self, Bound, Read, Stood, blank, run_of, show, shows};
 use crate::frame::{
-    Focus, Note, areas, asked_by, blank, closing_run, escaped, field_chord, of_field, show, shows,
-    step_in, stepped, takes_hands, typed_into, typed_run,
+    Focus, LinesOf, Note, another_document, areas, asked_by, closing_run, drop_lines, field_chord,
+    first_given, focus_lines, lines_focused, lines_given, of_field, step_in, stepped, takes_hands,
+    typed_into, typed_run,
 };
 use crate::hold::{self, Pointer};
 use crate::menu::{RowAsked, RowMenu};
 use crate::open_picker::OpenPicker;
+pub(crate) use crate::panel_root::{ITEMS, LINE, PanelRoot, Parts, ROOT, ROW, WINDOW};
 use crate::picker::{PickerInput, mark_command};
+use crate::second_press::{PressedAgain, SecondPress};
 use crate::shell::{Input, Shell};
 use crate::view::Tree;
+use crate::view_kinds::ViewBound;
 use crate::widgets::amount::AmountAct;
+use crate::widgets::combo_box::ComboAct;
 use crate::widgets::graph::GraphAct;
-use crate::widgets::ink_row::{PressedAgain, RowAct, SecondPress, hold_click};
-use crate::widgets::listing::{Lay, Listing};
+use crate::widgets::list_row::RowAct;
+use crate::widgets::listing::Listing;
 use crate::widgets::picture::PictureView;
-use crate::widgets::scroll::Scroll;
+use crate::widgets::slider::Slid;
 use crate::widgets::swatch::SwatchPressed;
 use crate::widgets::tool_menu::Closed;
-use crate::widgets::zoom_field::{ZoomAct, opens_list};
 
 /// The window's first size, logical pixels, and its least.
 pub(crate) const SIZE: (f64, f64) = (1000.0, 700.0);
 pub(crate) const MIN_SIZE: (f64, f64) = (560.0, 400.0);
 /// Its first place: this far right and down of the document window, logical pixels.
 pub(crate) const OFFSET: f64 = 40.0;
-/// The window's color, the side panel's.
-pub(crate) const WINDOW: Color = Color::from_rgb8(0x2a, 0x2a, 0x2a);
-/// The column's width, the row's and the status line's height.
-const COLUMN: f64 = 280.0;
-const TOP: f64 = 36.0;
-const STATUS: f64 = 24.0;
 /// The part above the picture among the parts of the window: no panel has this id.
 const ABOVE: &str = "above the picture";
-/// Between the column's items.
-const GAP: f64 = 6.0;
-
-pub(crate) const ROOT: WidgetTag<PanelRoot> = WidgetTag::named("panel window");
-pub(crate) const ROW: WidgetTag<SizedBox> = WidgetTag::named("panel row");
-pub(crate) const ITEMS: WidgetTag<Listing> = WidgetTag::named("panel column");
-pub(crate) const LINE: WidgetTag<Label> = WidgetTag::named("panel status");
-
 /// What the window keeps beside its widgets: its session window and its panel, what it shows and the
 /// bindings of its rows.
 pub(crate) struct State {
@@ -79,8 +57,17 @@ pub(crate) struct State {
     pub(crate) panel: &'static str,
     /// The picture's widget, and its binding where the panel gives one.
     picture: (WidgetId, Option<Bound>),
+    /// The canvas in the picture's place, kept while it does not show: what it shows is its part's, so
+    /// another part is another widget.
+    canvas: Option<(WidgetId, Bound)>,
     /// The document window the picture was last brought to.
     pictured: SessionId,
+    /// The document it showed at the last [`round`]; none before the first.
+    document: Option<Option<DocumentId>>,
+    /// The fields of several lines the last [`round`] was given ([`first_given`]).
+    lines: Vec<LinesOf>,
+    /// A text half typed ran as the last [`round`] began: another is to come ([`wake`]).
+    ran: bool,
     /// What it shows, and in which language.
     shown: Option<WindowContent>,
     language: Option<ifpdf_view_commands::Language>,
@@ -124,32 +111,6 @@ pub(crate) struct State {
     stepped: Cell<bool>,
 }
 
-/// The window's root: the row, the picture, the column and the status line, placed.
-pub(crate) struct PanelRoot {
-    above: WidgetPod<SizedBox>,
-    picture: WidgetPod<PictureView>,
-    beside: WidgetPod<Scroll<Flex>>,
-    status: WidgetPod<SizedBox>,
-    parts: Parts,
-    /// The row whose click is held back until the field the press leaves has given its text, as a
-    /// document window's.
-    clicked: Rc<Cell<Option<WidgetId>>>,
-    /// Shared with [`State`].
-    second: Rc<SecondPress>,
-    pointer: Rc<Pointer>,
-    /// Shared with [`State`].
-    pub(crate) noted: Note,
-}
-
-/// The parts the panel gives.
-#[derive(Clone, Copy, PartialEq)]
-struct Parts {
-    above: bool,
-    picture: bool,
-    beside: bool,
-    status: bool,
-}
-
 /// The place of a picture where the panel gives none.
 fn blank_picture(panel: &str) -> PanelPicture {
     PanelPicture {
@@ -166,51 +127,26 @@ pub(crate) fn root(window: SessionId, panel: &'static str) -> (NewWidget<PanelRo
     let picture = PictureView::new(&blank_picture(panel), String::new());
     let picture = NewWidget::new(picture);
     let id = picture.id();
-    let above = NewWidget::new(SizedBox::empty())
-        .with_tag(ROW)
-        .with_props(Padding::from_vh(6.0.px(), 12.0.px()));
-    let lay = Lay {
-        stretch: true,
-        gap: GAP.px(),
-    };
-    let items = NewWidget::new(Listing::new(String::new(), lay, Vec::new())).with_tag(ITEMS);
-    let list = items.id();
-    // A sortable list looks for a scroll of the toolkit's column.
-    let items = Flex::column()
-        .cross_axis_alignment(CrossAxisAlignment::Stretch)
-        .with_fixed(items);
-    let items = NewWidget::new(items)
-        .with_props(Padding::from_vh(8.0.px(), 12.0.px()))
-        .with_props(Gap::ZERO);
-    let line = NewWidget::new(Label::new("")).with_tag(LINE);
-    let status =
-        NewWidget::new(SizedBox::new(line)).with_props(Padding::from_vh(3.0.px(), 8.0.px()));
     let clicked = Rc::new(Cell::new(None));
     let second = Rc::new(SecondPress::default());
     let pointer = Rc::new(Pointer::default());
     let noted = Note::default();
-    let root = PanelRoot {
-        above: above.to_pod(),
-        picture: picture.to_pod(),
-        beside: NewWidget::new(Scroll::new(items)).to_pod(),
-        status: status.to_pod(),
-        parts: Parts {
-            above: true,
-            // Bound to none yet, it has nobody to tell its size.
-            picture: false,
-            beside: true,
-            status: true,
-        },
-        clicked: clicked.clone(),
-        second: second.clone(),
-        pointer: pointer.clone(),
-        noted: noted.clone(),
-    };
+    let (root, list) = PanelRoot::new(
+        picture,
+        clicked.clone(),
+        second.clone(),
+        pointer.clone(),
+        noted.clone(),
+    );
     let state = State {
         window,
         panel,
         picture: (id, None),
+        canvas: None,
         pictured: window,
+        document: None,
+        lines: Vec::new(),
+        ran: false,
         shown: None,
         language: None,
         above: Vec::new(),
@@ -250,11 +186,19 @@ pub(crate) fn round(
     shell: &mut Shell,
 ) -> String {
     let (window, panel) = (state.window, state.panel);
+    let another = typed_under(tree, state, shell);
     let (session, texts) = (shell.session(), shell.texts());
     state.second.brought(session.brought_by(window));
     let content = session.window_content(window, panel);
     let title = title(texts, &content);
-    if state.language.as_ref() != Some(&session.language()) {
+    let mut given = Vec::new();
+    for part in content.above.iter().chain(&content.beside) {
+        lines_given(panel, part, &mut given);
+    }
+    let language = session.language();
+    // A window that was not there gave nothing: a field in one that opens is given first there.
+    let goes_on = !another && state.language.as_ref().is_none_or(|was| *was == language);
+    if state.language.as_ref() != Some(&language) {
         // Its texts are of the language it opened in.
         state.picker.close(tree, ROOT);
     }
@@ -263,12 +207,14 @@ pub(crate) fn round(
     let place = |id: WidgetId| Some((id, Stood::of(&old, id, false)?));
     let field = (state.stepped.get()).then(|| place(state.field.get()?));
     let focused = tree.focused().and_then(place);
+    let lines = lines_focused(tree, panel, &old);
     // A row clicked, which has no focus, as the frame's.
     let clicked = (state.acted.get().filter(|_| focused.is_none())).and_then(place);
     let clicked = clicked.filter(|(_, stood)| stood.of_row());
     let before = state.before.get().and_then(place);
     let menu = state.menu.row().and_then(place);
     refresh(tree, state, session, texts, content);
+    shell.tend_canvases(tree, canvases(state));
     let new = all(state);
     let acted = state.acted.take();
     let now = |(id, stood): &(WidgetId, Stood)| match new.iter().any(|(own, _)| own == id) {
@@ -293,6 +239,13 @@ pub(crate) fn round(
         if state.noted.get() == Some(place.0) {
             state.noted.set(tree.focused());
         }
+    }
+    // A field of several lines made anew keeps the focus.
+    if let Some((area, field)) = lines
+        && tree.look(area, |_| ()).is_none()
+        && let Some(own) = field.among(panel, &new)
+    {
+        focus_lines(tree, own);
     }
     if let Some(place) = clicked.filter(|_| tree.focused().is_none())
         && let Some(row) = now(&place).filter(|row| *row != place.0)
@@ -326,7 +279,55 @@ pub(crate) fn round(
         let noted = state.before_noted.take();
         state.noted.set(tree.focused().filter(|_| noted));
     }
+    // One just called up, last of all, as the frame's.
+    if let Some(field) = first_given(given, &mut state.lines, goes_on)
+        && !state.waits
+        && hands(tree, state) == Hands::Off
+        && let Some(own) = field.among(panel, &new)
+        && focus_lines(tree, own)
+    {
+        tree.show_widget(own.0);
+    }
     title
+}
+
+/// What a text half typed comes to as the window is brought to what it is to show, as the frame's;
+/// whether that is of another tab or document than the window showed.
+fn typed_under(tree: &mut impl Tree, state: &mut State, shell: &mut Shell) -> bool {
+    state.ran = false;
+    let session = shell.session();
+    let document = (session.view(state.window)).and_then(|view| view.document());
+    let before = state.document.replace(document);
+    let another = state.pictured != state.window
+        || before.is_some_and(|before| another_document(session, before, document));
+    let runs = session.panel_runs(state.panel);
+    if runs && another {
+        drop_lines(tree, state.bound());
+    } else if !runs || (state.language.as_ref()).is_some_and(|was| *was != session.language()) {
+        state.ran = leave(tree, state, shell);
+    }
+    another
+}
+
+/// What is typed in the window runs in the one it was typed for, where that is still open; whether it
+/// did.
+fn leave(tree: &mut impl Tree, state: &State, shell: &mut Shell) -> bool {
+    // A text the field does not take goes untold, as at the window's close.
+    let run = closing(tree, state, shell.session()).ok().flatten();
+    let run = run.filter(|_| shell.session().view(state.window).is_some());
+    let ran = run.is_some();
+    if let Some(run) = run {
+        shell.input(state.window, Input::Run(run));
+    }
+    ran
+}
+
+/// The window follows its row to the tab of `now`: what is typed runs in the one before.
+pub(crate) fn turned(tree: &mut impl Tree, state: &mut State, shell: &mut Shell, now: SessionId) {
+    if state.window != now {
+        leave(tree, state, shell);
+        state.window = now;
+    }
 }
 
 /// The focus given to the field `own`, at the place of one that is gone, made anew.
@@ -354,7 +355,7 @@ pub(crate) fn refresh(
 ) {
     Content::mark_all(shown.above.iter_mut().chain(&mut shown.beside));
     let clicked = state.clicked.get();
-    let pressed = tree.pressed();
+    let pressed = content::pressed(tree);
     let held = |bound: &[(WidgetId, Bound)]| {
         (bound.iter())
             .any(|(id, bound)| Some(*id) == clicked || Some(*id) == pressed && bound.holds())
@@ -365,15 +366,24 @@ pub(crate) fn refresh(
             (&state.above, &mut shown.above, &last.above),
             (&state.beside, &mut shown.beside, &last.beside),
         ] {
-            if held(bound) && shown != last {
+            if shown == last {
+                continue;
+            }
+            let held = held(bound);
+            // A text half typed in a field of several lines keeps the field too; whatever
+            // ends the typing brings a round.
+            if held
+                || half_typed(tree, bound) && last.as_ref().map(blank) != shown.as_ref().map(blank)
+            {
                 shown.clone_from(last);
-                state.waits = true;
+                state.waits |= held;
             }
         }
     }
     let parts = Parts {
         above: shown.above.is_some(),
         picture: shown.picture.is_some(),
+        canvas: shown.canvas.is_some(),
         beside: shown.beside.is_some(),
         status: shown.status.is_some(),
     };
@@ -415,6 +425,7 @@ pub(crate) fn refresh(
         PictureView::set(&mut view, picture, name);
     });
     state.picture.1 = bound;
+    set_canvas(tree, state, texts, shown.canvas.as_ref(), turned);
     // Another language builds every row again: their texts are keys, equal in either.
     let language = session.language();
     content::set_language(language.clone());
@@ -488,12 +499,56 @@ pub(crate) fn refresh(
     state.field.set(field.filter(there));
 }
 
+/// The canvas of the window brought to `shown`: the same part keeps its widget, put away while none
+/// shows; another part, or another tab without one (`turned`), ends it.
+fn set_canvas(
+    tree: &mut impl Tree,
+    state: &mut State,
+    texts: &Texts,
+    shown: Option<&PanelCanvas>,
+    turned: bool,
+) {
+    let now = shown.map(|shown| {
+        (
+            Bound::from(ViewBound::Canvas(shown.key)),
+            content::text(texts, &shown.name),
+        )
+    });
+    let same = match (&state.canvas, &now) {
+        (Some((_, was)), Some((now, _))) => was == now,
+        (Some(_), None) => !turned,
+        (None, now) => now.is_none(),
+    };
+    if !same {
+        let canvas = (shown.zip(now.as_ref())).map(|(shown, (_, name))| {
+            NewWidget::new(CanvasView::new(shown, name.clone())).erased()
+        });
+        let id = canvas.as_ref().map(NewWidget::id);
+        tree.edit(ROOT, |mut root| PanelRoot::set_canvas(&mut root, canvas));
+        state.canvas = id.zip(now.map(|(bound, _)| bound));
+    } else if let (Some((id, _)), Some((_, name)), Some(shown)) = (&state.canvas, now, shown) {
+        tree.edit_id(*id, |mut canvas| {
+            CanvasView::set(&mut canvas.downcast(), shown.ratio, name);
+        });
+    }
+}
+
+/// The canvas of the window, if it has one.
+pub(crate) fn canvases(state: &State) -> Option<WidgetId> {
+    state.canvas.as_ref().map(|(id, _)| *id)
+}
+
 /// When the window is to be refreshed with no event, as [`crate::frame::wake`]: a press let go off its
 /// control runs nothing that would refresh it. At once where the color picker's first field is yet to
 /// take the focus: nothing else brings a round before the first key, which would go nowhere.
 pub(crate) fn wake(state: &State, now: Instant) -> Option<Instant> {
-    let focus = state.picker.waits().then_some(now);
+    let focus = (state.picker.waits() || state.ran).then_some(now);
     focus.or_else(|| state.waits.then(|| now + EVERY))
+}
+
+/// Whether a text is half typed in a field of several lines among `bound`.
+fn half_typed(tree: &impl Tree, bound: &[(WidgetId, Bound)]) -> bool {
+    (bound.iter()).any(|(id, bound)| LinesOf::is(bound) && typed_into(tree, *id))
 }
 
 /// The shown texts of `old` changed to `new` set in place; `false`
@@ -571,7 +626,9 @@ impl State {
     pub(crate) fn bound(&self) -> impl Iterator<Item = (WidgetId, &Bound)> {
         let picture = (self.picture.1.iter()).map(|bound| (self.picture.0, bound));
         let rows = self.above.iter().chain(&self.beside);
-        picture.chain(rows.map(|(widget, bound)| (*widget, bound)))
+        let canvas = self.canvas.iter();
+        let others = canvas.chain(rows).map(|(widget, bound)| (*widget, bound));
+        picture.chain(others)
     }
 
     /// The focus left the field `widget`.
@@ -589,7 +646,7 @@ pub(crate) fn takes_key(state: &State, chord: Chord) -> Option<WidgetId> {
         let mut bound = state.bound();
         bound.any(|(id, bound)| id == *field && matches!(bound, Bound::Entry { .. }))
     };
-    let field = state.field.get().filter(|_| opens_list(chord));
+    let field = state.field.get().filter(|_| crate::keys::opens_list(chord));
     field.filter(entry)
 }
 
@@ -606,7 +663,7 @@ pub(crate) fn gives_key(
     state.field.get()?;
     (crate::keys::of(event).filter(|(chord, _)| takes_key(state, *chord).is_some()))
         .or_else(|| stepped(of_field(state.bound(), state.field.get()), event))
-        .or_else(|| field_chord(event, bound, ifpdf_view_commands::Platform::current()))
+        .or_else(|| field_chord(event, bound, ifpdf_ui::press::Platform::current()))
 }
 
 /// What a step of the number of the field in use runs, by [`step_in`].
@@ -638,7 +695,7 @@ pub(crate) fn typing(tree: &impl Tree, state: &State) -> bool {
 
 /// What the hands do in the window, by the rule of [`crate::frame::hands`].
 pub(crate) fn hands(tree: &impl Tree, state: &State) -> Hands {
-    if tree.pressed().is_some() {
+    if content::pressed(tree).is_some() {
         return Hands::Pressing;
     }
     let mut fields = state.bound().filter(|(_, bound)| takes_hands(bound));
@@ -691,7 +748,7 @@ fn asked_of(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Inp
     if let Some(Closed(run)) = action.downcast_ref() {
         // The row has the focus again, and is told as one an arrow leads to.
         state.going.set(state.menu.closed());
-        return run.clone().map(Input::Run);
+        return run.as_ref().and_then(run_of).cloned().map(Input::Run);
     }
     let bound = (state.bound())
         .find(|(id, _)| *id == widget)
@@ -703,15 +760,19 @@ fn asked_of(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Inp
             own_window: true,
             done: *action.downcast().ok()?,
         }),
+        bound if ViewBound::is_canvas(&bound) => {
+            let CanvasRun(run) = *action.downcast().ok()?;
+            Some(Input::Run(run))
+        }
         Bound::Run(run) | Bound::Twice { run, .. } => Some(Input::Run(run)),
-        Bound::Slide(run, key, max) => match *action.downcast::<NavigatorAct>().ok()? {
-            NavigatorAct::Slide(at) => content::with_number(run, key, at * max).map(Input::Run),
-            _ => None,
-        },
-        Bound::Rail(run, key, range) => match *action.downcast::<NavigatorAct>().ok()? {
-            NavigatorAct::Slide(at) => content::railed(run, key, range, at).map(Input::Run),
-            _ => None,
-        },
+        Bound::Slide(run, key, max) => {
+            let Slid(at) = *action.downcast().ok()?;
+            content::with_number(run, key, at * max).map(Input::Run)
+        }
+        Bound::Rail(run, key, range) => {
+            let Slid(at) = *action.downcast().ok()?;
+            content::railed(run, key, range, at).map(Input::Run)
+        }
         Bound::Graph(marks) => {
             let act = action.downcast::<GraphAct>().ok()?;
             let (run, key) = marks.into_iter().nth(act.mark)?;
@@ -730,22 +791,22 @@ fn asked_of(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Inp
                 }
             }
         }
-        Bound::Entry { .. } => match *action.downcast::<ZoomAct>().ok()? {
-            ZoomAct::Entered(text) => asked_by(typed_run(bound, &text, false)),
-            ZoomAct::Left(text) => {
+        Bound::Entry { .. } => match *action.downcast::<ComboAct>().ok()? {
+            ComboAct::Entered(text) => asked_by(typed_run(bound, &text, false)),
+            ComboAct::Left(text) => {
                 state.left(widget);
                 asked_by(typed_run(bound, &text?, true))
             }
-            ZoomAct::List(run) => Some(Input::Run(run)),
-            ZoomAct::Focused => {
+            ComboAct::List(run) => run_of(&run).cloned().map(Input::Run),
+            ComboAct::Focused => {
                 state.field.set(Some(widget));
                 None
             }
-            ZoomAct::Escape | ZoomAct::Pressed => None,
+            ComboAct::Escape | ComboAct::Pressed => None,
         },
-        Bound::Pick => match *action.downcast::<ZoomAct>().ok()? {
-            ZoomAct::List(run) => Some(Input::Run(run)),
-            ZoomAct::Focused => {
+        Bound::Pick => match *action.downcast::<ComboAct>().ok()? {
+            ComboAct::List(run) => run_of(&run).cloned().map(Input::Run),
+            ComboAct::Focused => {
                 if state.given_back.take() != Some(widget) {
                     state.focused.set(Some(widget));
                 }
@@ -753,9 +814,9 @@ fn asked_of(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Inp
             }
             _ => None,
         },
-        Bound::Split(face) => match *action.downcast::<ZoomAct>().ok()? {
-            ZoomAct::List(run) => Some(Input::Run(run)),
-            ZoomAct::Pressed => Some(Input::Run(face)),
+        Bound::Split(face) => match *action.downcast::<ComboAct>().ok()? {
+            ComboAct::List(run) => run_of(&run).cloned().map(Input::Run),
+            ComboAct::Pressed => Some(Input::Run(face)),
             _ => None,
         },
         Bound::Row {
@@ -802,7 +863,7 @@ fn asked_of(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Inp
             (state.second).clicked(run.as_ref().filter(|_| context.is_none()));
             match context {
                 Some(context) => Some(Input::Run(context)),
-                None => content::clicked(click, run, tree, (eye, fold)),
+                None => content::clicked(click, run, tree, (eye, fold)).map(Input::from),
             }
         }
         Bound::Swatch(run) if run.id == MARK_PICKER => {
@@ -822,155 +883,6 @@ fn asked_of(state: &State, widget: WidgetId, action: ErasedAction) -> Option<Inp
         }
         Bound::Swatch(run) => Some(Input::Run(run)),
         _ => None,
-    }
-}
-
-impl PanelRoot {
-    /// Gives the places of the parts left out to the others.
-    fn set_parts(this: &mut WidgetMut<'_, Self>, parts: Parts) {
-        if this.widget.parts != parts {
-            this.widget.parts = parts;
-            this.ctx.request_layout();
-        }
-    }
-}
-
-impl Widget for PanelRoot {
-    type Action = PressedAgain;
-
-    fn on_action(
-        &mut self,
-        ctx: &mut ActionCtx<'_>,
-        _props: &mut PropertiesMut<'_>,
-        action: &ErasedAction,
-        source: WidgetId,
-    ) {
-        hold_click(&self.clicked, ctx, action, source);
-    }
-
-    fn on_text_event(
-        &mut self,
-        ctx: &mut EventCtx<'_>,
-        _props: &mut PropertiesMut<'_>,
-        event: &TextEvent,
-    ) {
-        escaped(ctx, event, &self.noted);
-    }
-
-    fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
-        ctx.register_child(&mut self.above);
-        ctx.register_child(&mut self.picture);
-        ctx.register_child(&mut self.beside);
-        ctx.register_child(&mut self.status);
-    }
-
-    fn measure(
-        &mut self,
-        _ctx: &mut MeasureCtx<'_>,
-        _props: &PropertiesRef<'_>,
-        _axis: Axis,
-        len_req: LenReq,
-        _cross_length: Option<Length>,
-    ) -> Length {
-        match len_req {
-            LenReq::FitContent(space) => space,
-            _ => 0.0.px(),
-        }
-    }
-
-    fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
-        let parts = self.parts;
-        ctx.set_stashed(&mut self.above, !parts.above);
-        ctx.set_stashed(&mut self.picture, !parts.picture);
-        ctx.set_stashed(&mut self.beside, !parts.beside);
-        ctx.set_stashed(&mut self.status, !parts.status);
-        let top = if parts.above { TOP } else { 0.0 };
-        let status = if parts.status { STATUS } else { 0.0 };
-        let middle = (size.height - top - status).max(0.0);
-        let column = match parts {
-            Parts { beside: false, .. } => 0.0,
-            Parts { picture: false, .. } => size.width,
-            _ => COLUMN.min(size.width),
-        };
-        let picture = (size.width - column).max(0.0);
-        if parts.above {
-            ctx.run_layout(&mut self.above, Size::new(size.width, top));
-            ctx.place_child(&mut self.above, Point::ORIGIN);
-        }
-        if parts.picture {
-            ctx.run_layout(&mut self.picture, Size::new(picture, middle));
-            ctx.place_child(&mut self.picture, Point::new(0.0, top));
-        }
-        if parts.beside {
-            ctx.run_layout(&mut self.beside, Size::new(column, middle));
-            ctx.place_child(&mut self.beside, Point::new(picture, top));
-        }
-        if parts.status {
-            ctx.run_layout(&mut self.status, Size::new(size.width, status));
-            ctx.place_child(&mut self.status, Point::new(0.0, top + middle));
-        }
-        let place = Rect::from_origin_size((picture, top), (column, middle));
-        let beside = parts.beside.then(|| (self.beside.id(), place));
-        self.pointer.placed(ctx, beside.into_iter().collect());
-    }
-
-    fn paint(
-        &mut self,
-        ctx: &mut PaintCtx<'_>,
-        _props: &PropertiesRef<'_>,
-        painter: &mut Painter<'_>,
-    ) {
-        painter.fill_rect(ctx.content_box(), WINDOW);
-    }
-
-    fn as_subwindow(&mut self) -> Option<&mut dyn Subwindow> {
-        Some(self)
-    }
-
-    fn find_widget_under_pointer<'c>(
-        &'c self,
-        ctx: QueryCtx<'c>,
-        pos: Point,
-    ) -> Option<WidgetRef<'c, dyn Widget>> {
-        if self.second.hides() {
-            return None;
-        }
-        find_widget_under_pointer(self, ctx, pos)
-    }
-
-    fn accessibility_role(&self) -> Role {
-        Role::GenericContainer
-    }
-
-    fn accessibility(&mut self, _: &mut AccessCtx<'_>, _: &PropertiesRef<'_>, _: &mut Node) {}
-
-    fn children_ids(&self) -> ChildrenIds {
-        ChildrenIds::from_slice(&[
-            self.above.id(),
-            self.picture.id(),
-            self.beside.id(),
-            self.status.id(),
-        ])
-    }
-
-    fn make_trace_span(&self, id: WidgetId) -> Span {
-        trace_span!("PanelRoot", id = id.trace())
-    }
-}
-
-/// Sees the second press of a double click on a row before the widget now under the pointer
-/// ([`SecondPress`]).
-impl Subwindow for PanelRoot {
-    fn capture_pointer_event(
-        &mut self,
-        ctx: &mut EventCtx<'_>,
-        _props: &mut PropertiesMut<'_>,
-        event: &PointerEvent,
-    ) {
-        self.pointer.capture(ctx, event);
-        if let Some(again) = self.second.capture(event) {
-            ctx.submit_action::<PressedAgain>(again);
-        }
     }
 }
 
@@ -1846,6 +1758,111 @@ mod tests {
         (bench.shell.try_run(bench.window, off)).expect("it is switched off");
         let mut own = bench.panel_window(acme::PANEL).expect("not closed yet");
         assert_eq!(own.closing(), Ok(None));
+    }
+
+    /// in a panel's own window a field called up by a button that has the focus takes it,
+    /// the caret behind the text; with an item more it has it still, and a text half typed stands. That
+    /// runs in the window it was typed for as another tab is shown, and in its own as the language
+    /// changes.
+    #[test]
+    fn a_field_of_several_lines_in_a_panels_own_window() {
+        use crate::testing::acme::{Beside, PAINT, Says, registrar_with, swatch};
+        use crate::widgets::amount::Typed;
+        use crate::widgets::text_edit::TextEdit;
+        use ifpdf_view_extension as wire;
+
+        let plain = |text: &str| wire::Text::Plain(text.to_string());
+        // A text that ran is seen by the color of the swatch 0 in the window it ran in.
+        let ran = [7, 8, 9];
+        let lines = || wire::Content::Lines {
+            label: plain("Remark"),
+            value: "one".to_string(),
+            run: wire::Invocation {
+                id: PAINT.to_string(),
+                settings: paint(0, ran).settings,
+            },
+            key: "text".to_string(),
+            focus: true,
+        };
+        let button = |n: usize| wire::Content::Button {
+            label: plain("Button"),
+            run: wire::Invocation {
+                id: PAINT.to_string(),
+                settings: paint(n, [0; 3]).settings,
+            },
+            enabled: true,
+            tip: None,
+        };
+        let shows = |beside: &Beside, items: Vec<wire::Content>| {
+            *beside.lock().expect("whole") = Some(items);
+        };
+        // The text area of the field with the text in it, and the widget that has the focus.
+        let at = |bench: &mut Bench| {
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let (harness, state) = own.parts();
+            let is = |bound: &Bound| matches!(bound, Bound::Field { many: true, .. });
+            let field = (state.beside.iter()).find_map(|(id, bound)| is(bound).then_some(*id));
+            let area = field.map(|field| {
+                let field = harness.get_widget_with_id(field);
+                let area = field.downcast::<Typed>().expect("a field").inner().area();
+                let text = harness.get_widget_with_id(area);
+                let text = text.downcast::<TextEdit>().expect("a text").inner().text();
+                (area, text)
+            });
+            (area, harness.focused_widget_id())
+        };
+        let opened = || {
+            let beside = Beside::default();
+            shows(&beside, vec![swatch(0), button(5)]);
+            let (registrar, _) = registrar_with(Says::default(), Arc::clone(&beside));
+            let render = Arc::new(crate::view::tests::Stub);
+            let mut bench: Bench = bench_at("Acme", registrar, render, (900, 600), 1.0, None);
+            bench.run(acme::WINDOW, json!({}));
+            let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+            let (_, state) = own.parts();
+            let is = |bound: &Bound| matches!(bound, Bound::Run(run) if *run == paint(5, [0; 3]));
+            let caller = (state.beside.iter()).find_map(|(id, bound)| is(bound).then_some(*id));
+            let (harness, _) = own.parts();
+            assert!(harness.render_root().focus_on(caller));
+            shows(&beside, vec![swatch(0), button(5), lines()]);
+            own.key(Key::Space);
+            (bench, beside)
+        };
+
+        let (mut bench, beside) = opened();
+        let (field, focused) = at(&mut bench);
+        let (called, _) = field.expect("the field");
+        assert_eq!(focused, Some(called), "called up");
+        shows(&beside, vec![swatch(0), button(6), button(5), lines()]);
+        bench.settle();
+        let (field, focused) = at(&mut bench);
+        let (area, _) = field.expect("the field");
+        assert_ne!(area, called, "made anew");
+        assert_eq!(focused, Some(area), "it has the focus still");
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        own.type_text("X");
+        shows(&beside, vec![swatch(0), button(5), lines()]);
+        bench.settle();
+        let typed = (Some((area, "oneX".to_string())), Some(area));
+        assert_eq!(at(&mut bench), typed, "half typed");
+
+        let one = bench.window();
+        assert_eq!(color(&bench, one, 0), acme::BLUE);
+        let two = bench.shell.session_mut().open_tab(one);
+        assert!(bench.shell.session_mut().turn(two));
+        bench.settle();
+        assert_eq!(bench.window(), two);
+        let colors = [one, two].map(|window| color(&bench, window, 0));
+        assert_eq!(colors, [ran, acme::BLUE], "the window it was typed for");
+        let (field, _) = at(&mut bench);
+        assert_eq!(field.expect("the field").1, "one");
+
+        let (mut bench, _) = opened();
+        let mut own = bench.panel_window(acme::PANEL).expect("it is open");
+        own.type_text("X");
+        assert_eq!(color(&bench, bench.window(), 0), acme::BLUE);
+        bench.run("app.language", json!({ "language": "ru" }));
+        assert_eq!(color(&bench, bench.window(), 0), ran, "the language");
     }
 
     /// in a panel's own window a button pressed after a number was typed runs at its

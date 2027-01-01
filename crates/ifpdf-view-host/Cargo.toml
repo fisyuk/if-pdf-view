@@ -9,8 +9,9 @@ license.workspace = true
 [dependencies]
 sha2 = { workspace = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-# The plain sync of a write on a network folder (`disk::sync`).
+[target.'cfg(unix)'.dependencies]
+# The plain sync of a write on a network folder (`disk::sync`); the opening of a neighbor that follows
+# no link (`neighbors::open`).
 rustix = { workspace = true, features = ["fs"] }
 
 [features]

@@ -36,7 +36,7 @@ pub const METER_LIVE: &str = "meter.live";
 /// What a press measures.
 pub const METER_MODE: &str = "meter.mode";
 /// The toolbar's group Measure, View's own number of it (held equal in View).
-pub const MEASURE_GROUP: u16 = 2;
+pub const MEASURE_GROUP: u16 = ToolbarPlace::measure().group;
 
 /// The Inkspector's icon, and its pointer's picture: an eyedropper, its tip at the
 /// bottom left (3, 21), a tube, a collar, a bulb at the top right.
@@ -663,12 +663,7 @@ impl Guest for Inkspector {
                 id: METER.to_string(),
                 chord: None,
                 icon: Icon(METER_ICON.to_string()),
-                toolbar: Some(ToolbarPlace {
-                    group: MEASURE_GROUP,
-                    order: 0,
-                    apart: false,
-                    yields: 0,
-                }),
+                toolbar: Some(ToolbarPlace::measure()),
                 shape: PointerShape::Eyedropper,
                 aim: true,
                 twice: None,

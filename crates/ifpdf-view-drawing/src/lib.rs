@@ -20,9 +20,10 @@
 //!
 //!
 //!
-//! - G1, the screen fence: only the Window crate `ifpdf-view` depends, in any way, on the
-//!   toolkit, windowing, graphics, accessibility and menu packages (`masonry*`, `winit`, `wgpu`,
-//!   `vello*`, `muda`, `accesskit*`); every other crate builds and tests with no display.
+//! - G1, the screen fence: only the crates of the window, `ifpdf-view` and `ifpdf-window`, of the page,
+//!   `ifpdf-page`, and of the look with its widgets, `ifpdf-ui`, depend, in any way, on the toolkit,
+//!   windowing, graphics, accessibility and menu packages (`masonry*`, `winit`, `wgpu`, `vello*`,
+//!   `muda`, `accesskit*`); every other crate builds and tests with no display.
 //! - G2, the contract stands alone: `ifpdf-view-host` depends on no engine crate and no other
 //!   crate of View.
 //! - G3, foreign types stay inside: no public item names a type of the toolkit, the graphics
@@ -67,6 +68,7 @@ use ifpdf_view_document::comments::{Comments, Stopped};
 use ifpdf_view_document::{ColorWalk, Document, FileInfo, WalkEnd, WalkStop};
 
 mod areas;
+mod channels;
 mod colors;
 mod comments;
 mod compose;
@@ -79,6 +81,7 @@ mod fills;
 mod finer;
 mod format;
 mod geometry;
+mod large;
 mod letters;
 mod light;
 mod lines;
@@ -87,6 +90,7 @@ mod overview;
 mod paints_out;
 mod passes;
 mod print;
+mod readers;
 mod screen;
 mod shift;
 mod store;
@@ -100,10 +104,13 @@ mod widths;
 mod wire;
 pub mod work;
 
+/// The most pixels a side of a page's raster the engine draws.
+pub use ifpdf_raster::MAX_SIDE;
+
 pub use areas::{AreaCell, AreaPlanes, Areas, area_layer, area_over, area_planes};
 pub use colors::{
     Conversion, OwnColor, PictureProfile, file_sha256, given, kept_intent, output_key,
-    output_profile, picked_tints, prepare, simulation_sha256,
+    output_profile, picked_tints, picture_sha256, plates_key, prepare, simulation_sha256,
 };
 pub use comments::{CommentArea, CommentLayer, MARGIN, comment_regions};
 pub use compose::{
@@ -141,17 +148,18 @@ pub use store::{
     TILE_DISK_BYTES, TILE_FORMAT, TileStore,
 };
 pub use tiles::{
-    AroundCall, CacheStats, Drawn, Dropped, FREED_AT_ONCE, GROUND_PIXELS, GROUND_SIDE, ImageFilter,
-    LayerChoice, LineWeight, MapCall, ObjectProfiles, PREVIEW_OPTIONS, Plate, PlatesRequest,
-    ROUGH_K, Ring, Samples, TILE_CACHE_BYTES, Tile, TileCache, TileKey, blocks, cells_area,
-    center_out, fetch, ground_ppi, in_map_call, in_memory, lacking, lacking_near, lookup,
-    quick_first, render_around, render_level, render_map, render_missing, tile_cells, tile_region,
+    AroundCall, CacheStats, Drawn, Drew, Dropped, FREED_AT_ONCE, GROUND_PIXELS, GROUND_SIDE,
+    ImageFilter, LayerChoice, LineWeight, MapCall, ObjectProfiles, PREVIEW_OPTIONS, Plate,
+    PlatesRequest, ROUGH_K, Ring, Samples, TILE_CACHE_BYTES, Tile, TileCache, TileKey, blocks,
+    cells_area, center_out, fetch, ground_ppi, in_map_call, in_memory, lacking, lacking_near,
+    lookup, quick_first, render_around, render_awaiting, render_level, render_map, render_missing,
+    tile_cells, tile_region,
 };
 pub use wide::WideColor;
 pub use widths::Widths;
 pub use wire::wire_mask;
 
-use colors::colors;
+use large::Large;
 use walk::{Walk, Walks};
 
 /// The side of a tile in device pixels: one grid in memory, on disk and in the surface; an
@@ -218,13 +226,22 @@ pub const KEPT_BYTES: u64 = 2 << 30;
 pub const CUT_PAGE_BYTES: u64 = 0;
 
 /// The engine's store of decoded page parts kept between the pictures of one document, the
-/// bound of its cut page records, the renders' `limits.cut_page_bytes` (`preview_options`), and
-/// for a window's store the walks of the document's pages; a clone shares the store. Empty for a
-/// file that is not a PDF.
+/// bound of its cut page records, the renders' `limits.cut_page_bytes` (`preview_options`), what an
+/// image of a marked page may take ([`large`]), and for a window's store the walks of the document's
+/// pages; a clone shares the store. Empty for a file that is not a PDF.
 #[derive(Clone)]
 pub struct Kept {
     store: Option<KeptDocument>,
     cut_page_bytes: u64,
+    /// The most bytes of one image of a marked page, never under the engine's own limit. A part of
+    /// the key an image is kept by, so it stays as it was made.
+    ///
+    image_bytes: u64,
+    /// The pages the engine refused for an image.
+    large: Arc<Large>,
+    /// Whether the one call this clone was made for goes under the raised limits: a page marked
+    /// while the call runs changes nothing in it. None outside a call, where the mark tells.
+    raised: Option<bool>,
     /// The holder of the pages' walks; none in a
     /// store that is not a window's, whose tiles are read and never shown.
     walks: Option<Arc<Walks<Painted>>>,
@@ -233,6 +250,9 @@ pub struct Kept {
     /// The renders' `limits.memory`, a tight one in place of the engine's own.
     #[cfg(test)]
     memory: Option<u64>,
+    /// The engine's own `limits.image_bytes`, a small one in its place.
+    #[cfg(test)]
+    engine_images: Option<u64>,
 }
 
 /// The walk of a page as a window holds it: while it lives, every taker of the page finds it.
@@ -286,15 +306,21 @@ impl Kept {
     }
 
     /// A store for `document` holding at most `bytes`, each cut page record kept only up to
-    /// `cut_page_bytes` (a window's store: [`CUT_PAGE_BYTES`]).
+    /// `cut_page_bytes` (a window's store: [`CUT_PAGE_BYTES`]). An image of a marked page may take all
+    /// of it: one decoded whole that does not fit its store is decoded by every call.
     pub fn with_cut_pages(document: &Document, bytes: u64, cut_page_bytes: u64) -> Kept {
         Kept {
             store: (document.engine()).map(|engine| KeptDocument::new(engine.clone(), bytes)),
             cut_page_bytes,
+            image_bytes: bytes.max(Limits::default().image_bytes),
+            large: Arc::default(),
+            raised: None,
             walks: Some(Arc::new(Walks::new())),
             shares: false,
             #[cfg(test)]
             memory: None,
+            #[cfg(test)]
+            engine_images: None,
         }
     }
 
@@ -305,6 +331,29 @@ impl Kept {
             shares: true,
             ..self
         }
+    }
+
+    /// The store with `of`'s limit on an image in place of its own: what the window draws is drawn
+    /// in small too.
+    pub fn with_image_limit_of(self, of: &Kept) -> Kept {
+        Kept {
+            image_bytes: of.image_bytes,
+            ..self
+        }
+    }
+
+    /// How far an image of a marked page may go past the engine's own limit, bytes.
+    fn more_image_bytes(&self) -> u64 {
+        #[cfg(not(test))]
+        let engine = Limits::default().image_bytes;
+        #[cfg(test)]
+        let engine = (self.engine_images).unwrap_or(Limits::default().image_bytes);
+        self.image_bytes.saturating_sub(engine)
+    }
+
+    /// Whether a call of `page` goes under the raised limits.
+    fn raises(&self, page: usize) -> bool {
+        self.raised.unwrap_or_else(|| self.large.marked(page))
     }
 
     /// The engine's counters of the store; none for a file that is not a PDF.
@@ -418,11 +467,30 @@ impl Kept {
         self.counted().redone
     }
 
+    /// Whether a call of `page` has the program's turn for a decode of an image over the engine's
+    /// limit ([`large`]): stopped, it would leave nothing of it.
+    pub fn has_turn(&self, page: usize) -> bool {
+        self.large.has_turn(page)
+    }
+
+    /// The store's counters that tell of an image over the engine's limit.
+    fn counts(&self) -> large::Counts {
+        let cleared = self.large.cleared();
+        let stats = self.counted();
+        large::Counts {
+            held: stats.held,
+            evicted: stats.evicted,
+            resumed: stats.resumed,
+            page_hits: stats.page_hits,
+            cleared,
+        }
+    }
+
     /// Drops every entry of the store and the walk kept for the tiles; one that a
     /// window holds stays, and is counted.
     pub fn clear(&self) {
         if let Some(kept) = &self.store {
-            kept.clear();
+            self.large.clears(|| kept.clear());
         }
         if let Some(walks) = &self.walks {
             walks.clear();
@@ -444,6 +512,9 @@ impl Kept {
             prepared_hits: stats.prepared_hits,
             prepared_held: stats.prepared_held,
             cut_pages_dropped: stats.cut_pages_dropped,
+            image_misses: stats.image_misses,
+            resumed: stats.resumed,
+            alone: self.large.alone(),
         }
     }
 }
@@ -463,6 +534,13 @@ pub struct KeptCounts {
     pub prepared_held: u64,
     /// The cut page records not kept, over the store's bound.
     pub cut_pages_dropped: u64,
+    /// The looks for an image that found no record of it.
+    pub image_misses: u64,
+    /// The images drawn by the index of a Flate stream in place of a record.
+    pub resumed: u64,
+    /// The calls of pages with an image over the engine's limit that went one at a time
+    /// ([`large`]): View's own count.
+    pub alone: u64,
 }
 
 impl fmt::Debug for Kept {
@@ -793,6 +871,7 @@ fn finished(
 ///
 ///
 ///
+///
 #[derive(Clone, Copy, Debug, Default)]
 pub struct EngineRender;
 
@@ -809,7 +888,8 @@ impl Render for EngineRender {
         request: &PlatesRequest,
     ) -> Result<(Vec<Tile>, PageNotes), DrawError> {
         if let Some(file) = document.format() {
-            let tiles = format::plates(document, file.as_ref(), request)?;
+            let mut tiles = format::plates(document, file.as_ref(), request)?;
+            give_channels(document, &mut tiles)?;
             return Ok((tiles, PageNotes::default()));
         }
         spot_tries(&REFUSED, document.hash(), request, |request| {
@@ -831,27 +911,36 @@ impl Render for EngineRender {
         if shown.black {
             return Ok(alone_in_black(tile, shown));
         }
-        let colors = colors(document)?;
+        let picture = colors::picture(document)?;
         let plates = laid_plates(tile, shown);
-        // What each spot ink is shown by: its own color, else that of its CMYK.
+        // By all the plates of the tile: an ink hidden, or empty here, keeps its channel.
+        let channels = picture.channels(&tile.plates);
+        let channel = |plate: &Plate| {
+            let mut of = channels
+                .iter()
+                .filter(|(at, _)| (tile.plates.get(*at)).is_some_and(|of| std::ptr::eq(of, plate)));
+            of.next().map(|(_, further)| further.channel)
+        };
+        // What each other spot ink is shown by: its own color, else that of its CMYK.
         let tables = (plates.iter())
             .map(|plate| match (plate.own(), plate.equivalent) {
-                _ if process(plate) => Ok(None),
+                _ if process(plate) || channel(plate).is_some() => Ok(None),
                 (Some(own), _) => Ok(Some(own.clone())),
-                (None, Some(equivalent)) => colors.table(equivalent).map(Some),
+                (None, Some(equivalent)) => picture.table(equivalent).map(Some),
                 (None, None) => Ok(None),
             })
             .collect::<Result<Vec<_>, _>>()?;
         let show: Vec<Show<'_>> = (plates.iter().zip(&tables))
-            .map(|(plate, table)| match table {
-                Some(table) => Show::Colour(table.table()),
-                None if process(plate) => Show::Process,
+            .map(|(plate, table)| match (table, channel(plate)) {
+                (_, Some(channel)) => Show::Channel(channel),
+                (Some(table), None) => Show::Colour(table.table()),
+                (None, None) if process(plate) => Show::Process,
                 // A spot ink without either has no color to show.
-                None => Show::Hidden,
+                (None, None) => Show::Hidden,
             })
             .collect();
         let mut wide = vec![0; tile.region.width as usize * tile.region.height as usize * 4];
-        (colors.screen)
+        (picture.screen)
             .compose(&engine_plates(tile, &plates), &show, &mut wide)
             .map_err(preview_error)?;
         let picked = (shown.inks.iter())
@@ -865,7 +954,7 @@ impl Render for EngineRender {
     }
 
     fn tints(&self, document: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
-        colors(document)?.table(equivalent)
+        colors::picture(document)?.table(equivalent)
     }
 
     fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
@@ -938,10 +1027,14 @@ impl Render for EngineRender {
     }
 }
 
-/// A plates call's failure, the spot ceiling's refusal apart.
+/// A plates call's failure, apart the refusals after which a page is asked once more: the spot
+/// ceiling's and a limit on one image's ([`large`]).
 enum Failure {
     /// The engine's refusal `spots`: the page's spot planes exceed the request's ceiling.
     Spots(DrawError),
+    /// The engine's refusal `image_bytes` or `codec_memory`, and the least bytes the image takes
+    /// decoded.
+    Image(DrawError, u64),
     Other(DrawError),
 }
 
@@ -949,13 +1042,24 @@ impl Failure {
     fn of_engine(error: ifpdf_render::Error) -> Failure {
         match error {
             ifpdf_render::Error::Limit { what: "spots", .. } => Failure::Spots(engine_error(error)),
+            ifpdf_render::Error::Limit {
+                what: "image_bytes",
+                need,
+                ..
+            } => Failure::Image(engine_error(error), need),
+            // At most the planes, four bytes a sample of one: an eighth is under the image's size.
+            ifpdf_render::Error::Limit {
+                what: "codec_memory",
+                need,
+                ..
+            } => Failure::Image(engine_error(error), need / 8),
             error => Failure::Other(engine_error(error)),
         }
     }
 
     fn error(self) -> DrawError {
         match self {
-            Failure::Spots(error) | Failure::Other(error) => error,
+            Failure::Spots(error) | Failure::Image(error, _) | Failure::Other(error) => error,
         }
     }
 }
@@ -1068,13 +1172,72 @@ impl EngineRender {
             .map_err(Failure::error)
     }
 
-    /// One plates call: at `threads` threads, or with `None` at the budget's grant, where it may
-    /// go in strips ([`strips`], [`work::with_strips`]).
+    /// A plates call: at `threads` threads, or with `None` at the budget's grant, where it may
+    /// go in strips ([`strips`], [`work::with_strips`]). A page the engine refuses for the size of an
+    /// image is marked in the request's store and asked once more under the limits of that store, and
+    /// at once under them from then on. Every other page keeps
+    /// the engine's own: with `image_bytes` the plan of its passes changes, with `memory` what it may
+    /// take. A call under the raised limits goes alone, unless the store is known to hold what it
+    /// draws ([`large`]); it has the turn before it takes its threads.
     fn plates_at(
         &self,
         document: &Document,
         request: &PlatesRequest,
         threads: Option<usize>,
+    ) -> Result<(Vec<Tile>, PageNotes), Failure> {
+        let Some(kept) = &request.kept else {
+            return self.plates_asked(document, request, threads, false);
+        };
+        let ask = |raised, alone| {
+            let kept = Kept {
+                raised: Some(raised),
+                ..kept.clone()
+            };
+            let request = PlatesRequest {
+                kept: Some(kept),
+                ..request.clone()
+            };
+            self.plates_asked(document, &request, threads, alone)
+        };
+        if !kept.large.marked(request.page) {
+            match ask(false, false) {
+                Err(Failure::Image(error, size)) if kept.more_image_bytes() > 0 => {
+                    if kept.large.mark(request.page, size) {
+                        tracing::info!(
+                            page = request.page,
+                            size,
+                            %error,
+                            "an image over the engine's limit: the store's from now on"
+                        );
+                    }
+                }
+                result => return result,
+            }
+        }
+        let call = large::Call {
+            page: request.page,
+            drawn: &request.drawn,
+            region: request.region,
+            raster: self.raster(document, request.page, request.ppi)?,
+        };
+        let counts = || kept.counts();
+        let alone = (kept.large).wait(&call, &large::TURN, counts, &request.cancel)?;
+        let begun = counts();
+        let answer = ask(true, alone.is_some());
+        // Before the turn is given back, or the next one would know nothing.
+        kept.large.tell(&call, begun, counts(), answer.is_ok());
+        drop(alone);
+        answer
+    }
+
+    /// One plates call under the limits its store tells ([`Self::plates_at`]), in one piece where it
+    /// goes `alone`.
+    fn plates_asked(
+        &self,
+        document: &Document,
+        request: &PlatesRequest,
+        threads: Option<usize>,
+        alone: bool,
     ) -> Result<(Vec<Tile>, PageNotes), Failure> {
         // A picture of one profile never goes under the key of another.
         if request.drawn.output != output_key(document) {
@@ -1136,7 +1299,8 @@ impl EngineRender {
             }
             None => {
                 grant = budget.call(budget.threads(), &request.cancel);
-                let parts = strips::cut(region, work::strips_most(), grant.threads());
+                let most = if alone { 1 } else { work::strips_most() };
+                let parts = strips::cut(region, most, grant.threads());
                 let (drawn, strips) = strips::run(
                     region,
                     &parts,
@@ -1176,8 +1340,8 @@ impl EngineRender {
     ) -> Result<(Vec<Tile>, PageNotes), Failure> {
         let cells = tile_cells(region, raster)?;
         let region = asked_region(request, walk.is_some(), region, raster);
-        let colors = colors(document)?;
-        let options = request_options(document, request, region, &colors.profiles, threads)?;
+        let profiles = colors::plates(document)?;
+        let options = request_options(document, request, region, &profiles, threads)?;
         let preview = ifpdf_preview::preview_plates_max_k(
             engine_of(document)?,
             page,
@@ -1343,7 +1507,7 @@ fn walk_key(
     paints_out: &PaintsOut,
 ) -> walk::Key {
     let lines = document.made().is_some_and(|made| made.lines);
-    let output = lines.then(|| output_key(document)).flatten();
+    let output = lines.then(|| plates_key(document)).flatten();
     let media = document.shows_media();
     (page, layers.clone(), output, media, paints_out.clone())
 }
@@ -1388,11 +1552,12 @@ fn give_own(
     threads: usize,
     tiles: &mut [Tile],
 ) -> Result<PageNotes, Failure> {
-    let colors = colors(document)?;
-    let options = request_options(document, request, request.region, &colors.profiles, threads)?;
+    let (profiles, picture) = (colors::plates(document)?, colors::picture(document)?);
+    let options = request_options(document, request, request.region, &profiles, threads)?;
     let engine = engine_of(document)?;
-    let mut given =
-        ifpdf_preview::spot_colours(engine, page, &options).map_err(Failure::of_engine)?;
+    // For a link of CMYK it is `ifpdf_preview`'s own call for a page's inks.
+    let screen = &picture.screen;
+    let mut given = (screen.spot_colours(engine, page, &options)).map_err(Failure::of_engine)?;
     let own: Vec<Option<OwnColor>> = (given.colours.into_iter())
         .map(|(_, color)| color.map(OwnColor::new))
         .collect();
@@ -1417,6 +1582,9 @@ fn give_own(
     (given.warnings).retain(|warning| {
         warning.code != ifpdf_preview::NO_EQUIVALENT || !shown.next().unwrap_or(false)
     });
+    // Only now: the warnings are told by the engine's answers, a channel's too, for a tile taken over
+    // brings the file's notes and a page says the same whichever way it came.
+    give_channels(document, tiles)?;
     Ok(PageNotes::of_engine(
         &given.warnings,
         |id| notes::layer_name(engine, id),
@@ -1424,6 +1592,23 @@ fn give_own(
         &Default::default(),
         &Default::default(),
     ))
+}
+
+/// Gives the plates of `tiles` that are channels of a given profile the tones of the channel alone in
+/// place of the color the file gives them: an ink's square is its pixel.
+fn give_channels(document: &Document, tiles: &mut [Tile]) -> Result<(), DrawError> {
+    if colors::picture_alone(document).is_none() {
+        return Ok(());
+    }
+    let picture = colors::picture(document)?;
+    for tile in tiles {
+        for (at, further) in picture.channels(&tile.plates) {
+            if let Some(plate) = tile.plates.get_mut(at) {
+                plate.set_own(Some(further.tones.clone()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The options of both engine calls of `request`, its plates in `region` and its inks' colors: they
@@ -1438,7 +1623,7 @@ fn request_options(
     let mut options = preview_options(
         (request.drawn.media, request.ppi),
         region,
-        request.kept.as_ref(),
+        (request.kept.as_ref()).map(|kept| (kept, kept.raises(request.page))),
         &request.cancel,
         profiles,
         threads,
@@ -1449,7 +1634,7 @@ fn request_options(
         ImageFilter::Off => ifpdf_render::ImageFilter::Off,
     };
     options.render.icc_cmyk = match request.drawn.profiles {
-        // An object with the output intent's profile keeps its numbers under a given one.
+        // An object with the output intent's profile keeps its numbers in plates by a given one.
         ObjectProfiles::Used => match kept_intent(document) {
             Some(own) => ifpdf_render::IccCmyk::listed([own]),
             None => ifpdf_render::IccCmyk::Convert,
@@ -1469,30 +1654,38 @@ fn request_options(
 }
 
 /// The options of a preview or its plates: `ppi` alone (no `resolution`), the limits of that
-/// ppi with the store's bound of its cut page records (with no store, the engine's default), the
-/// crop box, the region as the engine's window, the document's store, the request's own
-/// cancel flag (a clone that shares it), `threads` (the call's grant, at least 2, since a kept
-/// page record serves only renders with more than one thread), `profiles`, one value for all of a
-/// document's calls (links and the store compare sets by pointer), and black point compensation of
-/// the converted colors where the file's graphics state leaves it open: without it the shadows of RGB,
-/// Lab and ICC-based objects close.
+/// ppi with the store's bound of its cut page records (with no store, the engine's default) and, of
+/// a page told as marked, its limit on an image, `memory` raised by as much, for the engine takes the
+/// one out of the other; the crop box, the region as the engine's window, the document's store, the
+/// request's own cancel flag (a clone that shares it), `threads` (the call's grant, at least 2, since
+/// a kept page record serves only renders with more than one thread), `profiles`, one value for all
+/// of a document's calls (links and the store compare sets by pointer), and black point compensation
+/// of the converted colors where the file's graphics state leaves it open: without it the shadows of
+/// RGB, Lab and ICC-based objects close.
 fn preview_options(
     (media, ppi): (bool, u32),
     region: Region,
-    kept: Option<&Kept>,
+    kept: Option<(&Kept, bool)>,
     cancel: &Cancel,
     profiles: &Profiles,
     threads: usize,
 ) -> Result<PreviewOptions, DrawError> {
     let mut render = box_options(media, ppi);
     render.window = Some(window(region)?);
-    if let Some(kept) = kept {
-        render.kept = kept.store.clone();
-        render.limits.cut_page_bytes = kept.cut_page_bytes;
+    if let Some((kept, marked)) = kept {
+        let limits = &mut render.limits;
+        limits.cut_page_bytes = kept.cut_page_bytes;
         #[cfg(test)]
-        if let Some(memory) = kept.memory {
-            render.limits.memory = memory;
+        {
+            limits.memory = kept.memory.unwrap_or(limits.memory);
+            limits.image_bytes = kept.engine_images.unwrap_or(limits.image_bytes);
         }
+        if marked {
+            let more = kept.more_image_bytes();
+            limits.image_bytes = limits.image_bytes.saturating_add(more);
+            limits.memory = limits.memory.saturating_add(more);
+        }
+        render.kept = kept.store.clone();
     }
     render.cancel = cancel.clone();
     render.threads = threads;
@@ -1633,6 +1826,10 @@ mod tests {
     /// window's store's as given and `Kept::new`'s the engine's default (every record kept).
     /// Defect: the bound left out of the options, a constant used in place of the store's, or
     /// `Kept::new` given the windows' bound, so a search's store drops its cut records.
+    ///
+    ///
+    ///
+    ///
     #[test]
     fn preview_options_take_the_stores_cut_page_bound() {
         let document = crate::tiles::tests::document(0);
@@ -1642,11 +1839,11 @@ mod tests {
             width: 10,
             height: 10,
         };
-        let bound = |kept: &Kept| {
+        let limits = |kept: &Kept, marked: bool| {
             preview_options(
                 (false, 72),
                 region,
-                Some(kept),
+                Some((kept, marked)),
                 &Cancel::new(),
                 &Profiles::default(),
                 2,
@@ -1654,18 +1851,46 @@ mod tests {
             .expect("the region is a window")
             .render
             .limits
-            .cut_page_bytes
         };
         let window = Kept::with_cut_pages(&document, KEPT_BYTES, 0);
-        assert_eq!(bound(&window), 0, "a window's store");
+        assert_eq!(limits(&window, false).cut_page_bytes, 0, "a window's store");
         let search = Kept::new(&document, KEPT_BYTES);
-        assert_eq!(bound(&search), u64::MAX, "`Kept::new`");
+        let kept = limits(&search, false).cut_page_bytes;
+        assert_eq!(kept, u64::MAX, "`Kept::new`");
+
+        const GIB: u64 = 1 << 30;
+        let engine = Limits::default();
+        let both = |limits: Limits| (limits.image_bytes, limits.memory);
+        assert_eq!(both(limits(&window, false)), both(engine), "not marked");
+        let raised = (2 * GIB, engine.memory + GIB);
+        assert_eq!(both(limits(&window, true)), raised, "marked");
+        let small = Kept::with_cut_pages(&document, 64 << 20, 0);
+        assert_eq!(both(limits(&small, true)), both(engine), "a small store");
+        let small = small.with_image_limit_of(&window);
+        assert_eq!(
+            both(limits(&small, true)),
+            raised,
+            "with the window's limit"
+        );
     }
 
-    /// A page of one gray image of `side` × `side` samples, a multiple of 64, in a progressive JPEG
-    /// (ISO/IEC 10918-1, G): its decoder holds every coefficient, two bytes a sample. The one scan
-    /// gives each block the difference 0 by a code of one bit.
-    fn progressive_pdf(side: u16) -> Vec<u8> {
+    /// A page for each of `sides`, of one gray image of `side` × `side` samples, a multiple of 64, in
+    /// a progressive JPEG (ISO/IEC 10918-1, G): its decoder holds every coefficient, two bytes a
+    /// sample. The one scan gives each block the difference 0 by a code of one bit.
+    fn progressive_pdf(sides: &[u16]) -> Vec<u8> {
+        let images = sides.iter().map(|side| progressive(*side)).collect();
+        let pages: Vec<_> = (0..sides.len())
+            .map(|at| {
+                let resources = format!("<< /XObject << /I {} 0 R >> >>", 3 + at);
+                let content = String::from("q 180 0 0 80 10 10 cm /I Do Q");
+                [String::new(), resources, content]
+            })
+            .collect();
+        ifpdf_view_document::testing::objects_pages_pdf("", images, &pages)
+    }
+
+    /// The image of a page of [`progressive_pdf`].
+    fn progressive(side: u16) -> Vec<u8> {
         let [high, low] = side.to_be_bytes();
         let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
         jpeg.extend([1; 64]);
@@ -1679,11 +1904,22 @@ mod tests {
             "/Type /XObject /Subtype /Image /Width {side} /Height {side} /ColorSpace /DeviceGray \
              /BitsPerComponent 8 /Filter /DCTDecode"
         );
-        let image = ifpdf_view_document::testing::stream(&dict, &jpeg);
-        let resources = String::from("<< /XObject << /I 3 0 R >> >>");
-        let content = String::from("q 180 0 0 80 10 10 cm /I Do Q");
-        let page = [String::new(), resources, content];
-        ifpdf_view_document::testing::objects_pages_pdf("", vec![image], &[page])
+        ifpdf_view_document::testing::stream(&dict, &jpeg)
+    }
+
+    /// The whole of `page` of [`progressive_pdf`] by `kept`.
+    fn progressive_request(page: usize, kept: Kept) -> PlatesRequest {
+        PlatesRequest {
+            page,
+            region: Region {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 100,
+            },
+            kept: Some(kept),
+            ..crate::tiles::tests::need(0, 0, 1, 1)
+        }
     }
 
     /// under any memory limit a window whose image the store holds gives the
@@ -1692,23 +1928,13 @@ mod tests {
     /// that what a page draws or refuses depends on what was drawn before.
     #[test]
     fn a_store_changes_no_answer_to_a_tight_memory_limit() {
-        let document = Document::open(progressive_pdf(2048)).expect("the page opens");
+        let document = Document::open(progressive_pdf(&[2048])).expect("the page opens");
         let draw = |kept: &Kept, memory: Option<u64>| {
             let kept = Kept {
                 memory,
                 ..kept.clone()
             };
-            let request = PlatesRequest {
-                region: Region {
-                    x: 0,
-                    y: 0,
-                    width: 200,
-                    height: 100,
-                },
-                kept: Some(kept),
-                ..crate::tiles::tests::need(0, 0, 1, 1)
-            };
-            let tiles = EngineRender.plates(&document, &request);
+            let tiles = EngineRender.plates(&document, &progressive_request(1, kept));
             tiles.map_err(|error| error.to_string())
         };
         // The samples stay out of a failure's message.
@@ -1740,6 +1966,80 @@ mod tests {
             }
         }
         assert!(drawn > 0 && refused > 0, "{drawn} drawn, {refused} refused");
+    }
+
+    /// a page refused for the size of its image, 4 MiB where the engine is
+    /// told to take 1 MiB, is asked once more by what the store holds, and gives what it gives under
+    /// the engine's own limits; the other page, of 64 KiB, stays as it is. Defects: the second asking
+    /// lost, or its picture another; the whole document marked.
+    #[test]
+    fn a_page_refused_for_its_image_is_asked_by_the_store() {
+        const MIB: u64 = 1 << 20;
+        let document = Document::open(progressive_pdf(&[2048, 256])).expect("the pages open");
+        let store = || Kept::with_cut_pages(&document, KEPT_BYTES, CUT_PAGE_BYTES);
+        let draw = |page: usize, kept: &Kept| {
+            let tiles = EngineRender.plates(&document, &progressive_request(page, kept.clone()));
+            tiles.map_err(|error| error.to_string())
+        };
+        let full = draw(1, &store());
+        assert!(full.is_ok(), "the engine's own: {:?}", full.as_ref().err());
+
+        let raised = Kept {
+            engine_images: Some(MIB),
+            ..store()
+        };
+        assert!(draw(1, &raised) == full, "the same tiles");
+        draw(2, &raised).expect("within the limit");
+        let marked = [1, 2].map(|page| raised.large.marked(page));
+        assert_eq!(marked, [true, false], "the page alone");
+
+
+
+
+
+        let fresh = Kept {
+            large: Arc::default(),
+            engine_images: Some(MIB),
+            ..store()
+        };
+        let request = |height| PlatesRequest {
+            ppi: 720,
+            region: Region {
+                x: 0,
+                y: 0,
+                width: 2000,
+                height,
+            },
+            max_k: 1,
+            ceiling: 1,
+            ..progressive_request(1, fresh.clone())
+        };
+        let strips = |height| {
+            let asked = request(height);
+            let (drawn, strips) = work::with_strips(4, || EngineRender.plates(&document, &asked));
+            drawn.expect("the store holds the image");
+            (strips.is_some(), fresh.stats().alone)
+        };
+        assert_eq!(strips(512), (false, 1), "the first");
+        assert_eq!(strips(1000).1, 1, "the next is not alone");
+        // Strips come by the threads the process's other tests leave.
+        if work::Budget::process().threads() >= 4 {
+            let made = (0..200).any(|_| {
+                std::thread::sleep(Duration::from_millis(10));
+                strips(1000).0
+            });
+            assert!(made, "the next goes in strips");
+        }
+        fresh.clear();
+        assert_eq!(strips(512), (false, 2), "after the clearing");
+
+        let bound = Kept {
+            engine_images: Some(MIB),
+            image_bytes: MIB,
+            ..store()
+        };
+        let refusal = draw(1, &bound).expect_err("no store holds it");
+        assert!(refusal.contains("image_bytes"), "the engine's: {refusal}");
     }
 
 

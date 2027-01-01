@@ -28,6 +28,12 @@ pub const LAYER_ALL: CommandId = CommandId::new("layer.all");
 pub const LAYER_PRINTED: CommandId = CommandId::new("layer.printed");
 pub const LAYER_CONFIGURATION: CommandId = CommandId::new("layer.configuration");
 pub const LAYER_FOLD: CommandId = CommandId::new("layer.fold");
+pub const LAYER_SELECT: CommandId = CommandId::new("layer.select");
+
+/// The two last rows of the tree of Objects as `layer.fold` names them: the forms on several layers,
+/// and those outside the layers.
+pub(crate) const SEVERAL: &str = "several";
+pub(crate) const OUTSIDE: &str = "none";
 
 /// The layers of a window's view.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -43,8 +49,13 @@ pub struct ViewLayers {
     /// "Show all layers": every optional content drawn (`Absent`); `alone` and `changes` stay
     /// beneath it.
     pub(crate) all: bool,
-    /// The folded nodes of the tree, by path.
+    /// The nodes of the tree whose fold differs from its start ([`ViewLayers::folded`]), by path.
     pub(crate) folded: BTreeSet<Vec<usize>>,
+    /// Whether the forms on several layers and those outside the layers are folded.
+    pub(crate) last_folded: [bool; 2],
+    /// The item whose row is chosen in Objects: the one choice there with a form's
+    /// ([`Session::objects_state_ref`]), and the document's, so a page turn leaves it.
+    pub(crate) chosen: Option<usize>,
     /// The choice the view's pictures are drawn with, kept by the session.
     pub(crate) choice: LayerChoice,
 }
@@ -90,8 +101,8 @@ impl ViewLayers {
     /// This state in another version of the file, by its information `new` and the `old` one: the
     /// configuration picked only where both list the same ones, by count, names and order; what is
     /// switched, alone or shown whole only over the configuration it was switched in, and where
-    /// both list the same layer names in the same order, for a change goes by a layer's place; the
-    /// folded nodes, but a tree that is another one for the pick lost is open; never the choice,
+    /// both list the same layer names in the same order, for a change goes by a layer's place, as the
+    /// layer chosen does; the folded nodes, but a tree that is another one for the pick lost is open; never the choice,
     /// whose object ids are the old file's.
     pub(crate) fn crossed(&self, old: Option<&FileInfo>, new: Option<&FileInfo>) -> ViewLayers {
         let was = old.and_then(|info| info.configuration(self.configuration).ok());
@@ -112,6 +123,8 @@ impl ViewLayers {
             return ViewLayers {
                 configuration,
                 folded,
+                last_folded: self.last_folded,
+                chosen: self.chosen.filter(|_| same),
                 ..ViewLayers::default()
             };
         }
@@ -121,6 +134,8 @@ impl ViewLayers {
             alone: self.alone.clone(),
             all: self.all,
             folded,
+            last_folded: self.last_folded,
+            chosen: self.chosen,
             choice: LayerChoice::default(),
         }
     }
@@ -144,6 +159,8 @@ impl ViewLayers {
         let mut carried = ViewLayers {
             configuration: crossed.configuration,
             folded: crossed.folded,
+            last_folded: crossed.last_folded,
+            chosen: self.chosen.and_then(to),
             ..ViewLayers::default()
         };
         let beneath = (self.alone.as_ref()).map_or(&self.changes, |(_, replaced)| replaced);
@@ -160,9 +177,15 @@ impl ViewLayers {
         carried
     }
 
-    /// Whether the node at `path` is folded.
-    pub fn folded(&self, path: &[usize]) -> bool {
-        self.folded.contains(path)
+    /// Whether `node`, at `path`, is folded: a layer with no sublayers, which may have the forms of a
+    /// page under it, starts folded, every other node open.
+    pub fn folded(&self, node: &Node, path: &[usize]) -> bool {
+        starts_folded(node) != self.folded.contains(path)
+    }
+
+    /// The item whose row is chosen in Objects.
+    pub fn chosen(&self) -> Option<usize> {
+        self.chosen
     }
 
     /// The choice the view's pictures are drawn with.
@@ -380,6 +403,11 @@ impl ViewLayers {
     }
 }
 
+/// A node's fold at the start.
+fn starts_folded(node: &Node) -> bool {
+    matches!(node, Node::Layer { children, .. } if children.is_empty())
+}
+
 /// The name of an item as a person reads it: its `/Name`, else its id.
 pub(crate) fn name(layers: &Layers, item: usize) -> String {
     layers
@@ -492,7 +520,7 @@ fn mates(layers: &Layers, item: usize) -> impl Iterator<Item = usize> + '_ {
 }
 
 /// The tree path of `item`'s first node.
-fn path_of(nodes: &[Node], item: usize) -> Option<Vec<usize>> {
+pub(crate) fn path_of(nodes: &[Node], item: usize) -> Option<Vec<usize>> {
     for (index, node) in nodes.iter().enumerate() {
         if matches!(node, Node::Layer { item: at, .. } if *at == item) {
             return Some(vec![index]);
@@ -506,7 +534,7 @@ fn path_of(nodes: &[Node], item: usize) -> Option<Vec<usize>> {
 }
 
 /// The layers above the node at `path`, nearest first.
-fn ancestors(tree: &[Node], path: &[usize]) -> Vec<usize> {
+pub(crate) fn ancestors(tree: &[Node], path: &[usize]) -> Vec<usize> {
     let mut above = Vec::new();
     let mut nodes = tree;
     for index in path.iter().take(path.len().saturating_sub(1)) {
@@ -570,6 +598,57 @@ impl Session {
         items
             .filter(|(item, layer)| layer.counts && !view.layers.shown(layers, *item))
             .count()
+    }
+
+    /// How many of them are painted on the page shown, and whether what is painted there is known: where not,
+    /// all that are off, and nothing may be said of the page.
+    pub(crate) fn layers_off_here(&self, window: WindowId) -> (usize, bool) {
+        let (Some(view), Some(Ok(layers))) = (self.view(window), self.layers_of(window)) else {
+            return (0, true);
+        };
+        let (page, known) = (view.page(), layers.known(view.page()));
+        let off = (layers.items.iter().enumerate()).filter(|(item, layer)| {
+            let here = !known || layers.painted(*item, page);
+            layer.counts && here && !view.layers.shown(layers, *item)
+        });
+        (off.count(), known)
+    }
+
+    /// The layers the file itself keeps off, as its default configuration has them, and the items of them
+    /// that count, do not print, are painted somewhere, or may be in a file with a page not known, and are
+    /// not shown in `window` now; none of a document that keeps its layers in the section on the right.
+    pub(crate) fn layers_kept_off(&self, window: WindowId) -> Option<(&Layers, Vec<usize>)> {
+        let view = self.view(window)?;
+        let now = self.layers_of(window)?.ok()?;
+        let InfoState::Ready(info) = self.file_info(view.document?)? else {
+            return None;
+        };
+        let layers = info.layers().ok()?;
+        // The items are the same in the same order in both.
+        let off = (layers.items.iter().enumerate())
+            .filter(|(item, layer)| {
+                let painted = || (layers.pages_of(&[*item])).is_none_or(|pages| !pages.is_empty());
+                layer.counts && !layer.print && !view.layers.shown(now, *item) && painted()
+            })
+            .map(|(item, _)| item);
+        let off: Vec<usize> = off.collect();
+        (!off.is_empty() && !self.layers_aside(window)).then_some((layers, off))
+    }
+
+    /// Whether one of [`Session::layers_kept_off`] is painted on the page shown, or may be.
+    pub(crate) fn kept_off_here(&self, window: WindowId) -> bool {
+        let page = self.view(window).map_or(0, crate::View::page);
+        self.layers_kept_off(window).is_some_and(|(layers, off)| {
+            !layers.known(page) || off.iter().any(|item| layers.painted(*item, page))
+        })
+    }
+
+    /// Whether the document of `window` keeps its layers in the section on the right, for the time being:
+    /// a drawing of lines an extension makes. Every other has them in Objects.
+    pub(crate) fn layers_aside(&self, window: WindowId) -> bool {
+        let document = self.view(window).and_then(|view| view.document);
+        let made = (document.and_then(|id| self.document(id))).and_then(|document| document.made());
+        made.is_some_and(|made| made.lines)
     }
 
     /// The file information of a window's document, when gathered.
@@ -647,11 +726,20 @@ struct ConfigurationSettings {
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct FoldSettings {
-    /// The node's tree path, "0/2".
+    /// The node's tree path, "0/2"; "several" or "none", the row of the forms on several layers or of
+    /// those outside the layers.
     node: String,
     /// Left out: switches it.
     #[serde(default)]
     folded: Option<bool>,
+}
+
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SelectSettings {
+    /// The layer by its id, "12 0"; left out: nothing is chosen.
+    #[serde(default)]
+    layer: Option<String>,
 }
 
 /// What a layer command does to the layer state of the window it runs in, by the layers of the
@@ -746,7 +834,40 @@ impl Command for Configuration {
     }
 }
 
-/// Registers the six layer commands.
+/// `layer.select`: the layer whose row is chosen in Objects, in place of a form chosen there, or
+/// none.
+struct Select;
+
+impl Command for Select {
+    type Settings = SelectSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(LAYER_SELECT)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: SelectSettings) -> Result<NoOutput, Error> {
+        let Some(window) = cx.window() else {
+            return Ok(NoOutput {});
+        };
+        let session = cx.session();
+        if session.view(window).is_none_or(|v| v.document.is_none()) {
+            return Ok(NoOutput {});
+        }
+        let chosen = match &settings.layer {
+            None => None,
+            Some(layer) => match session.layers_of(window) {
+                Some(Ok(layers)) => Some(item(layers, layer)?),
+                _ => return Err(Error::new("layer.unknown").arg("layer", layer.clone())),
+            },
+        };
+        session.with_view(window, |view| view.layers.chosen = chosen);
+        session.unselect_object(window);
+        Ok(NoOutput {})
+    }
+}
+
+/// Registers the seven layer commands.
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(OnLayers::<VisibleSettings> {
         spec: Spec::new(LAYER_VISIBLE),
@@ -776,6 +897,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         check: None,
     })?;
     r.command(Configuration)?;
+    r.command(Select)?;
     r.command(OnLayers::<AllSettings> {
         spec: Spec::new(LAYER_ALL).menu(MenuPlace::new(MenuId::View, 5, 2)),
         act: |_, state, s| {
@@ -788,14 +910,22 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(OnLayers::<FoldSettings> {
         spec: Spec::new(LAYER_FOLD),
         act: |layers, state, s| {
-            let path = parse_path(&s.node)
-                .filter(|path| layers.node(path).is_some())
-                .ok_or_else(|| Error::new("layer.unknown").arg("layer", s.node.clone()))?;
-            let folded = s.folded.unwrap_or(!state.folded.contains(&path));
-            if folded {
-                state.folded.insert(path);
+            if let Some(last) = [SEVERAL, OUTSIDE].iter().position(|row| *row == s.node) {
+                if let Some(now) = state.last_folded.get_mut(last) {
+                    *now = s.folded.unwrap_or(!*now);
+                }
+                return Ok(());
+            }
+            let path = parse_path(&s.node);
+            let node = path.as_ref().and_then(|path| layers.node(path));
+            let (Some(path), Some(node)) = (&path, node) else {
+                return Err(Error::new("layer.unknown").arg("layer", s.node));
+            };
+            let folded = s.folded.unwrap_or(!state.folded(node, path));
+            if folded == starts_folded(node) {
+                state.folded.remove(path);
             } else {
-                state.folded.remove(&path);
+                state.folded.insert(path.clone());
             }
             Ok(())
         },

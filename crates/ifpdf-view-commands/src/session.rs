@@ -28,7 +28,7 @@ use ifpdf_view_document::{
 use ifpdf_view_drawing::{
     CUT_PAGE_BYTES, DrawError, FREED_AT_ONCE, FoundBeside, InkKind, KEPT_BYTES, Kept, KeptCounts,
     OVERVIEW, PictureProfile, Render, ShownInks, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage,
-    output_key, overview,
+    output_key, overview, plates_key,
 };
 use ifpdf_view_host::disk::DiskHost;
 use ifpdf_view_host::watch::Look;
@@ -91,6 +91,8 @@ pub(crate) mod attend;
 pub(crate) mod barcodes;
 #[path = "breaks.rs"]
 pub(crate) mod breaks;
+#[path = "canvas.rs"]
+pub(crate) mod canvas;
 #[path = "catch.rs"]
 pub(crate) mod catch;
 #[path = "changed.rs"]
@@ -108,10 +110,14 @@ pub(crate) mod curve;
 pub(crate) mod debug;
 #[path = "deeper.rs"]
 pub(crate) mod deeper;
+#[path = "differences.rs"]
+pub(crate) mod differences;
 #[path = "ended.rs"]
 mod ended;
 #[path = "file_question.rs"]
 pub(crate) mod file_question;
+#[path = "file_shares.rs"]
+pub(crate) mod file_shares;
 #[path = "flexo.rs"]
 pub(crate) mod flexo;
 #[path = "geometry.rs"]
@@ -152,6 +158,8 @@ pub(crate) mod overlaps;
 pub(crate) mod paints_out;
 #[path = "panel_window.rs"]
 pub(crate) mod panel_window;
+#[path = "panes.rs"]
+pub(crate) mod panes;
 #[path = "pass.rs"]
 pub(crate) mod pass;
 #[path = "picture.rs"]
@@ -189,6 +197,7 @@ pub(crate) mod trial;
 #[path = "turn.rs"]
 pub(crate) mod turn;
 
+use file_shares::{FileShares, Hold, Stopper, Weighs};
 use given::Opening;
 use schedule::{raise_composite, raise_picture};
 use timing::{CallLog, JobLog, PollStages, Timing};
@@ -247,9 +256,28 @@ const HIDDEN_BYTES: u64 = 256 << 20;
 pub(crate) const READING: Duration = Duration::from_millis(100);
 
 /// The limit of each document's kept store and of their sum: a quarter of the
-/// machine's memory, `KEPT_BYTES` when it is unknown.
-fn kept_limit() -> u64 {
-    ifpdf_host::physical_memory().map_or(KEPT_BYTES, |bytes| bytes / 4)
+/// machine's `memory`, `KEPT_BYTES` when it is unknown.
+fn kept_limit(memory: Option<u64>) -> u64 {
+    memory.map_or(KEPT_BYTES, |bytes| bytes / 4)
+}
+
+/// The least the files beside a long one leave the kept stores, in bytes.
+const STORES_LEAST: u64 = 1 << 30;
+
+/// The kept stores' limit `quarter` beside files of `long` bytes ([`FileShares::long_bytes`]), 0
+/// where none is a long one: these, the stores and the tiles take a half of the `memory` together.
+///
+fn kept_beside(quarter: u64, memory: Option<u64>, long: u64) -> u64 {
+    let Some(memory) = memory.filter(|_| long > 0) else {
+        return quarter;
+    };
+    let left = (memory / 2).saturating_sub(long.saturating_add(settings::TILES_LEAST));
+    quarter.min(left.max(STORES_LEAST))
+}
+
+/// The working memory the level's calls at once may hold on a machine of `memory` bytes.
+fn prepare_share(memory: Option<u64>) -> u64 {
+    memory.map_or(crate::prepare::PREPARE_CALL_BYTES, |bytes| bytes / 8)
 }
 
 /// The sides of a page's raster at a ppi, the sheet that all of the page stands by in a window,
@@ -293,6 +321,8 @@ pub struct Base {
 /// An open document.
 struct Open {
     document: Document,
+    /// Its hold on the share of the memory its file's bytes take.
+    hold: Hold,
     /// The profile its pictures are shown through.
     picture: PictureProfile,
     kept: Kept,
@@ -319,8 +349,11 @@ struct Open {
     /// What the person answered about it ([`file_question`](file_question)): given to every
     /// making of it from then on, kept nowhere else.
     answer: Option<serde_json::Value>,
-    /// What the maker of a made PDF asks about its file, its own JSON.
+    /// What the maker of a made PDF asks about its file, its own JSON; of a document of pages what its
+    /// reader put there ([`ifpdf_view_extension::Sheets::about`]).
     about: Option<serde_json::Value>,
+    /// The file as its format's reader described it, where its pages are a reader's.
+    reader: Option<Arc<crate::guest::ReaderFile>>,
     /// The ring's calls' growth of the kept store, summed since the opening.
     around_grown: u64,
     /// The bytes of the ring's tiles queued to disk since the opening.
@@ -388,7 +421,7 @@ type WalkedPages = Arc<Vec<(u32, WalkEnd)>>;
 /// The walk in flight, the session's one.
 struct WalkJob {
     document: DocumentId,
-    /// The [`output_key`] it reads the profiles it finds by.
+    /// The [`plates_key`] it reads the profiles it finds by.
     output: Option<[u8; 32]>,
     handle: JobHandle,
     log: JobLog,
@@ -443,7 +476,8 @@ impl Open {
         if self.document.made().is_some() {
             return;
         }
-        let own = match &self.picture {
+        // The profile the plates are made by: the warnings tell of ink values.
+        let own = match self.picture.of_plates() {
             PictureProfile::Own { .. } => self.document.intent_profile().and_then(Result::ok),
             // Under a given profile no output intent's is used.
             PictureProfile::BuiltIn(_) | PictureProfile::Given { .. } => None,
@@ -465,7 +499,7 @@ type GatheredInfo = (
 /// The one gathering spawned.
 struct InfoJob {
     document: DocumentId,
-    /// The [`output_key`] it gathers by: which inks get nothing depends on it.
+    /// The [`plates_key`] it gathers by: which inks get nothing depends on it.
     output: Option<[u8; 32]>,
     handle: JobHandle,
     log: JobLog,
@@ -501,6 +535,8 @@ pub(crate) struct Opened {
     /// The version of the file it was made of.
     pub version: Look,
     pub document: Document,
+    /// Its hold on the share of the memory its file's bytes take.
+    pub hold: Hold,
     pub picture: PictureProfile,
     pub kept: Kept,
     /// What lies next to the file of the disk cache.
@@ -511,6 +547,17 @@ pub(crate) struct Opened {
     /// The answer it was made by, and what its maker asks about its file.
     pub answer: Option<serde_json::Value>,
     pub about: Option<serde_json::Value>,
+    /// [`MadeBeside::reader`].
+    pub reader: Option<Arc<crate::guest::ReaderFile>>,
+}
+
+/// An opening again of the document shown, by its opening generation.
+#[derive(Clone)]
+struct Remaking {
+    generation: u64,
+    answer: Option<Answered>,
+    /// What a document of pages is described with.
+    again: crate::guest::Again,
 }
 
 /// What an opening job gives in place of [`Opened`] where a PDF is to be made of the file: what the
@@ -521,6 +568,10 @@ struct Making {
     version: Look,
     format: crate::guest::Format,
     bytes: Arc<Vec<u8>>,
+    hold: Hold,
+    /// The file as the files beside it are found by.
+    at: crate::guest::neighbors::Opened,
+    folders: Arc<crate::guest::neighbors::Folders>,
     /// The settings of the format's extension as the opening began.
     settings: serde_json::Value,
     /// The person's answer about the document made anew.
@@ -547,6 +598,16 @@ enum Way {
     Kept(Option<Arrived>),
 }
 
+/// [`View::anchors`] of `document`.
+fn anchors(document: &Document) -> Arc<[[f64; 2]]> {
+    let pages = document.format().map(|file| file.pages());
+    pages
+        .unwrap_or_default()
+        .iter()
+        .map(|page| page.anchor)
+        .collect()
+}
+
 /// What the view of a document has of it as it comes ([`Session::next_view`]).
 struct Next {
     id: DocumentId,
@@ -554,6 +615,8 @@ struct Next {
     pages: usize,
     means: bool,
     lines: bool,
+    /// [`View::anchors`].
+    anchors: Arc<[[f64; 2]]>,
     boxes: Option<Result<ifpdf_view_drawing::PageBoxes, Error>>,
     given: Option<simulation::Gift>,
     output: Option<[u8; 32]>,
@@ -564,7 +627,14 @@ struct Next {
 }
 
 /// What the extensions that make PDFs are given beside the file, by the extension.
-type MakerSettings = HashMap<&'static str, Given>;
+#[derive(Clone, Default)]
+struct MakerSettings {
+    by: HashMap<&'static str, Given>,
+    /// The document of the same file a reload stands for: a format's reader describes the new version by
+    /// its answer, and its files keep their numbers.
+    before: Option<Arc<crate::guest::ReaderFile>>,
+    folders: Arc<crate::guest::neighbors::Folders>,
+}
 
 /// What an extension that makes PDFs is given beside the file.
 #[derive(Clone, Default)]
@@ -631,6 +701,8 @@ enum Kind {
     /// A block of the check of a page's total coverage, under its call's own number.
     ///
     Coverage,
+    /// The comparison of the pages of a tab Differences.
+    Differences,
     /// The reading of a plate's codes from the bits drawn; it calls no engine.
     Codes,
     /// The reading of a barcode frame, its calls and its looks, under its own generation.
@@ -683,7 +755,14 @@ struct Running {
 #[derive(Clone)]
 struct Frame {
     hand: Hand,
+    /// Its form: the toolbar, the usual layout and those by name.
     arrangement: Arrangement,
+    /// The tab the panels go by: theirs is its arrangement.
+    ///
+    panels_of: WindowId,
+    /// The ids of an arrangement with the column and of the drawer that stood in it as the last round
+    /// settled it ([`Session::settle_drawers`]); not stored.
+    stands: Option<(&'static str, Option<&'static str>)>,
     /// Whether anybody sees it, as the Window last said ([`Session::set_seen`]).
     seen: bool,
     /// What the long lists of its panels have places for, by panel ([`Session::set_rows_near`]):
@@ -763,7 +842,7 @@ pub struct Session {
     files: changed::Files,
     /// The openings that make the document their window shows anew, by their generation
     /// ([`Session::makes_anew`]), each with the answer it is made by.
-    remaking: HashMap<WindowId, (u64, Option<Answered>)>,
+    remaking: HashMap<WindowId, Remaking>,
     /// The questions about files that are open ([`file_question`]).
     asking: HashMap<WindowId, file_question::Asking>,
     /// The files that go to a command, given while their windows' documents opened.
@@ -834,6 +913,8 @@ pub struct Session {
     pub(crate) formats: Vec<crate::guest::Format>,
     /// The instances of their readers, a quarter of the machine's memory for all open files.
     readers: Arc<crate::guest::Readers>,
+    /// The folders looked into for the files beside those, and the calls left behind there.
+    folders: Arc<crate::guest::neighbors::Folders>,
     /// The finders registered: the core's, and the guests' once points are given.
     finders: Vec<held_frame::FinderEntry>,
     /// The commands that take a color, each with its answer to the picker of its mark.
@@ -848,6 +929,13 @@ pub struct Session {
     /// The arrangement a new window starts with: the store's at start, then the one last
     /// changed in any window.
     start: Arrangement,
+    /// The arrangements by name the extensions declare.
+    named: Vec<turn::Named>,
+    /// The arrangement an extension last said for each tab, by its id. Beside the views, which a reload
+    /// and another document replace.
+    words: HashMap<WindowId, &'static str>,
+    /// Another arrangement is in effect somewhere than at the last poll.
+    rearranged: bool,
     /// The system whose keys are in effect, its keyboard layout once told, the rows a key can run, and
     /// the map of them with the chosen set, made anew only as one of them changes.
     platform: crate::Platform,
@@ -903,6 +991,8 @@ pub struct Session {
     turned: bool,
     /// The windows whose two files blink.
     blinks: std::collections::BTreeMap<crate::tabs::RowId, swap::Blink>,
+    /// What each tab Differences and its second file last had in common.
+    differences_common: HashMap<WindowId, differences::AsFile>,
     /// The guests are told of the changed rows once what runs is done ([`Session::telling_tabs`]).
     tabs_told_after: bool,
     /// Over these bytes a view's layers of comments of no cell it shows go ([`comment_pass`]).
@@ -917,8 +1007,8 @@ pub struct Session {
     report: crate::problem::Report,
     /// The updates of the program.
     updates: crate::updates::Updates,
-    /// The commands the program leaves out for want of what they open ([`Session::set_site`],
-    /// [`Session::set_licenses`]).
+    /// The commands the program leaves out for want of what they open or act on
+    /// ([`Session::set_site`], [`Session::set_licenses`], [`Session::set_arrangements`]).
     pub(crate) without: BTreeSet<&'static str>,
     /// The places of the windows and of their documents over a restart.
     reopening: crate::reopen::Reopening,
@@ -943,6 +1033,7 @@ pub struct Session {
     /// The pages whose total coverage is checked at the measurement resolution.
     ///
     coverage: sums::Coverage,
+    differing: differences::Search,
     /// The ring around every window's view: Off here, so that every bench sees today's
     /// calls; the application sets its own, the stored arrangement's or the arrangement's
     /// default.
@@ -961,6 +1052,8 @@ pub struct Session {
     /// The machine's memory in bytes, read once at the start: what the Memory Cache offers and
     /// what Unlimited means.
     pub(crate) machine_memory: Option<u64>,
+    /// What the files being read and those open take of it.
+    file_shares: FileShares,
     /// The tiles' and the kept stores' bound together in bytes while the Memory Cache works as
     /// Unlimited; none here, so that a bench's cache keeps its own bound.
     pub(crate) unlimited: Option<u64>,
@@ -1005,12 +1098,19 @@ pub struct Session {
     attendance: attend::Attendance,
     /// What the grids of the Pages drawers have in view.
     near: HashMap<WindowId, thumbnails::Near>,
+    /// The windows that wait for the end of a call, and the picture generation it is of
+    /// ([`Session::lets_finish`]).
+    let_finish: HashMap<WindowId, u64>,
     /// How the colors of each window's display are seen; none before the system's first answer.
     colors: HashMap<WindowId, crate::display::DisplayColor>,
     /// The drawing of the pages in small.
     thumbnailing: thumbnails::Thumbnailing,
     /// The pictures of the panels: their sizes, the workers they are drawn on.
     pictures: picture::Pictures,
+    /// The canvases registered: their parts are the shell's ([`crate::CanvasParts`]).
+    canvases: Vec<Arc<canvas::Maker>>,
+    /// The number of the document that came last into each window ([`Session::page_document`]).
+    came_in: HashMap<WindowId, u64>,
     /// The panels in their own windows.
     panel_windows: panel_window::Open,
     /// The windows linked with each other.
@@ -1020,6 +1120,7 @@ pub struct Session {
 impl Session {
     /// A session that draws by `render`.
     pub fn new(render: Arc<dyn Render>) -> Session {
+        let memory = ifpdf_host::physical_memory();
         let disk = Arc::new(DiskHost::new());
         let (fields, modes) = own_fields();
         Session {
@@ -1074,7 +1175,8 @@ impl Session {
             modes,
             switches: own_switches(),
             formats: Vec::new(),
-            readers: crate::guest::Readers::new(kept_limit(), crate::guest::IDLE),
+            readers: crate::guest::Readers::new(kept_limit(memory), crate::guest::IDLE),
+            folders: Arc::default(),
             finders: Vec::new(),
             picks: own_picks(),
             reads: Vec::new(),
@@ -1082,6 +1184,9 @@ impl Session {
             tabs: Rows::default(),
             frames: HashMap::new(),
             start: Arrangement::defaults(&[]),
+            named: Vec::new(),
+            words: HashMap::new(),
+            rearranged: false,
             platform: crate::Platform::current(),
             layout: None,
             declared_keys: Arc::default(),
@@ -1104,10 +1209,11 @@ impl Session {
             rough: ROUGH_FIRST,
             strips: ifpdf_view_drawing::work::STRIPS,
             ground: true,
-            kept_limit: kept_limit(),
+            kept_limit: kept_limit(memory),
             hidden_limit: HIDDEN_BYTES,
             turned: false,
             blinks: std::collections::BTreeMap::new(),
+            differences_common: HashMap::new(),
             tabs_told_after: false,
             comment_layer_bytes: comment_pass::COMMENT_LAYER_BYTES,
             front: Vec::new(),
@@ -1127,16 +1233,17 @@ impl Session {
             stores_freed: None,
             passes: pass::Passes::default(),
             coverage: sums::Coverage::new(),
+            differing: differences::Search::new(),
             around: Around::Off,
             rest_order: RestOrder::Auto,
             prepare: Prepare::Off,
             prepare_side: PREPARE_SIDE,
             prepare_calls: PREPARE_CALLS,
-            prepare_share: ifpdf_host::physical_memory()
-                .map_or(crate::prepare::PREPARE_CALL_BYTES, |bytes| bytes / 8),
+            prepare_share: prepare_share(memory),
             prepare_mark: PREPARE_MARK,
             reading: READING,
-            machine_memory: ifpdf_host::physical_memory(),
+            machine_memory: memory,
+            file_shares: FileShares::default(),
             unlimited: None,
             pool: 2,
             map: false,
@@ -1152,9 +1259,12 @@ impl Session {
             closed_kept: HashSet::new(),
             attendance: attend::Attendance::default(),
             near: HashMap::new(),
+            let_finish: HashMap::new(),
             colors: HashMap::new(),
             thumbnailing: thumbnails::Thumbnailing::default(),
             pictures: picture::Pictures::default(),
+            canvases: Vec::new(),
+            came_in: HashMap::new(),
             panel_windows: Vec::new(),
             linked: linked::Linked::default(),
             catches: Mutex::default(),
@@ -1252,6 +1362,12 @@ impl Session {
         self.reading = reading;
     }
 
+    /// Lists `names` files beside the opened one at most, and lets a making read `bytes` of others: for
+    /// the tests, which are not to write a thousand files.
+    pub fn set_beside(&mut self, names: usize, bytes: u64) {
+        self.folders.bound(names, bytes);
+    }
+
     /// Sets how long an instance of a format's reader stays at rest before it is let go, before the
     /// openings: for the tests.
     pub fn set_reader_idle(&mut self, idle: Duration) {
@@ -1305,10 +1421,13 @@ impl Session {
         self.prepare_share = bytes;
     }
 
-    /// Sets the machine's memory as if read at the start: for tests, whose offered Memory
-    /// Cache must not depend on the machine they run on.
+    /// Sets the machine's memory as if read at the start, with all that goes by it, before
+    /// the openings and before a share of it is set by itself: for tests, whose offered Memory Cache
+    /// must not depend on the machine they run on, and for `tile_time`'s `--memory`.
     pub fn set_machine_memory(&mut self, bytes: Option<u64>) {
         self.machine_memory = bytes;
+        self.keep_most(kept_limit(bytes));
+        self.prepare_share = prepare_share(bytes);
         self.bound_tile_memory();
     }
 
@@ -1610,6 +1729,7 @@ impl Session {
             }))
             .chain(search)
             .chain(self.check_wake(now))
+            .chain(self.differences_wake(now))
             .chain(self.thumbnails_wake(now))
             .chain(self.readings_wake(now))
             .chain(self.door_opens().then_some(now))
@@ -1617,6 +1737,8 @@ impl Session {
             // A measurement does not wait for the end of a blinking either.
             .chain(self.blink_wake().filter(|_| with_map))
             .chain(self.brought_wake().filter(|_| with_map))
+            // Nor for the places the rows of a page turned from hold in Objects.
+            .chain(self.objects_wake().filter(|_| with_map))
             .chain(self.beat_wake().filter(|_| with_map))
             .chain(self.frame_wakes(now))
             .chain(self.attendance_waits().then_some(now))
@@ -1754,8 +1876,18 @@ impl Session {
     /// Sets the kept stores' limit before the openings: for the tests of this crate.
     #[cfg(test)]
     pub(crate) fn set_kept_limit(&mut self, bytes: u64) {
+        self.keep_most(bytes);
+    }
+
+    /// The kept stores' limit, and the formats' readers', are `bytes`.
+    fn keep_most(&mut self, bytes: u64) {
         self.kept_limit = bytes;
         self.readers = crate::guest::Readers::new(bytes, crate::guest::IDLE);
+    }
+
+    /// The bytes of the files beside a long one ([`FileShares::long_bytes`]).
+    pub(crate) fn long_bytes(&self) -> u64 {
+        self.file_shares.long_bytes(None)
     }
 
     /// The bytes the open documents' kept stores hold, the walks of their pages among
@@ -1823,6 +1955,9 @@ impl Session {
                 prepared_hits: sum.prepared_hits + one.prepared_hits,
                 prepared_held: sum.prepared_held + one.prepared_held,
                 cut_pages_dropped: sum.cut_pages_dropped + one.cut_pages_dropped,
+                image_misses: sum.image_misses + one.image_misses,
+                resumed: sum.resumed + one.resumed,
+                alone: sum.alone + one.alone,
             },
         )
     }
@@ -1978,6 +2113,7 @@ impl Session {
             // Each in flight holds the store dropped; those in view are asked again without one.
             self.stop_thumbnails(|_, _| true);
             self.check_pressed();
+            self.differences_pressed();
             self.readers.rest_all();
         }
         if level != self.pressure {
@@ -2062,15 +2198,17 @@ impl Session {
 
     /// While the open documents' kept stores hold more than the limit: lets go of the walks and
     /// letters nothing reads, then clears background stores, the least recently in front first; keeps
-    /// the finders' stores within theirs; then gives the tiles what they all leave of Unlimited;
-    /// the hidden tabs' pictures within their own limit; at every poll.
+    /// the finders' stores within theirs; then gives the tiles what they all leave of Unlimited,
+    /// a long file and those beside it too; the hidden tabs' pictures within their own limit;
+    /// at every poll.
     fn keep_within(&mut self) {
+        let limit = kept_beside(self.kept_limit, self.machine_memory, self.long_bytes());
         let mut held = self.kept_held();
-        if held > self.kept_limit {
+        if held > limit {
             self.drop_unread();
             held = self.kept_held();
             for id in self.background() {
-                if held <= self.kept_limit {
+                if held <= limit {
                     break;
                 }
                 if let Some(open) = self.documents.get(&id) {
@@ -2082,7 +2220,7 @@ impl Session {
         }
         self.keep_finders_within();
         self.keep_pictures(self.hidden_limit);
-        self.fit_tile_memory(self.engine_held());
+        self.fit_tile_memory(self.beside_tiles());
         self.reclaim_stores();
     }
 
@@ -2196,7 +2334,9 @@ impl Session {
     /// The one predicate of the toolbar's and the menus' graying, of `tool.pick`'s refusal and of
     /// the hand's return. A gray one ([`Session::gray`]) cannot.
     pub fn tool_available(&self, window: WindowId, id: &str) -> bool {
-        !self.gray(id) && self.gates.get(id).is_none_or(|gate| gate(self, window))
+        !self.gray(id)
+            && !(self.is_differences(window) && self.of_another(id))
+            && self.gates.get(id).is_none_or(|gate| gate(self, window))
     }
 
     /// Whether the command `id` has anything to act on in `window` now: not one of those that ask
@@ -2208,7 +2348,7 @@ impl Session {
     /// predicate of the menus' and the toolbar's graying and of the window's run of a command, by a
     /// key too. A gray one ([`Session::gray`]) has not, whatever it would act on.
     pub fn command_available(&self, window: WindowId, id: &str) -> bool {
-        if self.gray(id) {
+        if self.gray(id) || self.is_differences(window) && self.off_differences(id) {
             return false;
         }
         const SMOOTHS: [crate::CommandId; 2] = [smoothing::SMOOTHING, smoothing::SMOOTHING_SET];
@@ -2218,6 +2358,9 @@ impl Session {
         }
         if ARRANGES.iter().any(|of| of.as_str() == id) {
             return self.frames.len() >= 2;
+        }
+        if id == crate::arrangement::DRAWER_SHOWN.as_str() {
+            return self.in_named(window);
         }
         if let Some(available) = self.link_available(window, id) {
             return available;
@@ -2401,6 +2544,7 @@ impl Session {
             let arrangement = std::mem::replace(&mut frame.arrangement, self.start.clone());
             frame.arrangement = arrangement.merge(&self.panels);
         }
+        self.bring_arrangements();
         Ok(())
     }
 
@@ -2426,6 +2570,7 @@ impl Session {
     /// bound.
     pub fn set_start_arrangement(&mut self, arrangement: Arrangement) {
         self.start = arrangement.merge(&self.panels);
+        self.bring_start();
         self.tell_switches();
         self.timing.set_keep(self.start.keep_logs);
         if self.start.piece != 0 {
@@ -2540,22 +2685,31 @@ impl Session {
     /// The hand changed to `tool`, a registered one: a drawer whose context stops holding closes,
     /// and a press of the Ink Meter is cut. A drawer offered by its guest's answer closes only
     /// where that held before the change and does not after it: one the page alone hides stays
-    /// open for when the page comes back. `clears`: another tool takes the frame held away;
+    /// open for when the page comes back. None closes in an arrangement with the column: another one
+    /// stands there for it and the width stays, so it comes back with its tool and moves nothing.
+    /// `clears`: another tool takes the frame held away;
     /// a session's own put of a check gives a tool back with the frame just read kept.
     pub(crate) fn take_tool(&mut self, window: WindowId, tool: &'static str, clears: bool) {
         let Some(was) = self.hand(window).map(|hand| hand.tool.clone()) else {
             return;
         };
-        let drawer_holds = |session: &Session| {
-            let open = session.arrangement(window)?.drawer.as_deref()?;
+        // Of a layout not in effect the tabs that have it are asked: a guest may offer its drawer in
+        // one of them and not in this one.
+        let holds = |session: &Session, of: Option<&'static str>, open: &str| {
             let spec = session.panels.iter().find(|p| p.id == open);
-            Some(spec.is_some_and(|p| p.holds(session.holding(window))))
+            let tabs = session.tabs_of_layout(window, of);
+            let offered = |p: &PanelSpec, tab| session.drawer_offered_in(tab, p, false);
+            spec.is_some_and(|p| tabs.iter().any(|tab| offered(p, *tab)))
         };
-        let asked = (self.arrangement(window))
-            .and_then(|a| a.drawer.as_deref())
-            .and_then(|open| self.panels.iter().find(|p| p.id == open))
-            .is_some_and(|p| p.contexts.contains(&PanelContext::Asked));
-        let held = !asked || drawer_holds(self) == Some(true);
+        // The tool is the window's, so this is of every layout it has, not of the one in effect alone:
+        // else a drawer would open by itself in another tab once the tool is back.
+        let mut drawers = self.open_drawers(window);
+        drawers.retain(|(of, _)| !of.is_some_and(|of| self.column_of(of)));
+        drawers.retain(|(of, open)| {
+            let spec = self.panels.iter().find(|p| p.id == open);
+            let asked = spec.is_some_and(|p| p.contexts.contains(&PanelContext::Asked));
+            !asked || holds(self, *of, open)
+        });
         if was != tool && clears {
             self.clear_frame(window);
         }
@@ -2570,11 +2724,10 @@ impl Session {
         if let Some(hand) = self.hand_mut(window) {
             hand.tool = tool.to_string();
         }
-        let closes = held && drawer_holds(self) == Some(false);
-        if closes && let Some(frame) = self.frame_mut(window) {
-            frame.arrangement.drawer = None;
-            self.start = frame.arrangement.clone();
-            self.changed = true;
+        for (of, open) in drawers {
+            if !holds(self, of, &open) {
+                self.close_drawer(window, of, &open);
+            }
         }
         self.cut_press(window);
     }
@@ -2701,7 +2854,7 @@ impl Session {
                 ..View::default()
             },
         );
-        self.frames.insert(row, self.new_frame());
+        self.frames.insert(row, self.new_frame(id));
         self.timing_window(id, true);
         id
     }
@@ -2711,7 +2864,9 @@ impl Session {
         self.telling_tabs(|session| session.forget_window(id))
     }
 
-    fn forget_window(&mut self, id: WindowId) -> bool {
+    pub(super) fn forget_window(&mut self, id: WindowId) -> bool {
+        self.end_differences_of(id);
+        let differences = self.tabs.compared(id);
         self.stop_blinking_of(id);
         let before = self.windows.len();
         self.keep_closed(id);
@@ -2746,9 +2901,12 @@ impl Session {
         self.forget_catch(id);
         self.pictures.forget(id);
         self.near.remove(&id);
+        self.let_finish.remove(&id);
+        self.came_in.remove(&id);
         self.window_bytes.remove(&id);
         self.colors.remove(&id);
-        let row = self.tabs.of(id);
+        self.words.remove(&id);
+        let (row, seen) = (self.tabs.of(id), self.tabs.is_seen(id));
         // The tab shown now takes its place among the windows in front.
         if let Some(shown) = self.tabs.close(id)
             && self.views.get(&shown).is_some_and(|view| view.hidden)
@@ -2756,6 +2914,8 @@ impl Session {
             self.front_after(shown, id);
         }
         if let Some(row) = row {
+            // A hidden tab that closes changes no pane.
+            self.panels_follow(row, seen);
             self.drop_empty_row(row);
         }
         (self.repaired.get_mut())
@@ -2768,6 +2928,7 @@ impl Session {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         self.opening_sources.remove(&id);
+        self.end_reload(id);
         self.files.forget(id);
         self.remaking.remove(&id);
         self.asking.remove(&id);
@@ -2778,6 +2939,15 @@ impl Session {
         self.drop_unused_with(removed_view, jobs);
         self.front.retain(|window| *window != id);
         self.settle_tabs();
+        if let Some(of) = differences {
+            self.linked.links.untie(id);
+            self.differences_common.remove(&id);
+            self.differing.forget(id);
+            for file in of.files() {
+                self.see(file, self.seen_now(file));
+            }
+        }
+        self.panes_changed();
         self.windows.len() != before
     }
 
@@ -2993,8 +3163,8 @@ impl Session {
     }
 
     /// [`Session::place`] of what a window of the system tells of `window`. Its tabs share one place
-    /// for the page: what it tells of the tab shown is that of every tab linked with nothing
-    /// or with the one shown, so that one turned to stands right from its first picture. A tab linked
+    /// for the page: what it tells of the tab shown is that of every hidden tab linked with
+    /// nothing or with the one shown, so that one turned to stands right from its first picture. A tab linked
     /// elsewhere only takes it at the turn: taken unseen, its zoom would leave the ratio kept by its
     /// link, or move a page of another window.
     fn place_told(
@@ -3003,7 +3173,8 @@ impl Session {
         area: Option<crate::view::Area>,
         display: Option<Option<Display>>,
     ) {
-        let drawn: Vec<_> = self.told_of(window).collect();
+        // The display is the window's, the area the pane's.
+        let (drawn, here) = (self.told_of(window), self.area_of_tab(window));
         let mut unseen = self.tabs(window).to_vec();
         unseen.retain(|tab| {
             let linked = self.linked_with(*tab);
@@ -3015,7 +3186,11 @@ impl Session {
             .filter_map(|tab| Some((tab, self.take_place(tab, area, display.clone())?)))
             .collect();
         for window in drawn {
-            self.place(window, area, display.clone());
+            self.place(
+                window,
+                area.filter(|_| here.contains(&window)),
+                display.clone(),
+            );
         }
         for (tab, scale) in unseen {
             self.sized_unseen(tab, scale);
@@ -3103,8 +3278,69 @@ impl Session {
         answer: Option<Answered>,
         jobs: &Jobs,
     ) {
-        if !self.views.contains_key(&window) {
+        let Some(generation) = self.opens_now(window, &source) else {
             return;
+        };
+        let beside = self.looks_beside();
+        let shows = self.shows(window, true);
+        let readers = Arc::clone(&self.readers);
+        let formats: Vec<_> = self.formats_known().cloned().collect();
+        let settings = self.maker_settings(&formats, answer);
+        let guard = self.opening_guard();
+        let sandbox = self.sandbox.clone();
+        let lacks = Arc::new(OnceLock::new());
+        self.unseen.entry(window).or_default().asked = Arc::clone(&lacks);
+        let job = Job::new(move |stop| {
+            let formats = (&formats[..], &readers, &settings, guard);
+            let sandbox = (sandbox.as_deref(), &*lacks);
+            open_job(&beside, formats, sandbox, source, shows, stop)
+        });
+        self.opening_runs(window, generation, job, jobs);
+    }
+
+    /// The document shown in `window`, of which `reader` describes the pages, opens again as
+    /// `again` has it: nothing of its file is read, so what
+    /// is known of a newer version of it stays. The generation of the opening.
+    fn begin_again(
+        &mut self,
+        window: WindowId,
+        reader: &Arc<crate::guest::ReaderFile>,
+        again: crate::guest::Again,
+        jobs: &Jobs,
+    ) -> Option<u64> {
+        let open = self.shown(window)?;
+        let (source, of) = (
+            open.source.clone(),
+            (open.handle.clone(), open.version.clone()),
+        );
+        let name = self.views.get(&window)?.name.clone()?;
+        let waits = self.reload_waits(window);
+        let generation = self.opens_now(window, &source)?;
+        self.reload_comes_again(window, waits);
+        let (beside, shows) = (self.looks_beside(), self.shows(window, true));
+        let reader = Arc::clone(reader);
+        let job = Job::new(move |stop| {
+            let (document, made) = reader.again(again, stop)?;
+            let bytes = document.made_bytes().unwrap_or_else(|| document.bytes());
+            let by = Some(Stopper::Job(stop.clone()));
+            let hold = (shows.weighs.shares).take_unweighed(bytes, by);
+            opened(
+                (name, of.0, of.1, hold),
+                document,
+                made,
+                shows,
+                &beside,
+                stop,
+            )
+        });
+        self.opening_runs(window, generation, job, jobs);
+        Some(generation)
+    }
+
+    /// Ends what `window` does, for it opens `source` now: the generation of that opening.
+    fn opens_now(&mut self, window: WindowId, source: &Source) -> Option<u64> {
+        if !self.views.contains_key(&window) {
+            return None;
         }
         self.forget_closed();
         self.timing_opening(window);
@@ -3112,9 +3348,7 @@ impl Session {
         self.stop_search(window);
         self.stop_searches();
         self.clear_frame(window);
-        let Some(view) = self.views.get_mut(&window) else {
-            return;
-        };
+        let view = self.views.get_mut(&window)?;
         view.opening_generation += 1;
         raise_picture(view);
         trial::drop_trial(view);
@@ -3130,20 +3364,11 @@ impl Session {
         (self.opening_sources).insert(window, (generation, source.clone()));
         self.end_reload(window);
         self.stop_but_host(window);
-        let beside = self.looks_beside();
-        let shows = self.shows(window);
-        let readers = Arc::clone(&self.readers);
-        let formats: Vec<_> = self.formats_known().cloned().collect();
-        let settings = self.maker_settings(&formats, answer);
-        let guard = self.opening_guard();
-        let sandbox = self.sandbox.clone();
-        let lacks = Arc::new(OnceLock::new());
-        self.unseen.entry(window).or_default().asked = Arc::clone(&lacks);
-        let handle = jobs.spawn_reading(Job::new(move |stop| {
-            let formats = (&formats[..], &readers, &settings, guard);
-            let sandbox = (sandbox.as_deref(), &*lacks);
-            open_job(&beside, formats, sandbox, source, shows, stop)
-        }));
+        Some(generation)
+    }
+
+    fn opening_runs(&mut self, window: WindowId, generation: u64, job: Job, jobs: &Jobs) {
+        let handle = jobs.spawn_reading(job);
         let log = self.job_spawned(Some(window), "opening", Vec::new());
         self.running.push(Running {
             window,
@@ -3162,7 +3387,7 @@ impl Session {
         answer: Option<Answered>,
     ) -> MakerSettings {
         let of_makers = &self.start_arrangement().extension_settings;
-        (formats.iter())
+        let by = (formats.iter())
             .filter(|format| format.gives_pdf())
             .map(|format| {
                 let id = format.extension();
@@ -3172,7 +3397,12 @@ impl Session {
                 };
                 (id, given)
             })
-            .collect()
+            .collect();
+        MakerSettings {
+            by,
+            before: None,
+            folders: Arc::clone(&self.folders),
+        }
     }
 
     /// `view.draw.stop`: stops the picture and the opening in flight; nothing draws until the
@@ -3191,6 +3421,13 @@ impl Session {
             self.end_wait(window, Ended::User);
             return;
         }
+        // Whether the stop leaves the window half drawn, asked before it gives the picture a new
+        // generation; a second one changes nothing in it.
+        let short = (self.views.get(&window)).is_some_and(|view| match view.state {
+            DrawState::Stopped => view.stopped_short,
+            DrawState::Refused(_) => false,
+            _ => !view.finished(),
+        });
         if self.numbers_wait(window) {
             self.treat(window);
         }
@@ -3218,10 +3455,12 @@ impl Session {
         view.drop_picture_before();
         if view.document.is_some() {
             view.state = DrawState::Stopped;
+            view.stopped_short = short;
         }
         self.drop_waiting(window);
         self.leave_reload(window);
         self.stop_check_in(window);
+        self.stop_differences();
         self.hold_geometry(window);
         self.hold_letters(window);
         self.hold_memberships(window);
@@ -3650,6 +3889,7 @@ impl Session {
                 Kind::Map => self.apply_map(job.window, job.generation, result),
                 Kind::Search => self.apply_search(job.window, job.generation, result),
                 Kind::Coverage => self.apply_check(job.generation, result),
+                Kind::Differences => self.apply_differences(job.generation, result),
                 Kind::Codes => self.apply_reading(job.window, result),
                 Kind::Frame => self.apply_frame(job.window, job.generation, result),
                 Kind::Geometry => self.apply_geometry(job.window, job.generation, result),
@@ -3681,6 +3921,9 @@ impl Session {
         changed |= self.poll_curve();
         changed |= self.poll_key_files();
         changed |= self.attend(jobs);
+        changed |= std::mem::take(&mut self.rearranged);
+        // After the attendants, which may say an arrangement, and before the pictures start.
+        changed |= self.settle_drawers();
         self.end_goings();
         // After the attendants, which may stop or end the one that opens it, and before the
         // pictures start: no later poll is sure to come.
@@ -3688,11 +3931,14 @@ impl Session {
             self.remake_methods();
             changed = true;
         }
+        changed |= self.join_panes();
         let applied = std::time::Instant::now();
         self.stamp_moves(applied);
         changed |= self.land(applied);
         // Before the treatments are made: no later poll is sure to come.
+        changed |= self.differences_as_file();
         self.settle_check();
+        self.settle_differences();
         self.go_on_beside(applied);
         changed |= self.turn_long();
         let running = self.running.len();
@@ -3705,12 +3951,13 @@ impl Session {
             self.walk_gives_way();
         }
         self.schedule_check(jobs);
+        changed |= self.schedule_differences(jobs);
         changed |= self.schedule_search(jobs);
         changed |= self.schedule_dies(jobs);
         self.schedule_geometry(jobs);
         self.schedule_letters(jobs);
         self.schedule_catch(jobs);
-        self.schedule_objects(jobs);
+        changed |= self.schedule_objects(jobs);
         self.schedule_memberships(jobs);
         // A page's notes that changed refresh the panels, as a pass's end does: an
         // open Messages gains the rows of a page drawn.
@@ -3769,6 +4016,7 @@ impl Session {
             Kind::Reload => self.files.reload_number(job.window).unwrap_or_default(),
             Kind::Apply
             | Kind::Coverage
+            | Kind::Differences
             | Kind::Codes
             | Kind::Objects
             | Kind::Memberships
@@ -3960,7 +4208,7 @@ impl Session {
         let present = self
             .documents
             .get(&id)
-            .map(|open| output_key(&open.document));
+            .map(|open| plates_key(&open.document));
         let (Some(state), Some(present)) = (self.info.get_mut(&id), present) else {
             self.drop_and_reclaim(result, true);
             return false;
@@ -4039,11 +4287,11 @@ impl Session {
         }
     }
 
-    /// The [`output_key`] the information of the document `id` is to be gathered by; none where what
+    /// The [`plates_key`] the information of the document `id` is to be gathered by; none where what
     /// is there was read by it, and for a document no view shows.
     fn stale_information(&self, id: DocumentId) -> Option<Option<[u8; 32]>> {
         let open = self.documents.get(&id)?;
-        let output = output_key(&open.document);
+        let output = plates_key(&open.document);
         let there = matches!(
             self.info.get(&id),
             Some(InfoState::Ready(_) | InfoState::Failed(_))
@@ -4148,7 +4396,7 @@ impl Session {
             };
             let (walk, done) = (Arc::clone(&walking.walk), walking.done.clone());
             let document = walking.document.clone();
-            let output = output_key(&document);
+            let output = plates_key(&document);
             let stop = Arc::new(WalkStop::default());
             let (render, flag) = (Arc::clone(&self.render), Arc::clone(&stop));
             let handle = jobs.spawn(Job::new(move |ended| {
@@ -4216,7 +4464,7 @@ impl Session {
             return false;
         };
         // The profiles of one begun under another simulation profile are read again; its pages stand.
-        let present = job.output == output_key(&open.document);
+        let present = job.output == plates_key(&open.document);
         let Some((facts, profiles)) = walked.facts.filter(|_| present) else {
             if let Some(walking) = &mut open.walking {
                 walking.done.push(walked.pages);
@@ -4251,6 +4499,13 @@ impl Session {
     /// but where no other can come.
     fn schedule_overviews(&mut self, jobs: &Jobs) -> bool {
         let mut changed = false;
+        let navigates = |window: &WindowId| {
+            self.layout(*window).is_some_and(|layout| {
+                let section = layout.section(NAVIGATOR);
+                layout.side && section.is_some_and(|s| s.open && !s.folded)
+            })
+        };
+        let navigate: HashSet<WindowId> = self.views.keys().copied().filter(navigates).collect();
         for (window, view) in &mut self.views {
             if view.hidden {
                 self.overview_jobs.remove(window);
@@ -4273,12 +4528,7 @@ impl Session {
                     Some(_) => {}
                 }
             }
-            let frame = (self.tabs.of(*window)).and_then(|row| self.frames.get(&row));
-            let shown = frame.is_some_and(|frame| {
-                let section = frame.arrangement.section(NAVIGATOR);
-                frame.arrangement.side && section.is_some_and(|s| s.open && !s.folded)
-            });
-            if !shown {
+            if !navigate.contains(window) {
                 continue;
             }
             let Some(source) = view.whole_page_image().cloned() else {
@@ -4378,11 +4628,13 @@ impl Session {
         };
         view.coming = Coming::Makes;
         self.turn_area(window);
-        let shows = self.shows(window);
+        let shows = self.shows(window, true);
+        let (shares, hold) = (self.file_shares.clone(), making.hold.number());
         let (render, beside) = (Arc::clone(&self.render), self.looks_beside());
         let handle = jobs.spawn_apart(Job::new(move |stop| {
             make_job(making, shows, render.as_ref(), &beside, stop)
         }));
+        shares.goes_with(hold, handle.stopper());
         let log = self.job_spawned(Some(window), "opening", Vec::new());
         self.running.push(Running {
             window,
@@ -4413,7 +4665,7 @@ impl Session {
             return false;
         }
         view.coming = Coming::Nothing;
-        let anew = (self.remaking.remove(&window)).is_some_and(|(of, _)| of == generation);
+        let anew = (self.remaking.remove(&window)).is_some_and(|of| of.generation == generation);
         // What it says of itself is no attendant's to take back, though one told the same.
         if !matches!(result, Err(JobError::Stopped)) {
             self.told_by.remove(&window);
@@ -4456,7 +4708,7 @@ impl Session {
             self.opening_stopped(window);
             self.turn_area(window);
             self.opening_ended(window, generation, Opening::Left);
-            let then = Invocation::open_source(&source);
+            let then = crate::viewing::open_source(&source);
             self.ask_window([WindowRequest::Leave { window, then }]);
             return true;
         }
@@ -4498,20 +4750,25 @@ impl Session {
         }
     }
 
-    /// The documents `document` is made anew of.
-    pub(crate) fn anew_of(&self, document: DocumentId) -> &[DocumentId] {
+    /// The documents `document` is made anew of: the same file with as many pages, and the page shown of
+    /// the size it had, or a version of it this program wrote.
+    pub fn anew_of(&self, document: DocumentId) -> &[DocumentId] {
         let open = self.documents.get(&document);
         open.map_or(&[], |open| &open.anew_of)
     }
 
     /// Whether `new` is the document `window` shows made anew ([`Open::is_made_anew`]) and the page
     /// shown has the size it had.
-    fn made_anew_alike(&self, window: WindowId, new: &Document) -> bool {
+    fn made_anew_alike(&self, window: WindowId, new: &Opened) -> bool {
         let Some(view) = self.views.get(&window) else {
             return false;
         };
         let open = view.document.and_then(|id| self.documents.get(&id));
-        open.is_some_and(|open| open.is_made_anew(new)) && self.page_holds(view, new)
+        let anchor =
+            (view.page.checked_sub(1)).and_then(|at| anchors(&new.document).get(at).copied());
+        open.is_some_and(|open| open.is_made_anew(new))
+            && self.page_holds(view, &new.document)
+            && view.anchor() == anchor
     }
 
     /// Whether the page `view` shows has the size it had in `new`.
@@ -4558,6 +4815,7 @@ impl Session {
         self.stop_searches();
         self.clear_frame(window);
         self.stop_jobs(window, None);
+        opened.hold.stays();
         let asked = match way {
             Way::Opening => None,
             Way::Anew | Way::Version(_) | Way::Kept(_) => Some(self.asked_before(window)),
@@ -4565,8 +4823,10 @@ impl Session {
         let made_anew = match way {
             Way::Opening => false,
             Way::Kept(_) => self.places_hold(window, &opened.document),
-            _ => self.made_anew_alike(window, &opened.document),
+            _ => self.made_anew_alike(window, &opened),
         };
+        // Of a document of pages by the light way, its size and its anchor other ones or not.
+        let described = (self.shown(window)).is_some_and(|open| open.is_described_anew(&opened));
         // Another version, once it is not the same one made anew: what it is shown as is found while
         // both files' information is at hand.
         let reloads = matches!(way, Way::Version(_) | Way::Kept(_));
@@ -4579,7 +4839,8 @@ impl Session {
             Way::Version(information) if !made_anew => information,
             _ => None,
         };
-        let crossing = (reloads && (kept || !made_anew))
+        let moved = described && !made_anew;
+        let crossing = (moved || (reloads && (kept || !made_anew)))
             .then(|| {
                 self.crossing(
                     window,
@@ -4591,7 +4852,13 @@ impl Session {
             .flatten();
         self.release_map(window);
         self.near.remove(&window);
-        self.files.shows_another(window);
+        // The light way read nothing: what is known of a newer version is as true of this document.
+        if !described {
+            self.files.shows_another(window);
+        }
+        if (opened.reader.as_ref()).is_some_and(|reader| reader.answer().is_some()) {
+            self.cache.keep_from_store(&opened.document.hash());
+        }
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
@@ -4605,9 +4872,11 @@ impl Session {
         let (at, old) = (view.page, view.document.filter(|_| made_anew));
         self.next_document += 1;
         let id = DocumentId(self.next_document);
+        self.came_in.insert(window, id.0);
         let pages = opened.document.page_count();
         let means = opened.document.format().is_some();
         let lines = opened.document.made().is_some_and(|made| made.lines);
+        let anchors = anchors(&opened.document);
         let before = old.and_then(|id| self.documents.get(&id));
         let anew_of = before.map_or_else(Vec::new, |open| {
             open.anew_of.iter().copied().chain(old).collect()
@@ -4637,6 +4906,7 @@ impl Session {
             id,
             Open {
                 document: opened.document,
+                hold: opened.hold,
                 picture: opened.picture,
                 kept: opened.kept,
                 marks: Marks::default(),
@@ -4671,6 +4941,7 @@ impl Session {
                 remarks: opened.remarks,
                 answer: opened.answer,
                 about: opened.about,
+                reader: opened.reader,
             },
         );
         if made_anew || kept {
@@ -4691,7 +4962,7 @@ impl Session {
         // "Prepare on Open" waits from the install, with a disk that takes its tiles only; a
         // document made anew, or another version of the file shown, is no file the person opens,
         // and its level is made at rest.
-        let opens = !again && !reloads;
+        let opens = !again && !reloads && !moved;
         let takes = (self.documents.get(&id)).is_some_and(|open| self.takes(open));
         let waits = (self.prepare == Prepare::Open && takes && opens).then(std::time::Instant::now);
         let mut old_view = None;
@@ -4701,6 +4972,7 @@ impl Session {
             pages,
             means,
             lines,
+            anchors,
             boxes,
             given: gift,
             output,
@@ -4712,15 +4984,20 @@ impl Session {
         {
             let crosses = crossing.is_some();
             let next = match crossing {
-                Some(crossing) if again => {
-                    (next.made_anew(view).listing(crossing)).under_picture_of(view)
-                }
+                Some(crossing) if again => (next.made_anew(view).listing(crossing))
+                    .under_picture_of(view)
+                    .with_overview_of(view),
+                Some(crossing) if moved => next.reloaded(view, crossing).under_picture_of(view),
                 Some(crossing) => next.reloaded(view, crossing),
+                None if again && described => {
+                    (next.made_anew(view).under_picture_of(view)).with_overview_of(view)
+                }
                 None if again => next.made_anew(view),
                 None => next,
             };
             let old = std::mem::replace(view, next);
             let place = old.spot();
+            let held = old.held();
             let was = (old.page, old.size);
             old_view = Some(old);
             match size {
@@ -4733,7 +5010,8 @@ impl Session {
                         }
                         self.with_view(window, |view| view.relayout(Keep::Place));
                     } else if crosses && was.0 == page {
-                        self.stay(window, (was.1 != Some(size)).then_some(place).flatten());
+                        let other = was.1 != Some(size);
+                        self.stay(window, place.filter(|_| other), held);
                     } else {
                         self.lay_out(window);
                     }
@@ -4769,6 +5047,7 @@ impl Session {
         self.tell_guests(window, news);
         if opens {
             self.unlink(window);
+            self.mark_joins(window);
         } else {
             self.reloaded_linked(window);
         }
@@ -4814,6 +5093,7 @@ impl Session {
             pages: next.pages,
             means: next.means,
             lines: next.lines,
+            anchors: next.anchors,
             picture_generation: view.picture_generation,
             composite_generation: view.composite_generation,
             trial_generation: view.trial_generation,
@@ -4948,6 +5228,10 @@ impl Session {
             .views
             .get(&window)
             .is_some_and(|view| self.roughs(view));
+        if self.lets_finish(window, &ask) {
+            self.need_skipped(window, "flight");
+            return false;
+        }
         let Some(view) = self.views.get_mut(&window) else {
             return false;
         };
@@ -4992,6 +5276,36 @@ impl Session {
             stopped = true;
         }
         self.start_asked(window, ask, jobs) || stopped
+    }
+
+    /// Whether `window` starts nothing of its `ask` yet, for a call of the same page decodes an image
+    /// over the engine's limit: it cannot be stopped, and its decode would be lost. The call ends, its
+    /// picture is shown, and the latest need is asked then, from the store.
+    ///
+    fn lets_finish(&mut self, window: WindowId, ask: &Ask) -> bool {
+        let Some(view) = self.views.get_mut(&window) else {
+            return false;
+        };
+        let generation = view.picture_generation;
+        let let_on = self.let_finish.remove(&window) == Some(generation);
+        let asked = match ask {
+            Ask::New(need) => Some(need.page),
+            Ask::Next(_) | Ask::Ground(_) => None,
+        };
+        let Some(flight) = &view.in_flight else {
+            if let_on && asked == Some(view.page) {
+                lay_under(view);
+            }
+            return false;
+        };
+        let open = view.document.and_then(|id| self.documents.get(&id));
+        // The turn is given back a little before the call's job ends.
+        let waits = asked.is_none_or(|page| page == flight.page)
+            && (let_on || open.is_some_and(|open| open.kept.has_turn(flight.page)));
+        if waits {
+            self.let_finish.insert(window, generation);
+        }
+        waits
     }
 
     /// Starts what a window's view asks, unless it waits for the window it follows; whether it
@@ -5377,6 +5691,12 @@ impl Session {
                 job.log.stop.get_or_insert(now);
             }
         }
+        // An opening that is over and waits for a profile: its file counts no more.
+        for (job, _) in &self.at_door {
+            if job.window == window && stops(job.kind) {
+                job.handle.stop();
+            }
+        }
     }
 
     /// Forgets the documents no view shows, with their file information, which holds something of
@@ -5403,11 +5723,13 @@ impl Session {
         let mut removed_docs = Vec::with_capacity(removed_ids.len());
         for id in removed_ids {
             if let Some(open) = self.documents.remove(&id) {
+                open.hold.end();
                 removed_docs.push(open);
             }
         }
         self.codes_left_behind();
         self.check_left_behind();
+        self.differences_left_behind();
         let info: Vec<_> = (self.info)
             .extract_if(|id, _| !shown.contains(id))
             .collect();
@@ -5484,6 +5806,9 @@ fn own_picks() -> Vec<quality::PickEntry> {
     )]
 }
 
+#[cfg(test)]
+#[path = "guest/beside_tests.rs"]
+mod beside_tests;
 #[cfg(test)]
 #[path = "session_tests.rs"]
 pub(crate) mod tests;
@@ -5639,6 +5964,34 @@ fn finishes(view: &View, need: &Need, rough: bool) -> Option<bool> {
     }
     let hold = cells.iter().filter(|cell| screen.contains(cell)).count();
     Some(2 * hold >= screen.len() || 2 * hold >= cells.len())
+}
+
+/// Lays the held pass, of another ppi than the view's by now, under the pictures to come, as the
+/// ground: one of the whole page where the window draws none. Its image would not be made else.
+fn lay_under(view: &mut View) {
+    if whole_page(view) {
+        return;
+    }
+    let Some(held) = &view.held else {
+        return;
+    };
+    let need = &held.need;
+    let frame = need.field.repeats() == view.repetition().is_some();
+    if (need.page, &need.drawn) == (view.page, &view.drawn_at(need.ppi))
+        && frame
+        && need.region == need.field.whole()
+        && held.complete()
+    {
+        view.ground.held = Some(crate::view::GroundTiles {
+            page: need.page,
+            ppi: need.ppi,
+            field: need.field,
+            drawn: need.drawn.clone(),
+            tiles: held.tiles.clone(),
+        });
+        view.ground.composites.clear();
+        view.ground.made = None;
+    }
 }
 
 /// Stops a view's ground: its generation raised, its job in flight let go.
@@ -5976,6 +6329,9 @@ struct FileRead {
     handle: Handle,
     info: DocumentInfo,
     bytes: Arc<Vec<u8>>,
+    hold: Hold,
+    /// The path it was opened by, whose folder holds the files beside it.
+    path: PathBuf,
 }
 
 /// Why a file was not read.
@@ -5998,17 +6354,22 @@ type ReadTo<'a> = &'a dyn Fn(&Handle, &DocumentInfo, u64) -> Result<Vec<u8>, Hos
 
 /// The first half of an opening, everything of it that touches the disk: the registration
 /// of a path with the disk host, taken anew each time, for a link may point elsewhere now; the
-/// file's version by `describe`; what is refused before it is read; the bytes by `read`.
+/// file's version by `describe`; what is refused before it is read, by its length as `weighs` says;
+/// the bytes by `read`, which `stop` ends.
 fn read_file(
     disk: &DiskHost,
     formats: &[crate::guest::Format],
     source: Source,
     describe: &dyn Fn(&Handle) -> Result<DocumentInfo, HostError>,
     read: ReadTo,
+    (weighs, stop): (&Weighs, Stopper),
 ) -> Result<FileRead, Unread> {
-    let handle = match source {
-        Source::Path(path) => disk.handle(&path)?,
-        Source::Handle(handle) => handle,
+    let (handle, path) = match source {
+        Source::Path(path) => (disk.handle(&path)?, path),
+        Source::Handle(handle) => {
+            let path = disk.path(&handle).unwrap_or_default();
+            (handle, path)
+        }
     };
     let info = describe(&handle)?;
     let name = &info.display_name;
@@ -6022,20 +6383,25 @@ fn read_file(
     let decls = (formats.iter())
         .filter(|format| format.opens())
         .map(|format| format.decl());
-    // A PDF the engine would refuse by its length alone is refused before it is read; the format of
-    // such a file is told by its head.
-    let head = match crate::guest::Format::head_length(decls.clone(), info.length) {
+    // A PDF too long for this machine is refused before it is read; the format of such a file is told
+    // by its head.
+    let (length, shares) = (info.length, &weighs.shares);
+    let (bound, hold) = shares.take(length, weighs, Some(stop.clone()));
+    let head = match crate::guest::Format::head_length(decls.clone(), length, bound.longest) {
         0 => Vec::new(),
         head => read(&handle, &info, head)?,
     };
-    if let Some(error) = crate::guest::Format::length_refused(decls, name, info.length, &head) {
+    if let Some(error) = crate::guest::Format::length_refused(decls, name, length, &head, bound) {
         return Err(Unread::Refused(no_pdf(name, &error)));
     }
-    let bytes = Arc::new(read(&handle, &info, info.length)?);
+    let hold = hold.unwrap_or_else(|| shares.take_unweighed(length, Some(stop)));
+    let bytes = Arc::new(read(&handle, &info, length)?);
     Ok(FileRead {
         handle,
         info,
         bytes,
+        hold,
+        path,
     })
 }
 
@@ -6098,7 +6464,8 @@ fn open_job(
     };
     // Nothing is asked of whose version it is, so nothing is compared.
     let describe = |handle: &Handle| disk.current(handle);
-    let file = read_file(disk, formats, source.clone(), &describe, &read)
+    let by = (&shows.weighs, Stopper::Job(stop.clone()));
+    let file = read_file(disk, formats, source.clone(), &describe, &read, by)
         .map_err(|error| unread(error, &source, sandbox, lacks))?;
     parse_file(
         file,
@@ -6130,7 +6497,14 @@ fn parse_file(
         handle,
         info,
         bytes,
+        hold,
+        path,
     } = file;
+    let at = crate::guest::neighbors::Opened {
+        path,
+        length: info.length,
+        modified: ifpdf_view_host::neighbors::modified_of(&info.version),
+    };
     let version = Look {
         length: info.length,
         version: info.version,
@@ -6139,13 +6513,13 @@ fn parse_file(
     let no_pdf = |refused: NotOpened| JobError::Failed(no_pdf(name, &refused));
     let opens: Vec<_> = formats.iter().filter(|format| format.opens()).collect();
     let of = |format: &crate::guest::Format| {
-        let given = settings.get(format.extension());
+        let given = settings.by.get(format.extension());
         given
             .map(|given| given.settings.clone())
             .unwrap_or_default()
     };
     let answer = |format: &crate::guest::Format| {
-        let answered = settings.get(format.extension())?.answer.as_ref()?;
+        let answered = settings.by.get(format.extension())?.answer.as_ref()?;
         (answered.format == format.decl().id).then(|| answered.answer.clone())
     };
     // A PDF of a name some format asks about: that format makes its document, or the engine opens it.
@@ -6159,13 +6533,16 @@ fn parse_file(
                 version,
                 format: format.clone(),
                 bytes,
+                hold,
+                at,
+                folders: Arc::clone(&settings.folders),
                 settings: own,
                 guard,
             }));
         }
         let document =
             Document::open_shared(bytes, guard).map_err(|error| no_pdf(refused(&error, guard)))?;
-        let name = (info.display_name, handle, version);
+        let name = (info.display_name, handle, version, hold);
         let made = MadeBeside::default();
         return opened(name, document, made, shows, beside, stop);
     }
@@ -6179,7 +6556,7 @@ fn parse_file(
     let can: Vec<_> = (opens.iter().copied())
         .filter(|format| format.refusal().is_none())
         .collect();
-    let document = match claimed(&can).or_else(|| claimed(&opens)) {
+    let (document, beside_it) = match claimed(&can).or_else(|| claimed(&opens)) {
         Some(format) if format.gives_pdf() => {
             return Ok(Box::new(Making {
                 name: info.display_name,
@@ -6189,19 +6566,26 @@ fn parse_file(
                 answer: answer(&format),
                 format,
                 bytes,
+                hold,
+                at,
+                folders: Arc::clone(&settings.folders),
                 guard,
             }));
         }
-        // A reader takes the bytes for its own: copied only where another window's reload has them.
-        Some(format) => format.open(Arc::unwrap_or_clone(bytes), readers, stop)?,
+        Some(format) => {
+            let around = (readers, &settings.folders);
+            format.open(bytes, at, around, settings.before.as_deref(), stop)?
+        }
         None => {
-            Document::open_shared(bytes, guard).map_err(|error| no_pdf(refused(&error, guard)))?
+            let document = Document::open_shared(bytes, guard)
+                .map_err(|error| no_pdf(refused(&error, guard)))?;
+            (document, MadeBeside::default())
         }
     };
     opened(
-        (info.display_name, handle, version),
+        (info.display_name, handle, version, hold),
         document,
-        MadeBeside::default(),
+        beside_it,
         shows,
         beside,
         stop,
@@ -6248,7 +6632,7 @@ fn gathered(
         object_profiles::walked(document, &walk, facts, || stop.is_stopped())
     });
     let profiles = object_profiles::Gathered {
-        output: output_key(document),
+        output: plates_key(document),
         read,
         walked,
     };
@@ -6289,13 +6673,15 @@ pub(crate) struct MadeBeside {
     pub remarks: Vec<Remark>,
     /// The answer it was made by.
     pub answer: Option<serde_json::Value>,
-    /// What the maker asks about the file.
+    /// What the maker asks about the file, or a reader told of its document.
     pub about: Option<serde_json::Value>,
+    /// The file as its format's reader described it, where its pages are a reader's.
+    pub reader: Option<Arc<crate::guest::ReaderFile>>,
 }
 
 /// The end of an opening: the document with its store, and what lies next to its file.
 fn opened(
-    (name, handle, version): (String, Handle, Look),
+    (name, handle, version, hold): (String, Handle, Look, Hold),
     document: Document,
     made: MadeBeside,
     shows: area::Shows,
@@ -6315,19 +6701,29 @@ fn opened(
     let document = document.by_media(shows.whole).under(shows.given);
     // Here, off the interface's thread, which asks for swatches by the same link.
     let picture = ifpdf_view_drawing::prepare(&document);
-    let kept = Kept::with_cut_pages(&document, shows.limit, CUT_PAGE_BYTES);
-    let beside = beside.look(&handle, &document, stop);
+    let weighs = &shows.weighs;
+    let long = weighs.shares.long_bytes(weighs.own);
+    let limit = kept_beside(shows.limit, weighs.memory, long);
+    let kept = Kept::with_cut_pages(&document, limit, CUT_PAGE_BYTES);
+    // Nothing of a document by an answer is kept on the disk.
+    let answered = (made.reader.as_ref()).is_some_and(|reader| reader.answer().is_some());
+    let beside = match answered {
+        true => None,
+        false => beside.look(&handle, &document, stop),
+    };
     Ok(Box::new(Opened {
         name,
         handle,
         version,
         document,
+        hold,
         picture,
         kept,
         beside,
         remarks: made.remarks,
         answer: made.answer,
         about: made.about,
+        reader: made.reader,
     }))
 }
 
@@ -6345,13 +6741,21 @@ fn make_job(
         version,
         format,
         bytes,
+        hold,
+        at,
+        folders,
         settings,
         answer,
         guard,
     } = making;
     let given = (&settings, answer, guard);
-    let (document, made) = format.make(&name, bytes, given, render, stop)?;
-    opened((name, handle, version), document, made, shows, beside, stop)
+    let (document, made) = format.make(&name, bytes, (&at, &folders), given, render, stop)?;
+    // The PDF's own bytes stand from here on; its source's are gone.
+    let bytes = document.made_bytes().unwrap_or_else(|| document.bytes());
+    let made_hold = (shows.weighs.shares).take_unweighed(bytes, Some(Stopper::Job(stop.clone())));
+    drop(hold);
+    let of = (name, handle, version, made_hold);
+    opened(of, document, made, shows, beside, stop)
 }
 
 /// The making an opening job ended with, or its result.
@@ -6429,6 +6833,15 @@ pub enum WindowRequest {
         key: &'static str,
         extensions: &'static [&'static str],
         several: bool,
+    },
+    /// Ask the person for one more file for `document`, which `window` shows, of the format named
+    /// `format` with these `extensions`; the answer goes to [`Session::add_file`], so that no command
+    /// and no extension has the path. A headless runner drops it.
+    AddFile {
+        window: WindowId,
+        document: Source,
+        format: String,
+        extensions: Vec<String>,
     },
     /// Show an application window: made, or brought to the front when open;
     /// a headless runner drops it.

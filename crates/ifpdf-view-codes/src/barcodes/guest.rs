@@ -532,11 +532,11 @@ impl wire::Guest for FrameGuest {
                 inks: false,
                 refused_waiting: true,
             }],
-            places: vec![wire::Place {
-                point: wire::PlacePoint::Check,
-                id: BARCODES.to_string(),
-                after: "view.break".to_string(),
-            }],
+            places: vec![wire::Place::behind(
+                wire::PlacePoint::Check,
+                BARCODES,
+                "view.break",
+            )],
             ..Default::default()
         }
     }

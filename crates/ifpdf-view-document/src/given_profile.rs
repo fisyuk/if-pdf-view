@@ -1,6 +1,8 @@
-//! A CMYK profile an extension gives for a document's pictures, in place of that of the file's
+//! A print profile an extension gives for a document's pictures, in place of that of the file's
 //! output intent: its header is read here, its links are
-//! built by the Drawing crate. The file is not changed by it, nor [`Document::hash`].
+//! built by the Drawing crate. The file is not changed by it, nor [`Document::hash`]. One of CMYK is
+//! of the plates and the picture, one of five to seven inks of the picture alone.
+//!
 
 use std::sync::Arc;
 
@@ -10,15 +12,20 @@ use crate::{Document, sha256};
 /// The most characters of a profile's name.
 const NAME: usize = 200;
 
+/// The most inks of a profile that is taken: those the engine's link of the picture takes.
+const INKS: u8 = 7;
+
 /// The least length of a profile: its header and the count of its tags (ICC.1:2022, 7.1).
 const LEAST: usize = 132;
 
-/// A CMYK profile an extension gave for a document's pictures, by its header alone.
+/// A print profile an extension gave for a document's pictures, by its header alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GivenProfile {
     /// What it is called on the screen: never empty.
     pub name: String,
     pub profile: Arc<IntentProfile>,
+    /// How many inks it is of: 4, those of CMYK, to 7.
+    pub inks: u8,
 }
 
 /// Why a profile is not taken: the first of the checks it fails, in the order of
@@ -33,14 +40,18 @@ pub enum ProfileRefused {
     /// Not whole: the size field is not its length, or its table of tags or the data of a tag is not
     /// in it. Also one the engine cannot read.
     Damaged,
-    /// Of five inks to fifteen: how many.
+    /// Of eight inks to fifteen: how many.
     TooManyInks(u8),
     /// Of any other color space: its ICC signature.
     NotCmyk(String),
     /// Of any other class than an output device's: its ICC signature.
     NotPrint(String),
-    /// A link to its inks or from them cannot be built under one of the rendering intents.
+    /// A link to its inks or from them cannot be built under one of the rendering intents. One of five
+    /// inks to seven needs only the link of the picture, from its inks.
     NoConversion,
+    /// Of five inks to seven, how many, and neither the names of its channels nor their colors tell
+    /// which is Cyan, Magenta, Yellow and Black.
+    UnknownInks(u8),
 }
 
 impl GivenProfile {
@@ -67,15 +78,18 @@ impl GivenProfile {
         }
         // 7.2.6: the data space; `5CLR` to `FCLR` are of five components to fifteen.
         let space = four(16);
-        if let [digit, b'C', b'L', b'R'] = space {
-            let inks = char::from(*digit).to_digit(16).filter(|inks| *inks >= 5);
-            if let Some(inks) = inks.and_then(|inks| u8::try_from(inks).ok()) {
-                return Err(ProfileRefused::TooManyInks(inks));
-            }
-        }
-        if space != b"CMYK" {
-            return Err(ProfileRefused::NotCmyk(signature(space)));
-        }
+        let wide = match space {
+            [digit, b'C', b'L', b'R'] => (char::from(*digit).to_digit(16))
+                .and_then(|inks| u8::try_from(inks).ok())
+                .filter(|inks| *inks >= 5),
+            _ => None,
+        };
+        let inks = match wide {
+            Some(inks) if inks > INKS => return Err(ProfileRefused::TooManyInks(inks)),
+            Some(inks) => inks,
+            None if space == b"CMYK" => 4,
+            None => return Err(ProfileRefused::NotCmyk(signature(space))),
+        };
         // 7.2.5: the class of an output device.
         if four(12) != b"prtr" {
             return Err(ProfileRefused::NotPrint(signature(four(12))));
@@ -96,7 +110,14 @@ impl GivenProfile {
                 description,
                 stream: None,
             }),
+            inks,
         })
+    }
+
+    /// Whether the picture alone goes through it, while the plates and the ink values stay those by
+    /// the file's profile: one of more inks than CMYK.
+    pub fn picture_alone(&self) -> bool {
+        self.inks > 4
     }
 }
 
@@ -176,6 +197,11 @@ mod tests {
             bytes[20..24].copy_from_slice(b"CMYK");
             bytes
         };
+        let wide_link = {
+            let mut bytes = with(12, b"link");
+            bytes[16..20].copy_from_slice(b"6CLR");
+            bytes
+        };
         let screen = {
             let mut bytes = with(16, b"RGB ");
             bytes[12..16].copy_from_slice(b"mntr");
@@ -199,9 +225,9 @@ mod tests {
                 ProfileRefused::Damaged,
             ),
             (
-                "five inks",
-                with(16, b"5CLR"),
-                ProfileRefused::TooManyInks(5),
+                "eight inks",
+                with(16, b"8CLR"),
+                ProfileRefused::TooManyInks(8),
             ),
             (
                 "fifteen inks",
@@ -219,10 +245,19 @@ mod tests {
                 link,
                 ProfileRefused::NotPrint("link".into()),
             ),
+            (
+                "a device link of six inks",
+                wide_link,
+                ProfileRefused::NotPrint("link".into()),
+            ),
         ];
         for (what, bytes, reason) in cases {
             let read = GivenProfile::read("Name", Arc::from(bytes));
             assert_eq!(read.err(), Some(reason), "{what}");
+        }
+        for (space, inks) in [(b"CMYK", 4), (b"5CLR", 5), (b"7CLR", 7)] {
+            let read = GivenProfile::read("Name", Arc::from(with(16, space))).expect("taken");
+            assert_eq!((read.inks, read.picture_alone()), (inks, inks > 4));
         }
     }
 

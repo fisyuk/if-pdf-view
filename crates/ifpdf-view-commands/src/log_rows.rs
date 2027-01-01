@@ -310,9 +310,11 @@ impl Row {
             // An end whose `job` line is gone: what the job was asked is not known.
             "plates" | "ground" | "composite" => r.get(&format!("log-row-ended-{kind}"), &[]),
             "opening" | "reload" | "info" | "walk" | "host" | "meter" | "original" | "apply"
-            | "around" | "prepare" | "deeper" | "map" | "search" | "coverage" | "codes" | "die"
-            | "geometry" | "widths" | "letters" | "catch" | "objects" | "memberships"
-            | "thumbnail" | "comments" | "comment-layers" => r.get(&format!("log-row-{kind}"), &[]),
+            | "around" | "prepare" | "deeper" | "map" | "search" | "coverage" | "differences"
+            | "codes" | "die" | "geometry" | "widths" | "letters" | "catch" | "objects"
+            | "memberships" | "thumbnail" | "comments" | "comment-layers" => {
+                r.get(&format!("log-row-{kind}"), &[])
+            }
             // `log-row-frame` is a drawn frame's.
             "frame" => r.get("log-row-barcodes", &[]),
 
@@ -411,6 +413,7 @@ impl Row {
                                 | "meter"
                                 | "search"
                                 | "coverage"
+                                | "differences"
                         )
                     );
                     parts.extend(job_parts(r, end, engine));

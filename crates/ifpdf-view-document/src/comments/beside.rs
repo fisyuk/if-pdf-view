@@ -84,6 +84,9 @@ pub struct BesideComment {
     pub comment: Comment,
     /// The number of the PDF's comment it answers, where the file does not have that one.
     pub reply_to: Option<usize>,
+    /// Its place among the annotations of the file, from 1, all of them counted: the elements in
+    /// `annots`, or the items of `/Annots`.
+    pub nth: usize,
 }
 
 /// A status a file gives to a comment that only the PDF has.
@@ -197,8 +200,8 @@ fn threads(
         items: WITH_REPLIES,
         bytes: TEXTS,
     };
-    let mut replies = Vec::new();
-    for (index, annots) in &brought.pages {
+    let mut behind = Vec::new();
+    for (index, Items { annots, nths }) in &brought.pages {
         go_on(file.cancel)?;
         let number = index.saturating_add(1);
         let Some(page) = file.pdf.page(number) else {
@@ -237,9 +240,14 @@ fn threads(
         };
         let listed = comments.items.len() - before;
         for head in heads(&links, &threads).into_iter().take(listed) {
-            let lost = links.get(head).and_then(|link| link.lost.as_ref());
+            let link = links.get(head);
+            let lost = link.and_then(|link| link.lost.as_ref());
             let to = lost.and_then(|name| own.as_ref()?.find(name));
-            replies.push(to.map(|to| to.comment));
+            let nth = match link.map(|link| link.at) {
+                Some(At::Index(index)) => nths.get(index).copied(),
+                _ => None,
+            };
+            behind.push((to.map(|to| to.comment), nth.unwrap_or_default()));
         }
         let page = FilePage {
             annots,
@@ -253,9 +261,13 @@ fn threads(
     }
     beside.unread += comments.unread;
     beside.cut |= comments.cut;
-    let items = comments.items.into_iter().zip(replies);
+    let items = comments.items.into_iter().zip(behind);
     beside.items = items
-        .map(|(comment, reply_to)| BesideComment { comment, reply_to })
+        .map(|(comment, (reply_to, nth))| BesideComment {
+            comment,
+            reply_to,
+            nth,
+        })
         .collect();
     Ok(beside)
 }
@@ -514,9 +526,8 @@ fn repeats(a: &Comment, b: &Comment) -> bool {
 /// A file as the walk takes it.
 #[derive(Default)]
 pub(super) struct Brought {
-    /// The annotations of each page, 0 the first: dictionaries without a reference. A parent is the
-    /// index of an item of the same page, or a name.
-    pub(super) pages: BTreeMap<usize, Vec<Object>>,
+    /// The annotations of each page, 0 the first.
+    pub(super) pages: BTreeMap<usize, Items>,
     /// The two parts of the identifier of the PDF it was made for.
     pub(super) ids: Option<[Vec<u8>; 2]>,
     pub(super) unread: usize,
@@ -525,6 +536,15 @@ pub(super) struct Brought {
     /// The annotations met, and the bytes of the strings of those taken.
     count: usize,
     strings: usize,
+}
+
+/// The annotations of a page of the file.
+#[derive(Default)]
+pub(super) struct Items {
+    /// Dictionaries without a reference. A parent is the index of an item here, or a name.
+    pub(super) annots: Vec<Object>,
+    /// The place of each in the file ([`BesideComment::nth`]).
+    nths: Vec<usize>,
 }
 
 impl Brought {
@@ -543,22 +563,24 @@ impl Brought {
         !self.cut
     }
 
-    /// Takes an annotation of `page`: its index there, none where the file is cut before it.
-    pub(super) fn put(&mut self, page: usize, dict: Dict) -> Option<usize> {
+    /// Takes an annotation of `page`, the `nth` of the file from 1: its index there, none where the
+    /// file is cut before it.
+    pub(super) fn put(&mut self, page: usize, dict: Dict, nth: usize) -> Option<usize> {
         self.strings += strings(&dict);
         if self.strings > STRINGS {
             self.cut = true;
             return None;
         }
         let items = self.pages.entry(page).or_default();
-        items.push(Object::Dict(dict));
-        Some(items.len() - 1)
+        items.annots.push(Object::Dict(dict));
+        items.nths.push(nth);
+        Some(items.annots.len() - 1)
     }
 
     /// The item `index` of `page` refers to `parent`: the index of another, or a name.
     pub(super) fn refer(&mut self, (page, index): (usize, usize), parent: Object) {
         let items = self.pages.get_mut(&page);
-        if let Some(Object::Dict(dict)) = items.and_then(|items| items.get_mut(index)) {
+        if let Some(Object::Dict(dict)) = items.and_then(|items| items.annots.get_mut(index)) {
             dict.insert(Name::new(&b"IRT"[..]), parent);
         }
     }

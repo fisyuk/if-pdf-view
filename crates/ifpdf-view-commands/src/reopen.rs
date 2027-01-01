@@ -326,6 +326,10 @@ impl Session {
     }
 
     fn window_as_is(&self, window: WindowId) -> Option<KeptWindow> {
+        // The tab Differences is no file; its second one is written as the one shown for it.
+        if self.is_differences(window) {
+            return None;
+        }
         let view = self.view(window)?;
         // One being made anew shows the same file: the window is at its place all the while.
         let other = view.opening() && !self.makes_anew(window);
@@ -341,7 +345,7 @@ impl Session {
                 Some(KeptTab {
                     row: row.number(),
                     place,
-                    shown: self.is_shown(window),
+                    shown: self.is_shown(window) || self.stands_for_shown(window),
                 })
             }),
         })

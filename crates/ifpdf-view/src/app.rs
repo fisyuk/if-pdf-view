@@ -20,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ifpdf_ui::look;
 use ifpdf_view_commands::display::DisplayColor;
 use ifpdf_view_commands::jobs::Wake;
 use ifpdf_view_commands::problem::{NoPicture, REPORT_PASTE};
@@ -34,7 +35,6 @@ use ifpdf_view_drawing::EngineRender;
 use masonry::app::RenderRootSignal;
 use masonry::core::{CursorIcon, ErasedAction, TextEvent, WidgetId};
 use masonry::peniko::Color;
-use masonry::theme::default_property_set;
 use masonry_winit::app::{
     AppDriver, DriverCtx, EventLoop, EventLoopProxy, MasonryState, MasonryUserEvent, NewWindow,
     WgpuContext, WindowId,
@@ -85,6 +85,8 @@ mod place;
 pub(crate) enum Signal {
     /// A job's result was sent.
     Wake,
+    /// The modifiers held changed, which the toolkit tells none of its widgets; a canvas is told.
+    Modifiers(ifpdf_view_commands::Mods),
     /// The first window is there ([`Driver::bind`]).
     Bind,
     /// The windows to make for those of the run that ended for an update.
@@ -115,6 +117,12 @@ pub(crate) enum Signal {
     /// A side button of the mouse was let go in a document window: Previous View, `back`, or Next
     /// View.
     SideButton { back: bool },
+    /// The file picked for `document`, which `asked` showed ([`WindowRequest::AddFile`]).
+    AddFile {
+        asked: ifpdf_view_commands::WindowId,
+        document: Source,
+        path: std::path::PathBuf,
+    },
     /// A key the Settings window's page of the keys took the same way.
     Heard(crate::settings_window::Heard),
     /// Whether the keys of the window go to a text field (`Application::in_text`), and who has them where
@@ -409,7 +417,7 @@ const SIZE: LogicalSize<f64> = LogicalSize::new(1200.0, 750.0);
 pub(crate) const LEAST: LogicalSize<f64> = LogicalSize::new(643.0, 464.0);
 
 /// What a document window shows before its first frame.
-const BASE: Color = Color::from_rgb8(0x29, 0x29, 0x29);
+const BASE: Color = look::color::GROUND;
 
 /// How long no move makes a view's rest, after which its work at rest starts: the sharp pass
 /// after a quick one, the ring around the view. The
@@ -685,7 +693,7 @@ pub(crate) fn run(mut launch: Launch) -> Result<(), RunError> {
         event_loop.create_proxy(),
         event_loop.owned_display_handle(),
         vec![window],
-        default_property_set(),
+        look::properties(),
     );
     let profiles = shell.session().start_arrangement().display_profile;
     let session_row = shell.session().row(session_window);
@@ -744,7 +752,6 @@ pub(crate) fn run(mut launch: Launch) -> Result<(), RunError> {
             proxy,
             started,
             first_frame: false,
-            cells: HashMap::new(),
             exit: false,
             wake_at: None,
             has_surface: false,
@@ -1528,6 +1535,13 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         if let WindowEvent::ModifiersChanged(modifiers) = &event {
             let state = modifiers.state();
             self.modifiers.insert(handle, state);
+            if let Some(&id) = self.driver.handles.get(&handle)
+                && !self.driver.canvases(id).is_empty()
+            {
+                let held = ui_events_winit::keyboard::from_winit_modifier_state(state);
+                let mods = crate::surface::mods(held);
+                send(&self.driver.proxy, id, Signal::Modifiers(mods));
+            }
             // The deeper zoom opens and closes with Alt, the pointer at rest too: no event of the
             // pointer comes, so the round is made here.
             if let Some((id, window)) = self.driver.session_window(handle)
@@ -1645,6 +1659,17 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
                 Fate::Widgets => {}
             }
         }
+
+        let mut event = event;
+        if let WindowEvent::KeyboardInput { event: key, .. } = &mut event
+            && frame::debugs(&ui_events_winit::keyboard::from_winit_keyboard_event(
+                key.clone(),
+                ModifiersState::empty(),
+            ))
+        {
+            let unnamed = masonry_winit::winit::keyboard::NativeKey::Unidentified;
+            key.logical_key = WinitKey::Unidentified(unnamed);
+        }
         // Whose hands count, before those of this very event are told.
         if let WindowEvent::Focused(on) = &event
             && let Some((_, window, panel)) = self.driver.hands_window(handle)
@@ -1659,7 +1684,10 @@ impl ApplicationHandler<MasonryUserEvent> for Application {
         if let WindowEvent::Focused(false) = &event
             && let Some((id, window)) = self.driver.session_window(handle)
         {
-            let closed = self.driver.shell.focus_lost(window);
+            let panes = self.driver.shell.session().panes(window).to_vec();
+            let closed = (panes.into_iter()).fold(false, |closed, pane| {
+                self.driver.shell.focus_lost(pane) | closed
+            });
             if self.driver.shell.end_swap(Instant::now()) || closed {
                 send(&self.driver.proxy, id, Signal::Wake);
             }
@@ -2140,8 +2168,6 @@ struct Driver {
     proxy: EventLoopProxy,
     started: Instant,
     first_frame: bool,
-    /// Each window's surface cell, taken at its first refresh.
-    cells: HashMap<WindowId, crate::surface::Cell>,
     /// The application ends: the handler ends winit's loop at the next `about_to_wait`.
     exit: bool,
     /// When the loop wakes for the Timing Log drawer's stale content and the log
@@ -2535,6 +2561,20 @@ impl Driver {
                     crate::dialog::open(proxy, (id, window), over, run, key, files);
                 }
             }
+            WindowRequest::AddFile {
+                window,
+                document,
+                format,
+                extensions,
+            } => {
+                if let Some(id) = self.masonry_window(window) {
+                    let over = self.kinds.over(window).unwrap_or(id);
+                    let over = ctx.window(over).handle();
+                    self.dialog(window, true, false);
+                    let (to, files) = ((id, window), (&format[..], &extensions[..]));
+                    crate::dialog::add(self.proxy.clone(), to, over, document, files);
+                }
+            }
             WindowRequest::Minimize(window) => {
                 if let Some(id) = self.masonry_window(window) {
                     ctx.window(id).handle().set_minimized(true);
@@ -2871,7 +2911,9 @@ impl Driver {
         crate::content::set_language(language);
         // A scroll or a zoom moves the page under a resting pointer: the aim is asked each round.
         for window in self.windows.values() {
-            self.shell.aimed(*window);
+            for pane in self.shell.session().panes(*window).to_vec() {
+                self.shell.aimed(pane);
+            }
         }
         if let Some(text) = self.shell.take_copy()
             && let Some(front) = self.kinds.front()
@@ -2879,44 +2921,22 @@ impl Driver {
             self.copy(front, text, ctx);
         }
         let mut left = Vec::new();
+        let mut typed = false;
         for (&id, &window) in &self.windows {
             let root = ctx.render_root(id);
-            let began = Instant::now();
-            let Some(shown) = refresh_view(root, &self.shell, window) else {
-                continue;
-            };
-            // The refresh's line when what the window shows changed.
-            let cell = self
-                .cells
-                .entry(id)
-                .or_insert_with(|| root.edit_widget_with_tag(view::SURFACE, |s| s.widget.cell()));
-            let counted = std::mem::take(
-                &mut *cell
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
-            let paint = counted.paint;
-            if let Ok(mut cell) = cell.lock() {
-                cell.paint = paint;
-            }
-            if let Some(bytes) = counted.held {
-                self.shell.set_window_bytes(window, bytes);
-            }
-            if counted.changed {
-                self.shell.refresh_line(
-                    window,
-                    (began.elapsed(), shown, counted.set),
-                    (counted.cut, counted.cut_bytes),
-                );
-            }
             if let Some(state) = self.frames.get_mut(&id) {
-                frame::tell_rows(root, &mut self.shell, window, state);
-                let mut data = self.shell.frame(window, self.platform);
+                if !frame::refresh_middle(root, &mut self.shell, window, state) {
+                    continue;
+                }
+                let (mut data, ran) =
+                    frame::to_show(root, &mut self.shell, window, state, self.platform);
+                typed |= ran;
                 frame::light(root, &mut data, state);
                 // A row under the pointer that went away runs its `leave`.
                 if let Some(leave) = frame::refresh(root, self.shell.texts(), &data, state) {
                     left.push((window, leave));
                 }
+                frame::tend_canvases(root, state, &self.shell);
                 // What a command opened, a menu or the picker, is hands too.
                 if self.shell.hands(window, None, frame::hands(root, state)) {
                     send(&self.proxy, id, Signal::Wake);
@@ -2957,8 +2977,8 @@ impl Driver {
         if let Some(at) = self.shell.take_wake() {
             self.wake_at = Some(self.wake_at.map_or(at, |asked| asked.min(at)));
         }
-        // Its row is forgotten: the round after it ends.
-        if !left.is_empty() {
+        // Its row is forgotten: the round after it ends. So does the one after a text half typed ran.
+        if typed || !left.is_empty() {
             for (window, leave) in left {
                 self.shell.input(window, Input::Hover(leave));
             }
@@ -3606,24 +3626,34 @@ impl Driver {
         }
         let turned: Vec<_> = (windows.into_iter())
             .filter_map(|(id, was)| Some((id, was, shown(self, &id)?)))
-            .filter(|(_, was, now)| was != now)
+            .filter(|(id, was, now)| {
+                let differ = |state| frame::panes_differ(state, &self.shell, *now);
+                was != now || self.frames.get(id).is_some_and(differ)
+            })
             .collect();
         for (id, was, now) in &turned {
-            self.shell.focus_lost(*was);
+            if was != now {
+                self.shell.turned_from(*was);
+            }
             let display = self.pending.remove(id);
             let display = display.or_else(|| self.seen.get(id).map(|seen| seen.display.clone()));
-            if let Some(state) = self.frames.get(id) {
+            if let Some(state) = self.frames.get_mut(id) {
                 let root = ctx.render_root(*id);
                 let shell = &mut self.shell;
                 frame::turned(root, state, shell, (*was, *now), display.flatten());
             }
         }
+        // The panes alone are others there: all that goes by the active one stands.
+        let turned: Vec<_> = (turned.into_iter())
+            .filter(|(_, was, now)| was != now)
+            .collect();
         if !turned.is_empty() {
             let pairs: Vec<_> = turned.iter().map(|(_, was, now)| (*was, *now)).collect();
             let of = |window| crate::windows::now_of(&pairs, window);
             self.kinds.turned(&pairs);
-            for state in self.panels.values_mut() {
-                state.window = of(state.window);
+            for (id, state) in &mut self.panels {
+                let now = of(state.window);
+                crate::panel_window::turned(ctx.render_root(*id), state, &mut self.shell, now);
             }
             let places = take(&mut self.panel_places).into_iter();
             self.panel_places = (places.map(|((of_, panel), at)| ((of(of_), panel), at))).collect();
@@ -4732,7 +4762,6 @@ impl Driver {
         self.frames.remove(&id);
         self.seen.remove(&id);
         self.pending.remove(&id);
-        self.cells.remove(&id);
         self.titles.remove(&id);
         self.cursor_shown.remove(&id);
         self.surface_asked.remove(&id);
@@ -4807,6 +4836,15 @@ impl Driver {
     /// One the field does not take goes with the window, untold.
     fn take_typed(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) -> bool {
         self.run_typed(id, ctx).unwrap_or(false)
+    }
+
+    /// What is typed in the window `id` runs before the reload that the system's menu asks for, by its
+    /// key too: the new version may be in the window before the command returns.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn before_reload(&mut self, id: WindowId, run: &Invocation, ctx: &mut DriverCtx<'_>) {
+        if run.id == ifpdf_view_commands::RELOAD.as_str() {
+            self.take_typed(id, ctx);
+        }
     }
 
     /// [`Self::take_typed`] for a chord the field gave away too: why the field does not take the text.
@@ -4957,7 +4995,7 @@ impl Driver {
                 ),
                 crate::log_window::SIZE,
                 crate::log_window::MIN_SIZE,
-                Color::from_rgb8(0x29, 0x29, 0x29),
+                look::color::GROUND,
                 crate::log_window::root(crate::log_window::BarTexts::new(texts, &language))
                     .erased(),
             ),
@@ -5161,6 +5199,9 @@ impl Driver {
         let Some((chord, key)) = crate::keys::of(key) else {
             return;
         };
+        if frame::asks_reload(&self.shell, event) {
+            self.take_typed(id, ctx);
+        }
         self.app_chord(id, chord, (&key, repeat), ctx);
     }
 
@@ -5412,25 +5453,6 @@ fn end_of(shell: &mut Shell, ending: &mut Ending, begin: Option<(Leave, By)>, no
     act
 }
 
-/// The main view of `window` refreshed from the shell, if the session still has the window,
-/// with the time `Shell::shown` took; `None`, nothing done, for one it closed. A Quit closes the session's windows before the
-/// toolkit's: refreshed, such a window's view would be empty, its surface would send its area
-/// again, and the driver's round would never end (the window frozen, principle 8).
-fn refresh_view(
-    tree: &mut impl view::Tree,
-    shell: &Shell,
-    window: ifpdf_view_commands::WindowId,
-) -> Option<Duration> {
-    if !shell.session().windows().contains(&window) {
-        return None;
-    }
-    let began = Instant::now();
-    let shown = shell.shown(window);
-    let took = began.elapsed();
-    view::refresh(tree, &shown, shell.texts());
-    Some(took)
-}
-
 impl Driver {
     /// The log's line of the application's first frame, once; then the reader of the displays' colors
     /// starts, so that no start waits for it.
@@ -5482,12 +5504,7 @@ impl Driver {
         let Some(&window) = self.windows.get(&id) else {
             return again;
         };
-        let paint = self.cells.get(&id).and_then(|cell| {
-            cell.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .paint
-                .take()
-        });
+        let paint = self.frames.get(&id).and_then(frame::painted);
         let before = self.shell.session().timing().pushed();
         self.shell
             .frame_drawn(window, times, parts, paint, atlas::take());
@@ -5690,13 +5707,24 @@ pub(crate) mod atlas {
 }
 
 impl Driver {
+    /// The canvases of a window: of its panels, or of the panel whose own it is.
+    fn canvases(&self, id: WindowId) -> Vec<WidgetId> {
+        let of_frame = self.frames.get(&id).into_iter().flat_map(frame::canvases);
+        let own = self.panels.get(&id).and_then(crate::panel_window::canvases);
+        of_frame.chain(own).collect()
+    }
+
     /// Our pointer picture over the icon Masonry shows ([`crate::pointer::over`]), in every window:
     /// set when the icon has newly appeared or another picture is wanted. Masonry sets the pointer again only when its icon
     /// changes, so the picture stays while the icon does.
     fn set_pointer(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>) {
-        let look = (self.windows.get(&id))
-            .map(|window| crate::pointer::look(self.shell.shape(*window), self.platform));
-        let icon = ctx.render_root(id).cursor_icon();
+        let root = ctx.render_root(id);
+        let pane = (self.frames.get(&id)).and_then(|state| frame::pointed(root, state));
+        let look = crate::canvas::pointed(root, self.canvases(id)).or_else(|| {
+            pane.or_else(|| self.windows.get(&id).copied())
+                .map(|window| crate::pointer::look(self.shell.shape(window), self.platform))
+        });
+        let icon = root.cursor_icon();
         // On macOS winit takes a picture's pixels for points, whatever the display; the view gives
         // the system a cursor with a picture for each scale (`platform::macos::show_pointer`).
         let scale = match self.platform {
@@ -5887,12 +5915,21 @@ impl AppDriver for Driver {
             self.after(ctx);
             return;
         }
+        let active = self.windows.get(&id).copied();
+        let mut meant = None;
         let input = self.frames.get(&id).and_then(|state| {
+            meant = active.map(|active| frame::meant_for(state, widget, &action, active));
             let input = frame::input_of(state, widget, action);
             frame::into_view(ctx.render_root(id), state);
             input
         });
-        if let (Some(&window), Some(input)) = (self.windows.get(&id), input) {
+        if let (Some(active), Some((window, other)), Some(input)) = (active, meant, input) {
+            // What is done in a pane goes to its document, and a press makes it the active one first,
+            // so that what stands half typed runs in the file it was typed for.
+            if other && input.activates() {
+                self.shell.press_in(active, window);
+                self.follow_tabs(ctx);
+            }
             match input {
                 // The display read with the area, or waiting for it: one layout.
                 Input::Area {
@@ -5923,7 +5960,7 @@ impl AppDriver for Driver {
                 }
                 Input::Tab(TabAct::Away(tab, at)) => {
                     self.pay();
-                    self.tab_away(id, tab, at, ctx);
+                    self.tab_away(id, ifpdf_view_commands::WindowId(tab.0), at, ctx);
                 }
                 input => {
                     if self.give(id, ctx, window, input) {
@@ -5941,6 +5978,12 @@ impl AppDriver for Driver {
                 // Nothing of the shell changes by these: no round after them.
                 Signal::Pointer => {
                     self.set_pointer(id, ctx);
+                    return;
+                }
+                // What a part then runs comes as its widget's action.
+                Signal::Modifiers(mods) => {
+                    let canvases = self.canvases(id);
+                    crate::canvas::modifiers(ctx.render_root(id), canvases, mods);
                     return;
                 }
                 Signal::Redraw => {
@@ -6301,6 +6344,16 @@ impl AppDriver for Driver {
                     let run = (invocation, key);
                     answered(&mut self.shell, windows, run, document.as_ref());
                 }
+                Signal::AddFile {
+                    asked,
+                    document,
+                    path,
+                } => {
+                    if self.masonry_window(asked).is_some() {
+                        self.dialog(asked, false, true);
+                        self.shell.add_file(asked, &document, path);
+                    }
+                }
                 Signal::Unnamed(window) => {
                     if self.masonry_window(window).is_some() {
                         self.dialog(window, false, false);
@@ -6383,9 +6436,11 @@ impl AppDriver for Driver {
                         }
                     }
                     Some((window, run)) if self.windows.contains_key(&id) => {
+                        self.before_reload(id, &run, ctx);
                         self.shell.menu(window, run);
                     }
                     Some((_, run)) => {
+                        self.before_reload(id, &run, ctx);
                         let command = run.id.clone();
                         self.run_from(id, &command, |shell, window| shell.menu(window, run), ctx);
                     }
@@ -6401,7 +6456,11 @@ impl AppDriver for Driver {
 
     fn on_root_text_event(&mut self, id: WindowId, ctx: &mut DriverCtx<'_>, event: TextEvent) {
         if let Some(&window) = self.windows.get(&id) {
-            let focused = ctx.render_root(id).focused_widget().is_some();
+            let root = ctx.render_root(id);
+            let focused = root.focused_widget().is_some();
+            if let Some(state) = self.frames.get(&id) {
+                frame::before_reload(root, state, &mut self.shell, window, &event);
+            }
             view::text_event(&mut self.shell, window, &event, focused);
         } else {
             self.app_key(id, &event, ctx);
@@ -6474,7 +6533,7 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Act, Ask, Ending, Going, Leave, answered, asked_over, look, not_browsed_site, refresh_view,
+        Act, Ask, Ending, Going, Leave, answered, asked_over, look, not_browsed_site,
         take_before_answer, take_before_end, take_requests, take_then_look, take_then_round,
     };
     use crate::frame;
@@ -6557,9 +6616,6 @@ mod tests {
         let (mut shell, window) = one_window(Some(&Works(Arc::clone(&works))));
         shell.open_path(window, open.path(), OpenFrom::CommandLine);
         shell.settle();
-        let id = "app.files.inside".to_string();
-        let settings = json!({ "in": "this-window" });
-        shell.run(window, Invocation { id, settings });
         let id = "check.pick".to_string();
         let settings = json!({ "id": FLEXO, "on": true });
         shell.run(window, Invocation { id, settings });
@@ -6637,7 +6693,8 @@ mod tests {
         if act == Act::End {
             shell.quit();
         }
-        let _ = refresh_view(harness, shell, window);
+        let bodies = view::bodies(harness);
+        let _ = frame::refresh_panes(harness, shell, window, &bodies);
         let open = harness.get_widget(OPEN_BUTTON).id();
         let mut acted = false;
         while let Some((action, widget)) = harness.pop_action_erased() {
@@ -6669,7 +6726,7 @@ mod tests {
                 .get(&Language::ENGLISH, &TextKey::message(id), &[])
                 .expect("the text exists")
         };
-        let (center, _, _) = view::center(&text("view-empty"), &text("view-open"));
+        let (center, ..) = view::center(&text("view-empty"), &text("view-open"));
         let mut params = TestHarnessParams::default();
         params.window_size = (800, 600).into();
         let mut harness = TestHarness::create_with(default_property_set(), center, params);

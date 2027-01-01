@@ -12,12 +12,13 @@ use crate::pair::Pair;
 use crate::place::{Placement, Turn, check_grid, moved};
 use crate::settings::{Settings, of_delta, of_percent};
 use crate::sheet::{Fault, Sheet, Side, TILE, tiles_of};
+use crate::unlike::{Marks, ZoneUnlike};
 
 /// A shift this near to whole pixels is one, in pixels.
 const WHOLE: f64 = 0.01;
 /// The side of a cell of the differences, in pixels.
 pub const CELL: i64 = 8;
-const ZONE: i64 = TILE as i64;
+pub(crate) const ZONE: i64 = TILE as i64;
 
 /// What is compared.
 #[derive(Debug, Clone, PartialEq)]
@@ -312,11 +313,23 @@ impl Core {
         }
     }
 
-    fn zone(&self, zone: usize) -> [i64; 4] {
+    pub fn zone(&self, zone: usize) -> [i64; 4] {
         let columns = self.zones[0].max(1);
         let x = (self.corner[0] + (zone % columns) as i64) * ZONE;
         let y = (self.corner[1] + (zone / columns) as i64) * ZONE;
         [x, y, x + ZONE, y + ZONE]
+    }
+
+    /// The zones that a rectangle of the frame meets.
+    pub fn zones_under(&self, [x0, y0, x1, y1]: [i64; 4]) -> impl Iterator<Item = usize> + use<> {
+        let [columns, rows] = self.zones;
+        let along = |from: i64, to: i64, corner: i64, count: usize| {
+            let at = |v: i64| (v - corner).clamp(0, count as i64) as usize;
+            at(from.div_euclid(ZONE))..at(-(-to).div_euclid(ZONE))
+        };
+        let across = along(x0, x1, self.corner[0], columns);
+        along(y0, y1, self.corner[1], rows)
+            .flat_map(move |row| across.clone().map(move |column| row * columns + column))
     }
 
     fn margin(&self) -> i64 {
@@ -354,12 +367,29 @@ impl Core {
             .rect(moved(rect, self.base.map(|v| -v)), turn.size([w, h]))
     }
 
+    /// A rectangle of the frame in a file's raster.
+    pub fn in_own(&self, side: Side, rect: [i64; 4]) -> [i64; 4] {
+        match side {
+            Side::First => rect,
+            Side::Second => self.in_second(rect),
+        }
+    }
+
+    /// A rectangle of a file's raster in the frame.
+    pub fn in_frame(&self, side: Side, rect: [i64; 4]) -> [i64; 4] {
+        match side {
+            Side::First => rect,
+            Side::Second => {
+                let (w, h) = self.second.raster;
+                let turned = self.placement.turn.rect(rect, [w.into(), h.into()]);
+                moved(turned, self.base)
+            }
+        }
+    }
+
     /// A rectangle of the frame in the default user space of a file.
     pub fn on_page(&self, side: Side, rect: [i64; 4]) -> [f64; 4] {
-        match side {
-            Side::First => self.first.on_page(rect),
-            Side::Second => self.second.on_page(self.in_second(rect)),
-        }
+        self.sheet(side).on_page(self.in_own(side, rect))
     }
 
     pub fn sheet(&self, side: Side) -> &Sheet {
@@ -430,6 +460,8 @@ impl Core {
 struct Room {
     spare: Vec<u8>,
     turned: Vec<u8>,
+    /// The pixels that differ, where they are asked for.
+    marks: Option<Marks>,
     /// Something could not be read or tested: the zone then counts as not taken.
     failed: Option<Fault>,
 }
@@ -554,15 +586,23 @@ impl Cell {
         } else {
             x0.min(x) | y0.min(y) << 3 | x1.max(x) << 6 | y1.max(y) << 9
         };
-        let half = if before > after {
-            &mut self.less
-        } else {
-            &mut self.more
+        let half = match more_in(before, after) {
+            Side::First => &mut self.less,
+            Side::Second => &mut self.more,
         };
         half.count += 1;
         if strength > half.strength {
             (half.strength, half.before, half.after) = (strength, before, after);
         }
+    }
+}
+
+/// The file with more at a pixel that differs; by color, where both values are 0, the second.
+fn more_in(before: u8, after: u8) -> Side {
+    if before > after {
+        Side::First
+    } else {
+        Side::Second
     }
 }
 
@@ -627,7 +667,21 @@ impl ZoneFound {
 
 impl ZoneJob {
     pub fn run(self) -> ZoneFound {
-        let mut room = Room::default();
+        self.find(&mut Room::default())
+    }
+
+    /// [`run`](Self::run), with the pixels that differ.
+    pub fn run_unlike(self) -> (ZoneFound, ZoneUnlike) {
+        let mut room = Room {
+            marks: Some(Marks::new(self.core.zone(self.zone))),
+            ..Room::default()
+        };
+        let found = self.find(&mut room);
+        let unlike = ZoneUnlike::new(&found, room.marks);
+        (found, unlike)
+    }
+
+    fn find(self, room: &mut Room) -> ZoneFound {
         let mut found = ZoneFound {
             core: Arc::clone(&self.core),
             zone: self.zone,
@@ -648,12 +702,12 @@ impl ZoneJob {
                 Mode::Inks(pairs) => {
                     for (n, pair) in (0..).zip(pairs) {
                         let plates = [[pair.first()], [pair.second()]];
-                        self.compare(n, part, plates, &mut kernel, &mut room, &mut found);
+                        self.compare(n, part, plates, &mut kernel, room, &mut found);
                     }
                 }
                 Mode::Color(_) => {
                     let planes = [0, 1, 2].map(Some);
-                    self.compare(0, part, [planes; 2], &mut kernel, &mut room, &mut found);
+                    self.compare(0, part, [planes; 2], &mut kernel, room, &mut found);
                 }
             }
         }
@@ -664,7 +718,7 @@ impl ZoneJob {
             if let Some(own) = meet(self.core.zone(self.zone), page) {
                 // Rounding alone can leave one pixel outside.
                 for part in around(own, grown(self.core.common, 1)) {
-                    if let Some(print) = self.print(side, part, &mut room) {
+                    if let Some(print) = self.print(side, part, room) {
                         *outside = Some(outside.map_or(print, |all| join(all, print)));
                     }
                 }
@@ -765,7 +819,13 @@ impl ZoneJob {
                     before,
                     after,
                 );
+                if let Some(marks) = &mut room.marks {
+                    marks.add(more_in(before, after), [at_x, at_y]);
+                }
             }
+        }
+        if let Some(marks) = &mut room.marks {
+            marks.close(pair, true);
         }
         found
             .cells
@@ -776,35 +836,56 @@ impl ZoneJob {
     /// The box of what a file has printed in a part of the frame.
     fn print(&self, side: Side, part: [i64; 4], room: &mut Room) -> Option<[i64; 4]> {
         let core = &*self.core;
-        let mut read = |plate| core.read(side, self.cut(side), Some(plate), part, room);
-        let printed: Vec<bool> = match core.mode {
-            Mode::Inks(_) => {
-                let mut printed = vec![false; ((part[2] - part[0]) * (part[3] - part[1])) as usize];
+        let read =
+            |plate, room: &mut Room| core.read(side, self.cut(side), Some(plate), part, room);
+        let width = part[2] - part[0];
+        let pixel = |n: i64| [part[0] + n % width, part[1] + n / width];
+        let printed: Vec<bool> = match &core.mode {
+            Mode::Inks(pairs) => {
+                let ink = match side {
+                    Side::First => Pair::first,
+                    Side::Second => Pair::second,
+                };
+                let mut printed = vec![false; (width * (part[3] - part[1])) as usize];
                 for plate in 0..core.sheet(side).inks.len() {
-                    printed
-                        .iter_mut()
-                        .zip(read(plate))
-                        .for_each(|(p, v)| *p |= v >= core.floor);
+                    let print = read(plate, room).into_iter().map(|v| v >= core.floor);
+                    let pair = (0..).zip(pairs).find(|(_, pair)| ink(pair) == Some(plate));
+                    match (&mut room.marks, pair) {
+                        (Some(marks), Some((pair, _))) => {
+                            for ((n, p), print) in (0..).zip(&mut printed).zip(print) {
+                                if print {
+                                    *p = true;
+                                    marks.add(side, pixel(n));
+                                }
+                            }
+                            marks.close(pair, false);
+                        }
+                        _ => printed.iter_mut().zip(print).for_each(|(p, v)| *p |= v),
+                    }
                 }
                 printed
             }
             Mode::Color(_) => {
-                let [l, a, b] = [0, 1, 2].map(read);
+                let [l, a, b] = [0, 1, 2].map(|plane| read(plane, room));
                 let color = l.into_iter().zip(a).zip(b);
-                color
+                let printed: Vec<bool> = color
                     .map(|((l, a), b)| strength_of_print([l, a, b]) >= core.floor)
-                    .collect()
+                    .collect();
+                if let Some(marks) = &mut room.marks {
+                    let all = (0..).zip(&printed).filter(|(_, printed)| **printed);
+                    all.for_each(|(n, _)| marks.add(side, pixel(n)));
+                    marks.close(0, false);
+                }
+                printed
             }
         };
-        let width = part[2] - part[0];
-        let boxes =
-            (0..)
-                .zip(printed)
-                .filter(|(_, printed)| *printed)
-                .map(|(n, _): (i64, bool)| {
-                    let (x, y) = (part[0] + n % width, part[1] + n / width);
-                    [x, y, x + 1, y + 1]
-                });
+        let boxes = (0..)
+            .zip(printed)
+            .filter(|(_, printed)| *printed)
+            .map(|(n, _)| {
+                let [x, y] = pixel(n);
+                [x, y, x + 1, y + 1]
+            });
         boxes.reduce(join)
     }
 }

@@ -7,6 +7,7 @@ use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use ifpdf_host::Cancel;
+pub use ifpdf_program::picture::{PanelPicture, PictureDo, PictureSize};
 use ifpdf_view_document::Document;
 use ifpdf_view_drawing::{
     DrawError, Drawn, Kept, Region, Render, ShownInks, Substrate, TileCache, fetch,
@@ -17,21 +18,7 @@ use super::schedule::{compose_tile, plates_request};
 use super::{Session, WindowId};
 use crate::jobs::{Job, JobError, Jobs, Wake};
 use crate::view::apply;
-use crate::{Button, Error, Invocation, Text};
-
-/// A picture as a panel shows it ([`crate::Content::Picture`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct PanelPicture {
-    pub panel: String,
-    /// The picture's own, once a panel.
-    pub id: String,
-    /// The image fills its place whatever its sides; none: the background alone.
-    pub image: Option<Arc<Image>>,
-    /// The place's height over its width in a section, 0.1 to 4.
-    pub ratio: f64,
-    /// What a screen reader says.
-    pub name: Text,
-}
+use crate::{Error, Invocation};
 
 /// What the person did with a picture, and where.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,51 +39,6 @@ pub struct PictureAct<'a> {
     /// (`Arc::as_ptr`, `Weak::as_ptr`). View holds every image that can still come back, so an entry
     /// whose `Weak` is dead can be forgotten: no time and no count is to be guessed.
     pub image: Option<&'a Arc<Image>>,
-}
-
-/// An act on a picture. Places in display pixels are from the picture's top left corner.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PictureDo {
-    /// Once placed and at each change: display pixels, the display's scale, the color the widget
-    /// itself paints behind the picture. An image of other sides is stretched to the whole place,
-    /// across and down apart.
-    Size {
-        size: [u32; 2],
-        scale: f64,
-        behind: [u8; 3],
-    },
-    /// The step since the last one, logical pixels; Shift as it was at the press.
-    Drag {
-        step: [f64; 2],
-        /// Where the button went down, display pixels: given with the first step of a press alone,
-        /// so it also says that a drag begins. That step holds the whole way from there.
-        from: Option<[f64; 2]>,
-        button: Button,
-        shift: bool,
-    },
-    /// Display pixels; a press let go within 3 logical pixels.
-    Click {
-        at: [f64; 2],
-        button: Button,
-        shift: bool,
-    },
-    /// Display pixels.
-    Double { at: [f64; 2] },
-    /// Logical pixels, above 0 for the wheel turned up (what is under it moves down); the place as
-    /// a share of the picture's sides.
-    Wheel { by: f64, at: [f64; 2] },
-    /// The factor's change, 0 for none; the place as a share of the picture's sides.
-    Pinch { by: f64, at: [f64; 2] },
-}
-
-/// The size last given of a picture's place ([`PictureDo::Size`]).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PictureSize {
-    pub size: [u32; 2],
-    pub scale: f64,
-    pub behind: [u8; 3],
-    /// Of the panel's own window, not of its section or drawer.
-    pub own_window: bool,
 }
 
 /// What of a window's page a picture shows ([`Session::page_picture`]).

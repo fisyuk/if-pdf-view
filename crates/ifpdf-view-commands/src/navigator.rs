@@ -10,7 +10,7 @@ use ifpdf_view_drawing::{Cut, ViewImage};
 use serde_json::json;
 
 use crate::extension::Invocation;
-use crate::view::{MAX_LEVEL, Orientation, View, Zoom};
+use crate::view::{Orientation, View, Zoom};
 use crate::viewing::{PAN, WHEEL_ZOOM, ZOOM_FIT, ZOOM_RECT, ZOOM_SET};
 
 /// The navigator's section: a guest of its own crate, which places the overview and the zoom row;
@@ -173,7 +173,7 @@ pub(crate) fn overview(session: &crate::Session, window: crate::WindowId) -> Opt
 
 /// The zoom's limit in a window: the scale of the deepest level at its display's scale.
 pub(crate) fn limit(view: &View) -> f64 {
-    MAX_LEVEL / view.area().scale
+    view.levels()[1] / view.area().scale
 }
 
 /// The Navigator section: the built-in extension `view.navigator`, a guest.

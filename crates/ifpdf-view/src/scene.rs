@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
+use ifpdf_ui::look;
 use ifpdf_view_commands::{
     Display, Error, Extension, Invocation, Language, Mods, PointerEvent, PointerKind, Registrar,
     SurfacePoint, TILE_MEMORY_MIB, ViewExtension, WindowId,
@@ -33,7 +34,6 @@ use masonry::imaging::{PaintSink, Painter};
 use masonry::kurbo::{Affine, Point, Rect};
 use masonry::parley::{FontContext, LayoutContext};
 use masonry::peniko::{Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
-use masonry::theme::default_property_set;
 use serde_json::Value;
 
 use crate::callout::{Detail, Place, Target, places};
@@ -50,7 +50,7 @@ use crate::view;
 /// frame's own rounds end in a few.
 const ROUNDS: usize = 200;
 /// The window's base color under the frame, as the application's window has it.
-const BASE: Color = Color::from_rgb8(0x29, 0x29, 0x29);
+const BASE: Color = look::color::GROUND;
 /// Between two states of a scene in their row, and the widest the row may be, logical pixels.
 const GAP: f64 = 8.0;
 const WIDEST: f64 = 1600.0;
@@ -354,7 +354,7 @@ fn laid(root: NewWidget<impl Widget>, size: (f64, f64), scale: f64) -> (RenderRo
         }
     };
     let options = RenderRootOptions {
-        default_properties: Arc::new(default_property_set()),
+        default_properties: Arc::new(look::properties()),
         use_system_fonts: true,
         size_policy: WindowSizePolicy::User,
         size: LogicalSize::new(size.0, size.1).to_physical(scale),
@@ -399,14 +399,19 @@ impl Run {
             let texts = self.shell.texts();
             view::refresh(&mut self.root, &self.shell.shown(self.window), texts);
             let (window, state) = (self.window, &mut self.state);
-            frame::tell_rows(&mut self.root, &mut self.shell, window, state);
+            let (data, ran) = frame::to_show(
+                &mut self.root,
+                &mut self.shell,
+                window,
+                state,
+                self.platform,
+            );
             let texts = self.shell.texts();
-            let data = self.shell.frame(self.window, self.platform);
             frame::refresh(&mut self.root, texts, &data, &mut self.state);
             // A layout pass lets the widgets report their sizes.
             let _ = self.root.redraw();
             let actions: Vec<_> = self.actions.borrow_mut().drain(..).collect();
-            if actions.is_empty() && !self.shell.session().busy() {
+            if actions.is_empty() && !ran && !self.shell.session().busy() {
                 return Ok(());
             }
             for (action, widget) in actions {
@@ -530,7 +535,7 @@ impl Run {
             }
         };
         frame::spot_rect(&self.root, &self.state, spot)
-            .and_then(|rect| frame::in_sight(&self.root, part_of(spot), rect))
+            .and_then(|rect| frame::in_sight(&self.root, self.part_of(spot), rect))
             .map(|rect| rect.intersect(whole))
             .filter(|rect| rect.area() > 0.0)
             .ok_or_else(|| SceneError::Crop(format!("{crop:?}")))
@@ -563,10 +568,19 @@ impl Run {
         self.target(spot)
     }
 
+    /// The part `spot` is in, by which it scrolls.
+    fn part_of(&self, spot: Spot<'_>) -> Part {
+        match part_of(spot) {
+            // The drawer whole, or its title, which keeps its place.
+            Part::Drawer if frame::in_parts(&self.state) => Part::Fixed,
+            part => part,
+        }
+    }
+
     /// The part of `spot` in sight; none where the center of the whole is not.
     fn target(&self, spot: Spot<'_>) -> Option<Rect> {
         let whole = frame::spot_rect(&self.root, &self.state, spot)?;
-        self.seen(part_of(spot), whole)
+        self.seen(self.part_of(spot), whole)
     }
 
     /// The part of `whole`, a rectangle of `part`, in sight; none where its center is not.
@@ -896,9 +910,14 @@ mod tests {
         assert_eq!(control, button, "a button of the toolbar");
         let [all, visible] = two("window", "control ink.all", "control ink.visible");
         assert_eq!(visible[1], all[3], "the first ink stands under All inks");
+        // A check's lines over the inks put their heading at the edge of a low panel.
+        const LOW: u32 = 476;
+        let under = "run check.pick {\"id\":\"view.coverage\"}";
+        let callout = format!("{under}\ncrop window\ncallout 1 section view.inks");
+        let cropped = format!("{under}\ncrop section view.inks");
         for (rest, low, high) in [
-            ("crop window\ncallout 1 section view.layers", 750, 1000),
-            ("crop section view.layers", 750, 1000),
+            (&*callout, LOW, 1000),
+            (&*cropped, LOW, 1000),
             ("crop window\ncallout 1 control ink.black", 720, 800),
         ] {
             let refused = of_label(low, rest).expect_err(rest);

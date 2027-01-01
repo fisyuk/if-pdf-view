@@ -9,7 +9,7 @@ use ifpdf_view_extension::{
     About, Aim, Answer, CommandDecl, Content, Declaration, Failure, Guest, Icon, Invocation,
     KeyEvent, Mark, Mods, PagePoint, PointerButton, PointerEvent, PointerKind, PointerShape, Query,
     Reach, Read, Reply, Request, Response, Shape, Shows, SnapPlace, Space, Style, Text, ToolDecl,
-    ToolbarPlace, Unit, apply, invert, length,
+    ToolbarPlace, Unit, apply, invert, kinds, length,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -26,7 +26,7 @@ pub const TAPE_CLEAR: &str = "tape.clear";
 pub const TAPE_SHOW: &str = "tape.show";
 pub const TAPE_SNAP: &str = "tape.snap";
 /// The toolbar's group Measure, View's own number of it (held equal in View).
-pub const MEASURE_GROUP: u16 = 2;
+pub const MEASURE_GROUP: u16 = ToolbarPlace::measure().group;
 
 /// The tool's icon: a ruler laid at 45° with three ticks on its upper edge, the middle one the
 /// longest.
@@ -470,16 +470,12 @@ impl Guest for Tape {
                 id: TAPE.to_string(),
                 chord: None,
                 icon: Icon(TAPE_ICON.to_string()),
-                toolbar: Some(ToolbarPlace {
-                    group: MEASURE_GROUP,
-                    order: 1,
-                    apart: false,
-                    yields: 0,
-                }),
+                toolbar: Some(ToolbarPlace::measure()),
                 shape: PointerShape::Cross,
                 aim: true,
                 twice: None,
                 reads: vec![Read::Geometry],
+                claims: true,
                 ..Default::default()
             }],
             texts: Vec::new(),
@@ -522,6 +518,12 @@ impl Guest for Tape {
                 let Window { tape, tool } = self.windows.entry(window).or_default();
                 let view = shows.map(|shows| Sight { shows, tape });
                 Ok(Response::Shape(tool.shape(view.as_ref())))
+            }
+            Request::Claims { window, .. } => {
+                let shows = shows(reach, window)?;
+                let Window { tape, tool } = self.windows.entry(window).or_default();
+                let view = shows.map(|shows| Sight { shows, tape });
+                Ok(Response::Claims(tool.claims(view.as_ref())))
             }
             Request::Aim { window, .. } => {
                 let shows = shows(reach, window)?;
@@ -572,16 +574,17 @@ impl Guest for Tape {
                     run: run(TAPE_SHOW, json!({ setting: !on })),
                     enabled: true,
                 };
-                Ok(Response::Content(Some(Content::Bar {
+                let bar = kinds::Bar {
                     needed: vec![
                         snap,
                         toggle("tape-sizes", tape.sizes, "sizes"),
                         toggle("tape-ends", tape.ends, "ends"),
                         toggle("tape-clockwise", tape.clockwise, "clockwise"),
                     ],
-                    last: None,
-                    under: vec![Content::Label(hint)],
-                })))
+                    more: vec![Content::Label(hint)],
+                    ..Default::default()
+                };
+                Ok(Response::Content(Some(bar.into())))
             }
             // The same page made anew: the line still measures it.
             Request::Opened { again: true, .. } => Ok(Response::Done),
@@ -1227,32 +1230,44 @@ impl TapeMeasure {
         let Some(view) = view else {
             return PointerShape::Cross;
         };
-        let current = self.doing.is_some() && view.tape.epoch == self.epoch;
-        if current && self.carrying() {
-            return PointerShape::Move;
+        if (self.goes_on(view) && self.carrying()) || self.by_end(view) {
+            PointerShape::Move
+        } else {
+            PointerShape::Cross
         }
+    }
+
+    /// Whether a press at the pointer is the line's, whatever else lies there: over an end it would
+    /// drag, and at every place while a line is in progress. A held line taken by its middle yields.
+    fn claims(&self, view: Option<&Sight>) -> bool {
+        view.is_some_and(|view| self.goes_on(view) || self.by_end(view))
+    }
+
+    /// Whether a line is in progress, no page or tape having changed since.
+    fn goes_on(&self, view: &Sight) -> bool {
+        self.doing.is_some() && view.tape.epoch == self.epoch
+    }
+
+    /// Whether the pointer is over an end a press there would drag.
+    fn by_end(&self, view: &Sight) -> bool {
         let Some(at) = view
             .pointer()
             .and_then(|p| view.shown_point(p.x, p.y))
             .and_then(|shown| view.area_point(shown))
         else {
-            return PointerShape::Cross;
+            return false;
         };
         let ends: Vec<PagePoint> = match self.doing {
             None => TapeMeasure::held(view)
                 .map(|held| vec![held.from, held.to])
                 .unwrap_or_default(),
-            Some(Doing::Following) if current && !self.swapped => self.fixed.into_iter().collect(),
+            Some(Doing::Following) if self.goes_on(view) && !self.swapped => {
+                self.fixed.into_iter().collect()
+            }
             _ => Vec::new(),
         };
-        let near = ends
-            .into_iter()
-            .any(|end| end_distance(view, end, at).is_some_and(|d| d <= GRAB));
-        if near {
-            PointerShape::Move
-        } else {
-            PointerShape::Cross
-        }
+        ends.into_iter()
+            .any(|end| end_distance(view, end, at).is_some_and(|d| d <= GRAB))
     }
 
     /// A pointer event; a wheel is View's (it scrolls).
@@ -1555,5 +1570,111 @@ mod tests {
             assert_eq!(told, Ok(Response::Done));
             assert_eq!(tape.windows[&7].tape.held, left, "again: {again}");
         }
+    }
+
+    const SIDE: f64 = 400.0;
+    const WINDOW: u64 = 7;
+
+    /// A page of 400 points, a point a pixel, with the pointer at `at`; nothing snaps.
+    struct Page {
+        at: [f64; 2],
+    }
+
+    impl Reach for Page {
+        fn ask(&mut self, query: Query) -> Result<Answer, Failure> {
+            const AS_IT_LIES: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+            Ok(match query {
+                Query::Shows { .. } => Answer::Shows(Some(Shows {
+                    document: 1,
+                    percent: 100.0,
+                    page: 1,
+                    pages: 1,
+                    device: Some([1.0, 0.0, 0.0, -1.0, 0.0, SIDE]),
+                    stage: [0.0, 0.0, SIDE, SIDE],
+                    turn: AS_IT_LIES,
+                    turn_back: AS_IT_LIES,
+                    scale: 1.0,
+                    origin: [0.0, 0.0],
+                    pointer: Some((self.at, Mods::default())),
+                    area: [SIDE, SIDE],
+                    display: 1.0,
+                    ppi: 72,
+                    fit: Some(1.0),
+                    limit: 64.0,
+                })),
+                Query::Settings => Answer::Settings(json!({ "snap": false })),
+                Query::Unit => Answer::Unit(Unit::default()),
+                query => panic!("asked {query:?}"),
+            })
+        }
+    }
+
+    /// The point of the page at a place of the surface.
+    fn on_page([x, y]: [f64; 2]) -> PagePoint {
+        PagePoint {
+            page: 1,
+            x,
+            y: SIDE - y,
+        }
+    }
+
+    fn pointer(guest: &mut dyn Guest, kind: PointerKind, button: PointerButton, at: [f64; 2]) {
+        let request = Request::Pointer {
+            window: WINDOW,
+            tool: String::new(),
+            event: PointerEvent {
+                kind,
+                button: Some(button),
+                mods: Mods::default(),
+                surface: at,
+                page: Some(on_page(at)),
+            },
+        };
+        let replied = guest.handle(&mut Page { at }, request);
+        assert!(matches!(replied, Ok(Response::Reply(_))), "{replied:?}");
+    }
+
+    fn click(guest: &mut dyn Guest, down: [f64; 2], up: [f64; 2]) {
+        pointer(guest, PointerKind::Down, PointerButton::Primary, down);
+        pointer(guest, PointerKind::Up, PointerButton::Primary, up);
+    }
+
+    /// The pointer over the page at `at`, and whether a press there is the tool's whatever lies there.
+    fn says(guest: &mut dyn Guest, at: [f64; 2]) -> (PointerShape, bool) {
+        let (window, tool) = (WINDOW, String::new());
+        let shape = Request::Shape {
+            window,
+            tool: tool.clone(),
+        };
+        let mut ask = |request| guest.handle(&mut Page { at }, request);
+        match (ask(shape), ask(Request::Claims { window, tool })) {
+            (Ok(Response::Shape(shape)), Ok(Response::Claims(claims))) => (shape, claims),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An end in reach and a line in progress are the ruler's, whatever lies there; the held line
+    /// itself yields, and the shape alone tells none of it.
+    #[test]
+    fn the_ruler_claims_its_ends_and_the_line_it_began() {
+        use PointerShape::{Cross, Move};
+        let [left, middle, right] = [[100.0, 200.0], [200.0, 200.0], [300.0, 200.0]];
+        let away = [200.0, 320.0];
+        let mut tape = Tape::default();
+        assert_eq!(says(&mut tape, left), (Cross, false), "nothing measured");
+        click(&mut tape, left, left);
+        assert_eq!(says(&mut tape, away), (Cross, true), "between the clicks");
+        assert_eq!(says(&mut tape, left), (Move, true), "at the first end");
+
+        let mut tape = Tape::default();
+        tape.windows.entry(WINDOW).or_default().tape.held = Some(TapeLine {
+            from: on_page(left),
+            to: on_page(right),
+        });
+        assert_eq!(says(&mut tape, right), (Move, true), "an end");
+        assert_eq!(says(&mut tape, middle), (Cross, false), "the line");
+        let (down, secondary) = (PointerKind::Down, PointerButton::Secondary);
+        pointer(&mut tape, down, secondary, middle);
+        assert_eq!(says(&mut tape, away), (Move, true), "carried whole");
     }
 }

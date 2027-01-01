@@ -59,7 +59,12 @@ pub(super) const BLOCK: u32 = 4;
 
 /// Whether the bytes fit into `limit`, or into an eighth of the machine's memory if that is less.
 pub(super) fn bound(limit: u64) -> u64 {
-    ifpdf_host::physical_memory().map_or(limit, |bytes| limit.min(bytes / 8))
+    bound_in(limit, ifpdf_host::physical_memory())
+}
+
+/// [`bound`] on a machine of `memory` bytes; the limit alone where they are not known.
+pub(super) fn bound_in(limit: u64, memory: Option<u64>) -> u64 {
+    memory.map_or(limit, |bytes| limit.min(bytes / 8))
 }
 
 /// What the finders draw through in an open document, beside its own store, and the bounds of a
@@ -116,7 +121,7 @@ impl Codes {
     pub(super) fn finders(&self) -> Vec<Finder> {
         let finder = |user: &User| match user {
             User::Finder(finder) => Some(*finder),
-            User::Check => None,
+            User::Check | User::Compare => None,
         };
         self.users.iter().filter_map(finder).collect()
     }
@@ -129,6 +134,8 @@ pub(super) enum User {
     Finder(Finder),
     /// The check of the total coverage.
     Check,
+    /// The comparison of two pages.
+    Compare,
 }
 
 /// The threads that free the finders' stores let go: dropped, it waits for them.
@@ -215,7 +222,7 @@ impl Session {
         let draws = |job: &Running| {
             matches!(
                 job.kind,
-                Kind::Search | Kind::Frame | Kind::Codes | Kind::Coverage
+                Kind::Search | Kind::Frame | Kind::Codes | Kind::Coverage | Kind::Differences
             )
         };
         if self.stores_going.is_some()

@@ -311,8 +311,8 @@ fn an_extension_registers_beside_view() {
         .panels()
         .map(|(source, panel)| (source, panel.spec().id))
         .collect();
-    assert_eq!(panels.len(), 14, "View's thirteen and the extension's");
-    assert_eq!(panels[13], ("test", "test.objects"));
+    assert_eq!(panels.len(), 15, "View's fourteen and the extension's");
+    assert_eq!(panels[14], ("test", "test.objects"));
     let checks: Vec<_> = r.checks().map(|(s, check)| (s, check.spec().id)).collect();
     assert_eq!(
         checks,
@@ -333,6 +333,18 @@ fn an_extension_registers_beside_view() {
         r.text_tables().get(&Language::RUSSIAN, &title, &[]),
         Some("Name".to_string()),
         "a message missing in Russian falls back to English"
+    );
+    // the registrar gives the texts the titles of the built-in extensions and, where
+    // no program gave its own, View's name.
+    let off = Error::new("extension.off").arg("id", "view.tape");
+    assert_eq!(
+        r.text_tables().error(&Language::ENGLISH, &off),
+        "The extension “Tape Measure” is switched off."
+    );
+    let quit = TextKey::message("menu-quit");
+    assert_eq!(
+        (r.text_tables().get(&Language::ENGLISH, &quit, &[])).as_deref(),
+        Some("Quit ifPDF View")
     );
 
     // One tool per window, each with the extension's captured state.

@@ -129,10 +129,24 @@ pub struct FileComments {
     pub cut: bool,
 }
 
+impl FileComments {
+    /// The file beside the PDF that the comment at `index` lies in; none of one of the PDF.
+    pub fn file_of(&self, index: usize) -> Option<&FileBeside> {
+        let mut left = index.checked_sub(self.own)?;
+        self.files.iter().find(|file| {
+            let here = left < file.comments;
+            left = left.saturating_sub(file.comments);
+            here
+        })
+    }
+}
+
 /// A file with comments beside the PDF, and what is to be said of it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileBeside {
     pub name: String,
+    /// As it was opened; none: not Unicode.
+    pub path: Option<String>,
     /// How many comments of it are listed.
     pub comments: usize,
     /// Why nothing of it was read.
@@ -215,6 +229,9 @@ pub struct FileComment {
     pub replies: Vec<FileReply>,
     /// Of one in a file beside the PDF: the number of the PDF's comment it answers.
     pub reply_to: Option<usize>,
+    /// Of one in a file beside the PDF: its place among the annotations of that file, from 1, all
+    /// of them counted.
+    pub nth: Option<usize>,
     /// `/NM`.
     pub name: Option<String>,
     /// The object's number and generation.

@@ -88,8 +88,10 @@ impl Shots {
                 shell.turn_for_report(window);
             }
             let session = shell.session();
-            let stands =
-                !session.hidden(window) && (!asked.turned || session.picture_stands(window));
+            // Every pane is in the picture.
+            let mut panes = session.panes(window).iter();
+            let stands = !session.hidden(window)
+                && (!asked.turned || panes.all(|pane| session.picture_stands(*pane)));
             if !stands {
                 look(now + LOOK);
             } else if draw(shell, window, &mut asked.rounds) {

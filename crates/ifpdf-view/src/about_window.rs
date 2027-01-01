@@ -6,6 +6,11 @@
 
 use std::time::Instant;
 
+use ifpdf_ui::look;
+use ifpdf_ui::look::color::{FOCUS, LABEL};
+use ifpdf_ui::look::size::{
+    CORNERS_BOX, GAP_LARGE, SERVICE_BUTTON, WINDOW_MARGIN, at_type, by_service,
+};
 use ifpdf_view_commands::log_rows::EVERY;
 use ifpdf_view_commands::timing::Graphics;
 use ifpdf_view_commands::updates::MONTHS;
@@ -21,12 +26,11 @@ use masonry::core::{
     WidgetId, WidgetMut, WidgetPod, WidgetTag,
 };
 use masonry::imaging::Painter;
-use masonry::kurbo::{Axis, BezPath, Point, Size, Stroke};
+use masonry::kurbo::{Axis, Point, Size, Stroke};
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length, SizeDef};
 use masonry::parley::{FontWeight, OverflowWrap};
 use masonry::peniko::Color;
 use masonry::properties::{Background, BorderColor, ContentColor, LineBreaking};
-use masonry::theme::{FOCUS_COLOR, TEXT_COLOR};
 use masonry::widgets::{Button, ButtonPress, Label};
 use tracing::{Span, trace_span};
 
@@ -35,50 +39,56 @@ use crate::logo;
 use crate::settings_window::WINDOW;
 use crate::view::Tree;
 use crate::widgets::icon::CURRENT;
+use crate::widgets::link::{self, ARROW, ARROW_GAP, ARROW_RISE};
 use crate::widgets::tip::{self, Side};
 use crate::{Author, Build, Identity};
 
 /// The window's first inner size, its least too, with neither the author nor the link: every
-/// language's lines stand in it (`size`).
-const SIZE: (f64, f64) = (540.0, 380.0);
+/// language's lines stand in it (`size`), and under the buttons [`UNDER_BUTTONS`].
+const SIZE: (f64, f64) = (
+    by_service(540.0),
+    LAST_ROW + UNDER_ROWS + BUTTON + UNDER_BUTTONS,
+);
+const UNDER_BUTTONS: f64 = 20.0;
 
 /// The room kept on each side.
-const MARGIN: f64 = 24.0;
+const MARGIN: f64 = WINDOW_MARGIN;
 /// Where things stand from the top: the icon, the baselines of the three centered lines and of
-/// the first row, the buttons with every row on one line.
-const LOGO: f64 = 24.0;
+/// the first row, each as far under the one before as its own type asks.
+const LOGO: f64 = WINDOW_MARGIN;
 /// How much higher everything under the icon stands where the program has none: the name is in its
 /// place.
-const NO_ICON: f64 = 100.0;
-const HEAD: [f64; 3] = [148.0, 177.0, 198.0];
-const ROWS: f64 = 234.5;
+const NO_ICON: f64 = logo::SIDE + GAP_LARGE;
+const HEAD: [f64; 3] = {
+    let name = LOGO + logo::SIDE + at_type(36.0, NAME_SIZE, 22.0);
+    let version = name + at_type(29.0, VERSION_SIZE, 16.0);
+    [name, version, version + by_service(21.0)]
+};
+const ROWS: f64 = HEAD[2] + by_service(36.5);
 /// From a row's baseline to the next one's; from the last one's to the buttons.
-const ROW: f64 = 23.0;
-const UNDER_ROWS: f64 = 28.5;
+const ROW: f64 = by_service(23.0);
+const UNDER_ROWS: f64 = by_service(28.5);
 /// The last row's baseline with four rows, each on one line: nothing under the rows stands
 /// higher.
 const LAST_ROW: f64 = ROWS + 3.0 * ROW;
 /// From the last row's baseline to the first of the author's and the link's lines, from one to
 /// the other, from the last to the buttons.
-const TO_LINES: f64 = 37.5;
-const LINE: f64 = 20.0;
-const UNDER_LINES: f64 = 27.0;
-/// The link's color; the side of its arrow out of a frame, and the gap before it.
-const LINK: Color = Color::from_rgb8(0x8f, 0xb4, 0xf0);
-const ARROW: f64 = 9.0;
-const ARROW_GAP: f64 = 5.5;
+const TO_LINES: f64 = by_service(37.5);
+const LINE: f64 = by_service(20.0);
+const UNDER_LINES: f64 = by_service(27.0);
+const LINK: Color = look::color::LINK;
 /// The room around the link's text and arrow, across and down, its edge in it.
-const LINK_PAD: (f64, f64) = (5.0, 2.0);
+pub(crate) const LINK_PAD: (f64, f64) = (5.0, 2.0);
 /// The least width of the rows' block, the column of its names.
-const BLOCK: f64 = 240.0;
-const NAMES: f64 = 70.0;
+const BLOCK: f64 = by_service(240.0);
+const NAMES: f64 = by_service(70.0);
 /// A button's height, the gap between the two.
-const BUTTON: f64 = 28.0;
-const GAP: f64 = 8.0;
+const BUTTON: f64 = SERVICE_BUTTON;
+const GAP: f64 = look::size::GAP;
 /// The sizes of the texts: the name's, the version's, every other's.
-const NAME_SIZE: f32 = 22.0;
-const VERSION_SIZE: f32 = 16.0;
-const TEXT_SIZE: f32 = 13.0;
+const NAME_SIZE: f32 = look::size::TITLE;
+const VERSION_SIZE: f32 = look::size::HEAD;
+const TEXT_SIZE: f32 = look::size::TEXT_SERVICE;
 
 pub(crate) const ROOT: WidgetTag<AboutRoot> = WidgetTag::named("about root");
 const CLOSE: WidgetTag<Button> = WidgetTag::named("about close");
@@ -597,7 +607,7 @@ impl Link {
     /// A link showing `text`, its tooltip and its accessible address `address`.
     ///
     pub(crate) fn new(text: &str, address: impl Into<String>) -> Link {
-        let text = Label::new(text)
+        let text = look::label(text)
             .with_style(StyleProperty::FontSize(TEXT_SIZE))
             .with_style(StyleProperty::Underline(true));
         let text = NewWidget::new(text).with_props(ContentColor::new(LINK));
@@ -713,9 +723,8 @@ impl Widget for Link {
         ctx.run_layout(&mut self.text, text);
         ctx.place_child(&mut self.text, Point::new(across, down));
         ctx.derive_baselines(&self.text);
-
         let (first, _) = ctx.child_layout_baselines(&self.text);
-        self.arrow = Point::new(across + text.width + ARROW_GAP, down + first - 8.0);
+        self.arrow = Point::new(across + text.width + ARROW_GAP, down + first - ARROW_RISE);
     }
 
     fn paint(
@@ -724,28 +733,13 @@ impl Widget for Link {
         _props: &PropertiesRef<'_>,
         painter: &mut Painter<'_>,
     ) {
-        // The frame open at its top right, the arrow's head there and its shaft into the frame.
-        let (x, y) = (self.arrow.x, self.arrow.y);
-        let mut arrow = BezPath::new();
-        for line in [
-            &[(3.5, 0.5), (0.5, 0.5), (0.5, 8.5), (8.5, 8.5), (8.5, 5.5)][..],
-            &[(5.5, 0.5), (8.5, 0.5), (8.5, 3.5)],
-            &[(8.5, 0.5), (4.0, 5.0)],
-        ] {
-            for (index, &(dx, dy)) in line.iter().enumerate() {
-                let point = Point::new(x + dx, y + dy);
-                if index == 0 {
-                    arrow.move_to(point);
-                } else {
-                    arrow.line_to(point);
-                }
-            }
-        }
-        painter.stroke(arrow, &Stroke::new(1.0), LINK).draw();
+        link::arrow(painter, self.arrow);
         // The focus as a button shows it: an edge of the focus's color.
         if ctx.is_focus_target() {
-            let edge = ctx.border_box().inset(-0.5).to_rounded_rect(6.0);
-            painter.stroke(edge, &Stroke::new(1.0), FOCUS_COLOR).draw();
+            let line = look::size::LINE.get();
+            let edge = ctx.border_box().inset(-line / 2.0);
+            let edge = edge.to_rounded_rect(CORNERS_BOX);
+            painter.stroke(edge, &Stroke::new(line), FOCUS).draw();
         }
     }
 
@@ -796,23 +790,23 @@ pub(crate) fn root(about: About, texts: &Texts, now: Instant) -> (NewWidget<Abou
     let language = content::language();
     let (head, rows) = about.lines(texts, &language);
     let label = |text: String, size: f32, color: Color| {
-        NewWidget::new(Label::new(text).with_style(StyleProperty::FontSize(size)))
+        NewWidget::new(look::label(text).with_style(StyleProperty::FontSize(size)))
             .with_props((LineBreaking::WordWrap, ContentColor::new(color)))
     };
     let button = |id: &str, color: Color| {
-        let text = Label::new(text(texts, &language, id, &[]));
+        let text = look::label(text(texts, &language, id, &[]));
         let text = text.with_style(StyleProperty::FontSize(TEXT_SIZE));
         Button::new(NewWidget::new(text).with_props(ContentColor::new(color)))
     };
     let [name, version, time] = head;
     let bold = StyleProperty::FontWeight(FontWeight::BOLD);
-    let name = Label::new(name)
+    let name = look::label(name)
         .with_style(StyleProperty::FontSize(NAME_SIZE))
         .with_style(bold);
     let name = NewWidget::new(name).with_props(LineBreaking::WordWrap);
     let rows = rows.into_iter().map(|(name, value)| {
         // A card's name may be one long word: it breaks anywhere.
-        let value = Label::new(value)
+        let value = look::label(value)
             .with_style(StyleProperty::FontSize(TEXT_SIZE))
             .with_style(StyleProperty::OverflowWrap(OverflowWrap::Anywhere));
         let value = NewWidget::new(value).with_props(LineBreaking::WordWrap);
@@ -822,13 +816,13 @@ pub(crate) fn root(about: About, texts: &Texts, now: Instant) -> (NewWidget<Abou
     let author = about.author.as_ref().map(|author| match author.site {
         Some(site) => {
             let [before, name, after] = author_parts(author, texts, &language);
-            let words = [before, after].map(|words| label(words, TEXT_SIZE, TEXT_COLOR).to_pod());
+            let words = [before, after].map(|words| label(words, TEXT_SIZE, LABEL).to_pod());
             let link = NewWidget::new(Link::new(&name, site)).with_tag(AUTHOR_LINK);
             Credit::Linked(words, link.to_pod())
         }
         None => {
             let line = author_line(Some(author), texts, &language).unwrap_or_default();
-            Credit::Plain(label(line, TEXT_SIZE, TEXT_COLOR).to_pod())
+            Credit::Plain(label(line, TEXT_SIZE, LABEL).to_pod())
         }
     });
     let link = (about.site).map(|site| NewWidget::new(Link::new(shown(site), site)));
@@ -838,14 +832,14 @@ pub(crate) fn root(about: About, texts: &Texts, now: Instant) -> (NewWidget<Abou
         icon: about.icon.is_some(),
         head: [
             name.to_pod(),
-            label(version, VERSION_SIZE, TEXT_COLOR).to_pod(),
+            label(version, VERSION_SIZE, LABEL).to_pod(),
             label(time, TEXT_SIZE, SECONDARY).to_pod(),
         ],
         rows: rows.collect(),
         author,
         link,
-        copy: NewWidget::new(button("about-copy", TEXT_COLOR)).to_pod(),
-        close: NewWidget::new(button("about-close", Color::WHITE))
+        copy: NewWidget::new(button("about-copy", LABEL)).to_pod(),
+        close: NewWidget::new(button("about-close", look::color::ON_CURRENT))
             .with_tag(CLOSE)
             .to_pod(),
         height: size(&about).1,
@@ -880,7 +874,7 @@ pub(crate) fn dress(window: &mut RenderRoot) {
         .with(BorderColor { color: CURRENT });
     stack.push_layer(Selector::new(), rest);
     let focused = Selector::new().with_focused(true);
-    stack.push_layer(focused, BorderColor { color: FOCUS_COLOR });
+    stack.push_layer(focused, BorderColor { color: FOCUS });
     let stack = window.insert_property_stack(stack);
     window.edit_widget_with_tag(CLOSE, |mut close| close.ctx.set_property_stack(stack));
 }
@@ -967,9 +961,7 @@ mod tests {
     };
     use ifpdf_view_drawing::ENGINE_REV;
     use masonry::core::keyboard::{Code, Key, KeyState, NamedKey};
-    use masonry::core::{
-        FromDynWidget, KeyboardEvent, PointerButton, TextEvent, Widget, WidgetMut, WidgetTag,
-    };
+    use masonry::core::{KeyboardEvent, PointerButton, TextEvent};
     use masonry_testing::{TestHarness, TestHarnessParams, assert_render_snapshot};
     use serde_json::json;
 
@@ -1025,16 +1017,6 @@ mod tests {
             .add(&ViewExtension)
             .expect("View's extension registers");
         registrar
-    }
-
-    impl crate::view::Tree for TestHarness<AboutRoot> {
-        fn edit<W: Widget + FromDynWidget + ?Sized, R>(
-            &mut self,
-            tag: WidgetTag<W>,
-            f: impl FnOnce(WidgetMut<'_, W>) -> R,
-        ) -> R {
-            self.edit_widget(tag, f)
-        }
     }
 
     /// A shell with one empty window and the About window at its size, opened in English.

@@ -23,7 +23,10 @@ use crate::notes::{CmykProfile, Kind, PageNote, PageNotes, Record, Told};
 use crate::tiles::{Plate, Ring, Samples, Tile, TileKey, tile_region};
 use crate::work::{Budget, beside_last_grant};
 
-use beside::{Beside, Making, Places, Reading, Routes, is_folder, make_folders, read_first};
+pub(crate) use beside::Reading;
+#[cfg(test)]
+pub(crate) use beside::tests as beside_tests;
+use beside::{Beside, Making, Places, Routes, is_folder, make_folders, read_first};
 use deletion::{
     After, Asked, Deletion, Ppis, SLICE, after_message, hash_of, is_ours, mark, marker,
 };
@@ -80,7 +83,13 @@ const MOST_FILES: u64 = 262_144;
 
 
 
-pub const TILE_FORMAT: u32 = 24;
+
+
+
+
+
+
+pub const TILE_FORMAT: u32 = 26;
 
 /// The engine's rev the build read from `Cargo.lock` (`build.rs`).
 pub const ENGINE_REV: &str = env!("IFPDF_ENGINE_REV");
@@ -393,6 +402,11 @@ struct Held {
     /// The names of all tiles and records next to a file, by document; `None` for the system's store,
     /// which knows its tiles by their cells and asks the disk for a record.
     files: Option<HashMap<[u8; 32], HashSet<String>>>,
+    /// The k's of those records that were read or written, by document and name: each goes with its
+    /// name.
+    ks: HashMap<([u8; 32], String), u8>,
+    /// The documents whose names are still to come, each until when.
+    coming: HashMap<[u8; 32], Instant>,
 }
 
 impl Names {
@@ -418,6 +432,7 @@ impl Names {
         let mut held = self.lock();
         if let Some(names) = held.files.as_mut().and_then(|files| files.get_mut(&hash)) {
             names.remove(name);
+            held.ks.remove(&(hash, name.to_owned()));
         }
         let Some((level, k, cell)) = cell_of(hash, name) else {
             return;
@@ -444,15 +459,47 @@ impl Names {
         self.fill(std::iter::empty());
     }
 
-    /// The names of the document `hash` are `names`, whatever they were, and `cells` their index
-    /// ([`cells_of`]), made before: this is the interface thread's call.
-    fn of_document(&self, hash: [u8; 32], names: HashSet<String>, cells: Cells) {
+    /// No names are known of the document `hash` any more; where `until` is given they are to come, by
+    /// then ([`Names::join`]).
+    fn anew(&self, hash: [u8; 32], until: Option<Instant>) {
         let mut held = self.lock();
         held.cells.retain(|level, _| level.hash != hash);
-        held.cells.extend(cells);
-        if let Some(files) = &mut held.files {
-            files.insert(hash, names);
+        held.ks.retain(|(of, _), _| *of != hash);
+        held.coming.remove(&hash);
+        if let Some(until) = until {
+            held.coming.insert(hash, until);
         }
+        if let Some(files) = &mut held.files {
+            files.insert(hash, HashSet::new());
+        }
+    }
+
+    /// The names of the document `hash` that were to come `until` then have come, with their index
+    /// ([`cells_of`]), made before: this may be the interface thread's call. They join those written
+    /// since. Dropped where they are not waited for any more: a Clear or the place's own sweep came
+    /// first, the document was opened anew, or it is too late.
+    fn join(&self, hash: [u8; 32], until: Instant, (names, cells): (HashSet<String>, Cells)) {
+        let mut held = self.lock();
+        if held.coming.get(&hash) != Some(&until) {
+            return;
+        }
+        held.coming.remove(&hash);
+        for (level, cells) in cells {
+            held.cells.entry(level).or_default().extend(cells);
+        }
+        if let Some(files) = &mut held.files {
+            let known = files.entry(hash).or_default();
+            let since = std::mem::replace(known, names);
+            known.extend(since);
+        }
+    }
+
+    /// Whether names did not come in time; told once.
+    fn overdue(&self) -> bool {
+        let mut held = self.lock();
+        let (now, before) = (Instant::now(), held.coming.len());
+        held.coming.retain(|_, until| *until > now);
+        held.coming.len() < before
     }
 
     /// Whether a place next to a file has the file `name`.
@@ -460,6 +507,25 @@ impl Names {
         let held = self.lock();
         let names = held.files.as_ref().and_then(|files| files.get(hash));
         names.is_some_and(|names| names.contains(name))
+    }
+
+    /// The k of the record `name`, where the names have it and it was read or written.
+    fn k(&self, hash: &[u8; 32], name: &str) -> Option<u8> {
+        self.lock().ks.get(&(*hash, name.to_owned())).copied()
+    }
+
+    /// The record `name` says `k`; nothing where the names have it no more.
+    fn note_k(&self, hash: &[u8; 32], name: &str, k: u8) {
+        let mut held = self.lock();
+        let names = held.files.as_ref().and_then(|files| files.get(hash));
+        if names.is_some_and(|names| names.contains(name)) {
+            held.ks.insert((*hash, name.to_owned()), k);
+        }
+    }
+
+    /// Whether the names of the document `hash` are still to come.
+    fn coming(&self, hash: &[u8; 32]) -> bool {
+        self.lock().coming.contains_key(hash)
     }
 
     /// Whether the system's store holds the tile of `key`.
@@ -501,6 +567,8 @@ impl Held {
             cells: Cells::new(),
             finer: HashMap::new(),
             files: listed.then(HashMap::new),
+            ks: HashMap::new(),
+            coming: HashMap::new(),
         }
     }
 
@@ -562,8 +630,8 @@ impl StoredLevel {
     }
 }
 
-/// The disk store; a clone shares it. In front the places next to the open files, asked first and
-/// written to by the setting ([`DiskPlace`]); behind them the system's folder. The drop of the last clone ends the thread and waits for
+/// The disk store; a clone shares it: the system's folder, and the places next to the open files,
+/// written to by the setting ([`DiskPlace`]) and read by the readers alone. The drop of the last clone ends the thread and waits for
 /// it: the message or the slice of removals in hand is finished, the queued ones are dropped, as the
 /// process's end drops them, and no file is written after the drop but the marker of a Clear that
 /// is not worked off. The program's own waits for a bounded time and lets the thread go
@@ -593,6 +661,15 @@ struct Front {
     /// What a test changes of a writing place before its thread starts.
     #[cfg(test)]
     set: Option<fn(&mut Shared)>,
+}
+
+/// A store as the readers next to files hold it: it does not keep the store.
+pub(crate) struct FarStore(std::sync::Weak<Front>);
+
+impl FarStore {
+    pub fn near(&self) -> Option<TileStore> {
+        self.0.upgrade().map(TileStore)
+    }
 }
 
 impl std::ops::Deref for Front {
@@ -846,8 +923,36 @@ impl TileStore {
     }
 
     /// The places next to files that answer for the document `hash`.
-    fn reading(&self, hash: &[u8; 32]) -> Vec<Reading> {
+    pub(crate) fn beside(&self, hash: &[u8; 32]) -> Vec<Reading> {
         self.places().reading(hash)
+    }
+
+    pub(crate) fn far(&self) -> FarStore {
+        FarStore(Arc::downgrade(&self.0))
+    }
+
+    pub(crate) fn count_read(&self) {
+        self.0.reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The k of a ppi's record next to the file, as far as it was read or written: no file is read.
+    pub(crate) fn k_beside(
+        &self,
+        (hash, options, page, ppi, ceiling): ([u8; 32], u64, usize, u32, u8),
+    ) -> Option<u8> {
+        let record = k_name(options, page, ppi, ceiling)?;
+        (self.beside(&hash).iter()).find_map(|place| place.known_k(&hash, &record))
+    }
+
+    /// Whether a ppi's record lies next to the file by the names, or they are still coming.
+    pub(crate) fn may_have_k(
+        &self,
+        (hash, options, page, ppi, ceiling): ([u8; 32], u64, usize, u32, u8),
+    ) -> bool {
+        k_name(options, page, ppi, ceiling).is_some_and(|record| {
+            let places = self.beside(&hash);
+            (places.iter()).any(|place| place.has_name(&hash, &record) || place.coming(&hash))
+        })
     }
 
     fn routes(&self, hash: &[u8; 32]) -> Routes {
@@ -897,13 +1002,14 @@ impl TileStore {
     }
 
     /// Looks next to `file`, whose contents are `hash`, for a folder of tiles: an opening job's call,
-    /// two seconds at most. `None` when the file's own path did not come, or the job is `stopped`.
+    /// two seconds at most, for the file's path and rights: the names of its folder come later, and
+    /// nobody waits for them. `None` when the path did not come, or the job is `stopped`.
     pub fn look(&self, file: &Path, hash: [u8; 32], stopped: impl Fn() -> bool) -> Option<Found> {
-        let (looks, lists) = {
+        let (looks, clears, lists) = {
             let places = self.places();
-            (places.looks(), places.lists.clone())
+            (places.looks(), places.clears(), places.lists.clone())
         };
-        beside::look(file, hash, lists, (looks, self.0.limit), stopped)
+        beside::look(file, hash, lists, (looks, clears, self.0.limit), stopped)
     }
 
     /// Takes in what an opening found next to its file, once, before anything asks for a tile of it
@@ -912,12 +1018,13 @@ impl TileStore {
         self.places().found(hash, found, self.0.limit);
     }
 
-    /// The tile of `key` on a raster of `raster` pixels with its page's notes as known at its
+    /// The tile of `key` in the system's folder on a raster of `raster` pixels with its page's notes as
+    /// known at its
     /// write, or `None` (a miss: absent, broken or foreign, or its region not the key's on that
     /// raster; such a file is removed). A hit refreshes the file's modified time. A miss while a
-    /// Clear is not worked off, which removes nothing: the file may be a new one. Next to the file
-    /// first. A tile the system's folder alone has goes next to the file too where the setting writes
-    /// there, with the ppi's record of `ceiling`: the one whose record gave the tile's k, 1 where none
+    /// Clear is not worked off, which removes nothing: the file may be a new one. What lies next to
+    /// the file is for the readers alone. A tile it does not have goes there where the setting
+    /// writes there, with the ppi's record of `ceiling`: the one whose record gave the tile's k, 1 where none
     /// did.
     pub fn read(
         &self,
@@ -925,11 +1032,6 @@ impl TileStore {
         raster: (u32, u32),
         ceiling: u8,
     ) -> Option<(Tile, PageNotes)> {
-        let beside = self.reading(&key.hash);
-        if let Some(tile) = beside.iter().find_map(|place| place.read(key, raster)) {
-            self.0.reads.fetch_add(1, Ordering::Relaxed);
-            return Some(tile);
-        }
         // The generations before the reading: no tile of old gets past a Clear.
         let writers = (self.routes(&key.hash).beside.into_iter())
             .map(|writer| (writer.generation.load(Ordering::SeqCst), writer));
@@ -1061,22 +1163,19 @@ impl TileStore {
     /// since, or the level drawn ahead would draw again what it has just written.
     pub fn cells_k1(&self, level: &StoredLevel) -> LevelCells {
         let mut cells = self.0.names.cells(level);
-        for place in self.reading(&level.hash) {
+        for place in self.beside(&level.hash) {
             cells.extend(place.names().cells(level));
         }
         cells
     }
 
-    /// The greatest ppi of a page held at k 1, from the index in memory; none while a Clear is
-    /// not worked off, for no tile is read then.
+    /// The greatest ppi of a page held at k 1 in the system's folder, from the index in memory;
+    /// none while a Clear is not worked off, for no tile is read then.
     pub fn finest_k1(&self, of: ([u8; 32], u64, usize)) -> Option<u32> {
-        let beside = self.reading(&of.0);
-        let beside = beside.iter().filter_map(|place| place.names().finest(of));
-        let system = (!self.0.mute()).then(|| self.0.names.finest(of));
-        beside.max().max(system.flatten())
+        (!self.0.mute()).then(|| self.0.names.finest(of)).flatten()
     }
 
-    /// The levels of a page held at k 1 at a ppi above `ppi` and at most `last`, each with
+    /// The levels of a page held at k 1 in the system's folder at a ppi above `ppi` and at most `last`, each with
     /// its cells, from the index in memory: no file is read or checked. None while a Clear is not
     /// worked off, as above.
     pub fn levels_k1(
@@ -1085,21 +1184,13 @@ impl TileStore {
         ppi: u32,
         last: u64,
     ) -> Vec<(u32, LevelCells)> {
-        let mut levels: BTreeMap<u32, LevelCells> = BTreeMap::new();
-        let mut take = |names: &Names| {
-            for (level, cells) in names.levels(of) {
-                if level > ppi && u64::from(level) <= last {
-                    levels.entry(level).or_default().extend(cells);
-                }
-            }
-        };
-        if !self.0.mute() {
-            take(&self.0.names);
+        if self.0.mute() {
+            return Vec::new();
         }
-        for place in self.reading(&of.0) {
-            take(place.names());
-        }
-        levels.into_iter().collect()
+        let mut levels = self.0.names.levels(of);
+        levels.retain(|(level, _)| *level > ppi && u64::from(*level) <= last);
+        levels.sort_unstable_by_key(|(level, _)| *level);
+        levels
     }
 
     /// The tiles served from disk since the store opened.
@@ -1109,23 +1200,8 @@ impl TileStore {
 
     /// The k of a ppi under a smoothing ceiling, from its record beside its tiles.
     /// A k above the ceiling is
-    /// no record. None while a Clear is not worked off. Next to the file first: a job's call.
+    /// no record. None while a Clear is not worked off. Of the system's folder: a job's call.
     pub fn ppi_k(
-        &self,
-        hash: &[u8; 32],
-        options: u64,
-        page: usize,
-        ppi: u32,
-        ceiling: u8,
-    ) -> Option<u8> {
-        let record = k_name(options, page, ppi, ceiling)?;
-        (self.reading(hash).iter())
-            .find_map(|place| place.ppi_k(hash, &record, ceiling))
-            .or_else(|| self.system_ppi_k(hash, options, page, ppi, ceiling))
-    }
-
-    /// [`TileStore::ppi_k`] of the system's folder alone.
-    fn system_ppi_k(
         &self,
         hash: &[u8; 32],
         options: u64,
@@ -1443,24 +1519,25 @@ impl TileStore {
     /// the names known alone; `false` while a Clear is not worked off. A worker's call: it asks the
     /// disk, for the names are empty while the start's sweep runs.
     pub fn has(&self, key: &TileKey) -> bool {
-        self.reading(&key.hash).iter().any(|place| place.has(key))
-            || !self.0.mute() && self.0.path(key).is_file()
+        self.beside(&key.hash).iter().any(|place| place.has(key)) || self.has_here(key)
     }
 
-    /// [`TileStore::has`] for the interface thread, by the names in memory alone: a file that
-    /// went behind them is still told, one the start's sweep has not come to is not. Of the system's
-    /// folder none while a Clear is not worked off: its names go only when the thread takes it up.
+    /// [`TileStore::has`] of the system's folder alone, for what a page waits for.
+    pub(crate) fn has_here(&self, key: &TileKey) -> bool {
+        !self.0.mute() && self.0.path(key).is_file()
+    }
+
+    /// [`TileStore::has_here`] for the interface thread, by the names in memory alone: a file
+    /// that went behind them is still told, one the start's sweep has not come to is not. None while a
+    /// Clear is not worked off: the names go only when the thread takes it up.
     pub fn known(&self, key: &TileKey) -> bool {
-        self.reading(&key.hash).iter().any(|place| place.has(key))
-            || !self.0.mute() && self.0.names.holds(key)
+        !self.0.mute() && self.0.names.holds(key)
     }
 
-    /// Whether the tile of `key` on disk is free ([`Tile::free`]), by the first bytes of its file: read
+    /// Whether the tile of `key` in the system's folder is free ([`Tile::free`]), by the first bytes of its file: read
     /// where [`TileStore::read`] reads, but nothing is unpacked, stamped, sent or removed.
     pub(crate) fn free(&self, key: &TileKey) -> bool {
-        (self.reading(&key.hash).iter())
-            .find_map(|place| place.free(key))
-            .unwrap_or_else(|| !self.0.mute() && is_free(&self.0.path(key), key).unwrap_or(false))
+        !self.0.mute() && is_free(&self.0.path(key), key).unwrap_or(false)
     }
 }
 
@@ -1507,7 +1584,7 @@ fn tile_name(key: &TileKey) -> String {
 const K_SUFFIXES: [&str; 2] = [".k", ".k2"];
 
 /// The name of a ppi's k record under a ceiling: `None` for ceiling 1, which has none.
-fn k_name(options: u64, page: usize, ppi: u32, ceiling: u8) -> Option<String> {
+pub(crate) fn k_name(options: u64, page: usize, ppi: u32, ceiling: u8) -> Option<String> {
     let suffix = match ceiling {
         4 => K_SUFFIXES[0],
         2 => K_SUFFIXES[1],
@@ -1693,6 +1770,28 @@ fn handle(
         return (0, 0);
     }
     shared.goes();
+    if shared.beside.is_some() && !beside::wants(shared, &key, ceiling) {
+        let path = shared.path(&key);
+        if let Some(entry) = index.files.get_mut(&path) {
+            entry.1 = SystemTime::now();
+            // Its record may have gone without it.
+            let record = k_name(key.options, key.page, key.ppi, ceiling);
+            if record.is_some_and(|record| !shared.names.has(&key.hash, &record))
+                && let Err(error) = tile_folder(shared, &key).map(|(folder, rights)| {
+                    note_record(
+                        shared,
+                        &key,
+                        ceiling,
+                        deletion.noted.as_mut(),
+                        (&folder, rights),
+                    );
+                })
+            {
+                shared.refuse(&error);
+            }
+        }
+        return (0, 0);
+    }
     let noted = deletion.noted.as_mut();
     let (path, bytes) = match store(shared, &key, &file, ceiling, noted) {
         Ok(Some(stored)) => stored,
@@ -1936,6 +2035,17 @@ fn store(
     ceiling: u8,
     noted: Option<&mut HashSet<PathBuf>>,
 ) -> io::Result<Option<(PathBuf, u64)>> {
+    let (folder, rights) = tile_folder(shared, key)?;
+    note_record(shared, key, ceiling, noted, (&folder, rights.clone()));
+    let path = folder.join(tile_name(key));
+    let length = u64::try_from(file.len()).unwrap_or(u64::MAX);
+    let replaced = replace(rights.as_ref(), &path, file)?;
+    Ok(replaced.then(|| (path, whole_blocks(length))))
+}
+
+/// The folder of the tile of `key`, made where it is not there, and next to a file the rights of what is
+/// written into it.
+fn tile_folder(shared: &Shared, key: &TileKey) -> io::Result<(PathBuf, Option<Rights>)> {
     let folder = shared.root.join(hex(&key.hash));
     // One reading for all: the document's own, whatever was opened from its path since.
     let rights = (shared.beside.as_ref()).map(|beside| beside.rights(&key.hash));
@@ -1943,21 +2053,30 @@ fn store(
         Some(beside) => make_folders(shared, beside, &folder)?,
         None => make_folder(&folder)?,
     }
-    let rights = rights.as_ref();
+    Ok((folder, rights))
+}
+
+/// Writes the k record of the tile of `key` under `ceiling` into `folder`, as [`store`] says.
+fn note_record(
+    shared: &Shared,
+    key: &TileKey,
+    ceiling: u8,
+    noted: Option<&mut HashSet<PathBuf>>,
+    (folder, rights): (&Path, Option<Rights>),
+) {
     if let Some(record) = k_name(key.options, key.page, key.ppi, ceiling) {
         let k_path = folder.join(&record);
         let old = noted.as_ref().is_some_and(|noted| !noted.contains(&k_path));
-        if (old || !k_path.exists()) && replace(rights, &k_path, &[key.k]).is_ok_and(|done| done) {
+        if (old || !k_path.exists())
+            && replace(rights.as_ref(), &k_path, &[key.k]).is_ok_and(|done| done)
+        {
             shared.names.put(&k_path);
+            shared.names.note_k(&key.hash, &record, key.k);
             if let Some(noted) = noted {
                 noted.insert(k_path);
             }
         }
     }
-    let path = folder.join(tile_name(key));
-    let length = u64::try_from(file.len()).unwrap_or(u64::MAX);
-    let replaced = replace(rights, &path, file)?;
-    Ok(replaced.then(|| (path, whole_blocks(length))))
 }
 
 /// Writes `bytes` to a new `<name>.<number>.tmp` beside `path`, then renames it over that; whether the
@@ -2525,7 +2644,7 @@ fn decode(bytes: &[u8], key: &TileKey, raster: (u32, u32)) -> Option<(Tile, Page
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tiles::tests::{Counting, document, need, noise};
     use crate::tiles::{PlatesRequest, TileCache, fetch, quick_first};
@@ -2534,7 +2653,7 @@ mod tests {
 
     const ONE_FILE: u64 = (TILE_SIDE * TILE_SIDE) as u64 + 200;
 
-    pub(super) fn folder(name: &str) -> PathBuf {
+    pub(crate) fn folder(name: &str) -> PathBuf {
         let path =
             std::env::temp_dir().join(format!("ifpdf-view-tiles-{name}-{}", std::process::id()));
         fs::remove_dir_all(&path).ok();
@@ -2711,7 +2830,9 @@ mod tests {
     #[test]
     fn a_free_tile_is_taken_over_from_the_disk() {
         use crate::ObjectProfiles::Used;
-        use crate::colors::tests::{ALL, Asked, TWO_SPOTS, asked_of, given_of, page_for};
+        use crate::colors::tests::{
+            ALL, Asked, TWO_SPOTS, asked_of, given_of, page_for, request_of, wide,
+        };
         use ifpdf_view_document::testing::{cmyk_profile, pale_cmyk_profile};
         let folder = folder("free");
         let own = cmyk_profile("Free, the file's");
@@ -2730,6 +2851,37 @@ mod tests {
         assert_eq!(render.cells(), 1, "the cell for the colors of the inks");
         let anew = TileCache::new(1 << 30, None);
         assert!(taken == asked_of(&anew, &render, &under, Used, ALL));
+
+
+
+        let page = page_for(
+            &own,
+            &own,
+            &format!("{TWO_SPOTS} 0.2 0.5 0.8 rg 176 5 15 90 re f"),
+        );
+        let under = page.under(Some(given_of(&wide("Free, six inks"))));
+        let store = open();
+        let cache = TileCache::new(1 << 30, Some(store.clone()));
+        for columns in [0..512, 512..600] {
+            asked_of(&cache, &render, &page, Used, columns);
+        }
+        store.settle();
+        render.cells();
+        let cache = TileCache::new(1 << 30, Some(open()));
+        let request = request_of(&under, Used, 512..600);
+        assert!(!quick_first(
+            &cache,
+            &under,
+            &request,
+            &[(2, 0), (2, 1)],
+            None
+        ));
+        asked_of(&cache, &render, &under, Used, ALL);
+        assert_eq!(
+            render.cells(),
+            1,
+            "six inks: the cell for the colors of the inks"
+        );
         fs::remove_dir_all(&folder).ok();
     }
 
@@ -3688,7 +3840,7 @@ mod tests {
     }
 
     /// What `folder` holds, in order; nothing when it is not there.
-    pub(super) fn names(folder: &Path) -> Vec<PathBuf> {
+    pub(crate) fn names(folder: &Path) -> Vec<PathBuf> {
         let entries = fs::read_dir(folder).into_iter().flatten().flatten();
         let mut names: Vec<PathBuf> = entries.map(|entry| entry.path()).collect();
         names.sort();
@@ -3817,7 +3969,7 @@ mod tests {
     }
 
     /// `act`'s answer, which must come though the store's thread is held.
-    pub(super) fn returns<T: Send + 'static>(
+    pub(crate) fn returns<T: Send + 'static>(
         what: &str,
         act: impl FnOnce() -> T + Send + 'static,
     ) -> T {
@@ -3943,7 +4095,7 @@ mod tests {
     }
 
     /// Waits until `done`, 60 s at most.
-    pub(super) fn until(what: &str, done: impl Fn() -> bool) {
+    pub(crate) fn until(what: &str, done: impl Fn() -> bool) {
         let far = Instant::now() + Duration::from_secs(60);
         while !done() {
             assert!(Instant::now() < far, "{what}");

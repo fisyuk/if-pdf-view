@@ -967,7 +967,11 @@ impl<'a> Paints<'a> {
             return None;
         }
         let started = Instant::now();
-        let limits = ifpdf_image::Limits::default();
+        // Any size: a page may be drawn with an image over the engine's limit.
+        let limits = ifpdf_image::Limits {
+            image_bytes: u64::MAX,
+            ..ifpdf_image::Limits::default()
+        };
         let opened = ifpdf_image::open(&self.walk.engine, image, None, &limits, &mut self.work);
         self.colors.headers += 1;
         self.colors.headers_time += started.elapsed();

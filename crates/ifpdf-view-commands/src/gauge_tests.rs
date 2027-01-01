@@ -573,10 +573,13 @@ fn a_bad_size_is_dropped_alone() {
         note: String::new(),
     };
     let read = Arrangement::from_json(&form.to_string()).expect("the form is read");
-    assert_eq!((read.side_width, read.gauge_sizes), (333.0, vec![good]));
+    assert_eq!(
+        (read.layout.side_width, read.gauge_sizes),
+        (333.0, vec![good])
+    );
     form["gauge_sizes"] = json!("none");
     let read = Arrangement::from_json(&form.to_string()).expect("the form is read");
-    assert_eq!((read.side_width, read.gauge_sizes), (333.0, vec![]));
+    assert_eq!((read.layout.side_width, read.gauge_sizes), (333.0, vec![]));
 }
 
 /// The tool in a window, its pointer told to the session as the shell tells it.

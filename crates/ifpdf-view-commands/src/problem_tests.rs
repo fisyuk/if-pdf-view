@@ -1434,6 +1434,28 @@ fn t11_the_report_and_its_pdf() {
     assert_eq!(ends(&bench.session), [sent_line(1234), complete]);
 }
 
+/// A program with a service of its own names itself in `report.json` as in the request's field; one
+/// without a service stays View.
+#[test]
+fn a_report_names_the_product_of_its_service() {
+    let mut session = Bench::new().session;
+    let product = |session: &crate::Session| {
+        let json = super::report_json(session.report_draft().facts(), None);
+        let json: serde_json::Value = serde_json::from_slice(&json).expect("JSON");
+        json["product"].as_str().expect("a product").to_string()
+    };
+    assert_eq!(product(&session), "view");
+    let service = super::send::Service {
+        origin: "https://reports.acme.test",
+        product: "acme",
+    };
+    session.set_reports(Some(service), None, "Acme");
+    session.set_report_facts("1.0".into(), "macOS".into());
+    assert_eq!(product(&session), "acme");
+    session.set_reports(None, None, "Acme");
+    assert_eq!(product(&session), "view");
+}
+
 
 
 #[test]

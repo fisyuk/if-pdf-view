@@ -91,7 +91,7 @@ impl Guest for Dxf {
             settings_tabs: vec![SettingsTabDecl {
                 id: BACKGROUND.to_string(),
                 title: "settings-tab-dxf".to_string(),
-                place: SettingsPlace::Page,
+                place: SettingsPlace::OF_EXTENSION,
             }],
             ..Default::default()
         }

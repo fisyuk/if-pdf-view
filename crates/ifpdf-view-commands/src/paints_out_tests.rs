@@ -376,6 +376,15 @@ fn messages_tell_of_the_whole_page() {
         let list = at.bench.try_run("omitted.list", page).expect("a list");
         let mut lines = at.bench.panel(at.bench.window, crate::MESSAGES);
         lines.retain(|line| !line.starts_with("(i) "));
+        // The file's own, whose layer is off until it is shown.
+        let kept_off = lines[0] == "About This File";
+        assert_eq!(kept_off, at.bench.session.layers_off(at.bench.window) > 0);
+        if kept_off {
+            let button = lines.iter().position(|line| line == "[Open Objects]");
+            let own: Vec<_> = lines.drain(..=button.expect("the button")).collect();
+            let of = "This layer does not print: Hidden (page 5).";
+            assert!(own.iter().any(|line| line.starts_with(of)), "{own:?}");
+        }
         (lines, list)
     };
     let go = |at: &mut Hidden, page: usize| {

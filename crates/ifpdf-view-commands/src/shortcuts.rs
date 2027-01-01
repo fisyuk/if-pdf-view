@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::arrangement::{TOOL_PICK, WINDOW_COMPARISON_BAR, WINDOW_SIDE, WINDOW_TOOLBAR};
-use crate::builtin::{ARRANGE_SIDE, ARRANGE_STACKED, NEW_WINDOW};
+use crate::builtin::{ARRANGE_SIDE, ARRANGE_STACKED, TAB_NEW};
 use crate::extension::{Invocation, Registrar};
 use crate::keys::{Chord, Key, Mods, Platform, chord_text};
 use crate::layout::Layout;
@@ -493,10 +493,10 @@ fn declared_rows(registrar: &Registrar, platform: Platform) -> Vec<DeclaredRow> 
         })
         .collect();
     let (mut menus, mut other) = by_menu(registrar.registry(), |_| true, Some(platform));
-    // The submenu Arrange is the Window's own, after New Window: its commands have no menu place.
+    // The submenu Arrange is the Window's own, after New Tab: its commands have no menu place.
     let arranges: Vec<&Spec> = other.extract_if(.., |spec| arranges(spec)).collect();
     if let Some((_, specs)) = menus.iter_mut().find(|(menu, _)| *menu == MenuId::Window) {
-        let after = specs.iter().position(|spec| spec.id == NEW_WINDOW);
+        let after = specs.iter().position(|spec| spec.id == TAB_NEW);
         let at = after.map_or(specs.len(), |at| at + 1);
         specs.splice(at..at, arranges);
     }

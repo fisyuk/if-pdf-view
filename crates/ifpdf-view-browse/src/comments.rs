@@ -10,9 +10,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ifpdf_view_extension::{
-    Answer, CommandDecl, Content, Declaration, Effect, Failure, Guest, Icon, Invocation, Mark,
-    Menu, MenuPlace, Native, PanelDecl, PanelPlace, Query, Reach, Request, Response, Shape, Shows,
-    Space, Style, Text, apply, cut_reason, disturbs,
+    Answer, CommandDecl, Content, Declaration, Effect, Failure, Guest, Invocation, Mark, Menu,
+    MenuPlace, Native, PanelDecl, PanelFace, PanelPlace, Query, Reach, Request, Response, Shape,
+    Shows, Space, Style, Text, apply, cut_reason, disturbs, kinds,
 };
 use serde_json::{Value, json};
 
@@ -241,7 +241,7 @@ fn more(hidden: usize, n: usize) -> Content {
 }
 
 /// The block of the comment at `index`: its row, its text under it and the gray line; of the chosen
-/// one its replies too.
+/// one the place of other extensions' buttons and its replies too.
 fn block(comment: &FileComment, index: usize, pages: bool, chosen: bool, rows: &mut Vec<Content>) {
     let n = index + 1;
     let go = run(SHOW, json!({ "n": n }));
@@ -254,16 +254,13 @@ fn block(comment: &FileComment, index: usize, pages: bool, chosen: bool, rows: &
         let page = vec![("page", comment.page.to_string())];
         items.push(Content::Note(Text::message("comments-page", page)));
     }
-    rows.push(Content::Row {
+    let row = kinds::Row {
         items,
         selected: chosen,
-        dimmed: false,
-        tooltip: None,
         run: Some(go.clone()),
-        context: None,
-        tree: None,
-        hover: None,
-    });
+        ..Default::default()
+    };
+    rows.push(row.into());
     let limit = if chosen { CHOSEN_SHOWN } else { TEXT_SHOWN };
     let (shown, taken) = words(&comment.text, limit);
     let empty = shown.trim().is_empty();
@@ -292,6 +289,7 @@ fn block(comment: &FileComment, index: usize, pages: bool, chosen: bool, rows: &
     if !chosen {
         return;
     }
+    rows.push(Content::CommentButtons(n));
     let mut left = CHOSEN_SHOWN - taken;
     let mut said = 0;
     for reply in comment.replies.iter().take(TREE_CAP) {
@@ -1025,14 +1023,10 @@ impl Guest for CommentsDrawer {
             ],
             checked: vec![ON_PAGE.to_string()],
             marks: true,
-            panels: vec![PanelDecl {
-                id: COMMENTS.to_string(),
-                place: PanelPlace::Drawer(Icon(ICON.to_string())),
-                contexts: Vec::new(),
-                full_mode: false,
-                title: "panel-view-comments".to_string(),
-                window: None,
-            }],
+            panels: vec![PanelDecl::new(
+                COMMENTS,
+                PanelPlace::Source(PanelFace::new(ICON)),
+            )],
             ..Default::default()
         }
     }
@@ -1339,9 +1333,19 @@ mod tests {
         let first = rows(&mut guest, &mut told);
         assert_eq!(listed_in(&first).len(), 50);
         assert_eq!(buttons(&first), [("1".to_string(), 51)]);
+        let places = |rows: &[Content]| -> Vec<usize> {
+            (rows.iter())
+                .filter_map(|row| match row {
+                    Content::CommentButtons(n) => Some(*n),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(places(&first), [0usize; 0]);
         ran(&mut guest, &mut told, SHOW, json!({ "n": 51 }));
         let last = rows(&mut guest, &mut told);
         assert_eq!(listed_in(&last), [(51, true)]);
+        assert_eq!(places(&last), [51]);
         assert_eq!(buttons(&last), [("50".to_string(), 50)]);
         ran(&mut guest, &mut told, FROM, json!({ "n": 50 }));
         let listed = listed_in(&rows(&mut guest, &mut told));

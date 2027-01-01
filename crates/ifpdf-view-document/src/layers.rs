@@ -252,6 +252,14 @@ impl Layers {
         (self.paintings.painted.get(item)).is_some_and(|own| holds(&own.pages, page))
     }
 
+    /// The pages any of `items` is painted on, shown or not, from 1 and ascending; `None` of a file with a
+    /// page not [known](Layers::known).
+    pub fn pages_of(&self, items: &[usize]) -> Option<Vec<[u32; 2]>> {
+        let own = (items.iter()).filter_map(|item| self.paintings.painted.get(*item));
+        let pages = own.flat_map(|own| own.pages.iter().copied()).collect();
+        (self.paintings.unknown.is_empty()).then(|| joined(pages))
+    }
+
     /// Whether `item` is painted on `page`, and there under `above`, a layer above it in the
     /// tree, every time: the tree alone does not say so, for content need not be nested.
     pub fn only_under(&self, item: usize, above: usize, page: usize) -> bool {

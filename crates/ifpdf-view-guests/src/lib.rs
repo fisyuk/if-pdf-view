@@ -14,6 +14,17 @@ pub mod units {
     pub use ifpdf_view_extension::length;
     use ifpdf_view_extension::{MM_PER_POINT, Text, Unit};
 
+    /// The number of a zoom's percent: whole, under 1 % with one digit after the point, which the
+    /// texts write by the language's own mark.
+    pub fn percent(percent: f64) -> String {
+        let tenths = (percent * 10.0).round() / 10.0;
+        if tenths < 1.0 {
+            format!("{tenths:.1}")
+        } else {
+            format!("{}", percent.round())
+        }
+    }
+
     /// The number of a covered area: Σ v / 255 pixels at `ppi`, each
     /// (1 / ppi)² in²; mm² and pt² with 2 decimals, in² with 3.
     ///
@@ -485,5 +496,16 @@ pub mod look {
             run(color, json!({})),
         );
         Content::Line(Box::new(colors), Box::new(fading_line(look.fading, fading)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::units::percent;
+
+    /// Defects: the digit of a long page's zoom rounded away; "1.0".
+    #[test]
+    fn a_percent_under_one_has_a_digit() {
+        assert_eq!([0.48, 0.96, 157.3].map(percent), ["0.5", "1", "157"]);
     }
 }

@@ -42,6 +42,9 @@ struct Told {
     sums: Vec<u64>,
     /// The news of the document and of its place, in order.
     heard: Vec<&'static str>,
+    /// The pieces ask for the red light, and what each was handed is kept.
+    red: bool,
+    handed: Vec<Vec<wire::Plate>>,
 }
 
 /// Whether the region of a piece holds nothing, as given.
@@ -169,7 +172,11 @@ impl wire::Guest for Strips {
                 let left = told.pieces.len() - told.read;
                 let next = told.pieces.get(told.read).copied();
                 let waits = told.pieces.len() > 1;
-                Response::Plan(next.map(|strip| piece_of(strip, left, waits && !empty(strip.0))))
+                let red = told.red;
+                Response::Plan(next.map(|strip| wire::Piece {
+                    red,
+                    ..piece_of(strip, left, waits && !empty(strip.0))
+                }))
             }
             Request::Plan { .. } => {
                 let page = self.0.lock().unwrap().page;
@@ -183,6 +190,9 @@ impl wire::Guest for Strips {
                 let mut told = self.0.lock().unwrap();
                 told.worked.push(worked);
                 told.sums.push(plates.iter().map(first).sum());
+                if told.red {
+                    told.handed.push(plates);
+                }
                 Response::Native(wire::Native::new(()))
             }
             Request::Found { .. } => {
@@ -236,6 +246,21 @@ impl Bench {
         told: Arc<Mutex<Told>>,
         guest: impl FnOnce(&mut Registrar),
     ) -> Bench {
+        Bench::of_file(
+            render,
+            told,
+            guest,
+            &ifpdf_view_document::testing::inks_pdf(),
+        )
+    }
+
+    /// [`Bench::of`] with the file `pdf`.
+    fn of_file(
+        render: Arc<dyn Render>,
+        told: Arc<Mutex<Told>>,
+        guest: impl FnOnce(&mut Registrar),
+        pdf: &[u8],
+    ) -> Bench {
         let mut registrar = Registrar::new();
         registrar.add(&ViewExtension).unwrap();
         guest(&mut registrar);
@@ -255,7 +280,7 @@ impl Bench {
         let n = OPENED.fetch_add(1, Ordering::Relaxed);
         let name = format!("ifpdf-119-{}-{n}.pdf", std::process::id());
         let path = std::env::temp_dir().join(name);
-        std::fs::write(&path, ifpdf_view_document::testing::inks_pdf()).unwrap();
+        std::fs::write(&path, pdf).unwrap();
         bench.run("file.open", json!({ "path": path.to_str().unwrap() }));
         bench.until("the page shown", |bench| {
             !bench.session.busy() && bench.session.shown_document(window).is_some()
@@ -453,6 +478,182 @@ fn an_empty_piece_of_a_frame_draws_nothing() {
     });
     assert_eq!(bench.told.lock().unwrap().read, 1);
     assert_eq!(drawn(&render), 0);
+}
+
+/// The engine, noting the region of each call at [`PPI`]; a spot ink with nothing in a call has no plate
+/// in it.
+#[derive(Default)]
+struct Cut(Mutex<Vec<Region>>);
+
+impl Render for Cut {
+    fn plates(&self, document: &Document, request: &PlatesRequest) -> Result<Vec<Tile>, DrawError> {
+        let mut tiles = EngineRender.plates(document, request)?;
+        if request.ppi == PPI {
+            self.0.lock().unwrap().push(request.region);
+            let inked = |plate: &ifpdf_view_drawing::Plate| plate.samples.iter().any(|s| *s != 0);
+            let spot = |plate: &ifpdf_view_drawing::Plate| plate.name.starts_with("Spot");
+            if !(tiles.iter().flat_map(|tile| &tile.plates))
+                .any(|plate| spot(plate) && inked(plate))
+            {
+                for tile in &mut tiles {
+                    tile.plates.retain(|plate| !spot(plate));
+                }
+            }
+        }
+        Ok(tiles)
+    }
+
+    fn composite(
+        &self,
+        d: &Document,
+        tile: &Tile,
+        i: &ShownInks,
+    ) -> Result<Composite<u16>, DrawError> {
+        EngineRender.composite(d, tile, i)
+    }
+
+    fn tints(&self, d: &Document, equivalent: [u16; 4]) -> Result<OwnColor, DrawError> {
+        EngineRender.tints(d, equivalent)
+    }
+
+    fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError> {
+        EngineRender.from_lab(lab)
+    }
+
+    fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError> {
+        EngineRender.to_lab(color)
+    }
+
+    fn size(&self, d: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+        EngineRender.size(d, page)
+    }
+
+    fn raster(&self, d: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+        EngineRender.raster(d, page, ppi)
+    }
+
+    fn boxes(&self, d: &Document, page: usize) -> Result<PageBoxes, DrawError> {
+        EngineRender.boxes(d, page)
+    }
+}
+
+/// A piece whose tiles would take more than a call may is drawn in strips of whole tile rows, none of
+/// more rows than fit, and its extension gets the plates of the piece drawn at once, with a spot ink that
+/// one strip alone has and with the red light.
+#[test]
+fn a_piece_in_strips_is_the_piece_drawn_at_once() {
+    use ifpdf_view_document::testing::{pages_pdf, separation};
+    const ROWS: u32 = 2;
+    let resources = format!(
+        "<< /ColorSpace << /S0 {} >> >>",
+        separation("Spot#201", [0.0, 0.8, 0.9, 0.0])
+    );
+    // The spot ink on the third row of tiles alone; the gray's lean changes every row of pixels.
+    let content =
+        "0.5 0.4 0.3 0.2 k 10 10 m 190 60 l 120 690 l f /S0 cs 0.7 scn 40 380 90 40 re f\n";
+    let pdf = pages_pdf(200.0, 700.0, &[(resources, content.as_bytes().to_vec())]);
+    let render = Arc::new(Cut::default());
+    let told = Arc::new(Mutex::new(Told::default()));
+    let guest = Arc::clone(&told);
+    let make: crate::GuestMaker = Arc::new(move || Box::new(Strips(Arc::clone(&guest))));
+    let guest = |registrar: &mut Registrar| registrar.guest_module(make).unwrap();
+    let mut bench = Bench::of_file(render.clone(), told, guest, &pdf);
+    let id = bench.session.shown_document(bench.window).unwrap();
+    bench.until("the census", |bench| {
+        matches!(bench.session.info.get(&id), Some(InfoState::Ready(_)))
+    });
+    let (wide, high) = {
+        let document = &bench.session.documents[&id].document;
+        EngineRender.raster(document, 1, PPI).unwrap()
+    };
+    let read = |bench: &mut Bench| {
+        bench.frame_of(vec![([0, 0, wide, high], PPI, false)]);
+        bench.told.lock().unwrap().red = true;
+        bench.until("the frame read", Bench::read);
+        let handed = std::mem::take(&mut bench.told.lock().unwrap().handed);
+        let calls = std::mem::take(&mut *render.0.lock().unwrap());
+        (handed, calls)
+    };
+    let (whole, calls) = read(&mut bench);
+    assert_eq!(calls.len(), 1);
+    let plates = plates_at(census_spots(bench.session.info.get(&id), 1), PPI) as u64;
+    let row = u64::from(wide) * u64::from(TILE_SIDE) * plates;
+    bench.session.search_store = 2 * u64::from(ROWS) * row;
+    let (strips, calls) = read(&mut bench);
+    assert_eq!(calls.len(), high.div_ceil(ROWS * TILE_SIDE) as usize);
+    assert!(calls.len() > 1 && calls.iter().all(|call| call.height <= ROWS * TILE_SIDE));
+    let named = |handed: &[Vec<wire::Plate>]| -> Vec<(String, u32, u32, Arc<[u8]>)> {
+        assert_eq!(handed.len(), 1);
+        let plates = handed[0].iter();
+        let mut all: Vec<_> = plates
+            .map(|of| (of.ink.clone(), of.width, of.height, of.samples.clone()))
+            .collect();
+        all.sort();
+        all
+    };
+    let (whole, strips) = (named(&whole), named(&strips));
+    for ink in ["", "Spot 1"] {
+        let (_, _, _, samples) = whole.iter().find(|plate| plate.0 == ink).unwrap();
+        assert!(samples.iter().any(|sample| *sample != samples[0]), "{ink}");
+    }
+    assert!(whole == strips, "the plates of the strips");
+}
+
+
+
+
+#[test]
+#[ignore = "a measurement, run in a release build"]
+fn piece_peak() {
+    use ifpdf_view_document::testing::{pages_pdf, separation};
+    const AT: u32 = 1200;
+    let mib = std::env::var("IFPDF_PIECE_MIB").expect("IFPDF_PIECE_MIB");
+    let most = mib.parse::<u64>().unwrap() << 20;
+    let spots = 0..8;
+    let spaces: String = (spots.clone())
+        .map(|n| {
+            format!(
+                "/S{n} {} ",
+                separation(&format!("Spot#20{n}"), [0.1, 0.2, 0.3, 0.0])
+            )
+        })
+        .collect();
+    let all = "0 0 1200 1200 re f\n";
+    let mut content = format!("/GS0 gs 0.5 0.4 0.3 0.2 k {all}");
+    content.extend(spots.map(|n| format!("/S{n} cs 0.5 scn {all}")));
+    let resources = format!(
+        "<< /ColorSpace << {spaces}>> /ExtGState << /GS0 << /Type /ExtGState /OP true /op true \
+         /OPM 1 >> >> >>"
+    );
+    let pdf = pages_pdf(1200.0, 1200.0, &[(resources, content.into_bytes())]);
+    let told = Arc::new(Mutex::new(Told::default()));
+    let guest = Arc::clone(&told);
+    let make: crate::GuestMaker = Arc::new(move || Box::new(Strips(Arc::clone(&guest))));
+    let guest = |registrar: &mut Registrar| registrar.guest_module(make).unwrap();
+    let mut bench = Bench::of_file(Arc::new(EngineRender), told, guest, &pdf);
+    let id = bench.session.shown_document(bench.window).unwrap();
+    bench.until("the census", |bench| {
+        matches!(bench.session.info.get(&id), Some(InfoState::Ready(_)))
+    });
+    let plates = plates_at(census_spots(bench.session.info.get(&id), 1), AT) as u64;
+    let bits = |tiles: u32| Bits::most(tiles * TILE_SIDE, tiles * TILE_SIDE) * plates;
+    let tiles = (1..=78)
+        .take_while(|tiles| bits(*tiles) <= most)
+        .last()
+        .unwrap();
+    bench
+        .session
+        .documents
+        .get_mut(&id)
+        .unwrap()
+        .codes
+        .look_bits = Some(most);
+    let side = tiles * TILE_SIDE;
+    bench.frame_of(vec![([0, 0, side, side], AT, false)]);
+    bench.until("the frame read", Bench::read);
+    let worked = bench.told.lock().unwrap().worked.clone();
+    assert_eq!(worked, [([0, 0, side, side], plates as usize)]);
+    println!("bits {} plates {plates} side {side}", bits(tiles));
 }
 
 
@@ -1358,6 +1559,7 @@ fn is_news(request: &wire::Request) -> bool {
         | R::Overlay { .. }
         | R::Options { .. }
         | R::Aim { .. }
+        | R::Claims { .. }
         | R::Tags { .. }
         | R::Popup { .. }
         | R::Menu { .. }
@@ -1368,6 +1570,7 @@ fn is_news(request: &wire::Request) -> bool {
         | R::Takes { .. }
         | R::Treatment { .. }
         | R::Marks { .. }
+        | R::CommentButtons { .. }
         | R::Panel { .. }
         | R::Rows { .. }
         | R::RowsAt { .. }

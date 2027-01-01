@@ -706,7 +706,8 @@ impl Session {
     /// ink coverage's counted inks, the limit and its look, by Highlight Break's
     /// shown inks, the minimum dot and its look, or by Highlight Overprints' shown inks and
     /// its look, or the print of Simulate Flexo's numbers, or the shift of Simulate
-    /// Misregistration's try; with any, or with none, the frame that is repeated.
+    /// Misregistration's try, or, with no marks of a tool, those of a comparison;
+    /// with any, or with none, the frame that is repeated.
     /// A tool that reads samples takes its filter of images, or waits ([`Session::by_samples`]).
     fn treatment_asked(&self, window: WindowId) -> Option<Treatment> {
         let view = self.views.get(&window)?;
@@ -716,9 +717,13 @@ impl Session {
             (view.check).and_then(|id| (self.checks.iter()).find(|check| check.spec().id == id));
         let tool = check.map_or_else(Treatment::default, |check| check.treatment(self, window).0);
         let field = |field| self.field_part(field, window).unwrap_or_default();
+        // The marks of a comparison where no tool marks.
+        let none = tool.marking.is_none() && tool.areas.is_none();
+        let differences = || self.differences_marking(window).filter(|_| none);
         let treatment = Treatment {
             repeat: field(TreatField::Repeat).repeat,
             outlines: field(TreatField::Outlines).outlines,
+            marking: tool.marking.clone().or_else(differences),
             ..tool
         };
         let treatment = self.by_samples(view, treatment);
@@ -758,8 +763,8 @@ impl Session {
         }
     }
 
-    /// Whether new numbers of the print, or a new frame of a side in the hand, wait
-    /// for a picture on its way:
+    /// Whether new numbers of the print, another fading of a comparison, or a new frame of a
+    /// side in the hand, wait for a picture on its way:
     /// a mark dragged gives new ones at every move,
     /// and a picture dropped at each would leave the page still until the hand rests.
     pub(crate) fn numbers_wait(&self, window: WindowId) -> bool {
@@ -767,7 +772,9 @@ impl Session {
         let now = view.and_then(|view| view.treatment.as_deref());
         let held = view.is_some_and(|view| view.sides.is_some());
         now.zip(self.treatment_asked(window))
-            .is_some_and(|(now, asked)| now.new_numbers(&asked) || (held && now.new_frame(&asked)))
+            .is_some_and(|(now, asked)| {
+                now.new_numbers(&asked) || now.new_look(&asked) || (held && now.new_frame(&asked))
+            })
             && self.picture_comes(window)
     }
 

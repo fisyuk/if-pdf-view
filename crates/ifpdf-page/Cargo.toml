@@ -1,0 +1,27 @@
+[package]
+name = "ifpdf-page"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# What draws the page of a document: every program of the family that
+# shows a page takes it, and it knows no frame of a window, no shell and no builder of panels.
+[features]
+# What the tests of a crate above ask of the page.
+testing = ["dep:masonry_testing", "ifpdf-ui/testing", "ifpdf-view-drawing/testing"]
+
+[dependencies]
+ifpdf-ui = { path = "../ifpdf-ui" }
+ifpdf-view-commands = { path = "../ifpdf-view-commands" }
+ifpdf-view-drawing = { path = "../ifpdf-view-drawing" }
+ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+masonry = { workspace = true }
+masonry_testing = { workspace = true, optional = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+ifpdf-ui = { path = "../ifpdf-ui", features = ["testing"] }
+ifpdf-view-drawing = { path = "../ifpdf-view-drawing", features = ["testing"] }
+masonry_testing = { workspace = true }

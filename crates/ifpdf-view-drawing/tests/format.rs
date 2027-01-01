@@ -3,11 +3,11 @@
 use std::sync::{Arc, Mutex};
 
 use ifpdf_host::Cancel;
-use ifpdf_view_document::testing::{FormulaFile, formula};
+use ifpdf_view_document::testing::{FormulaFile, WIDE_INKS, formula, wide_profile};
 use ifpdf_view_document::{Document, FormatInk, FormatPage};
 use ifpdf_view_drawing::{
-    Drawn, EngineRender, PlatesRequest, Region, Render, TILE_DISK_BYTES, TileCache, TileStore,
-    fetch, tile_region, work,
+    Drawn, EngineRender, InkKind, Overlay, PlatesRequest, Region, Render, ShownInk, ShownInks,
+    Substrate, TILE_DISK_BYTES, TileCache, TileStore, fetch, given, output_key, tile_region, work,
 };
 
 /// A region over two blocks a side of a page of a spot ink and Magenta, given in that order: each
@@ -26,6 +26,7 @@ fn the_tiles_of_a_region_over_blocks() {
             bleed: None,
             trim: None,
             inks: vec![0, 1],
+            anchor: [0.0; 2],
         }],
         inks: vec![
             ink("Varnish", Some([0, 500, 1000, 0])),
@@ -128,6 +129,7 @@ fn a_page_of_64_spot_inks_is_kept_on_disk() {
             bleed: None,
             trim: None,
             inks: (0..64).collect(),
+            anchor: [0.0; 2],
         }],
         inks: (0..64).map(spot).collect(),
         at_once: 1,
@@ -166,4 +168,75 @@ fn a_page_of_64_spot_inks_is_kept_on_disk() {
     assert_eq!(first[0].plates.len(), 68);
     assert!(first == second, "the same tiles");
     assert_eq!(file.asked.lock().unwrap().len(), 1, "drawn once");
+}
+
+
+
+#[test]
+fn an_ink_that_is_a_channel_has_the_square_of_its_pixel() {
+    let file = Arc::new(FormulaFile {
+        pages: vec![FormatPage {
+            name: None,
+            size: [40.0, 30.0],
+            bleed: None,
+            trim: None,
+            inks: vec![0],
+            anchor: [0.0; 2],
+        }],
+        inks: vec![FormatInk {
+            name: "Varnish".to_string(),
+            cmyk: Some([0, 500, 1000, 0]),
+        }],
+        at_once: 1,
+        asked: Mutex::default(),
+    });
+    let press = wide_profile("A format's page", &WIDE_INKS, true);
+    let press = given("Press", Arc::from(press)).expect("the profile is taken");
+    let document = Document::of_format(file, 9, [0; 32], [6; 32], std::time::Duration::ZERO)
+        .under(Some(press));
+    let request = PlatesRequest {
+        page: 1,
+        ppi: 72,
+        region: Region {
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 30,
+        },
+        max_k: 1,
+        kept: None,
+        cancel: Cancel::new(),
+        drawn: Drawn {
+            output: output_key(&document),
+            ..Drawn::default()
+        },
+        spots: None,
+        ceiling: 1,
+        rough: false,
+    };
+    let mut tiles = EngineRender.plates(&document, &request).expect("tiles");
+    // The formula has no full tint.
+    let varnish = &mut tiles[0].plates[4];
+    varnish.samples = vec![u8::MAX; varnish.samples.len()].into();
+    let own = varnish.own().expect("its tones").clone();
+    let shown = ShownInks {
+        inks: vec![ShownInk {
+            name: "Varnish".to_string(),
+            color: None,
+            kind: InkKind::Normal,
+            opacity: 0,
+        }],
+        black: false,
+        back: false,
+        substrate: Substrate::default(),
+        overlay: Overlay::Simple,
+    };
+    let picture = EngineRender.composite(&document, &tiles[0], &shown);
+    let picture = picture.expect("the picture");
+    let solid = own.solid().words();
+    let [pixel, ..] = picture.rgba.as_chunks::<4>().0 else {
+        panic!("a pixel");
+    };
+    let near = |(a, b): (&u16, u16)| a.abs_diff(b) <= 257;
+    assert!(pixel.iter().zip(solid).all(near), "{pixel:?}: {solid:?}");
 }

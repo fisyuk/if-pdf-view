@@ -1,4 +1,4 @@
-# The Comments drawer with the note chosen, its reply open under it, and the comments on the page.
+# The Annotations drawer with the note chosen, its reply open under it, and the annotations on the page.
 sample comments
 window 1000 860
 run window.side {"shown":false}
@@ -8,5 +8,5 @@ crop window
 callout 1 drawer view.comments right
 callout 2 page 195.6 185.7 below
 callout 3 control comments.on.page right
-alt en The Comments drawer (1) with a note chosen and its reply under it, its number and frame on the page (2), and the checkbox Comments on the Page (3).
-alt ru Панель «Замечания» (1): выбрана заметка, под ней ответ; на странице номер и рамка заметки (2), вверху панели флажок «Замечания на странице» (3).
+alt en The Annotations drawer (1) with a note chosen and its reply under it, its number and frame on the page (2), and the checkbox Annotations on the Page (3).
+alt ru Панель «Аннотации» (1): выбрана заметка, под ней ответ; на странице номер и рамка заметки (2), вверху панели флажок «Аннотации на странице» (3).

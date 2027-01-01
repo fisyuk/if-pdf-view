@@ -245,7 +245,7 @@ mod tests {
 
     use super::{Held, Left, Question, Shown, is_asked_of, refresh, root};
     use crate::shell::record::tests::Bench;
-    use crate::testing::default_property_set;
+    use crate::testing::{default_property_set, on_ground};
     use crate::update_window::tests::{pressed, told};
     use crate::update_window::{Asked, SIZE};
 
@@ -329,7 +329,7 @@ mod tests {
         let bench = Bench::new(false);
         let texts = bench.shell.texts();
         let (root, mut state) = root(Instant::now());
-        let mut params = TestHarnessParams::default();
+        let mut params = on_ground();
         params.window_size = (SIZE.0 as u32, SIZE.1 as u32).into();
         params.max_screenshot_size = 16 * TestHarnessParams::KIBIBYTE;
         let mut harness = TestHarness::create_with(default_property_set(), root, params);
