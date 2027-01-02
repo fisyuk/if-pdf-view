@@ -103,7 +103,8 @@ pub(crate) fn popup(reach: &mut dyn Reach, window: u64) -> Result<Option<Popup>,
         };
         let inks = listed(reach, window)?;
         let reading = meter.readings.first();
-        let mut rows = area_block(&inks, unit, Some(device), area, reading);
+        // The sides of an area are those of the upright page, as it was read.
+        let mut rows = area_block(&inks, unit, shows.page_device(), area, reading);
         rows.extend(file_only(&meter));
         rows.extend(layers_line(&meter));
         rows.extend(reading.and_then(|reading| capped(reading, meter.ppi)));

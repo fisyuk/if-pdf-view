@@ -65,7 +65,7 @@ use ifpdf_render::{
     ColorLimits, KeptDocument, KeptStats, Limits, Options, Plane, Plates, Profiles, Window,
 };
 use ifpdf_view_document::comments::{Comments, Stopped};
-use ifpdf_view_document::{ColorWalk, Document, FileInfo, WalkEnd, WalkStop};
+use ifpdf_view_document::{ColorWalk, Document, FileInfo, Tilt, WalkEnd, WalkStop};
 
 mod areas;
 mod channels;
@@ -586,11 +586,13 @@ pub trait Render: Send + Sync {
     fn from_lab(&self, lab: [f32; 3]) -> Result<WideColor, DrawError>;
     /// The Lab D50 of a color.
     fn to_lab(&self, color: WideColor) -> Result<[f32; 3], DrawError>;
-    /// The sides in points of the box a picture shows, after `/UserUnit` and the `/Rotate` swap.
+    /// The sides in points of the box a picture shows, after `/UserUnit` and the `/Rotate` swap: of a
+    /// document shown at an angle (`Document::tilted`) the box about the turned page.
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError>;
     /// The width and height of the page raster at `ppi`, as a picture's region counts them.
     fn raster(&self, document: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError>;
-    /// The page's boxes as shown; by default the engine's reading ([`engine_boxes`]).
+    /// The page's boxes as shown upright, whatever angle the document is shown at; by default the
+    /// engine's reading ([`engine_boxes`]).
     fn boxes(&self, document: &Document, page: usize) -> Result<PageBoxes, DrawError> {
         engine_boxes(document, page)
     }
@@ -658,7 +660,8 @@ pub struct ShownBox {
     pub declared: bool,
 }
 
-/// The five boxes of a page as shown, with its `/Rotate` and `/UserUnit`.
+/// The five boxes of a page as shown, with its `/Rotate` and `/UserUnit`: of the page before the tilt
+/// of the view (`Document::tilted`), for a slanted box has no rectangle.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageBoxes {
     pub media: ShownBox,
@@ -745,7 +748,7 @@ pub fn engine_boxes(document: &Document, page: usize) -> Result<PageBoxes, DrawE
     }
     let page = page_of(document, page)?;
     let media = document.shows_media();
-    let geometry = ifpdf_render::geometry(&page, &box_options(media, 72))
+    let geometry = ifpdf_render::geometry(&page, &box_options(media, Tilt::NONE, 72))
         .map_err(engine_error)?
         .value;
     let height = geometry
@@ -966,33 +969,16 @@ impl Render for EngineRender {
     }
 
     fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
-        if let Some(file) = document.format() {
-            return format::size(file.as_ref(), page);
-        }
-        let page = page_of(document, page)?;
-        let geometry = ifpdf_render::geometry(&page, &box_options(document.shows_media(), 72))
-            .map_err(engine_error)?
-            .value;
-        let size = geometry
-            .media
-            .map(|media| media.size)
-            .ok_or_else(|| refused("draw.empty", "the page has no box"))?;
-        if size.iter().all(|side| side.is_finite() && *side > 0.0) {
-            Ok(size)
-        } else {
-            Err(refused(
-                "draw.empty",
-                format!("the page's box is {size:?} pt"),
-            ))
-        }
+        Ok(document.tilt().size(upright_size(document, page)?))
     }
 
     fn raster(&self, document: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
         if let Some(file) = document.format() {
-            return format::raster(file.as_ref(), page, ppi);
+            return format::raster(file.as_ref(), page, document.tilt(), ppi);
         }
         let page = page_of(document, page)?;
-        let geometry = ifpdf_render::geometry(&page, &box_options(document.shows_media(), ppi))
+        let options = box_options(document.shows_media(), document.tilt(), ppi);
+        let geometry = ifpdf_render::geometry(&page, &options)
             .map_err(engine_error)?
             .value;
         if geometry.width == 0 || geometry.height == 0 {
@@ -1255,6 +1241,8 @@ impl EngineRender {
             )
             .into());
         }
+        // Nor one of an upright page under the key of a turned one's.
+        same_tilt(document, request)?;
         // Two pages may share one content, whose paints have the same names on both.
         if !request.drawn.paints_out.fits(request.page) {
             return Err(refused(
@@ -1410,10 +1398,11 @@ impl EngineRender {
             && let Ok(matrix) = self.raster_matrix(document, request.page, request.ppi, raster)
         {
             let drawn = (region, planes.as_slice());
+            let slant = slant_of(document, request.page, request.ppi, raster)?;
             lines::smooth_tiles(
                 &mut tiles,
                 (&painted, request.drawn.lines),
-                matrix,
+                (matrix, slant.as_ref()),
                 drawn,
                 threads,
                 &request.cancel,
@@ -1422,8 +1411,9 @@ impl EngineRender {
         Ok((tiles, notes))
     }
 
-    /// From the page's default user space to its raster at the request's ppi: the device matrix, its
-    /// `f` moved by the raster's own whole-pixel rounding ([`engine_boxes`]).
+    /// From the page's default user space to its raster at the request's ppi: the device matrix, then
+    /// the turn of a document shown at an angle, its `f` moved by the raster's own whole-pixel rounding
+    /// ([`engine_boxes`]), which lies at the top at any angle (`ifpdf_render::Options::turn`).
     fn raster_matrix(
         &self,
         document: &Document,
@@ -1432,11 +1422,65 @@ impl EngineRender {
         raster: (u32, u32),
     ) -> Result<[f64; 6], DrawError> {
         let scale = f64::from(ppi) / 72.0;
-        let device = engine_boxes(document, page)?.device;
-        let [_, height] = self.size(document, page)?;
+        let (tilt, upright) = (document.tilt(), upright_size(document, page)?);
+        let device = tilt.after(engine_boxes(document, page)?.device, upright);
+        let [_, height] = tilt.size(upright);
         let [a, b, c, d, e, f] = device.map(|value| value * scale);
         let rounding = f64::from(raster.1) - height * scale;
         Ok([a, b, c, d, e, f + rounding])
+    }
+}
+
+/// Where a page shown at an angle lies on its `raster`, by the sums of [`EngineRender::raster_matrix`];
+/// none of an upright one.
+fn slant_of(
+    document: &Document,
+    page: usize,
+    ppi: u32,
+    raster: (u32, u32),
+) -> Result<Option<lines::Slant>, DrawError> {
+    let tilt = document.tilt();
+    if tilt == Tilt::NONE {
+        return Ok(None);
+    }
+    let (sides, scale) = (upright_size(document, page)?, f64::from(ppi) / 72.0);
+    let [_, height] = tilt.size(sides);
+    let down = f64::from(raster.1) - height * scale;
+    Ok(lines::Slant::of(tilt, sides, scale, down))
+}
+
+/// The sides in points of the box a page is shown by, before the tilt of its document.
+fn upright_size(document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+    if let Some(file) = document.format() {
+        return format::size(file.as_ref(), page);
+    }
+    let page = page_of(document, page)?;
+    let options = box_options(document.shows_media(), Tilt::NONE, 72);
+    let geometry = ifpdf_render::geometry(&page, &options)
+        .map_err(engine_error)?
+        .value;
+    let size = geometry
+        .media
+        .map(|media| media.size)
+        .ok_or_else(|| refused("draw.empty", "the page has no box"))?;
+    if size.iter().all(|side| side.is_finite() && *side > 0.0) {
+        Ok(size)
+    } else {
+        Err(refused(
+            "draw.empty",
+            format!("the page's box is {size:?} pt"),
+        ))
+    }
+}
+
+/// Refuses a request whose tilt is not its document's.
+fn same_tilt(document: &Document, request: &PlatesRequest) -> Result<(), DrawError> {
+    match request.drawn.tilt == document.tilt() {
+        true => Ok(()),
+        false => Err(refused(
+            "draw.tilt",
+            "the request's tilt is not the document's",
+        )),
     }
 }
 
@@ -1621,7 +1665,7 @@ fn request_options(
     threads: usize,
 ) -> Result<PreviewOptions, DrawError> {
     let mut options = preview_options(
-        (request.drawn.media, request.ppi),
+        (request.drawn.media, request.drawn.tilt, request.ppi),
         region,
         (request.kept.as_ref()).map(|kept| (kept, kept.raises(request.page))),
         &request.cancel,
@@ -1663,14 +1707,14 @@ fn request_options(
 /// of the converted colors where the file's graphics state leaves it open: without it the shadows of
 /// RGB, Lab and ICC-based objects close.
 fn preview_options(
-    (media, ppi): (bool, u32),
+    (media, tilt, ppi): (bool, Tilt, u32),
     region: Region,
     kept: Option<(&Kept, bool)>,
     cancel: &Cancel,
     profiles: &Profiles,
     threads: usize,
 ) -> Result<PreviewOptions, DrawError> {
-    let mut render = box_options(media, ppi);
+    let mut render = box_options(media, tilt, ppi);
     render.window = Some(window(region)?);
     if let Some((kept, marked)) = kept {
         let limits = &mut render.limits;
@@ -1714,11 +1758,12 @@ fn box_shown(media: bool) -> BoxKind {
 }
 
 /// The options that fix a page's raster: `ppi`, its limits and the box shown ([`box_shown`]), of a
-/// media box the whole of it, and the page's comments left out, as every reading leaves them.
-/// A picture's options add to these only what changes no
-/// geometry.
-fn box_options(media: bool, ppi: u32) -> Options {
+/// media box the whole of it, the angle the page is turned by, and the page's comments left out, as
+/// every reading leaves them. A picture's options add to these only
+/// what changes no geometry.
+fn box_options(media: bool, tilt: Tilt, ppi: u32) -> Options {
     let mut options = Options::new(ppi);
+    options.turn = tilt.degrees();
     options.annotations = AnnotationChoice::WithoutMarkup;
     options.resolution = None;
     options.page_box = box_shown(media);
@@ -1815,8 +1860,15 @@ mod tests {
             width: 10,
             height: 10,
         };
-        let options = preview_options((false, 72), region, None, &cancel, &Profiles::default(), 2)
-            .expect("the region is a window");
+        let options = preview_options(
+            (false, Tilt::NONE, 72),
+            region,
+            None,
+            &cancel,
+            &Profiles::default(),
+            2,
+        )
+        .expect("the region is a window");
         assert!(!options.render.cancel.is_cancelled());
         cancel.cancel();
         assert!(options.render.cancel.is_cancelled());
@@ -1841,7 +1893,7 @@ mod tests {
         };
         let limits = |kept: &Kept, marked: bool| {
             preview_options(
-                (false, 72),
+                (false, Tilt::NONE, 72),
                 region,
                 Some((kept, marked)),
                 &Cancel::new(),
@@ -1872,6 +1924,69 @@ mod tests {
             raised,
             "with the window's limit"
         );
+    }
+
+    /// the box about a page shown at an angle is the engine's raster, and a mark of the page
+    /// lies in the plates where View's map says. The two signs shift the box otherwise, and a `/Rotate`
+    /// tells the order of the two turns.
+    #[test]
+    fn a_turned_page_lies_where_the_map_says() {
+        use ifpdf_view_document::testing::boxed_pages_pdf;
+        const PPI: u32 = 150;
+        for (thousandths, boxes, mark) in [
+            (300, "/MediaBox [0 0 200 100]", [150.0, 70.0]),
+            (
+                -30_000,
+                "/MediaBox [-20 -10 180 130] /CropBox [10 20 150 97.3] /Rotate 90 /UserUnit 2",
+                [120.0, 30.0],
+            ),
+        ] {
+            let [x, y] = mark;
+            let content = format!("0 0 0 1 k {} {} 4 4 re f", x - 2.0, y - 2.0);
+            let page = (boxes.to_string(), "<< >>".to_string(), content.into_bytes());
+            let tilt = Tilt::of(thousandths).expect("within 45 degrees");
+            let file = Document::open(boxed_pages_pdf(&[page])).expect("the file opens");
+            let file = file.tilted(tilt);
+            let size = EngineRender.size(&file, 1).expect("the size");
+            let raster = EngineRender.raster(&file, 1, PPI).expect("the raster");
+            let sides = size.map(|side| (side * f64::from(PPI) / 72.0 + 0.5).floor() as u32);
+            assert_eq!((sides[0], sides[1]), raster, "{boxes}");
+
+            let request = PlatesRequest {
+                ppi: PPI,
+                region: Region {
+                    x: 0,
+                    y: 0,
+                    width: raster.0,
+                    height: raster.1,
+                },
+                drawn: Drawn {
+                    tilt,
+                    ..Drawn::default()
+                },
+                ..crate::tiles::tests::need(0, 0, 1, 1)
+            };
+            let tiles = EngineRender.plates(&file, &request).expect("the plates");
+            let (mut ink, mut at) = (0.0, [0.0; 2]);
+            for tile in &tiles {
+                let black = tile.plate("Black").expect("the black plate").samples.iter();
+                for (place, sample) in (0..).zip(black) {
+                    let sample = f64::from(*sample);
+                    ink += sample;
+                    at[0] += sample * (f64::from(tile.region.x + place % tile.region.width) + 0.5);
+                    at[1] += sample * (f64::from(tile.region.y + place / tile.region.width) + 0.5);
+                }
+            }
+            let [a, b, c, d, e, f] = EngineRender
+                .raster_matrix(&file, 1, PPI, raster)
+                .expect("the matrix");
+            let told = [a * x + c * y + e, b * x + d * y + f];
+            let off = [at[0] / ink - told[0], at[1] / ink - told[1]];
+            assert!(
+                off.iter().all(|off| off.abs() < 1.0),
+                "{boxes}: off by {off:?} from {told:?} in {raster:?}"
+            );
+        }
     }
 
     /// A page for each of `sides`, of one gray image of `side` × `side` samples, a multiple of 64, in

@@ -12,8 +12,8 @@ use ifpdf_view::{App, Identity};
 use ifpdf_view_commands::jobs::{Job, JobResult, Wake};
 use ifpdf_view_commands::{
     AppWindow, Attendant, Attending, Button, Error, Extension, FilesOutside, GuestMaker,
-    Invocation, JobId, JobOf, JobWhen, Key, Language, News, PictureAct, PictureDo, Registrar, Turn,
-    WindowRequest,
+    Invocation, JobId, JobOf, JobWhen, Key, Language, Mods, News, PictureAct, PictureDo, Registrar,
+    Turn, WindowRequest,
 };
 use ifpdf_view_document::testing::{info_pdf, inks_pdf, pages_pdf};
 use ifpdf_view_extension as wire;
@@ -107,6 +107,7 @@ impl wire::Guest for Boards {
                     id: "works.load".to_string(),
                     several: false,
                 },
+                turns: false,
             }],
             ..Default::default()
         }
@@ -705,8 +706,8 @@ fn a_picture_in_the_window() {
     let at = [wide * share[0], high * share[1]];
     let click = |at, button, shift| PictureDo::Click { at, button, shift };
     bench.click(picture);
-    bench.click_by(picture, Button::Middle, false);
-    bench.click_by(picture, Button::Primary, true);
+    bench.click_by(picture, Button::Middle, Mods::NONE);
+    bench.click_by(picture, Button::Primary, Mods::SHIFT);
     let clicks = [
         click(at, Button::Primary, false),
         click(at, Button::Middle, false),
@@ -731,10 +732,10 @@ fn a_picture_in_the_window() {
         button,
         shift,
     };
-    bench.drag_by(picture, &[[3.0, 0.0]], Button::Primary, false);
+    bench.drag_by(picture, &[[3.0, 0.0]], Button::Primary, Mods::NONE);
     let there = [at[0] + 3.0 * scale, at[1]];
     assert_eq!(acts(), [click(there, Button::Primary, false)]);
-    bench.drag_by(picture, &[[0.0, 4.0]], Button::Primary, false);
+    bench.drag_by(picture, &[[0.0, 4.0]], Button::Primary, Mods::NONE);
     let one = drag([0.0, 4.0], Some(at), Button::Primary, false);
     assert_eq!(acts(), [one]);
 
@@ -746,7 +747,7 @@ fn a_picture_in_the_window() {
     let pressed = shared.lock().unwrap().image.clone();
     assert!(pressed.is_some());
     seen(&shared);
-    bench.drag_by(picture, &steps, Button::Middle, true);
+    bench.drag_by(picture, &steps, Button::Middle, Mods::SHIFT);
     let from = [Some(at), None, None];
     let drags = [0, 1, 2].map(|n| drag(steps[n], from[n], Button::Middle, true));
     assert_eq!(acts(), drags);
@@ -756,7 +757,7 @@ fn a_picture_in_the_window() {
     shared.lock().unwrap().lively = false;
     let share = [0.75, 0.25];
     let elsewhere = bench.picture(SHEET, CANVAS).at(share);
-    bench.drag_by(elsewhere, &[[-5.0, 0.0]], Button::Primary, false);
+    bench.drag_by(elsewhere, &[[-5.0, 0.0]], Button::Primary, Mods::NONE);
     let from = Some([wide * share[0], high * share[1]]);
     let next = drag([-5.0, 0.0], from, Button::Primary, false);
     assert_eq!(acts(), [next]);
@@ -827,11 +828,11 @@ fn a_click_has_the_image_of_its_press() {
         bench.settle();
         done(&shared, false);
         seen(&shared);
-        bench.hold(picture, Button::Primary, false);
+        bench.hold(picture, Button::Primary, Mods::NONE);
         bench.run("sketch.draw", json!({}));
         let next = shared.lock().unwrap().image.clone();
         assert!(next.is_some() && next != shown);
-        bench.let_go(picture, Button::Primary, false);
+        bench.let_go(picture, Button::Primary, Mods::NONE);
         bench.wheel(picture, [0.0, 8.0]);
         let acts = done(&shared, false);
         assert!(
@@ -966,7 +967,7 @@ fn another_picture_in_a_panels_own_window() {
     shared.lock().unwrap().swaps = true;
     let mut own = bench.panel_window(SHEET).expect("it is open");
     let picture = own.picture(CANVAS);
-    own.drag_by(picture, &[[4.0, 0.0]; 3], Button::Primary, false);
+    own.drag_by(picture, &[[4.0, 0.0]; 3], Button::Primary, Mods::NONE);
     let acts = done(&shared, true);
     let drags = (acts.iter()).filter(|(_, act)| matches!(act, PictureDo::Drag { .. }));
     let drags: Vec<_> = drags.map(|(picture, _)| picture.as_str()).collect();
@@ -1552,7 +1553,10 @@ fn a_modules_tab_of_the_settings_window() {
     bench.ran();
 
     let mut settings = bench.settings().expect("it is open");
-    settings.compare(env!("CARGO_MANIFEST_DIR"), "bench_settings_tab");
+    settings.compare(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests"),
+        "bench_settings_tab",
+    );
     settings.click(one(&settings.find("stock.ask", &json!({}))));
     assert_eq!(one_ran(&mut bench).0, "stock.ask");
     let asked = bench.asked();
@@ -1725,7 +1729,7 @@ fn a_chord_with_shift() {
     let mut bench = stock(&Stocked::default());
     bench.key(Key::F7);
     assert_eq!(bench.ran(), []);
-    bench.key_by(Key::F7, true);
+    bench.key_by(Key::F7, Mods::SHIFT);
     assert_eq!(one_ran(&mut bench).0, "stock.turn");
 }
 
@@ -1740,7 +1744,7 @@ fn a_stepped_field_by_its_keys() {
     bench.ran();
     bench.key(Key::Up);
     let small = bench.ran();
-    bench.key_by(Key::Up, true);
+    bench.key_by(Key::Up, Mods::SHIFT);
     let large = bench.ran();
     let sizes: [Vec<Option<f64>>; 2] = [small, large].map(|ran| {
         let sizes = ran.iter().filter(|run| run.id == "stock.size");
@@ -1774,7 +1778,7 @@ fn in_field(
     place: Place,
     from: f64,
     text: &str,
-    keys: &[(Key, bool)],
+    keys: &[(Key, Mods)],
 ) -> Vec<f64> {
     bench.run("stock.size", json!({ "size": from }));
     bench.ran();
@@ -1786,8 +1790,8 @@ fn in_field(
                 window.type_text(text);
                 window.key(Key::Enter);
             }
-            for (key, shift) in keys {
-                window.key_by(*key, *shift);
+            for (key, mods) in keys {
+                window.key_by(*key, *mods);
             }
         }};
     }
@@ -1845,8 +1849,8 @@ fn a_negative_number_typed() {
 fn steps_within_a_range() {
     let shared = Stocked::default();
     let [small, large] = STEP;
-    let (up, down) = ((Key::Up, false), (Key::Down, false));
-    let (far_up, far_down) = ((Key::Up, true), (Key::Down, true));
+    let (up, down) = ((Key::Up, Mods::NONE), (Key::Down, Mods::NONE));
+    let (far_up, far_down) = ((Key::Up, Mods::SHIFT), (Key::Down, Mods::SHIFT));
     for place in [Place::Drawer, Place::Own, Place::Settings] {
         let mut bench = degrees(&shared, Some([-180.0, 180.0]));
         let ran = in_field(&mut bench, place, 1.0, "", &[down, down, up, up]);
@@ -1878,7 +1882,7 @@ fn a_step_goes_from_the_number_typed() {
                 window.click(one(&window.find("stock.size", &json!({}))));
                 window.type_text($text);
                 window.key(Key::Up);
-                window.key_by(Key::Up, true);
+                window.key_by(Key::Up, Mods::SHIFT);
                 window.key(Key::Tab);
             }};
         }
@@ -1906,7 +1910,7 @@ fn pictures_of_a_negative_number() {
         for size in [-180.0, -45.0] {
             bench.run("stock.size", json!({ "size": size }));
             let name = format!("bench_degrees_{}_{language}", -size);
-            bench.compare_section(STOCK, env!("CARGO_MANIFEST_DIR"), &name);
+            bench.compare_section(STOCK, concat!(env!("CARGO_MANIFEST_DIR"), "/tests"), &name);
         }
     }
 }
@@ -2460,12 +2464,12 @@ fn a_long_list_by_the_bench() {
     });
     let low = full as u32 - 4;
     let held = triangle(&bench, low);
-    bench.hold(held, Button::Primary, false);
+    bench.hold(held, Button::Primary, Mods::NONE);
     let turned = shared.lock().unwrap().turned.clone();
     for by in [-10.0, 10.0] {
         bench.wheel(held, [0.0, by * ROW]);
     }
-    bench.let_go(held, Button::Primary, false);
+    bench.let_go(held, Button::Primary, Mods::NONE);
     let mut now = turned;
     now.remove(&low);
     assert_eq!(shared.lock().unwrap().turned, now, "folded once");
@@ -2687,11 +2691,11 @@ fn a_keyed_list_keeps_the_row_being_read() {
     let triangle = one(&bench.find("plan.fold", &json!({ "sheet": 0 })));
     let tops = |bench: &Bench| [(0, 0), (0, 5)].map(|of| top_of(bench, of));
     let before = tops(&bench);
-    bench.hold(triangle, Button::Primary, false);
+    bench.hold(triangle, Button::Primary, Mods::NONE);
     change(&shared, &mut bench, |plan| plan.added += 40);
     assert_eq!(tops(&bench), before);
     assert_eq!(bench.find("plan.pick", &is((ADDED, 0))), []);
-    bench.let_go(triangle, Button::Primary, false);
+    bench.let_go(triangle, Button::Primary, Mods::NONE);
     assert_eq!(shared.lock().unwrap().turned, BTreeSet::from([0]));
     assert_eq!(top_of(&bench, (0, 0)), before[0]);
     row_of(&bench, (ADDED, 0));
@@ -2816,7 +2820,7 @@ fn picked_by(bench: &mut Bench, keys: &[Key]) -> Vec<Of> {
 #[track_caller]
 fn onto(bench: &mut Bench, above: Of, of: Of) {
     bench.click(row_of(bench, of));
-    bench.click_by(row_of(bench, above), Button::Secondary, false);
+    bench.click_by(row_of(bench, above), Button::Secondary, Mods::NONE);
     bench.key(Key::Tab);
     way(bench);
     assert_eq!(picked_by(bench, &[]), [of], "the stop");

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ifpdf_program::settings::Setting;
 use ifpdf_view_updates::https::Blocked;
 use ifpdf_view_updates::order::{self, Build, Kept, LastCheck, Outcome, Standing};
 use ifpdf_view_updates::replace::{
@@ -25,7 +26,7 @@ use ifpdf_view_updates::{Asked, Download, Error as Fault, Newest, Source, Stop, 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::extension::{Content, Extension, Registrar, SettingNote, Text};
+use crate::extension::{Extension, Registrar, Text};
 use crate::jobs::{Job, JobError, JobHandle, Jobs};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
 use crate::reopen::{Reopen, WRITING};
@@ -247,7 +248,7 @@ impl Checks {
 
     pub(crate) const fn name(self) -> &'static str {
         match self {
-            Checks::Ask => "ask",
+            Checks::Ask => crate::arrangement::CHECKS_UNASKED,
             Checks::Auto => "auto",
             Checks::Manual => "manual",
         }
@@ -1673,30 +1674,24 @@ impl Session {
         self.set_application(|arrangement| arrangement.checks = checks.name().to_string());
     }
 
-    /// The setting's row: until the question is answered it stands at "Only When I Ask".
-    pub(crate) fn checks_row(&self) -> Content {
-        let key = |id: &str| Text::Key(TextKey::message(id));
+    /// The setting: until the question is answered it stands at "Only When I Ask".
+    pub(crate) fn checks_setting(&self) -> Setting {
         let option = |label: &str, checks: Checks| {
             let run = Invocation {
                 id: UPDATE_CHECKS.as_str().to_string(),
                 settings: serde_json::json!({ "checks": checks }),
             };
-            (key(label), run)
+            (Text::Key(TextKey::message(label)), run)
         };
-        let auto = self.update_checks() == Checks::Auto;
-        Content::Setting {
-            label: key("update-checks"),
-            control: Box::new(Content::Choice {
-                label: key("update-checks"),
-                options: vec![
-                    option("update-checks-auto", Checks::Auto),
-                    option("update-checks-manual", Checks::Manual),
-                ],
-                chosen: Some(usize::from(!auto)),
-            }),
-            // By how View is installed, not by a state: an explanation.
-            note: Some(SettingNote::About(key(self.update_checks_note()))),
-        }
+        let options = vec![
+            option("update-checks-auto", Checks::Auto),
+            option("update-checks-manual", Checks::Manual),
+        ];
+        let manual = self.update_checks() != Checks::Auto;
+        let chosen = Some(usize::from(manual));
+        // By how View is installed, not by a state: an explanation.
+        Setting::one_of(UPDATE_CHECKS, "update-checks", options, chosen)
+            .about(self.update_checks_note())
     }
 
     /// What Automatically does here, by the id of its text: where the system installs, nothing is

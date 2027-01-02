@@ -214,7 +214,9 @@ fn items(bench: &Bench, id: &str) -> Vec<Content> {
     let content = panel.content(&crate::PanelView::new(&bench.session, bench.window).of(id));
     match content {
         Content::List(items) => items,
-        Content::Parts { head, items, foot } => [head, items, foot].concat(),
+        Content::Parts {
+            head, items, foot, ..
+        } => [head, items, foot].concat(),
         content => panic!("no list: {content:?}"),
     }
 }

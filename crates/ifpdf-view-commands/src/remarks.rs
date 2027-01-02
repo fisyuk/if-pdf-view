@@ -2,7 +2,9 @@
 //! the remarks of an extension's `Made`, by level, errors first, known as the document opens. And of a
 //! PDF no extension made, View's own warnings of the colors it converts,
 //! known as its information arrives, after the first picture, and
-//! fuller once its pages are walked; where that information was
+//! fuller once its pages are walked, before them the one of a
+//! profile that is not the file's ([`of_foreign`]) or of an output intent left out ([`of_left_out`]);
+//! where that information was
 //! not read, or not whole, a note says so ([`of_info`]), and a warning names the layers the file itself
 //! keeps off, while they are not shown. The order
 //! and the limit are made once, as the maker's answer is taken ([`kept`]), so every reader of
@@ -13,11 +15,13 @@
 use std::collections::HashMap;
 
 use ifpdf_view_document::info::{IntentData, Pages};
-use ifpdf_view_document::{ObjectKind, PrintColors};
+use ifpdf_view_document::{NotUsed, ObjectKind, PrintColors};
 use ifpdf_view_drawing::{PageBoxes, PictureProfile};
 use ifpdf_view_extension as wire;
-use ifpdf_view_extension::{Level, PLACES_MAX, REMARKS_MAX, disturbs};
+use ifpdf_view_extension::{Level, PLACES_MAX, REMARKS_MAX};
 use serde_json::json;
+
+pub(crate) use ifpdf_program::clean::{undisturbed, undisturbed_lines};
 
 use crate::error::{info_refused, refused_args};
 use crate::panels::{WRONG_ICON, error_text, unread_words};
@@ -134,40 +138,6 @@ fn in_crop(boxes: &PageBoxes, place: PageRect) -> bool {
     meter::cut(shown, ends).is_some()
 }
 
-/// `text` with each run of characters that disturb it a space ([`disturbs`]); one with none of them
-/// is given back as it came.
-pub(crate) fn undisturbed(text: String) -> String {
-    if !text.contains(disturbs) {
-        return text;
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut run = false;
-    for c in text.chars() {
-        let disturbing = disturbs(c);
-        if !disturbing {
-            out.push(c);
-        } else if !run {
-            out.push(' ');
-        }
-        run = disturbing;
-    }
-    out
-}
-
-/// [`undisturbed`] a line at a time: a line feed stays, a carriage return before it goes.
-pub(crate) fn undisturbed_lines(text: String) -> String {
-    if !text.contains(|c| c != '\n' && disturbs(c)) {
-        return text;
-    }
-    let mut lines: Vec<&str> = text.split('\n').collect();
-    let last = lines.pop();
-    let lines = lines
-        .into_iter()
-        .map(|line| line.strip_suffix('\r').unwrap_or(line));
-    let lines = lines.chain(last).map(|line| undisturbed(line.to_string()));
-    lines.collect::<Vec<_>>().join("\n")
-}
-
 /// A remark's text with its arguments and plain texts [`undisturbed`]: they are names out of a file.
 /// The messages of the extension's own table stay as their author wrote them.
 pub(crate) fn clean(text: wire::Text) -> wire::Text {
@@ -224,16 +194,87 @@ pub(crate) fn of_colors(
         (colors.intents.as_ref())
             .map(|differing| intents(differing.used, &differing.others, picture)),
     ];
-    (texts.into_iter().flatten())
-        .map(|text| Remark {
-            level: Level::Warning,
-            text,
-            places: Vec::new(),
-            more: false,
-            asks: false,
-            layers: false,
-        })
-        .collect()
+    texts.into_iter().flatten().map(warning).collect()
+}
+
+/// What tells that a document is seen through a profile an extension gave in place of the file's own,
+/// and that its colors may no longer match by it.
+pub(crate) struct Foreign {
+    /// The text of the strip over the page.
+    pub strip: Text,
+    pub warning: Remark,
+}
+
+/// The strip and the warning of the profile called `given`, that of the file being called `own`.
+pub(crate) fn of_foreign(given: &str, own: Option<&str>) -> Foreign {
+    let given = named(given).unwrap_or_default();
+    let own = own.and_then(named);
+    let case = match &own {
+        None => "unnamed",
+        Some(own) if *own == given => "same",
+        Some(_) => "named",
+    };
+    let start = Text::Message {
+        key: TextKey::message("foreign-profile"),
+        args: vec![
+            ("case", case.to_string()),
+            ("given", given.clone()),
+            ("own", own.unwrap_or_default()),
+        ],
+    };
+    let matter = Text::Message {
+        key: TextKey::message("foreign-converted"),
+        args: vec![("given", given)],
+    };
+    Foreign {
+        strip: Text::Join(vec![start.clone(), plain(" "), key("foreign-colors")]),
+        warning: warning(Text::Join(vec![start, plain(" "), matter])),
+    }
+}
+
+/// Why a file's output intent is left out, where the fault is the file's or View's own bound: the
+/// words of the drawer Document. None where the file has no CMYK profile inside itself.
+pub(crate) fn left_out(reason: &NotUsed) -> Option<Text> {
+    let id = match reason {
+        NotUsed::Damaged => "info-unused-damaged",
+        NotUsed::TooLarge => "info-unused-large",
+        NotUsed::Class(_) => "info-unused-class",
+        NotUsed::TooMany => "info-unused-many",
+        NotUsed::NoIntent | NotUsed::NoProfile | NotUsed::External | NotUsed::Space(_) => {
+            return None;
+        }
+    };
+    Some(Text::Join(vec![key("info-unused"), plain(" "), key(id)]))
+}
+
+/// The warning that the file's output intent is left out, and by which profile `picture` is.
+pub(crate) fn of_left_out(picture: &PictureProfile) -> Option<Remark> {
+    let (file, previewed) = match picture {
+        PictureProfile::Given { name, file, .. } => {
+            let previewed = Text::Message {
+                key: TextKey::message("intent-previewed"),
+                args: vec![("profile", named(name).unwrap_or_default())],
+            };
+            (&**file, previewed)
+        }
+        file => (file, key("intent-previewed-built-in")),
+    };
+    let PictureProfile::BuiltIn(Some(reason)) = file else {
+        return None;
+    };
+    let said = Text::Join(vec![left_out(reason)?, plain(". "), previewed]);
+    Some(warning(said))
+}
+
+fn warning(text: Text) -> Remark {
+    Remark {
+        level: Level::Warning,
+        text,
+        places: Vec::new(),
+        more: false,
+        asks: false,
+        layers: false,
+    }
 }
 
 /// The most lists of pages a warning gives its kinds of objects by.
@@ -924,6 +965,7 @@ mod tests {
             lab_kinds: Vec::new(),
             rgb_group: Vec::new(),
             gray_group: Vec::new(),
+            profiled_gray: false,
             intents: None,
             whole: true,
         }

@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use ifpdf_host::Cancel;
+use ifpdf_view_document::Tilt;
 use ifpdf_view_drawing::{
     Cut, DrawError, Drawn, Field, ImageFilter, InkKind, LayerChoice, LineWeight, Look, Region,
     Repeat, TILE_SIDE, Tile, fetch, printed, printed_cells, tile_cells,
@@ -34,7 +35,7 @@ use crate::extension::{PagePoint, PageRect, TreatField};
 use crate::info::InfoState;
 use crate::jobs::{Job, JobError, JobResult, Jobs};
 use crate::registry::{Command, CommandId, Icon, NoOutput, NoSettings, Spec, ToolbarPlace};
-use crate::view::{DrawState, Marking, Treatment, View, contains};
+use crate::view::{DrawState, Marking, Treatment, View, apply, contains};
 use crate::{Error, Registrar};
 
 pub const METER_POINT: CommandId = CommandId::new(ifpdf_view_meter::METER_POINT);
@@ -399,13 +400,23 @@ fn read_origins(
 /// The shown rectangle (points from the shown box's top left, y down: left, top, right, bottom)
 /// of an area; `None` while the page's boxes are not read.
 pub(crate) fn shown_rect(view: &View, r: PageRect) -> Option<[f64; 4]> {
+    Some(rect_by(view.device()?, r))
+}
+
+/// [`shown_rect`] on the upright page, whatever angle it is shown at: what an area is cut and held by.
+pub(crate) fn upright_rect(view: &View, r: PageRect) -> Option<[f64; 4]> {
+    Some(rect_by(view.page_device()?, r))
+}
+
+/// The bounds of an area by a map of the page's default user space.
+fn rect_by(device: [f64; 6], r: PageRect) -> [f64; 4] {
     let corners = [
-        view.shown_point(r.left, r.bottom)?,
-        view.shown_point(r.right, r.bottom)?,
-        view.shown_point(r.right, r.top)?,
-        view.shown_point(r.left, r.top)?,
+        [r.left, r.bottom],
+        [r.right, r.bottom],
+        [r.right, r.top],
+        [r.left, r.top],
     ];
-    Some(bounds(&corners))
+    bounds(&corners.map(|corner| apply(device, corner)))
 }
 
 /// `rect` cut to `ends`, both left, top, right, bottom: their closed intersection, so a line or a point
@@ -720,8 +731,11 @@ impl Session {
         // The marks of a comparison where no tool marks.
         let none = tool.marking.is_none() && tool.areas.is_none();
         let differences = || self.differences_marking(window).filter(|_| none);
+        // A page at an angle repeats nothing, whoever owns the field.
+        //
+        let repeats = view.tilt == Tilt::NONE;
         let treatment = Treatment {
-            repeat: field(TreatField::Repeat).repeat,
+            repeat: field(TreatField::Repeat).repeat.filter(|_| repeats),
             outlines: field(TreatField::Outlines).outlines,
             marking: tool.marking.clone().or_else(differences),
             ..tool
@@ -1010,7 +1024,11 @@ impl Session {
                 let shown = next.and_then(|p| view.shown_point(p.x, p.y));
                 (shown.map(|[x, y]| [x, y, x, y]), true)
             }
-            Some(MeterMark::Area(rect)) => (shown_rect(view, *rect), false),
+            // On the upright page, whatever angle it is shown at.
+            Some(MeterMark::Area(rect)) => {
+                let device = view.page_device();
+                (device.map(|device| rect_by(device, *rect)), false)
+            }
             None => return,
         };
         let (Some(at), Some(size)) = (rect, view.size) else {
@@ -1022,7 +1040,10 @@ impl Session {
         let page = view.page;
         let inks = meter_inks(view);
         let plates = inks.len().max(1);
-        let document = open.document.clone();
+        let document = match point {
+            true => view.picture_document(&open.document).clone(),
+            false => open.document.clone(),
+        };
         let kept = open.kept.clone();
         let shown = lines_shown(view).filter(|_| point);
         let drawn = match point {

@@ -1410,8 +1410,7 @@ impl Session {
         }
         self.with_view(window, |view| {
             view.relayout(Keep::Place);
-            let anchor = view.anchor().and_then(|anchor| view.area_point(anchor));
-            if let Some((held, at)) = held.zip(anchor) {
+            if let Some((held, at)) = held.zip(view.anchor_place()) {
                 view.pan(held.at[0] - at[0], held.at[1] - at[1]);
             } else if let Some(at) = spot.and_then(|spot| view.spot_at(&spot)) {
                 let middle = view.center();

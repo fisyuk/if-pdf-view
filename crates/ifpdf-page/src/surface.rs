@@ -28,9 +28,9 @@ use ifpdf_ui::popup_box::PopupBox;
 use ifpdf_view_commands::timing::Paint;
 use ifpdf_view_commands::units::in_unit;
 use ifpdf_view_commands::{
-    BOX_COLORS, Button, Content, DEEPER_SIDE, DeeperShown, Icon, Invocation, Mark, Mods,
+    Askew, BOX_COLORS, Button, Content, DEEPER_SIDE, DeeperShown, Icon, Invocation, Mark, Mods,
     Orientation, PageSheet, PointerKind, Popup, Reticle, Shape, Sign, Space, Style, SurfacePoint,
-    Tag, Text, Texts, Units, box_sizes,
+    Tag, Text, Texts, Tilt, Units, box_sizes,
 };
 use ifpdf_view_drawing::{
     PageBoxes, Region, ShownRect, TILE_SIDE, ViewImage, tile_cells, tile_region,
@@ -51,7 +51,9 @@ use masonry::kurbo::{
 };
 use masonry::layout::{AsUnit, LayoutSize, LenDef, LenReq, Length};
 use masonry::parley::{FontWeight, OverflowWrap};
-use masonry::peniko::{Color, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality};
+use masonry::peniko::{
+    Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality,
+};
 use masonry::properties::types::CrossAxisAlignment;
 use masonry::properties::{Gap, LineBreaking};
 use masonry::widgets::{Flex, SizedBox};
@@ -174,7 +176,9 @@ struct Painted {
     scale: f64,
     origin: [f64; 2],
     orientation: Orientation,
+    /// The sides of the page as it is shown, and the angle it is shown at with its own.
     page: Option<[f64; 2]>,
+    askew: Option<Askew>,
     /// The picture, by its place in the stack, of the page before it got another size, and where it
     /// stands from its place by this page: points of the page as turned.
     apart: Option<(usize, [f64; 2])>,
@@ -199,6 +203,8 @@ struct Painted {
     page_number: usize,
     device: Option<[f64; 6]>,
     marks: Vec<Mark>,
+    /// What each [`Shape::Letter`] of them says, in their order.
+    letters: Vec<String>,
     /// The deeper zoom while it is open, its pictures aside as the view's.
     deeper: Option<DeeperShown>,
 }
@@ -225,6 +231,8 @@ struct Standing {
     overlay: Option<Affine>,
     /// The sheet the pictures fill.
     sheet: Option<Rect>,
+    /// The four corners of a page shown at an angle.
+    slant: Option<[Point; 4]>,
 }
 
 /// A picture with its pieces.
@@ -260,12 +268,45 @@ impl Painted {
     /// How far down the page stands on its sheet, in points: the engine's page is on the bottom row of
     /// the sheet its picture is of, whose height is rounded, a format's on the top one.
     fn down(&self) -> f64 {
-        let on_bottom = self.sheet.filter(|sheet| sheet.bottom);
-        let sides = on_bottom.and(self.sides(self.sheet, self.ppi));
+        self.down_on(self.sheet, self.ppi)
+    }
+
+    /// [`Painted::down`] on `sheet` at `ppi`.
+    fn down_on(&self, sheet: Option<PageSheet>, ppi: u32) -> f64 {
+        let on_bottom = sheet.filter(|sheet| sheet.bottom);
+        let sides = on_bottom.and(self.sides(sheet, ppi));
         match (sides, self.page) {
             (Some([_, sheet]), Some([_, page])) => sheet - page,
             _ => 0.0,
         }
+    }
+
+    /// The angle the page is shown at.
+    fn tilt(&self) -> Tilt {
+        self.askew.map_or(Tilt::NONE, |askew| askew.tilt)
+    }
+
+    /// `map` of the points of the page as shown as one of the upright page's: its boxes stay the
+    /// rectangles they are and turn with it.
+    fn upright(&self, map: Affine) -> Affine {
+        match self.askew {
+            Some(askew) => map * Affine::new(askew.tilt.affine(askew.sides)),
+            None => map,
+        }
+    }
+
+    /// Where the four corners of a page shown at an angle stand on `sheet` at `ppi`; none of an upright
+    /// one, whose edges are the sheet's.
+    fn slant(
+        &self,
+        placement: &Placement,
+        sheet: Option<PageSheet>,
+        ppi: u32,
+    ) -> Option<[Point; 4]> {
+        let [width, height] = self.askew?.sides;
+        let map = placement.page(self.sides(sheet, ppi)?);
+        let map = self.upright(map * Affine::translate((0.0, self.down_on(sheet, ppi))));
+        Some(corners_by(map, width, height))
     }
 
     /// The placement on a surface not yet painted, at `display` device pixels per logical pixel.
@@ -924,12 +965,17 @@ impl Surface {
             * painted.map(&placement)?
             * Affine::translate((0.0, painted.down()))
             * device;
+        // Of a page at an angle the sides of the upright one: in its user space they are straight.
+        let (to, [width, height]) = match painted.askew {
+            Some(askew) => (painted.upright(Affine::IDENTITY), askew.sides),
+            None => (Affine::IDENTITY, [width, height]),
+        };
         // A page with no width or a zoom of none has no way back.
         if !(map.determinant().is_normal() && map.is_finite()) {
             return None;
         }
         let whole = Rect::new(0.0, 0.0, width, height);
-        let shown = device.inverse().transform_rect_bbox(whole);
+        let shown = (device.inverse() * to).transform_rect_bbox(whole);
         let seen = Affine::scale(display).transform_rect_bbox(Rect::from_origin_size(place, size));
         Some(PageAt::new(
             self.page_document,
@@ -1160,6 +1206,7 @@ impl Surface {
             origin: shown.origin,
             orientation: shown.orientation,
             page: shown.page,
+            askew: shown.askew,
             paper: shown.paper,
             stage: shown.stage,
             seams: shown.seams,
@@ -1172,6 +1219,14 @@ impl Surface {
             page_number: shown.page_number,
             device: shown.device,
             marks: shown.overlay.clone(),
+            letters: (shown.overlay.iter())
+                .filter_map(|mark| match &mark.shape {
+                    Shape::Letter { letter, .. } => {
+                        Some(letter.words(Some(texts), &words::language()))
+                    }
+                    _ => None,
+                })
+                .collect(),
             deeper,
         };
         let before = std::mem::replace(&mut this.widget.painted, painted);
@@ -1185,6 +1240,7 @@ impl Surface {
             || before.ppi != shown.ppi
             || before.sheet != shown.sheet
             || before.page != shown.page
+            || before.askew != shown.askew
             || before.stage != shown.stage
             || before.scale != shown.scale
             || before.origin != shown.origin
@@ -1244,7 +1300,7 @@ impl Surface {
         Surface::set_signs(this, &shown.signs, &language, texts);
         Surface::set_chain(this, shown.linked.as_ref());
         let same_tags = match (&this.widget.tags, &shown.tags) {
-            (Some(was), Some(now)) => Arc::ptr_eq(was, now),
+            (Some(was), Some(now)) => Arc::ptr_eq(was, now) || was == now,
             (was, now) => was.is_none() && now.is_none(),
         };
         if !same_tags || this.widget.tags_language != language {
@@ -1262,6 +1318,10 @@ impl Surface {
                 height,
                 scale,
             });
+        }
+        // So does the top of its free part: a document that comes to this surface learns it here.
+        if this.widget.free_top != shown.free_top {
+            Surface::tell_free_top(this);
         }
         let mut cell = this
             .widget
@@ -2238,6 +2298,41 @@ fn polygon_area(polygon: &[Point]) -> f64 {
     twice.abs() / 2.0
 }
 
+/// The corners of a box of these sides by `map`.
+pub(crate) fn corners_by(map: Affine, width: f64, height: f64) -> [Point; 4] {
+    [(0.0, 0.0), (width, 0.0), (width, height), (0.0, height)].map(|at| map * Point::from(at))
+}
+
+/// The outline of a slanted page where it shows in `area`: however large the page is, no coordinate of
+/// it is. None where a corner is not finite.
+fn page_outline(slant: &[Point; 4], area: Rect) -> Option<BezPath> {
+    if !slant.iter().all(|at| at.is_finite()) {
+        return None;
+    }
+    let near = area.inflate(MARGIN, MARGIN);
+    let kept = cut(slant, |at| at.x - near.x0);
+    let kept = cut(&kept, |at| near.x1 - at.x);
+    let kept = cut(&kept, |at| at.y - near.y0);
+    Some(closed(cut(&kept, |at| near.y1 - at.y)))
+}
+
+/// Paints what of `area` lies off a page shown at an angle as what is around a page: the box about it
+/// has four corners that are no page, and the pictures are white there.
+///
+pub(crate) fn paint_off_page(painter: &mut Painter<'_>, slant: &[Point; 4], area: Rect) {
+    let Some(page) = page_outline(slant, area) else {
+        return;
+    };
+    let mut off = area.inflate(2.0 * MARGIN, 2.0 * MARGIN).to_path(0.1);
+    off.extend(page);
+    painter.push_fill_clip(area);
+    painter
+        .fill(off, color::page::GROUND)
+        .fill_rule(Fill::EvenOdd)
+        .draw();
+    painter.pop_clip();
+}
+
 /// The handles of the marks on the surface: each middle and its
 /// color; only those that reach into `area`.
 fn mark_rings(
@@ -2785,6 +2880,62 @@ fn draw_number(painter: &mut Painter<'_>, at: Point, n: u16, color: Color) {
     }
 }
 
+/// The letters of the points two files are aligned by, as [`mark_numbers`] gives the numbers: each
+/// disk's center, the letter's strokes and whether its point is whole. `said`: the letters in the
+/// language of the window, in the marks' order.
+fn mark_letters(
+    marks: &[Mark],
+    said: &[String],
+    page: usize,
+    device: Option<[f64; 6]>,
+    map: Option<Affine>,
+    area: Rect,
+) -> Vec<(Point, Icon, bool)> {
+    let letters = marks.iter().filter_map(|mark| match mark.shape {
+        Shape::Letter { at, whole, .. } => Some((mark, at, whole)),
+        _ => None,
+    });
+    let near = area.inflate(DISK + RING, DISK + RING);
+    (letters.zip(said))
+        .filter_map(|((mark, at, whole), said)| {
+            let at = mark_map(mark, page, device, map)? * Point::new(at[0], at[1]);
+            let letter = letter_of(said)?;
+            (at.is_finite() && near.contains(at)).then_some((at, letter, whole))
+        })
+        .collect()
+}
+
+/// The strokes of a point's letter, in a digit's box.
+fn letter_of(said: &str) -> Option<Icon> {
+    match said {
+        "A" | "А" => Some(Icon("M0.1 8L2.5 0L4.9 8M0.9 5.4H4.1")),
+        "B" => Some(Icon(
+            "M2.5 3.8C3.6 3.8 4.2 2.9 4.2 1.9C4.2 0.8 3.6 0 2.5 0H0.6V8H2.7C4 8 4.6 7 4.6 5.9C4.6 4.7 4 3.8 2.7 3.8H0.6",
+        )),
+        "Б" => Some(Icon(
+            "M4.3 0H0.6V8H2.7C4 8 4.6 7 4.6 5.7C4.6 4.4 4 3.5 2.7 3.5H0.6",
+        )),
+        _ => None,
+    }
+}
+
+/// Draws a point's letter: white on a filled disk, or on a white one in the disk's color while the
+/// point is set in one file alone.
+fn draw_letter(painter: &mut Painter<'_>, at: Point, letter: Icon, whole: bool) {
+    let ring = Stroke::new(RING);
+    let (under, over) = match whole {
+        true => (MEASURE, color::page::LIGHT),
+        false => (color::page::LIGHT, MEASURE),
+    };
+    let disk = Circle::new(at, DISK);
+    painter.fill(disk, under).draw();
+    painter.stroke(disk, &ring, over).draw();
+    if let Some(path) = path_of(letter) {
+        let corner = Affine::translate((at.x - 2.5, at.y - 4.0));
+        painter.stroke(corner * path, &ring, over).draw();
+    }
+}
+
 /// Strokes [`box_strokes`] and gives their lines.
 fn stroke_boxes(
     painter: &mut Painter<'_>,
@@ -2812,6 +2963,19 @@ pub struct Piece {
     pub image: ImageBrush,
     /// The surface's paint it was last drawn in, 0 for none.
     last: u64,
+}
+
+impl Piece {
+    /// All the piece's image holds of a picture of `region`, its apron too, raster pixels.
+    fn whole(&self, region: Region) -> Rect {
+        let end = |own: u32, side: u32, most: u32| f64::from((own + side + APRON).min(most));
+        Rect::new(
+            f64::from(self.at.0),
+            f64::from(self.at.1),
+            end(self.own.x, self.own.width, region.x + region.width),
+            end(self.own.y, self.own.height, region.y + region.height),
+        )
+    }
 }
 
 /// Raster pixels of its neighbors a piece's image holds on each inner side.
@@ -2937,7 +3101,13 @@ impl Stack<'_> {
     /// turned. The page of a format's file stands on the top row, and they stay.
     ///
     /// A picture of the page before it got another size lies by its own sides where that page stood.
+    ///
+    /// One of another angle than the page's lies turned by what is between the two, clipped to the
+    /// paper.
     fn map(&self, index: usize, picture: &ViewImage) -> (Affine, Rect) {
+        if let Some(turned) = self.turned(picture) {
+            return turned;
+        }
         let own = [f64::from(picture.sheet.0), f64::from(picture.sheet.1)];
         let apart = self.apart.as_ref().filter(|(of, _)| *of == index);
         let by_sheet = picture.ppi != self.ppi && apart.is_none();
@@ -2964,9 +3134,39 @@ impl Stack<'_> {
         (map * Affine::translate((0.0, down)), clip)
     }
 
+    /// The map and the clip of a picture drawn at another angle than the page is shown at: back to the
+    /// upright page by its own, then by the page's. None for one of the page's own angle.
+    fn turned(&self, picture: &ViewImage) -> Option<(Affine, Rect)> {
+        let (painted, tilt) = (self.painted, self.painted.tilt());
+        if picture.tilt == tilt || picture.ppi == 0 {
+            return None;
+        }
+        let own = painted.askew.map(|askew| askew.sides).or(painted.page)?;
+        let sheet = painted.sides(self.sheet, self.ppi)?;
+        let per = 72.0 / f64::from(picture.ppi);
+        let bottom = self.sheet.is_some_and(|sheet| sheet.bottom);
+        let was = match bottom {
+            true => f64::from(picture.sheet.1) * per - picture.tilt.size(own)[1],
+            false => 0.0,
+        };
+        let [x, y] = picture.corner.map(|side| side as f64);
+        let page = self.placement.page(sheet);
+        let map = page
+            * Affine::translate((0.0, painted.down_on(self.sheet, self.ppi)))
+            * Affine::new(tilt.affine(own))
+            * Affine::new(picture.tilt.affine(own)).inverse()
+            * Affine::translate((0.0, -was))
+            * Affine::scale(per)
+            * Affine::translate((x, y));
+        let paper = page.transform_rect_bbox(painted.stage(sheet));
+        Some((map, paper.intersect(self.area)))
+    }
+
     /// Draws the pictures, bottom first. Only what shows is drawn: a piece meeting
     /// `shows` and not wholly under the pictures above, each opaque over its region, their area
-    /// shrunk by 1 device pixel, so a fractional placement opens no seam.
+    /// shrunk by 1 device pixel, so a fractional placement opens no seam. A picture of another angle
+    /// covers nothing, and its pieces, slanted, overlap by their aprons in place of meeting on whole
+    /// pixels.
     fn draw(
         &self,
         painter: &mut Painter<'_>,
@@ -2981,7 +3181,7 @@ impl Stack<'_> {
         let covers: Vec<Option<Rect>> = (pictures.iter().zip(&maps))
             .map(|(picture, (map, clip))| {
                 let region = picture.0.region;
-                (picture.0.ppi > 0).then(|| {
+                (picture.0.ppi > 0 && picture.0.tilt == self.painted.tilt()).then(|| {
                     map.transform_rect_bbox(Rect::new(
                         f64::from(region.x),
                         f64::from(region.y),
@@ -3009,7 +3209,8 @@ impl Stack<'_> {
             // view says so (`View::finer`): each shows the nearest of it, where a mix would leave a
             // line between two at half its strength. A finer one is shrunk smoothly, its lines being
             // thicker by as much; one of another ppi is stretched far and stays smooth.
-            let nearest = self.exact && picture.ppi == self.ppi;
+            let slanted = picture.ppi > 0 && picture.tilt != self.painted.tilt();
+            let nearest = self.exact && picture.ppi == self.ppi && !slanted;
             painter.push_fill_clip(clip);
             #[cfg(test)]
             if self.whole {
@@ -3019,7 +3220,11 @@ impl Stack<'_> {
                 continue;
             }
             for piece in pieces {
-                let rect = piece_rect(map, piece.own, picture.raster, self.place, self.display);
+                let whole = piece.whole(picture.region);
+                let rect = match slanted {
+                    true => map.transform_rect_bbox(whole),
+                    false => piece_rect(map, piece.own, picture.raster, self.place, self.display),
+                };
                 let hidden =
                     !meets(rect, self.shows) || covered(rect.inflate(device, device), &above);
                 #[cfg(test)]
@@ -3044,6 +3249,15 @@ impl Stack<'_> {
                     true => piece.image.as_ref().with_quality(ImageQuality::Low),
                     false => piece.image.as_ref(),
                 };
+                if slanted {
+                    let at = Affine::translate(whole.origin().to_vec2());
+                    painter
+                        .fill(whole, image)
+                        .transform(map)
+                        .brush_transform(Some(at))
+                        .draw();
+                    continue;
+                }
                 painter
                     .fill(rect, image)
                     .brush_transform(Some(from(piece.at.0, piece.at.1)))
@@ -3194,7 +3408,14 @@ impl Surface {
         if this.widget.free_top != top {
             this.widget.free_top = top;
             this.ctx.request_layout();
+            Surface::tell_free_top(this);
         }
+    }
+
+    /// Tells the session where the free part begins: the signs at the page stand below.
+    fn tell_free_top(this: &mut WidgetMut<'_, Self>) {
+        let top = PageAct::FreeTop(this.widget.free_top);
+        this.ctx.submit_action::<PageAct>(top);
     }
 
     /// The part of the surface of `size` with nothing laid over it: where a tool's box stands.
@@ -3570,6 +3791,10 @@ impl Surface {
             #[cfg(test)]
             &mut Vec::new(),
         );
+        let slant = (self.painted).slant(&placed([0.0; 2]), deeper.sheet, deeper.ppi);
+        if let Some(slant) = slant {
+            paint_off_page(painter, &slant, bounds);
+        }
         let reticle = self.reticle.as_ref();
         #[cfg(any(test, feature = "testing"))]
         let reticle = reticle.filter(|_| !self.bare);
@@ -3615,13 +3840,22 @@ impl Surface {
         let placement = placed([0.0; 2]);
         let sides = self.painted.sides(self.painted.sheet, self.painted.ppi);
         let overlay = self.painted.map(&placement);
+        let slant = (self.painted).slant(&placement, self.painted.sheet, self.painted.ppi);
         // The sheet the pictures fill: the paper before them, and what the marks' bands fade.
         let sheet = (overlay.zip(sides))
             .map(|(map, sides)| map.transform_rect_bbox(self.painted.stage(sides)));
         if let Some(paper) = sheet {
             let [r, g, b] = self.painted.paper;
             let color = Color::from_rgb8(r, g, b);
-            painter.fill(paper.intersect(area), color).draw();
+            match slant.map(|slant| page_outline(&slant, area)) {
+                Some(Some(page)) => {
+                    painter.push_fill_clip(area);
+                    painter.fill(page, color).draw();
+                    painter.pop_clip();
+                }
+                Some(None) => {}
+                None => painter.fill(paper.intersect(area), color).draw(),
+            }
         }
         let display = ctx.scale_factor();
         let stack = Stack {
@@ -3647,6 +3881,9 @@ impl Surface {
             #[cfg(test)]
             &mut self.drawn,
         );
+        if let Some(slant) = slant {
+            paint_off_page(painter, &slant, area);
+        }
         counted.ms = began.elapsed();
         {
             let mut cell = self.cell.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3664,6 +3901,7 @@ impl Surface {
             display,
             overlay,
             sheet,
+            slant,
         }
     }
 
@@ -3675,6 +3913,7 @@ impl Surface {
             display,
             overlay,
             sheet,
+            slant,
         } = *standing;
         // The bands of the marks: what is faded lies right over the pictures, on the sheet they fill,
         // and no picture is made again for it.
@@ -3734,13 +3973,22 @@ impl Surface {
             })
             .collect();
         painter.push_fill_clip(area);
+        // Not off a page shown at an angle: there what is around the page stays as it is.
+        let page = slant.and_then(|slant| page_outline(&slant, area));
+        if let Some(page) = &page {
+            painter.push_fill_clip(page);
+        }
         for (parts, fading, _) in &bands {
             let faded = color::page::LIGHT.with_alpha(*fading);
             parts.fill(painter, Part::Faded, window, faded);
         }
+        if page.is_some() {
+            painter.pop_clip();
+        }
         painter.pop_clip();
         self.box_lines.clear();
-        if let (Some(boxes), Some(map)) = (&self.painted.boxes, overlay) {
+        let framed = overlay.map(|map| self.painted.upright(map));
+        if let (Some(boxes), Some(map)) = (&self.painted.boxes, framed) {
             painter.push_fill_clip(area);
             self.box_lines = stroke_boxes(painter, boxes, map, area);
             painter.pop_clip();
@@ -3867,6 +4115,17 @@ impl Surface {
             for (at, n, color) in numbers {
                 draw_number(painter, at, n, color);
             }
+            let letters = mark_letters(
+                &self.painted.marks,
+                &self.painted.letters,
+                self.painted.page_number,
+                self.painted.device,
+                overlay,
+                area,
+            );
+            for (at, letter, whole) in letters {
+                draw_letter(painter, at, letter, whole);
+            }
             // The dense sheet: the lines to the joined boxes, then the marks.
             let near = area.inflate(DISK + RING, DISK + RING);
             for mark in &self.tag_marks {
@@ -3882,7 +4141,7 @@ impl Surface {
         }
         self.paint_chain(painter);
         // Over the marks, as the page's signs are, and under the deeper zoom.
-        self.paint_sizes(painter, overlay, area);
+        self.paint_sizes(painter, framed, area);
         self.paint_deeper(painter, area, place, display);
         // The veil over the page while the window waits for its level, the mark over it.
         if self.mark.is_some() {
@@ -4686,13 +4945,11 @@ mod tests {
             height: raster.1,
         };
         let white = flat(72, raster, region, [255, 255, 255]);
-        let picture = |n: u16, style: Style| {
+        let at = [300.0, 200.0];
+        let drawn = |shape: Shape, style: Style| {
             let number = Mark {
                 space: Space::Surface,
-                shape: Shape::Number {
-                    at: [300.0, 200.0],
-                    n,
-                },
+                shape,
                 style,
             };
             let mut params = TestHarnessParams::default();
@@ -4717,6 +4974,7 @@ mod tests {
             assert_eq!(frame.width(), 600);
             frame.pixels().map(|pixel| pixel.0).collect::<Vec<_>>()
         };
+        let picture = |n: u16, style: Style| drawn(Shape::Number { at, n }, style);
         // The pixels of `color` in the row through the disk's upper part, over the digits.
         let columns = |frame: &[[u8; 4]], color: [u8; 3]| {
             let row = &frame[194 * 600..195 * 600];
@@ -4731,6 +4989,27 @@ mod tests {
         assert!(columns(&two, violet) > 0);
         let thousand = picture(1_000, Style::Color(violet));
         assert_eq!(columns(&thousand, violet), columns(&two, violet) + 2 * 6);
+
+        // A point's letter: a whole one on the same disk, a half one on a white one with
+        // an edge; the Russian А is drawn as A, Б is not B, and every letter is seen.
+        let letter = |said: &str, whole: bool| {
+            let letter = ifpdf_view_commands::Text::Plain(said.to_string());
+            drawn(Shape::Letter { at, letter, whole }, Style::Measure)
+        };
+        assert_eq!(columns(&letter("A", true), blue), columns(&points, blue));
+        let over = letter("A", false)[194 * 600 + 300];
+        assert_eq!(
+            over[..3],
+            [255; 3],
+            "a half one's disk is white over its letter"
+        );
+        for whole in [true, false] {
+            let [a, russian, b, second, none] =
+                ["A", "А", "B", "Б", ""].map(|said| letter(said, whole));
+            assert_eq!(a, russian);
+            assert!(a != b && a != second && b != second);
+            assert!([a, b, second].iter().all(|drawn| *drawn != none));
+        }
     }
 
     /// at each display scale, a band level and upright, its places between

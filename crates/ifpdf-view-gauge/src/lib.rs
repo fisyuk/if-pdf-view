@@ -205,6 +205,12 @@ pub fn rest(angle: f64) -> f64 {
     (angle * 100.0).round().rem_euclid(18000.0) / 100.0 + 0.0
 }
 
+/// The angle on the page of a line on a page shown at an angle, by the rest of 180 in thousandths of a
+/// degree, those of the page's own angle: [`rest`] would leave a level line a hundredth off the level.
+pub(crate) fn finer(angle: f64) -> f64 {
+    (angle * 1000.0).round().rem_euclid(180_000.0) / 1000.0 + 0.0
+}
+
 /// The stored list, each entry read alone: one that is no size, or is out of range, is dropped and
 /// the rest of the arrangement stays.
 pub fn read_kept<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<KeptSize>, D::Error> {

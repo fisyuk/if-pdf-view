@@ -5,7 +5,7 @@
 //! What a window is made of is here: the menu bar and the menus ([`menu_bar`], [`tool_menu`]), the
 //! toolbar, the strips of icon buttons and the row of tabs ([`toolbar`], [`strip`], [`tab_row`]), the
 //! panels' sections, their boundaries and their scroll bars ([`section`], [`handle`], [`scroll`]), the
-//! lists ([`rows`], [`listing`], [`sortable`], with the row of any of them, [`list_row`]), the fields
+//! lists ([`rows`], [`listing`], [`sortable`], [`sortable_pair`], with the row of any of them, [`list_row`]), the fields
 //! and the choices ([`combo_box`], [`amount`], [`text_edit`], [`choice`], [`options`]), names with their
 //! values in columns ([`facts`]), and the small parts they share: icons, labels, tooltips, the ring of
 //! the focus. What refreshes a window asks its widgets by [`root::Tree`].
@@ -52,6 +52,7 @@ pub mod link;
 pub mod list_row;
 pub mod listing;
 pub mod look;
+pub mod main_button;
 pub mod menu_bar;
 pub mod notice;
 pub mod options;
@@ -68,6 +69,7 @@ pub mod scroll;
 pub mod section;
 pub mod slider;
 pub mod sortable;
+pub mod sortable_pair;
 pub mod strip;
 pub mod swatch;
 pub mod tab_row;
@@ -78,3 +80,4 @@ pub mod tip;
 pub mod tool_menu;
 pub mod toolbar;
 pub mod tree;
+pub mod two_lines;

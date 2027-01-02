@@ -1311,7 +1311,12 @@ impl Widget for Choosable {
             false => node.add_action(Action::Click),
         }
         match self.kind {
-            Kind::Option(Some(checked)) => node.set_selected(checked),
+            // On macOS a screen reader selects each row it comes to that can be selected, and the toolkit
+            // makes a press of that: an arrow would pick.
+            //
+            Kind::Option(Some(checked)) if checked || !cfg!(target_os = "macos") => {
+                node.set_selected(checked);
+            }
             Kind::Item(Some(checked)) => node.set_toggled(checked.into()),
             Kind::Submenu(open) => {
                 node.set_has_popup(HasPopup::Menu);

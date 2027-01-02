@@ -21,7 +21,7 @@ use ifpdf_view_drawing::{
 };
 use ifpdf_view_extension::{AreaShapes, FillRule};
 use ifpdf_view_qc::snap::{FINE, Near, Of, Place, Spot, middle_box, side_box, snapped};
-use ifpdf_view_qc::{Strip, TOLERANCE, caught, strip_box};
+use ifpdf_view_qc::{Strip, TOLERANCE, caught, normal, strip_box};
 
 use super::catch::{Ask, Found};
 use super::meter::{meter_inks, shift_unknown, shown_shift};
@@ -30,7 +30,7 @@ use super::{Kind, Running, Session, WindowId, draw_error, guarded};
 use crate::Error;
 use crate::gauge::along;
 use crate::jobs::{Job, JobError, JobResult, Jobs};
-use crate::view::{DrawState, View, apply, invert};
+use crate::view::{Askew, DrawState, View, apply, invert};
 
 /// What a page's geometry is of: the document's bytes, the page, the layers drawn, what is left
 /// out.
@@ -278,7 +278,9 @@ impl Session {
     /// Whether the tool in hand of `window` snaps to the page's lines.
     fn snaps_in_hand(&self, window: WindowId) -> bool {
         self.reads_in_hand(window, crate::extension::ToolRead::Geometry)
-            && self.tool(window) == Some(crate::TAPE)
+            && [crate::TAPE, crate::LINK_POINTS.as_str()]
+                .map(Some)
+                .contains(&self.tool(window))
     }
 
     /// The widths of the strokes of the walk held, asked once: a stroke's sides count by its width
@@ -402,8 +404,8 @@ impl Session {
         // A refused walk, or boxes refused, by which the walk would lie, keeps the fading without
         // geometry, told on every return to a mode, the refusal held from Preview too.
         let (place, painted, refused) = match (view.boxes.as_ref()?, view.geometry.held.as_ref()?) {
-            (Ok(boxes), Ok(painted)) => (Placement::of(boxes), Some(painted.clone()), None),
-            (Ok(boxes), Err(error)) => (Placement::of(boxes), None, Some(error)),
+            (Ok(boxes), Ok(painted)) => (Placement::of(view, boxes), Some(painted.clone()), None),
+            (Ok(boxes), Err(error)) => (Placement::of(view, boxes), None, Some(error)),
             (Err(error), _) => (Placement::NOWHERE, None, Some(error)),
         };
         let refused = refused.cloned().map(no_outlines);
@@ -486,7 +488,7 @@ impl Session {
         let painted = walk.and_then(|walk| walk.as_ref().ok());
         let shown = view.shown_inks().inks;
         let inks: Vec<String> = shown.iter().map(|ink| ink.name.clone()).collect();
-        let stage = view.stage();
+        let stage = view.upright_stage();
         let boxes = view.boxes.as_ref().and_then(|boxes| boxes.as_ref().ok());
         let boxes = boxes.map_or_else(Vec::new, |boxes| {
             let alone = repeat.is_none().then_some(boxes.shown);
@@ -504,7 +506,8 @@ impl Session {
             widths: (geometry.widths.as_ref().filter(|_| known))
                 .and_then(Option::as_ref)
                 .map(Arc::downgrade),
-            device: view.device(),
+            askew: view.askew(),
+            device: view.page_device(),
             pixel: pixel(view),
             shifts: shifts(view, &inks),
             inks,
@@ -534,9 +537,13 @@ pub(super) fn no_crosses(code: &'static str) -> Error {
 }
 
 /// All that a question at a place reads of the view, for the interface thread and the job alike:
-/// an answer is of the view it is equal to.
+/// an answer is of the view it is equal to. All of it
+/// is of the upright page, whatever angle it is shown at: the lines are caught there, and what is
+/// asked and answered, shown points, goes in and out by the angle ([`Basis::turned_in`]).
 #[derive(Clone, Debug)]
 pub(super) struct Basis {
+    /// The angle the page is shown at, with its sides; none of an upright one.
+    askew: Option<Askew>,
     /// The walk held, by a weak hold, so that no question kept holds a page left behind; none with no
     /// geometry of the view's key, a refused walk, the shift not known or a staggered cut.
     painted: Option<Weak<Painted>>,
@@ -565,7 +572,8 @@ impl PartialEq for Basis {
             (None, None) => true,
             _ => false,
         };
-        walk && self.device == other.device
+        walk && self.askew == other.askew
+            && self.device == other.device
             && self.pixel == other.pixel
             && self.inks == other.inks
             && self.shifts == other.shifts
@@ -589,11 +597,22 @@ impl Basis {
         self.painted.as_ref()?.upgrade()
     }
 
+    /// A shown point and the angle of a line through it, counterclockwise, on the upright page; `None`
+    /// where the page cannot be turned back.
+    fn turned_in(&self, at: [f64; 2], angle: f64) -> Option<([f64; 2], f64)> {
+        let Some(Askew { tilt, sides }) = self.askew else {
+            return Some((at, angle));
+        };
+        let angle = (angle + tilt.degrees()).rem_euclid(180.0);
+        Some((apply(invert(tilt.affine(sides))?, at), angle))
+    }
+
     /// The answer of [`Session::gauge_edge`]; a give-up ends the painted lines alone.
     pub(super) fn edge(&self, at: [f64; 2], angle: f64, work: &mut Work<'_>) -> Option<f64> {
+        let (foot, turned) = self.turned_in(at, angle)?;
         let strip = Strip {
-            foot: at,
-            angle,
+            foot,
+            angle: turned,
             pixel: self.pixel,
         };
         let tolerance = TOLERANCE * strip.pixel;
@@ -603,7 +622,13 @@ impl Basis {
             .chain(sides(&self.boxes, self.stage))
             .collect();
         let u = caught(&lines, &strip)?;
-        Some(along(at, angle) + u)
+        let Some(Askew { tilt, sides }) = self.askew else {
+            return Some(along(at, angle) + u);
+        };
+        // By its point: on the two pages the places across a line are counted from corners of their own.
+        let ([x, y], [across, down]) = (foot, normal(turned));
+        let place = apply(tilt.affine(sides), [x + u * across, y + u * down]);
+        Some(along(place, angle))
     }
 
     /// The answer of [`Session::snap_place`]; a give-up ends the painted lines alone.
@@ -614,9 +639,10 @@ impl Basis {
         work: &mut Work<'_>,
     ) -> Option<Place> {
         let stage = self.stage?;
+        let (at, angle) = self.turned_in(at, along.unwrap_or_default())?;
         let spot = Spot {
             at,
-            along,
+            along: along.map(|_| angle),
             pixel: self.pixel,
         };
         let mut lines: Vec<Near> = Vec::new();
@@ -657,7 +683,12 @@ impl Basis {
             width: None,
             asked: None,
         }));
-        snapped(&lines, &spot, stage)
+        let place = snapped(&lines, &spot, stage)?;
+        let Some(Askew { tilt, sides }) = self.askew else {
+            return Some(place);
+        };
+        let at = apply(tilt.affine(sides), place.at);
+        Some(Place { at, ..place })
     }
 
     /// The painted lines within `area` (shown points) of the parts that count for the inks shown,
@@ -794,7 +825,7 @@ fn pixel(view: &View) -> f64 {
 }
 
 /// Where default user space lies on a page's raster: the page's device matrix (points at 72 ppi,
-/// exact) and shown height.
+/// exact) and shown height, both turned by the angle the page is shown at.
 #[derive(Clone, Copy)]
 pub(crate) struct Placement {
     device: [f64; 6],
@@ -808,11 +839,13 @@ impl Placement {
         height: 0.0,
     };
 
-    fn of(boxes: &PageBoxes) -> Placement {
-        Placement {
-            device: boxes.device,
-            height: boxes.shown.bottom,
+    fn of(view: &View, boxes: &PageBoxes) -> Placement {
+        let (mut device, mut height) = (boxes.device, boxes.shown.bottom);
+        if let Some(Askew { tilt, sides }) = view.askew() {
+            device = tilt.after(device, sides);
+            [_, height] = tilt.size(sides);
         }
+        Placement { device, height }
     }
 
     /// The raster's matrix at `ppi`: the device matrix scaled by `ppi / 72`, its
@@ -857,7 +890,7 @@ impl AreaWork {
             groups: (areas.shapes.groups().iter())
                 .map(|(rule, objects)| (*rule == FillRule::EvenOdd, objects.clone()))
                 .collect(),
-            place: Placement::of(boxes),
+            place: Placement::of(view, boxes),
             looks: areas.looks.clone(),
             stripe: (STRIPE * view.area.scale).round().max(1.0) as u32,
         });
@@ -925,7 +958,8 @@ impl Wire {
     }
 }
 
-/// where each of `names` stands in the picture shown, shown points: its plate's offset
+/// where each of `names` stands in the picture shown, points of the upright page: its
+/// plate's offset, turned back by the angle it was made at,
 /// under Simulate Misregistration at the picture's ppi, a Technical ink not moved (as `origins`
 /// has it); none without a shift.
 fn shifts(view: &View, names: &[String]) -> Vec<[f64; 2]> {
@@ -941,7 +975,7 @@ fn shifts(view: &View, names: &[String]) -> Vec<[f64; 2]> {
                 return [0.0, 0.0];
             }
             let [dx, dy] = apart.offset(name, ppi);
-            [f64::from(dx) * point, f64::from(dy) * point]
+            (apart.tilt.back()).turn([f64::from(dx) * point, f64::from(dy) * point])
         })
         .collect()
 }

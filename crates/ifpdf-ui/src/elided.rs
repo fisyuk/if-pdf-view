@@ -19,7 +19,7 @@ use masonry::core::{
 use masonry::imaging::Painter;
 use masonry::kurbo::{Affine, Axis, Size};
 use masonry::layout::{AsUnit, LenReq, Length};
-use masonry::parley::{FontContext, Layout, LayoutContext};
+use masonry::parley::{FontContext, FontWeight, Layout, LayoutContext};
 use masonry::peniko::Color;
 use masonry::{TextAlign, TextAlignOptions};
 use tracing::{Span, trace_span};
@@ -40,23 +40,23 @@ pub fn lay_text(
     text: &str,
     width: Option<f32>,
 ) -> Layout<BrushIndex> {
-    lay_part(font, layout, styles, text, width, None)
+    lay_parts(font, layout, styles, text, width, Vec::new())
 }
 
-/// The same, the bytes `part` of `text` painted with the brush [`PART`].
-fn lay_part(
+/// The same, the bytes `parts` of `text` painted with the brush [`PART`].
+fn lay_parts(
     font: &mut FontContext,
     layout: &mut LayoutContext<BrushIndex>,
     styles: &StyleSet,
     text: &str,
     width: Option<f32>,
-    part: Option<Range<usize>>,
+    parts: Vec<Range<usize>>,
 ) -> Layout<BrushIndex> {
     let mut builder = layout.ranged_builder(font, text, 1.0, true);
     for style in styles.inner().values() {
         builder.push_default(style.to_owned());
     }
-    if let Some(part) = part {
+    for part in parts {
         builder.push(StyleProperty::Brush(PART), part);
     }
     let mut built = Layout::new();
@@ -164,8 +164,8 @@ pub struct Elided {
     /// What its box leaves before it then.
     before: f64,
     color: Color,
-    /// The bytes of the text drawn in a color of their own.
-    part: Option<(Range<usize>, Color)>,
+    /// The bytes of the text drawn in a color of their own, and that color.
+    parts: (Vec<Range<usize>>, Color),
 }
 
 impl Elided {
@@ -188,7 +188,7 @@ impl Elided {
             ended: false,
             before: 0.0,
             color: look::color::LABEL,
-            part: None,
+            parts: (Vec::new(), look::color::LABEL),
         }
     }
 
@@ -241,6 +241,13 @@ impl Elided {
         self
     }
 
+    /// In heavier letters.
+    pub fn semi_bold(mut self) -> Elided {
+        let weight = StyleProperty::FontWeight(FontWeight::SEMI_BOLD);
+        self.styles.insert(weight);
+        self
+    }
+
     /// Not clipped at its box while it is whole, as the toolkit's `Label`.
     pub fn open(self) -> Elided {
         Elided { open: true, ..self }
@@ -282,17 +289,17 @@ impl Elided {
     /// Another text: laid out again.
     pub fn set_text(this: &mut WidgetMut<'_, Self>, text: impl Into<ArcStr>) {
         this.widget.text = text.into();
-        this.widget.part = None;
+        this.widget.parts.0.clear();
         this.widget.whole = None;
         this.widget.shown = None;
         this.ctx.request_layout();
         this.ctx.request_accessibility_update();
     }
 
-    /// The bytes `part` of the text drawn in a color of their own, until another text; a text cut in
-    /// its middle has none.
-    pub fn set_part(this: &mut WidgetMut<'_, Self>, part: Option<(Range<usize>, Color)>) {
-        this.widget.part = part;
+    /// The bytes `parts` of the text drawn in `color`, until another text; a text cut in its middle has
+    /// none.
+    pub fn set_parts(this: &mut WidgetMut<'_, Self>, parts: Vec<Range<usize>>, color: Color) {
+        this.widget.parts = (parts, color);
         this.widget.whole = None;
         this.widget.shown = None;
         this.ctx.request_layout();
@@ -318,13 +325,13 @@ impl Elided {
         text: &str,
         kept: usize,
     ) -> Layout<BrushIndex> {
-        // Of a cut text the part ends where its start does.
-        let part = self.part.as_ref().map(|(part, _)| {
-            let end = part.end.min(kept);
-            part.start.min(end)..end
-        });
-        let part = part.filter(|part| !part.is_empty() && !self.middle);
-        lay_part(font, layout, &self.styles, text, None, part)
+        // Of a cut text a part ends where its start does.
+        let kept = if self.middle { 0 } else { kept };
+        let parts = (self.parts.0.iter())
+            .map(|part| part.start..part.end.min(kept))
+            .filter(|part| !part.is_empty())
+            .collect();
+        lay_parts(font, layout, &self.styles, text, None, parts)
     }
 
     fn ensure_whole(&mut self, font: &mut FontContext, layout: &mut LayoutContext<BrushIndex>) {
@@ -470,12 +477,11 @@ impl Widget for Elided {
     ) {
         let shown = self.shown.as_ref().map(|(_, shown)| shown);
         if let Some(layout) = shown.or(self.whole.as_ref()) {
-            let part = self.part.as_ref().map_or(self.color, |(_, color)| *color);
             render_text(
                 painter,
                 Affine::translate((self.before, 0.0)),
                 layout,
-                &[self.color.into(), part.into()],
+                &[self.color.into(), self.parts.1.into()],
                 true,
             );
         }
@@ -491,7 +497,8 @@ impl Widget for Elided {
         _props: &PropertiesRef<'_>,
         node: &mut Node,
     ) {
-        if self.unheard {
+        // Nor of one with no text now.
+        if self.unheard || self.text.is_empty() {
             node.set_hidden();
         }
         node.set_value(self.text.to_string());

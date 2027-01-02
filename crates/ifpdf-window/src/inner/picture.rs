@@ -53,6 +53,8 @@ pub struct PictureView {
     ratio: f64,
     name: String,
     press: Option<Press>,
+    /// In a row of a list: this high, its width by its ratio, and nothing of it acts.
+    still: Option<f64>,
     /// The size last given: display pixels and the scale.
     given: Option<([u32; 2], f64)>,
     /// The brushes made, each of new pixels for the card: the bench's count.
@@ -79,9 +81,18 @@ impl PictureView {
             ratio: shown.ratio,
             name,
             press: None,
+            still: None,
             given: None,
             #[cfg(feature = "testing")]
             made: usize::from(shown.image.is_some()),
+        }
+    }
+
+    /// In a row, `high`: its presses are the row's, and nobody is told its size.
+    pub fn still(self, high: f64) -> PictureView {
+        PictureView {
+            still: Some(high),
+            ..self
         }
     }
 
@@ -135,6 +146,10 @@ impl PictureView {
 
 impl Widget for PictureView {
     type Action = Done;
+
+    fn accepts_pointer_interaction(&self) -> bool {
+        self.still.is_none()
+    }
 
     fn on_pointer_event(
         &mut self,
@@ -246,6 +261,15 @@ impl Widget for PictureView {
         len_req: LenReq,
         cross_length: Option<Length>,
     ) -> Length {
+        if let Some(high) = self.still {
+            let wide = (high / self.ratio).round();
+            return match (axis, len_req) {
+                (Axis::Vertical, _) => high.px(),
+                (Axis::Horizontal, LenReq::MinContent) => wide.min(high).px(),
+                (Axis::Horizontal, LenReq::FitContent(space)) => wide.px().min(space),
+                (Axis::Horizontal, LenReq::MaxContent) => wide.px(),
+            };
+        }
         match (axis, len_req) {
             (Axis::Horizontal, LenReq::FitContent(space)) => space,
             // It widens no panel it stands in.
@@ -267,7 +291,7 @@ impl Widget for PictureView {
         let scale = ctx.scale_factor();
         let size = ctx.content_box().size();
         // Built, but its panel has no width yet: not placed.
-        if size.is_zero_area() {
+        if size.is_zero_area() || self.still.is_some() {
             return;
         }
         let pixels = [size.width, size.height].map(|side| (side * scale).round().max(1.0) as u32);

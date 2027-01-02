@@ -45,6 +45,8 @@
 //!
 //! a document whose pages show their whole media box ([`Document::by_media`]).
 //!
+//! a document whose pages are shown turned by any angle ([`Document::tilted`]).
+//!
 //! a document seen through a CMYK profile an extension gives ([`Document::under`]).
 //!
 //! a PDF an extension made of a file ([`Document::open_made`]) is a PDF like any other;
@@ -82,6 +84,7 @@ mod print_colors;
 mod screens;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
+mod tilt;
 mod values;
 
 pub use color_walk::{
@@ -103,6 +106,7 @@ pub use layers::{InkSteps, Layer, Layers, Node, Step};
 pub use made::MadeOf;
 pub use print_colors::{Differing, PrintColors};
 pub use screens::{Dot, ScreenLabel, Screens};
+pub use tilt::Tilt;
 pub use values::{
     Applied, FileInk, FileKind, FileOrder, FileValues, Origin, Reading, source_order,
 };
@@ -137,8 +141,20 @@ pub struct Document {
     given: Option<Arc<GivenProfile>>,
     /// [`Document::shows_media`].
     media: bool,
+    /// [`Document::tilt`].
+    tilt: Tilt,
     /// [`Document::cropped`].
     cropped: Arc<media_box::Cropped>,
+}
+
+impl std::fmt::Debug for Document {
+    /// Nothing of what is in the file: its length and the angle it is shown at.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (f.debug_struct("Document"))
+            .field("bytes", &self.bytes)
+            .field("tilt", &self.tilt)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What holds the document. The engine's is in an `Arc`: the engine's page store kept between
@@ -213,6 +229,7 @@ impl Document {
             colors: Arc::default(),
             given: None,
             media: false,
+            tilt: Tilt::NONE,
             cropped: Arc::default(),
         })
     }
@@ -239,6 +256,7 @@ impl Document {
             colors: Arc::default(),
             given: None,
             media: false,
+            tilt: Tilt::NONE,
             cropped: Arc::default(),
         }
     }
@@ -473,7 +491,7 @@ mod tests {
     fn the_guard_off_lifts_every_bound_but_the_depth() {
         let open = |pdf: Vec<u8>, guard| Document::open_shared(Arc::new(pdf), guard);
         let limit = "pdf.limit";
-        let bomb = open(many_entries_pdf(), Guard::On).err().expect("refused");
+        let bomb = open(many_entries_pdf(), Guard::On).expect_err("refused");
         assert_eq!(bomb.code(), limit);
         assert_eq!(refused(&bomb, Guard::On).why, "bomb");
         let opened = open(many_entries_pdf(), Guard::Off).expect("opens");
@@ -497,7 +515,7 @@ mod tests {
             }
         );
         for guard in [Guard::On, Guard::Off] {
-            let deep = open(deep_pdf(), guard).err().expect("refused");
+            let deep = open(deep_pdf(), guard).expect_err("refused");
             assert_eq!(deep.code(), limit, "{guard:?}");
             assert_eq!(refused(&deep, guard).why, "large", "{guard:?}");
         }

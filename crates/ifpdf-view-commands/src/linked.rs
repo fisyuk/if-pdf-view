@@ -12,10 +12,26 @@
 //! ([`Session::write_bounds`]), and Fit gives no more. The bounds come first, and what follows moves
 //! after them.
 //!
+//! Two linked files can be aligned by points: a click in one and a
+//! click in the other make a point whole, the file clicked last stays and the other comes to it
+//! ([`Session::set_point`]). What the points say is [`crate::points`]' to reckon; they live as long as
+//! the two stand as they gave it, which [`Session::telling_links`] looks at after each change. Aligned
+//! files have common limits: the views of all fit, are centered and end by one region, the smallest
+//! about their pages as these lie on each other ([`Session::beside`]).
+//!
+//! Each linked file is shown at an angle of its own, and the links speak
+//! of the pages as they are shown, turned. Three things change the angle of a linked file: a step of it
+//! alone ([`Session::turn_to`]), the points, and Reset Orientation ([`Session::reset_orientation`]).
+//! Each writes the angles, the stands made for them and the points in one go: a run of
+//! [`Session::telling_links`] between two of these would drop the points for good.
+//!
 //! Linked windows show the same inks too: a command that changes which inks a window shows
 //! changes them in the others ([`Session::lead_inks`]). It moves nothing and makes no leader. What an
 //! ink is in its file, its color, kind and place, stays each window's own, as layers do.
 
+use std::collections::HashMap;
+
+use ifpdf_view_document::Tilt;
 use ifpdf_view_extension as wire;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -25,20 +41,35 @@ use crate::Error;
 use crate::extension::{Registrar, Text};
 use crate::history::Spot;
 use crate::inks::Inks;
-use crate::link::{Follow, Links, Place, Stand, follow};
-use crate::registry::{Command, CommandId, NoOutput, NoSettings, Spec};
+use crate::laid::Laid;
+use crate::link::{Follow, Links, ONE_SCALE, Place, Stand, Turned, follow, one_scale};
+use crate::points::{Aligned, Half, Now, Point, Points, SIZE_MOST, Step, Which, stepped};
+use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
 use crate::texts::TextKey;
-use crate::view::{Keep, Orientation, View, Zoom};
-use crate::viewing::{LINK, LINK_ALONE, UNLINK};
+use crate::view::{Beside, Keep, Orientation, View, Zoom};
+use crate::viewing::{LINK, LINK_ALONE, MirrorSettings, UNLINK};
 
-/// The largest difference of two scales that are one kind of zoom's, a part of the scale: beside
-/// it a ratio read off the two windows is off by its rounding alone.
-const ONE_SCALE: f64 = 1e-6;
 /// The least way of a follower, logical pixels: under it only rounding moves.
 const STILL: f64 = 1e-9;
 
 /// The largest shift of a [`LinkPair`] either way, points.
 const SHIFT_MOST: f64 = 1e7;
+
+/// `view.link.point`: what the tool Align by Points runs.
+pub(crate) const LINK_POINT: CommandId = CommandId::new("view.link.point");
+/// `view.link.points`.
+pub const LINK_POINTS: CommandId = CommandId::new("view.link.points");
+/// `view.link.points.clear`.
+pub(crate) const LINK_POINTS_CLEAR: CommandId = CommandId::new("view.link.points.clear");
+/// `view.link.turn`.
+pub(crate) const LINK_TURN: CommandId = CommandId::new("view.link.turn");
+/// `view.link.mirror`.
+pub(crate) const LINK_MIRROR: CommandId = CommandId::new("view.link.mirror");
+
+/// The size of a [`LinkPair`] that gives none.
+fn one_size() -> f64 {
+    1.0
+}
 
 /// How this window's page stands to the other one's, as an extension gives it to `view.link`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -49,12 +80,18 @@ pub struct LinkPair {
     /// Where the other page's top left corner lies on this one, points right and down from its top
     /// left corner.
     pub shift: [f64; 2],
+    /// How much larger the other page is on this one, 0.05 to 20; absent, 1.
+    #[serde(default = "one_size")]
+    pub size: f64,
     /// This window's scale over the other's.
     pub zoom: f64,
     /// Quarter turns clockwise of the other's page, 0 to 3, about its top left corner.
     pub turn: u8,
     /// Whether the other's page is mirrored left to right before it is turned.
     pub mirror: bool,
+    /// How many points tie the two files, as the link tells it; no setting, whatever it is.
+    #[serde(default)]
+    pub points: u8,
 }
 
 impl LinkPair {
@@ -65,6 +102,8 @@ impl LinkPair {
             Some("“zoom” must be above 0")
         } else if self.turn > 3 {
             Some("“turn” must be 0 to 3")
+        } else if !(1.0 / SIZE_MOST..=SIZE_MOST).contains(&self.size) {
+            Some("“size” must be 0.05 to 20")
         } else if !self.shift.into_iter().all(within) {
             Some("“shift” must be at most 10000000 points either way")
         } else {
@@ -72,19 +111,26 @@ impl LinkPair {
         }
     }
 
-    /// The same as a link has it: the two look alike. The pair moves the corner of one shown page to the other's; a link is by the crop boxes, whose
-    /// top left corners lie at `own` and `other` on the two pages shown.
+    /// The same as a link has it: the two look alike. The pair moves the corner of one shown page to
+    /// the other's; a link is by the crop boxes, whose top left corners lie at `own` and `other` on
+    /// the two pages shown.
     fn stand(&self, own: [f64; 2], other: [f64; 2]) -> Stand {
         let mirrored = if self.mirror {
             Orientation::UPRIGHT.mirror()
         } else {
             Orientation::UPRIGHT
         };
-        let turn = mirrored.turned((self.turn % 4) as i8);
+        let pages = Laid {
+            size: self.size,
+            turn: mirrored.turned((self.turn % 4) as i8),
+            shift: self.shift,
+        };
+        let Laid { size, turn, shift } = pages.on_crops(own, other);
         Stand {
             page: self.page,
             turn,
-            shift: shift_between(self.shift, turn, own, other, -1.0),
+            shift,
+            size,
             zoom: self.zoom,
             look: turn.undone(),
         }
@@ -199,54 +245,300 @@ impl Command for Alone {
     }
 }
 
+/// The settings of `view.link.points`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PointsSettings {
+    /// Whether the tool is in hand; absent, the other way, but with `snap`, which alone puts nothing in
+    /// hand or away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<bool>,
+    /// Whether a point snaps to a line, a corner or a page box near it: for every window, and kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snap: Option<bool>,
+}
+
+/// `view.link.points`: the tool that aligns linked files by points, in hand or away.
+struct AlignByPoints;
+
+impl Command for AlignByPoints {
+    type Settings = PointsSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(LINK_POINTS).menu(MenuPlace::new(MenuId::Window, 1, 6))
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: PointsSettings) -> Result<NoOutput, Error> {
+        let window = cx.window().ok_or_else(|| no_window(LINK_POINTS))?;
+        if let Some(snap) = settings.snap {
+            (cx.session()).set_application(|arrangement| arrangement.points_snap = snap);
+        }
+        if settings.on.is_some() || settings.snap.is_none() {
+            cx.session().take_points(window, settings.on)?;
+        }
+        Ok(NoOutput {})
+    }
+
+    fn checked(&self, session: &Session, window: WindowId) -> Option<bool> {
+        Some(session.tool(window) == Some(LINK_POINTS.as_str()))
+    }
+}
+
+/// Which of the two points of a pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Letter {
+    A,
+    B,
+}
+
+/// The settings of `view.link.point`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PointSettings {
+    /// The whole point to move; absent, a click sets one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub letter: Option<Letter>,
+    /// The page shown, from 1.
+    pub page: usize,
+    /// The place, points right and down from the top left corner of the crop box.
+    pub at: [f64; 2],
+    /// How far off the place can be, points.
+    pub error: f64,
+}
+
+/// `view.link.point`: a place of this file, to be brought onto the same place of the other one.
+struct SetPoint;
+
+impl Command for SetPoint {
+    type Settings = PointSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(LINK_POINT)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: PointSettings) -> Result<NoOutput, Error> {
+        let PointSettings { at, error, .. } = settings;
+        if !(at.iter().all(|along| along.is_finite()) && error.is_finite() && error >= 0.0) {
+            return Err(Error::new("command.settings")
+                .arg("id", LINK_POINT.as_str())
+                .arg("reason", "“at” must be numbers and “error” 0 or above"));
+        }
+        if let Some(window) = cx.window() {
+            let at = Point { at, error };
+            cx.session()
+                .set_point(window, settings.letter, settings.page, at);
+        }
+        Ok(NoOutput {})
+    }
+}
+
+/// The settings of `view.link.points.clear`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ClearPointsSettings {
+    /// Only a point set in one file and in no other yet; absent, the whole points too.
+    #[serde(default)]
+    pub half: Option<bool>,
+}
+
+/// `view.link.points.clear`: the points this file shows go, and the place they gave.
+struct ClearPoints;
+
+impl Command for ClearPoints {
+    type Settings = ClearPointsSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(LINK_POINTS_CLEAR)
+    }
+
+    fn run(
+        &self,
+        cx: &mut RunContext<'_>,
+        settings: ClearPointsSettings,
+    ) -> Result<NoOutput, Error> {
+        if let Some(window) = cx.window() {
+            (cx.session()).clear_points(window, settings.half.unwrap_or(false));
+        }
+        Ok(NoOutput {})
+    }
+}
+
+/// The settings of `view.link.turn`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TurnSettings {
+    /// 1, a quarter turn clockwise, or -1, one counterclockwise.
+    pub quarters: i8,
+}
+
+/// `view.link.turn`: this file alone, the ones linked with it stay.
+struct Turn;
+
+impl Command for Turn {
+    type Settings = TurnSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(LINK_TURN)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: TurnSettings) -> Result<NoOutput, Error> {
+        if settings.quarters.unsigned_abs() != 1 {
+            return Err(Error::new("command.settings")
+                .arg("id", LINK_TURN.as_str())
+                .arg("reason", "“quarters” must be 1 or -1"));
+        }
+        if let Some(window) = cx.window() {
+            (cx.session()).step_alone(window, Step::Quarters(settings.quarters));
+        }
+        Ok(NoOutput {})
+    }
+}
+
+/// `view.link.mirror`: this file alone, the ones linked with it stay.
+struct Mirror;
+
+impl Command for Mirror {
+    type Settings = MirrorSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(LINK_MIRROR)
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: MirrorSettings) -> Result<NoOutput, Error> {
+        if let Some(window) = cx.window() {
+            let shown = (cx.session().views.get(&window)).map(|view| view.orientation.mirrored());
+            if settings.mirrored.is_none() || settings.mirrored != shown {
+                cx.session().step_alone(window, Step::Mirror);
+            }
+        }
+        Ok(NoOutput {})
+    }
+}
+
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(Link)?;
     r.command(Unlink)?;
-    r.command(Alone)
+    r.command(Alone)?;
+    r.command(AlignByPoints)?;
+    r.command(SetPoint)?;
+    r.command(ClearPoints)?;
+    r.command(Turn)?;
+    r.command(Mirror)
+}
+
+/// A point as the tool draws it: its place told from the crop box's corner of the page shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Shown {
+    pub letter: Letter,
+    pub at: [f64; 2],
+    pub whole: bool,
+}
+
+/// A point set in one file alone, as another file linked with it tells of it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HalfTold {
+    /// The one it is going to be.
+    pub letter: Letter,
+    /// Set in this file.
+    pub here: bool,
+}
+
+/// What the strip of the tool tells of a file.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Told {
+    /// The half point, and whether the last click lay too near to point A.
+    pub half: Option<(HalfTold, bool)>,
+    /// The whole points the page shows, the file earlier in the row first.
+    pub points: Option<Points<WindowId>>,
+}
+
+/// Who leads once the stand of a pair is written.
+#[derive(Clone, Copy)]
+enum Led {
+    /// The other one, and the last leader stays.
+    Other,
+    /// The other one, also along an axis on which its page fits; nobody follows but this one.
+    Whole,
+    /// This one of the two, from now on the last leader.
+    By(WindowId),
 }
 
 /// The session's linked windows.
 #[derive(Default)]
 pub(crate) struct Linked {
     pub(super) links: Links<WindowId>,
+    /// The points by which linked files are aligned.
+    pub(super) points: Aligned<WindowId>,
+    /// What each file that moves alone showed when it was left: by this it counts in the limits it
+    /// has in common with others.
+    left: Vec<(WindowId, Spread)>,
     /// The steps going on: above 0 no move leads.
     steps: usize,
     /// A change goes on that ends by telling of the links ([`Session::telling_links`]).
     telling: bool,
     /// The tabs that came into a pane beside others and are not linked there yet.
     pub(super) joins: Vec<WindowId>,
+    /// Those that left their pane before they were linked, or were opened in none: linked where the
+    /// pane is given back to them.
+    pub(super) owed: Vec<WindowId>,
     /// The window whose inks the others took last, until it has composed them itself or a window
     /// leads.
     pub(super) inked: Option<WindowId>,
 }
 
-/// `shift` of a pair turned by `turn`, from the crop boxes' corners to the shown pages' (`way` 1) or
-/// back (`way` −1): the crop boxes stand at `own` and `other` on their pages, and the pair turns and
-/// mirrors the other page about its corner before it moves it.
-pub(super) fn shift_between(
-    shift: [f64; 2],
-    turn: Orientation,
-    own: [f64; 2],
-    other: [f64; 2],
-    way: f64,
-) -> [f64; 2] {
-    let turned = turn.way(other);
-    let [x, y] = [own[0] - turned[0], own[1] - turned[1]];
-    [shift[0] + way * x, shift[1] + way * y]
+/// What a view shows whole: its page, and the stage told from the crop box's corner; none with Simulate
+/// Seamless Print, where the frame is centered and not the page. And the angle it shows it at.
+#[derive(Clone, Copy, Debug)]
+struct Spread {
+    page: usize,
+    stage: Option<[f64; 4]>,
+    tilt: Tilt,
+}
+
+/// The angle the file `of` counts as shown at in its link: one that moves alone, that at which it was
+/// `left`.
+fn tilt_of(
+    links: &Links<WindowId>,
+    left: &[(WindowId, Spread)],
+    views: &HashMap<WindowId, View>,
+    of: WindowId,
+) -> Tilt {
+    let was = (left.iter()).find(|(left, _)| *left == of && links.alone(of));
+    match was {
+        Some((_, was)) => was.tilt,
+        None => views.get(&of).map_or(Tilt::NONE, View::tilt),
+    }
+}
+
+/// The views a change of the limits is for ([`Session::write_bounds`]).
+#[derive(Default)]
+struct Others {
+    windows: Vec<WindowId>,
+    /// Those of them whose region in common with aligned files is another one, or gone.
+    laid: Vec<WindowId>,
 }
 
 /// A pixel of the comparison of two pages, at 300 ppi, in points.
 const PIXEL: f64 = 0.24;
 
 /// `stand` as the interface of extensions has it: by the corners of the shown pages, on which the
-/// crop boxes stand at `own` and `other`.
-fn wire_pair(stand: &Stand, own: [f64; 2], other: [f64; 2]) -> wire::LinkPair {
+/// crop boxes stand at `own` and `other`; `points` tie the two files.
+fn wire_pair(stand: &Stand, own: [f64; 2], other: [f64; 2], points: u8) -> wire::LinkPair {
+    let Laid { size, turn, shift } = stand.laid().on_pages(own, other);
     wire::LinkPair {
         page: stand.page,
-        shift: shift_between(stand.shift, stand.turn, own, other, 1.0),
+        shift,
+        size,
         zoom: stand.zoom,
-        turn: stand.turn.turns(),
-        mirror: stand.turn.mirrored(),
+        turn: turn.turns(),
+        mirror: turn.mirrored(),
+        points,
     }
 }
 
@@ -256,18 +548,13 @@ pub(super) fn name_of(names: &[(WindowId, String)], window: WindowId) -> String 
     named.map_or_else(String::new, |(_, name)| name.clone())
 }
 
-/// Whether two scales are one: within `part` of the second.
-fn one_scale(a: f64, b: f64, part: f64) -> bool {
-    (a - b).abs() <= part * b
-}
-
 impl View {
     /// Where the view stands, for a link; none without a document. A page that cannot be read has
     /// no size: it stands at its corner and nothing moves it. Its points are from the crop box's
     /// corner, so that two windows show one place whichever area each of them shows.
     pub(super) fn place(&self) -> Option<Place> {
         self.document?;
-        let middle = self.stage().map(|[left, top, right, bottom]| {
+        let middle = self.bounds().map(|[left, top, right, bottom]| {
             [f64::midpoint(left, right), f64::midpoint(top, bottom)]
         });
         let [across, down] = self.moves();
@@ -282,6 +569,21 @@ impl View {
             } else {
                 [across, down]
             },
+        })
+    }
+
+    /// What the view shows whole; none without a page's size.
+    fn spread(&self) -> Option<Spread> {
+        let stage = self.stage()?;
+        let told = |[left, top, right, bottom]: [f64; 4]| {
+            let ([left, top], [right, bottom]) =
+                (self.told([left, top]), self.told([right, bottom]));
+            [left, top, right, bottom]
+        };
+        Some(Spread {
+            page: self.page,
+            stage: self.repetition().is_none().then(|| told(stage)),
+            tilt: self.tilt(),
         })
     }
 
@@ -440,30 +742,109 @@ impl Session {
         fits.reduce(f64::min)
     }
 
-    /// Gives each view its bound ([`Session::bound`]). Whose is another one now: nothing is laid out
-    /// by it yet, and no later call tells of it.
-    fn write_bounds(&mut self) -> Vec<WindowId> {
-        let bounds = self.windows.iter();
-        let bounds: Vec<_> = bounds
-            .map(|window| (*window, self.bound(*window)))
-            .collect();
+    /// The region the file `window` has in common with those aligned with it by points, on
+    /// its page: the smallest about its stage and theirs, laid on it by how the two stand. A page that
+    /// does not stand beside the one shown counts nothing; one that repeats leaves no region.
+    fn beside(&self, window: WindowId) -> Option<Beside> {
+        let Linked {
+            links,
+            points,
+            left,
+            ..
+        } = &self.linked;
+        let view = self.views.get(&window)?;
+        let (own, size) = (view.spread()?, view.size?);
+        let (mut of, mut alone) = (own.stage?, true);
+        let tilt = |of| tilt_of(links, left, &self.views, of);
+        for other in points.reached(window, links, tilt).into_iter().skip(1) {
+            let was = left.iter().find(|(left, _)| *left == other);
+            let shows = match links.alone(other) {
+                true => was.map(|(_, was)| *was),
+                false => self.views.get(&other).and_then(View::spread),
+            };
+            let Some((shows, stand)) = shows.zip(links.between(window, other)) else {
+                continue;
+            };
+            if !stand.pairs(own.page, shows.page) {
+                continue;
+            }
+            let [left, top, right, bottom] = stand.laid().over(shows.stage?);
+            of = [
+                of[0].min(left),
+                of[1].min(top),
+                of[2].max(right),
+                of[3].max(bottom),
+            ];
+            alone = false;
+        }
+        let ([left, top], [right, bottom]) =
+            (view.untold([of[0], of[1]]), view.untold([of[2], of[3]]));
+        (!alone).then_some(Beside {
+            page: own.page,
+            size,
+            of: [left, top, right, bottom],
+        })
+    }
+
+    /// Gives each view the region it has in common with aligned files ([`Session::beside`]), the tab
+    /// Differences that of its second file. One that moves alone keeps its own.
+    fn write_beside(&mut self) -> Vec<WindowId> {
         let mut others = Vec::new();
-        for (window, bound) in bounds {
-            if let Some(view) = self.views.get_mut(&window)
-                && view.fit_most != bound
-            {
-                view.fit_most = bound;
+        for window in self.windows.clone() {
+            let file = self.compared_file(window);
+            let Linked { links, points, .. } = &self.linked;
+            let tilt = |of| self.tilt(of);
+            if links.alone(file) && points.reached(file, links, tilt).len() > 1 {
+                continue;
+            }
+            let beside = self.beside(file);
+            let Some(view) = self.views.get_mut(&window) else {
+                continue;
+            };
+            let same = match (&view.beside, &beside) {
+                (Some(was), Some(now)) => was.is(now),
+                (was, now) => was.is_none() && now.is_none(),
+            };
+            if !same {
+                view.beside = beside;
                 others.push(window);
             }
         }
         others
     }
 
-    /// Lays out each of `windows` at Fit to which Fit gives another scale now.
-    fn fit_again(&mut self, windows: &[WindowId]) {
-        for window in windows {
+    /// Gives each view its region in common with aligned files, then its bound ([`Session::bound`]),
+    /// which goes by it. Whose is another one now: nothing is laid out by it yet, and no later call
+    /// tells of it.
+    fn write_bounds(&mut self) -> Others {
+        let laid = self.write_beside();
+        let bounds = self.windows.iter();
+        let bounds: Vec<_> = bounds
+            .map(|window| (*window, self.bound(*window)))
+            .collect();
+        let mut windows = laid.clone();
+        for (window, bound) in bounds {
+            if let Some(view) = self.views.get_mut(&window)
+                && view.fit_most != bound
+            {
+                view.fit_most = bound;
+                if !windows.contains(&window) {
+                    windows.push(window);
+                }
+            }
+        }
+        Others { windows, laid }
+    }
+
+    /// Lays out each of `others` at Fit to which Fit gives another scale now, or that has another
+    /// region in common with aligned files: of one scale too, for its middle is elsewhere.
+    fn fit_again(&mut self, others: &Others) {
+        for window in &others.windows {
+            let laid = others.laid.contains(window);
             self.with_view(*window, |view| {
-                if view.fits_anew() {
+                if laid {
+                    view.lay_by_bounds();
+                } else if view.fits_anew() {
                     view.relayout(Keep::Place);
                 }
             });
@@ -476,7 +857,7 @@ impl Session {
     pub(super) fn fit_panes(&mut self, by: Option<WindowId>) {
         let others = self.write_bounds();
         self.fit_again(&others);
-        self.fit_moves(&others, by);
+        self.fit_moves(&others.windows, by);
     }
 
     /// Moves what is linked with `others`, whose bounds changed: by `by`, else by the one that leads
@@ -511,12 +892,18 @@ impl Session {
     }
 
     /// The bounds where nothing is to move: a view at Fit to which Fit gives another scale
-    /// now keeps its scale as a plain one.
+    /// now keeps its scale as a plain one. Only one whose region in common with aligned files is another
+    /// one, or gone, is laid out by what it has now.
     fn hold_scales(&mut self) {
-        for window in self.write_bounds() {
+        let others = self.write_bounds();
+        for window in others.windows {
+            let laid = others.laid.contains(&window);
             self.with_view(window, |view| {
                 if view.fits_anew() {
                     view.zoom = Zoom::Scale(view.scale);
+                }
+                if laid {
+                    view.lay_by_bounds();
                 }
             });
         }
@@ -614,14 +1001,14 @@ impl Session {
 
     /// [`Session::sized_anew`] with the bounds written, which are other ones for `others`: these are
     /// laid out first, for a bound can hold the scale or change it.
-    fn sized_by(&mut self, window: WindowId, scale: f64, others: &[WindowId]) {
+    fn sized_by(&mut self, window: WindowId, scale: f64, others: &Others) {
         self.fit_again(others);
         let zoomed = (self.views.get(&window)).is_some_and(|view| view.scale != scale);
         let led_last = self.linked.links.leader(window) == Some(window);
         if zoomed && (led_last || !self.pulls_off(window)) {
             self.lead(window, false);
         } else {
-            self.fit_moves(others, None);
+            self.fit_moves(&others.windows, None);
             self.follow_last(window);
         }
     }
@@ -660,6 +1047,10 @@ impl Session {
             && let Some(stand) = links.between(window, leader)
         {
             self.move_follower(window, leader, &stand, false, false);
+            // It may have come to its page only now.
+            if !self.linked.points.is_empty() {
+                self.fit_panes(None);
+            }
         }
     }
 
@@ -671,7 +1062,7 @@ impl Session {
         self.treat(window);
         if let Some(before) = before {
             let others = self.write_bounds();
-            if !others.is_empty() || self.spot(window).as_ref() != Some(&before) {
+            if !others.windows.is_empty() || self.spot(window).as_ref() != Some(&before) {
                 self.sized_by(window, before.scale, &others);
             }
         }
@@ -707,11 +1098,26 @@ impl Session {
         })
     }
 
-    /// How `own` stands to `other` as the two are on the screen.
-    fn stand_read(&self, own: WindowId, other: WindowId) -> Option<Stand> {
+    /// Whether a place of the one is the same place of the other: two views of one document at one angle.
+    fn one_place(&self, a: WindowId, b: WindowId) -> bool {
+        self.one_document(a, b) && self.tilt(a) == self.tilt(b)
+    }
+
+    /// How `own` stands to `other` as the two are on the screen; where it stood by `was`, with
+    /// the size it had. Two views of one document aligned by points, turned to each other by the points
+    /// of either, or shown at two angles, are read as two documents.
+    fn stand_read(&self, own: WindowId, other: WindowId, was: Option<&Stand>) -> Option<Stand> {
         let place = |window| self.views.get(&window)?.place();
-        let one = self.one_document(own, other);
-        Some(Stand::read(&place(own)?, &place(other)?, one))
+        let points = &self.linked.points;
+        let turned = was.is_some_and(|was| was.turn != Orientation::UPRIGHT)
+            && (points.with_another(own, other) || points.with_another(other, own));
+        let aligned = turned || points.between(own, other).is_some();
+        let one = !aligned && self.one_place(own, other);
+        let (own, other) = (place(own)?, place(other)?);
+        Some(match was {
+            Some(was) => Stand::read_sized(&own, &other, one, was.size),
+            None => Stand::read(&own, &other, one),
+        })
     }
 
     /// Whether a person has set `own` otherwise to `other` than it stood: in another turn, or by over
@@ -738,7 +1144,8 @@ impl Session {
             let mut near = None;
             links.again(window, |by| {
                 near = Some(by);
-                self.stand_read(window, by)
+                let was = before.iter().find(|(other, _)| *other == by);
+                self.stand_read(window, by, was.map(|(_, was)| was))
             });
             let was = before.iter().find(|(other, _)| near == Some(*other));
             let set = was.is_some_and(|(near, was)| {
@@ -756,11 +1163,24 @@ impl Session {
     /// not of the link.
     pub(super) fn link_available(&self, window: WindowId, id: &str) -> Option<bool> {
         if id == LINK.as_str() {
-            Some(!self.link_partners(window).is_empty())
-        } else {
-            let of_link = [UNLINK, LINK_ALONE].iter().any(|of| of.as_str() == id);
-            of_link.then(|| self.linked(window) && !self.is_differences(window))
+            return Some(!self.link_partners(window).is_empty());
         }
+        let linked = || self.linked(window) && !self.is_differences(window);
+        if id == LINK_POINTS_CLEAR.as_str() {
+            let Linked { links, points, .. } = &self.linked;
+            let some = points.shown(window).is_some() || points.half(window, links).is_some();
+            return Some(linked() && some);
+        }
+        let of_link = [
+            UNLINK,
+            LINK_ALONE,
+            LINK_POINTS,
+            LINK_POINT,
+            LINK_TURN,
+            LINK_MIRROR,
+        ];
+        let of_link = of_link.iter().any(|of| of.as_str() == id);
+        of_link.then(linked)
     }
 
     /// The windows `window` can be linked with, and those it is linked with, in the order they were
@@ -791,8 +1211,7 @@ impl Session {
             }
             return linked;
         }
-        let differences = self.is_differences(window) || self.is_differences(other);
-        let both = window != other && !differences && self.can_link(window) && self.can_link(other);
+        let both = self.linkable(window, other);
         if both && self.linked.links.between(window, other).is_some() {
             self.unlink(other);
         }
@@ -835,7 +1254,7 @@ impl Session {
         other: WindowId,
         pair: Option<Stand>,
     ) -> bool {
-        self.link_led(window, other, pair, false)
+        self.link_led(window, other, pair, Led::Other)
     }
 
     /// Links `window` with `other` as `stand` says and takes it to that one's whole place, also along
@@ -843,7 +1262,13 @@ impl Session {
     /// would stay there. From then on such an axis leads nothing, as in every link. No other window
     /// linked with `other` moves.
     pub(super) fn link_whole(&mut self, window: WindowId, other: WindowId, stand: Stand) -> bool {
-        self.link_led(window, other, Some(stand), true)
+        self.link_led(window, other, Some(stand), Led::Whole)
+    }
+
+    /// Whether the two windows can be linked with each other.
+    fn linkable(&self, window: WindowId, other: WindowId) -> bool {
+        let differences = self.is_differences(window) || self.is_differences(other);
+        window != other && !differences && self.can_link(window) && self.can_link(other)
     }
 
     fn link_led(
@@ -851,10 +1276,9 @@ impl Session {
         window: WindowId,
         other: WindowId,
         pair: Option<Stand>,
-        whole: bool,
+        led: Led,
     ) -> bool {
-        let differences = self.is_differences(window) || self.is_differences(other);
-        if window == other || differences || !self.can_link(window) || !self.can_link(other) {
+        if !self.linkable(window, other) {
             return false;
         }
         self.telling_links(|session| {
@@ -866,24 +1290,30 @@ impl Session {
                 session.stop_blinking_of(window);
             }
             let stand = pair.or_else(|| {
-                let read = || session.stand_read(window, other);
+                let read = || session.stand_read(window, other, None);
                 (!together).then(read).flatten()
             });
             if let Some(stand) = stand {
                 session.linked.links.link(window, other, stand);
             }
-            if let Some(stand) = pair.filter(|_| whole) {
-                session.move_follower(window, other, &stand, true, true);
-            } else if pair.is_some() {
-                session.move_by(other, true);
-            } else {
-                session.note_missing(window);
-                session.note_missing(other);
+            match (pair, led) {
+                (Some(stand), Led::Whole) => {
+                    session.move_follower(window, other, &stand, true, true);
+                }
+                (Some(_), Led::Other) => session.move_by(other, true),
+                (Some(_), Led::By(lead)) => session.lead(lead, true),
+                (None, _) => {
+                    session.note_missing(window);
+                    session.note_missing(other);
+                }
             }
         });
         self.end_differences_unlinked();
         if pair.is_some() {
-            self.fit_panes(Some(other));
+            self.fit_panes(Some(match led {
+                Led::By(lead) => lead,
+                Led::Other | Led::Whole => other,
+            }));
         } else {
             self.hold_scales();
         }
@@ -915,6 +1345,7 @@ impl Session {
         self.stop_blinking_of(window);
         // The person's word holds: a tab that waits to join is not linked in the next round.
         self.linked.joins.retain(|joins| *joins != window);
+        self.linked.owed.retain(|owed| *owed != window);
         self.telling_links(|session| session.linked.links.leave(window));
         self.fit_panes(None);
     }
@@ -940,15 +1371,16 @@ impl Session {
         self.lead_inks(partner, |_| {});
     }
 
-    /// How `comer` is to stand to `partner`: upright on the same page at the same scale, the corners of
-    /// their trim boxes on each other on the page shown, each counted from its own crop box's
-    /// corner, as [`View::told`] counts. With no such page or no boxes, corner on corner.
+    /// How `comer` is to stand to `partner`: turned and mirrored as that one on the same page at the same
+    /// scale, each at its own angle, the corners of their trim boxes on each other on the two pages
+    /// shown, each counted from its own crop box's corner, as [`View::told`] counts. With no such page or
+    /// no boxes, corner on corner.
     fn pair_at(&self, comer: WindowId, partner: WindowId) -> Stand {
         let trim = |window: WindowId, page: usize| {
             let open = self.documents.get(&self.shown_document(window)?)?;
             let boxes = guarded(|| self.render.boxes(&open.document, page)).ok()?;
             let ([x, y], trim) = (boxes.corner(), boxes.trim.rect);
-            Some([trim.left - x, trim.top - y])
+            Some(self.tilt_now(window).turn([trim.left - x, trim.top - y]))
         };
         let page = self.views.get(&partner).map(|view| view.page);
         let corners = page.and_then(|page| trim(comer, page).zip(trim(partner, page)));
@@ -968,11 +1400,681 @@ impl Session {
         let alone = self.linked.links.alone(window);
         let on = on.unwrap_or(!alone);
         self.telling_links(|session| match (alone, on) {
-            (false, true) => session.linked.links.set_alone(window),
+            (false, true) => {
+                let Linked { links, left, .. } = &mut session.linked;
+                left.retain(|(of, _)| *of != window && links.alone(*of));
+                let shows = session.views.get(&window).and_then(View::spread);
+                left.extend(shows.map(|shows| (window, shows)));
+                links.set_alone(window);
+            }
             (true, false) => session.link_again(window),
             _ => {}
         });
         self.hold_scales();
+    }
+
+    /// What `view.link.points` does: the tool comes into the hand of every row that holds a
+    /// file linked with `window`, or gives way to the Hand there; the other way with no `on`.
+    fn take_points(&mut self, window: WindowId, on: Option<bool>) -> Result<(), Error> {
+        let tool = LINK_POINTS.as_str();
+        if on.unwrap_or(self.tool(window) != Some(tool)) {
+            self.pick_tool(window, tool)?;
+            for other in self.linked_with(window) {
+                if self.tool(other) != Some(tool) && self.tool_available(other, tool) {
+                    self.pick_tool(other, tool)?;
+                }
+            }
+            return Ok(());
+        }
+        self.leave_points(window);
+        Ok(())
+    }
+
+    /// The tool of the points gives way to the Hand in every row of the files linked with `window`.
+    pub(super) fn leave_points(&mut self, window: WindowId) {
+        let others = self.linked_with(window);
+        for of in [window].into_iter().chain(others) {
+            if self.tool(of) == Some(LINK_POINTS.as_str()) {
+                _ = self.pick_tool(of, crate::viewing::HAND);
+            }
+        }
+    }
+
+    /// Whether a point of the tool snaps to what is near it: one switch for every window.
+    pub fn points_snap(&self) -> bool {
+        self.start.points_snap
+    }
+
+    /// The whole points the page shown in `window` has (2, 14).
+    fn points_here(&self, window: WindowId) -> Option<Points<WindowId>> {
+        let page = self.views.get(&window)?.page;
+        (self.linked.points.shown(window)).filter(|points| points.pages[0] == page)
+    }
+
+    /// The half point of the files linked with `window`, and the letter it shows: B where the file it is
+    /// in shows an A alone on that page.
+    fn half_shown(&self, window: WindowId) -> Option<(Half<WindowId>, Letter)> {
+        let Linked { links, points, .. } = &self.linked;
+        let half = points.half(window, links)?;
+        let shown = points.shown(half.file);
+        let second = shown.is_some_and(|of| of.pages[0] == half.page && of.b.is_none());
+        Some((half, if second { Letter::B } else { Letter::A }))
+    }
+
+    /// Whether the files linked with `window` have a half point.
+    pub(crate) fn half_point(&self, window: WindowId) -> bool {
+        (self.linked.points.half(window, &self.linked.links)).is_some()
+    }
+
+    /// The points on the page shown in `window`: the whole ones of the pair it shows, then its half one.
+    pub(crate) fn points_shown(&self, window: WindowId) -> Vec<Shown> {
+        let point = |letter, at: Point, whole| Shown {
+            letter,
+            at: self.tilt_now(window).turn(at.at),
+            whole,
+        };
+        let here = self.points_here(window);
+        let a = here.map(|points| point(Letter::A, points.a[0], true));
+        let b = here.and_then(|points| Some(point(Letter::B, points.b?[0], true)));
+        let page = self.views.get(&window).map(|view| view.page);
+        let half = (self.half_shown(window))
+            .filter(|(half, _)| half.file == window && Some(half.page) == page)
+            .map(|(half, letter)| point(letter, half.at, false));
+        a.into_iter().chain(b).chain(half).collect()
+    }
+
+    /// What the strip of the tool tells of `window` (9): of the two files the one earlier in the row
+    /// first.
+    pub(crate) fn points_told(&self, window: WindowId) -> Told {
+        let half = self.half_shown(window);
+        let here = self.points_here(window);
+        // A click here would give these two a third point: they are told as they stand.
+        let full = |half: &Half<WindowId>| {
+            let between = self.linked.points.between(window, half.file);
+            here.is_some()
+                && half.file != window
+                && between.is_some_and(|of| of.b.is_some() && of.pages[1] == half.page)
+        };
+        let points = here.map(
+            |points| match self.later(points.files[0], points.files[1]) {
+                later if later == points.files[0] => points.turned_about(),
+                _ => points,
+            },
+        );
+        Told {
+            half: half.filter(|(half, _)| !full(half)).map(|(half, letter)| {
+                let here = half.file == window;
+                (HalfTold { letter, here }, half.near)
+            }),
+            points,
+        }
+    }
+
+    /// Whether `other` stands in the row of `window` and no pane shows it: X brings it there.
+    pub(crate) fn hidden_behind(&self, window: WindowId, other: WindowId) -> bool {
+        self.tabs(window).contains(&other)
+            && !self.panes(window).contains(&other)
+            && self.shown_tab(window) != Some(other)
+    }
+
+    /// What `view.link.point` does: with no `letter` a click of `window` on its page
+    /// shown, half a point or the half that makes one whole; with one, the move of a whole point the
+    /// file shows.
+    fn set_point(&mut self, window: WindowId, letter: Option<Letter>, page: usize, at: Point) {
+        let shown = self.views.get(&window).map(|view| view.page);
+        if self.link_available(window, LINK_POINT.as_str()) != Some(true)
+            || !self.can_link(window)
+            || shown != Some(page)
+        {
+            return;
+        }
+        // Told of the page as it is shown; kept of the upright one.
+        let at = Point {
+            at: self.tilt_now(window).back().turn(at.at),
+            ..at
+        };
+        self.telling_links(|session| {
+            let Linked { links, points, .. } = &mut session.linked;
+            if let Some(letter) = letter {
+                session.move_point(window, letter, page, at);
+            } else if let Some(half) =
+                (points.half(window, links)).filter(|half| half.file != window)
+            {
+                session.make_whole(window, page, at, half);
+            } else {
+                // No third point of two files: none is begun where every other one has both.
+                let mut others = links.others(window).into_iter();
+                let room = others.any(|other| {
+                    let both = points.between(window, other);
+                    both.is_none_or(|both| both.b.is_none() || both.pages[0] != page)
+                });
+                if room {
+                    let file = window;
+                    points.put_half(
+                        Half {
+                            file,
+                            page,
+                            at,
+                            near: false,
+                        },
+                        links,
+                    );
+                }
+            }
+        });
+    }
+
+    /// The click at `at` in `window` makes `half`, of another file, a point of the two: their A where
+    /// they have none on these pages, else their B.
+    fn make_whole(&mut self, window: WindowId, page: usize, at: Point, half: Half<WindowId>) {
+        let (other, pages) = (half.file, [page, half.page]);
+        let had = self.linked.points.between(window, other);
+        let third = had.is_some_and(|had| had.pages == pages && had.b.is_some());
+        if third || !self.can_link(other) {
+            return;
+        }
+        self.join_again(&[window, other]);
+        let now = self.now(window, other);
+        let Linked { links, points, .. } = &mut self.linked;
+        let Some(link) = links.between(window, other) else {
+            return;
+        };
+        let (files, both) = ([window, other], [at, half.at]);
+        let had = points.between(window, other);
+        let mut points = if let Some(mut had) = had.filter(|had| had.pages == pages) {
+            had.b = Some(both);
+            had
+        } else {
+            let mut first = Points::first(files, pages, both, &link, now.tilts);
+            first.hands = files.map(|file| links.hand(file));
+            // Those of other pages go with this one, and what was before them is kept.
+            if let Some(had) = had {
+                (first.before, first.hands) = (had.before, had.hands);
+                first.tilts_before = had.tilts_before;
+            }
+            first
+        };
+        if points.reckon(&link, now) {
+            self.linked.points.take_half(window, &self.linked.links);
+            self.align(points, at.at);
+        } else {
+            (self.linked.points).refuse_half(window, &self.linked.links);
+        }
+    }
+
+    /// The whole point `letter` that `window` shows goes to `at`; it stays where the two could not
+    /// stand by it.
+    fn move_point(&mut self, window: WindowId, letter: Letter, page: usize, at: Point) {
+        let shown = self.linked.points.shown(window);
+        let Some(shown) = shown.filter(|shown| shown.pages[0] == page) else {
+            return;
+        };
+        let other = shown.files[1];
+        if !self.can_link(other) {
+            return;
+        }
+        self.join_again(&[window, other]);
+        let Linked { links, points, .. } = &self.linked;
+        let both = (points.between(window, other)).zip(links.between(window, other));
+        let Some((mut points, link)) = both else {
+            return;
+        };
+        match (letter, &mut points.b) {
+            (Letter::A, _) => points.a[0] = at,
+            (Letter::B, Some(b)) => b[0] = at,
+            (Letter::B, None) => return,
+        }
+        if points.reckon(&link, self.now(window, other)) {
+            self.align(points, at.at);
+        }
+    }
+
+    /// The angle `of` counts as shown at in its link ([`tilt_of`]).
+    fn tilt(&self, of: WindowId) -> Tilt {
+        tilt_of(&self.linked.links, &self.linked.left, &self.views, of)
+    }
+
+    /// The angle `window` shows its page at, also where it moves alone and was turned since it was left.
+    fn tilt_now(&self, window: WindowId) -> Tilt {
+        self.views.get(&window).map_or(Tilt::NONE, View::tilt)
+    }
+
+    /// The two files as points are reckoned by them.
+    fn now(&self, window: WindowId, other: WindowId) -> Now {
+        Now {
+            tilts: [self.tilt(window), self.tilt(other)],
+            turns: [self.can_turn(window), self.can_turn(other)],
+            second: self.second(window, other),
+        }
+    }
+
+    /// Whether the linked file `of` can be turned with another one: it is led, and its reader draws its
+    /// page at any angle.
+    fn turns_along(&self, of: WindowId) -> bool {
+        self.can_turn(of) && self.can_link(of) && !self.linked.links.alone(of)
+    }
+
+    /// `points`, of the file under the hand and another one, come into force; `at` of the first lies
+    /// under the hand.
+    fn align(&mut self, points: Points<WindowId>, at: [f64; 2]) {
+        let [window, other] = points.files;
+        self.linked.points.put(points);
+        let set = self.stand_by(window, other, points.stand, points.tilts, at);
+        self.linked.links.set_by_hand(set);
+    }
+
+    /// Each of `windows` that moves alone is linked again, as it stands now.
+    fn join_again(&mut self, windows: &[WindowId]) {
+        for window in windows {
+            if self.linked.links.alone(*window) {
+                self.link_alone(*window, Some(false));
+            }
+        }
+    }
+
+    /// `window`, the file under the hand, stands to `other` by `stand` from now on, the two shown at
+    /// `tilts`, and stays, and the other comes (4); which of the two stands anew in the link. A turn, a
+    /// mirror and an angle the second file takes, whichever was clicked: where that is `window`, about its
+    /// point `at`.
+    fn stand_by(
+        &mut self,
+        window: WindowId,
+        other: WindowId,
+        stand: Stand,
+        tilts: [Tilt; 2],
+        at: [f64; 2],
+    ) -> WindowId {
+        let second = self.later(window, other);
+        let keeps = match second == window {
+            true => other,
+            false => window,
+        };
+        let were = self.looks(keeps);
+        let to = self.second(window, other).of(tilts);
+        if to != self.tilt(second) {
+            let beside = match second == window {
+                true => stand,
+                false => stand.inverse(),
+            };
+            let turned = self.turn_second(second, keeps, beside, to, (window, at));
+            self.lead(window, true);
+            self.fit_panes(Some(window));
+            self.turn_places(keeps, &were, &turned);
+            return second;
+        }
+        let Linked { links, points, .. } = &self.linked;
+        let turns = (links.between(window, other)).is_some_and(|now| now.look != stand.look);
+        // A third file aligned with one of the two stays so, and one without points never turns.
+        let [tied, other_tied] =
+            [[window, other], [other, window]].map(|[of, but]| points.with_another(of, but));
+        let own = !tied && (other_tied || turns && keeps == other);
+        if turns
+            && keeps == other
+            && let Some(led) = self.views.get(&other).map(|view| view.orientation)
+        {
+            self.turn_about(window, (led.after(stand.look), to), at);
+        }
+        let set = if own {
+            self.link_led(window, other, Some(stand), Led::By(window));
+            window
+        } else {
+            self.link_led(other, window, Some(stand.inverse()), Led::By(window));
+            other
+        };
+        self.turn_places(keeps, &were, &[window]);
+        set
+    }
+
+    /// The file `second` is shown at the tilt `to` from now on and stands to `keeps` by `stand`, and with
+    /// it turn the files aligned with it by points in force; every other one keeps how it stands to
+    /// `keeps`. Of the files aligned with it one that cannot be turned
+    /// comes to it by their points as the two angles are. `hand`: the file under the hand, and its point
+    /// that stays. Nothing but the turned ones moves, and only as far as it turns; these files.
+    fn turn_second(
+        &mut self,
+        second: WindowId,
+        keeps: WindowId,
+        stand: Stand,
+        to: Tilt,
+        hand: (WindowId, [f64; 2]),
+    ) -> Vec<WindowId> {
+        let Linked { links, points, .. } = &self.linked;
+        let but_keeps = |points: &Points<WindowId>| !points.files.contains(&keeps);
+        let aligned = points.reached_by(second, links, |of| self.tilt(of), but_keeps);
+        let (turn, stay): (Vec<_>, Vec<_>) =
+            (aligned.into_iter()).partition(|of| *of == second || self.turns_along(*of));
+        let swing = to.thousandths() - self.tilt(second).thousandths();
+        let files: Vec<_> = turn.iter().map(|of| (*of, self.tilt(*of))).collect();
+        let turned = links.turning(second, swing, &files);
+        (self.linked.links).turn_together(&turned, Some((keeps, stand)));
+        self.show_turned(&turned, hand, Some(keeps));
+        for of in stay {
+            let now = Now {
+                turns: [false; 2],
+                ..self.now(of, second)
+            };
+            let Linked { links, points, .. } = &mut self.linked;
+            let link = links.between(of, second);
+            if let Some((link, mut points)) = link.zip(points.between(of, second))
+                && points.reckon(&link, now)
+            {
+                self.linked.points.renew(points);
+                self.restand(of, second, points.stand);
+            }
+        }
+        turn
+    }
+
+    /// The member `of` stands to `other` by `stand`, its mark of a hand and its moving alone as they are.
+    fn restand(&mut self, of: WindowId, other: WindowId, stand: Stand) {
+        let tilt = self.tilt(of);
+        let stays = Turned {
+            key: of,
+            quarter: Orientation::UPRIGHT,
+            from: tilt,
+            to: tilt,
+        };
+        (self.linked.links).turn_together(&[stays], Some((other, stand)));
+    }
+
+    /// The views of `turned`, whose stands are made for it already, turn, each with the places of its
+    /// history, and the points between them hold on. `hand`: the file under the hand turns about its point
+    /// by a step of its own. `by`: the looks are those the link has beside this one, else each turns from
+    /// its own.
+    fn show_turned(
+        &mut self,
+        turned: &[Turned<WindowId>],
+        (hand, at): (WindowId, [f64; 2]),
+        by: Option<WindowId>,
+    ) {
+        for of in turned {
+            let links = &self.linked.links;
+            let led = by.and_then(|by| Some((self.views.get(&by)?, links.between(of.key, by)?)));
+            let Some(view) = self.views.get(&of.key) else {
+                continue;
+            };
+            let orientation = match led {
+                Some((led, stand)) => led.orientation.after(stand.look),
+                None => view.orientation.after(of.quarter),
+            };
+            if of.key == hand {
+                self.turn_about(hand, (orientation, of.to), at);
+            } else {
+                self.turn_view(of.key, (orientation, of.to), |_| ());
+            }
+        }
+        let keys: Vec<_> = turned.iter().map(|of| of.key).collect();
+        let Linked {
+            links,
+            points,
+            left,
+            ..
+        } = &mut self.linked;
+        points.turned_together(&keys, links, |of| tilt_of(links, left, &self.views, of));
+    }
+
+    /// Which of the two files is the later one.
+    fn second(&self, window: WindowId, other: WindowId) -> Which {
+        match self.later(window, other) == window {
+            true => Which::Own,
+            false => Which::Other,
+        }
+    }
+
+    /// The later one of two files: in their row, of two windows the one opened later.
+    fn later(&self, one: WindowId, two: WindowId) -> WindowId {
+        let row = self.tabs(one);
+        let order = match row.contains(&two) {
+            true => row,
+            false => &self.windows,
+        };
+        let first = order.iter().find(|window| [one, two].contains(window));
+        if first == Some(&two) { one } else { two }
+    }
+
+    /// How each view that `window` would lead looks beside it.
+    fn looks(&self, window: WindowId) -> Vec<(WindowId, Orientation)> {
+        let led = self.linked.links.led_by(window).into_iter();
+        led.map(|(led, stand)| (led, stand.look)).collect()
+    }
+
+    /// The places kept in the history of each view that looks otherwise beside `keeps` than it did by
+    /// `were` are turned with it, for going back undoes no turn of one file against the others (4). Not
+    /// those of `done`, which have turned already.
+    fn turn_places(
+        &mut self,
+        keeps: WindowId,
+        were: &[(WindowId, Orientation)],
+        done: &[WindowId],
+    ) {
+        for (window, now) in self.looks(keeps) {
+            let was = were.iter().find(|(of, was)| *of == window && *was != now);
+            if let Some((_, was)) = was.filter(|_| !done.contains(&window))
+                && let Some(view) = self.views.get_mut(&window)
+            {
+                view.history.turn(was.undone().after(now), 0);
+            }
+        }
+    }
+
+    /// `window` alone is shown in the orientation and at the tilt `to`, then moved by `f`: no step of its
+    /// history, whose places turn with it.
+    fn turn_view(
+        &mut self,
+        window: WindowId,
+        to: (Orientation, Tilt),
+        f: impl FnOnce(&mut Session),
+    ) {
+        let look = |session: &Session| {
+            let view = session.views.get(&window)?;
+            Some((view.orientation, view.tilt()))
+        };
+        let was = look(self);
+        self.in_one_step(window, |session| {
+            session.turn_linked(window, None, |_, _| to);
+            f(session);
+        });
+        if let Some(((was, from), (now, to))) = was.zip(look(self))
+            && let Some(view) = self.views.get_mut(&window)
+        {
+            let swing = to.thousandths() - from.thousandths();
+            view.history.turn(was.undone().after(now), swing);
+        }
+    }
+
+    /// `window` alone is shown in the orientation and at the tilt `to`, its point `at` of the upright page
+    /// where it was as near as the pan limits let it: a step of its own.
+    fn turn_about(&mut self, window: WindowId, to: (Orientation, Tilt), at: [f64; 2]) {
+        let stands = |session: &Session| {
+            let view = session.views.get(&window)?;
+            view.area_point(view.untold(view.tilt().turn(at)))
+        };
+        let (from, was) = (self.spot(window), stands(self));
+        self.turn_view(window, to, |session| {
+            if let Some(([x, y], [to_x, to_y])) = stands(session).zip(was) {
+                session.pan(window, to_x - x, to_y - y);
+            }
+        });
+        // The place left, turned as those before it are.
+        let from = from.zip(self.spot(window)).map(|(from, here)| {
+            let swing = here.tilt.thousandths() - from.tilt.thousandths();
+            from.turned(from.orientation.undone().after(here.orientation), swing)
+        });
+        self.note_move(window, from);
+    }
+
+    /// What `view.link.points.clear` does (10): the half point of the files linked with `window` goes,
+    /// and, where not `half` alone, the points the file shows: the two stand as before the first one, the
+    /// angle between them that of then, at the angle the first file has now.
+    fn clear_points(&mut self, window: WindowId, half: bool) {
+        if self.is_differences(window) || !self.can_link(window) {
+            return;
+        }
+        self.telling_links(|session| {
+            let Linked { links, points, .. } = &mut session.linked;
+            points.take_half(window, links);
+            let other = points.shown(window).map(|shown| shown.files[1]);
+            let Some(other) = other.filter(|other| !half && session.can_link(*other)) else {
+                return;
+            };
+            session.join_again(&[window, other]);
+            if let Some(shown) = session.linked.points.between(window, other) {
+                session.linked.points.take(shown.files);
+                let first = session.second(other, window);
+                let (stand, tilts) = shown.before_at(first, session.tilt(first.of(shown.files)));
+                session.stand_by(window, other, stand, tilts, shown.a[0].at);
+                (session.linked.links).set_hands(shown.files, shown.hands);
+            }
+        });
+    }
+
+    /// What `view.turn.to` does in a linked file: it alone is turned, to so
+    /// many quarter turns and this tilt under them, as by the buttons beside the field. One that moves
+    /// alone and has no points stays alone.
+    pub(crate) fn turn_to(&mut self, window: WindowId, turns: u8, tilt: Tilt) {
+        let Linked { links, points, .. } = &self.linked;
+        if links.alone(window) && points.shown(window).is_none() {
+            let to = |orientation: Orientation, _| (orientation.at(turns), tilt);
+            self.turn_linked(window, None, to);
+            return;
+        }
+        self.step_alone(window, Step::Angle(turns, tilt));
+    }
+
+    /// `window` alone is turned or mirrored, as the picture stands on the screen, about point A of the
+    /// points it shows, else about the middle of its window; the others stay (18, 19).
+    fn step_alone(&mut self, window: WindowId, step: Step) {
+        if self.link_available(window, LINK_TURN.as_str()) != Some(true) || !self.can_link(window) {
+            return;
+        }
+        self.telling_links(|session| {
+            session.join_again(&[window]);
+            let other = (session.beside_which(window)).filter(|other| session.can_link(*other));
+            if let Some(other) = other {
+                session.join_again(&[other]);
+                session.step_beside(window, other, step);
+            }
+        });
+    }
+
+    /// The file `window` is turned beside: the other one of the points it shows, else the one it would be
+    /// linked again by, else any.
+    fn beside_which(&self, window: WindowId) -> Option<WindowId> {
+        let Linked { links, points, .. } = &self.linked;
+        (points.shown(window).map(|shown| shown.files[1]))
+            .or_else(|| links.near(window))
+            .or_else(|| links.others(window).first().copied())
+    }
+
+    /// How `window` stands to `other` after `step`, its own point of the upright page that stays, and its
+    /// tilt then; the points of the two are written for it.
+    fn step_to(
+        &mut self,
+        window: WindowId,
+        other: WindowId,
+        step: Step,
+    ) -> Option<(Stand, [f64; 2], Tilt)> {
+        let Linked { links, points, .. } = &self.linked;
+        let (points, link) = (points.between(window, other), links.between(window, other)?);
+        let place = |window| self.views.get(&window).and_then(View::place);
+        let (own, led) = (place(window)?, place(other)?);
+        let now = self.now(window, other);
+        let (tilt, to) = (now.tilts[0], step.tilt(now.tilts[0]));
+        let at = points.map_or(tilt.back().turn(own.center), |points| points.a[0].at);
+        let one = points.is_none() && tilt == to && self.one_place(window, other);
+        let looks = [own.orientation, led.orientation];
+        let stand = stepped(&link, looks, tilt, step, at, one);
+        let Some(mut points) = points else {
+            return Some((stand, at, to));
+        };
+        let tilts = [to, now.tilts[1]];
+        points.step(&stand, step, Now { tilts, ..now });
+        self.linked.points.renew(points);
+        Some((points.stand, at, points.tilts[0]))
+    }
+
+    /// `step` of `window` alone beside `other`, which leads from then on.
+    fn step_beside(&mut self, window: WindowId, other: WindowId, step: Step) {
+        let aligned = self.linked.points.between(window, other).is_some();
+        let hand = self.linked.links.hand(window);
+        let were = self.looks(other);
+        let Some((stand, at, to)) = self.step_to(window, other, step) else {
+            return;
+        };
+        let Some(led) = self.views.get(&other).map(|view| view.orientation) else {
+            return;
+        };
+        self.turn_about(window, (led.after(stand.look), to), at);
+        // One that waits for its level is led by nobody, and stands by the link all the same.
+        if !self.link_led(window, other, Some(stand), Led::By(other)) {
+            self.restand(window, other, stand);
+            self.fit_panes(None);
+        }
+        self.turn_places(other, &were, &[window]);
+        // The place stays whose it was; by points it is the person's.
+        if hand || aligned {
+            self.linked.links.set_by_hand(window);
+        }
+    }
+
+    /// What `view.orientation.reset` does: the page upright, and of linked
+    /// files the quarter turns, the side and the mirror with it, as by every command of viewing. Its angle
+    /// goes to 0, and the files tied to it by two points that both hold turn with it; no other one does.
+    /// One that moves alone resets itself. The tab Differences does it for its second file.
+    pub(crate) fn reset_orientation(&mut self, window: WindowId) {
+        let window = self.compared_file(window);
+        if self.linked(window) && !self.linked_alone(window) {
+            if self.refused_waiting(window) {
+                return;
+            }
+            if self.tilt(window) != Tilt::NONE {
+                self.telling_links(|session| session.level(window));
+            }
+            self.orient(window, |_| Orientation::UPRIGHT);
+        } else {
+            self.turn_linked(window, None, |_, _| (Orientation::UPRIGHT, Tilt::NONE));
+        }
+    }
+
+    /// The angle of the linked `window` goes to 0, and the files tied to it turn with it; where one of
+    /// these cannot, its angle alone, as by the field.
+    fn level(&mut self, window: WindowId) {
+        let Some(turns) = self.views.get(&window).map(|view| view.orientation.turns()) else {
+            return;
+        };
+        let step = Step::Angle(turns, Tilt::NONE);
+        let Linked { links, points, .. } = &self.linked;
+        let both = |points: &Points<WindowId>| points.count() == 2;
+        let tied = points.reached_by(window, links, |of| self.tilt(of), both);
+        if tied.len() < 2 || !tied.iter().all(|of| self.turns_along(*of)) {
+            if let Some(other) = self.beside_which(window) {
+                self.join_again(&[other]);
+                self.step_beside(window, other, step);
+            }
+            return;
+        }
+        let files: Vec<_> = tied.iter().map(|of| (*of, self.tilt(*of))).collect();
+        let turned = links.turning(window, -self.tilt(window).thousandths(), &files);
+        // Who does not turn stands to these as to a file turned alone.
+        let others = links.others(window).into_iter();
+        let mut others = others.filter(|other| !tied.contains(other));
+        let shown = self.beside_which(window);
+        let rest = match shown.filter(|shown| !tied.contains(shown)) {
+            Some(shown) => Some(shown),
+            None => others.next(),
+        };
+        let stand = rest.and_then(|rest| Some((rest, self.step_to(window, rest, step)?)));
+        let at = match stand {
+            Some((_, (_, at, _))) => Some(at),
+            None => (self.linked.points.shown(window)).map(|points| points.a[0].at),
+        };
+        let rest = stand.map(|(rest, (stand, ..))| (rest, stand));
+        self.linked.links.turn_together(&turned, rest);
+        self.show_turned(&turned, (window, at.unwrap_or_default()), None);
+        let leads = rest.map(|(rest, _)| rest);
+        let leads = leads.filter(|rest| !self.linked.links.alone(*rest));
+        self.lead(leads.unwrap_or(window), true);
+        self.fit_panes(Some(leads.unwrap_or(window)));
     }
 
     /// Whether `window` is linked with another.
@@ -1006,15 +2108,17 @@ impl Session {
         if self.is_differences(window) {
             return None;
         }
-        let links = &self.linked.links;
+        let Linked { links, points, .. } = &self.linked;
         let others = links.others(window).into_iter();
         let own = self.crop_corner(window);
         let windows: Vec<wire::LinkedWindow> = others
             .filter_map(|other| {
+                let count = points.between(window, other).map_or(0, |of| of.count());
+                let stand = links.between(window, other)?;
                 Some(wire::LinkedWindow {
                     window: other.0,
                     alone: links.alone(other),
-                    pair: wire_pair(&links.between(window, other)?, own, self.crop_corner(other)),
+                    pair: wire_pair(&stand, own, self.crop_corner(other), count),
                 })
             })
             .collect();
@@ -1024,10 +2128,21 @@ impl Session {
         })
     }
 
-    /// Runs `f`, which may change the links or the corner of a crop box a pair is told by, then tells
-    /// the guests of each open window whose link is another now, those that left included. Within
-    /// another such run the outer one tells.
+    /// Runs `f`, which may change the links or the corner of a crop box a pair is told by, lets the
+    /// points go that no longer hold, then tells the guests of each open window whose link
+    /// is another now, those that left included. Within another such run the outer one tells.
     pub(super) fn telling_links<T>(&mut self, f: impl FnOnce(&mut Session) -> T) -> T {
+        let f = |session: &mut Session| {
+            let done = f(session);
+            let Linked {
+                links,
+                points,
+                left,
+                ..
+            } = &mut session.linked;
+            points.keep_true(links, |of| tilt_of(links, left, &session.views, of));
+            done
+        };
         if self.linked.telling {
             return f(self);
         }

@@ -73,6 +73,7 @@ impl Guest for Dxf {
                     from_pdf: false,
                     lines: true,
                 },
+                turns: false,
             }],
             commands: vec![
                 CommandDecl {

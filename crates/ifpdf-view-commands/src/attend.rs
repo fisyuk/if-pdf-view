@@ -105,6 +105,28 @@ pub trait Attendant: Send {
         None
     }
 
+    /// Whether its work in `window`, a window made of parts ([`crate::Registrar::middle`]), is put away
+    /// and the window may go. Asked when the window is to close, the program to end or an update to take its
+    /// place, after the questions there are; a window of View's own, with a document or without, is not
+    /// asked about.
+    ///
+    /// While it answers [`Closing::Wait`] nothing goes on, with no limit of time, and it hears
+    /// [`News::Closing`] once at each try of the person's. It puts its draft away then, says meanwhile
+    /// in the window what it waits for, and answers [`Closing::Go`] from then on: what was asked for
+    /// goes on by itself. So `Wait` is right only while something is really not put away: a log-out of
+    /// macOS is called off by it and does not resume, and only the program itself ends after its `Go`.
+    ///
+    /// A draft that cannot be put away, as on a full disk: say why in the window, call
+    /// [`Attending::stay`], and answer `Go` until the draft changes again. This try leaves the window
+    /// open with the reason in it, and the next one closes it, the draft given up. What only goes on
+    /// with `Wait` locks the person in.
+    ///
+    /// Asked often, as [`Attendant::unsaved`] is, and by the same rules: it answers from what is known,
+    /// and one that is off, stopped or panics holds nothing.
+    fn closing(&self, _window: WindowId) -> Closing {
+        Closing::Go
+    }
+
     /// What the person did with a picture of its extension ([`crate::Content::Picture`]), at once,
     /// between two polls. The command answered runs in that window as a pressed button's does.
     fn picture(&mut self, _cx: &mut Attending<'_>, _act: PictureAct<'_>) -> Option<Invocation> {
@@ -127,6 +149,15 @@ pub struct Turn {
     pub busy: bool,
     /// The bytes its state holds, as far as it counts them.
     pub held: u64,
+}
+
+/// Whether a window made of parts may go ([`Attendant::closing`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Closing {
+    #[default]
+    Go,
+    /// Something is not put away yet.
+    Wait,
 }
 
 /// What an attendant is told: what happened. The session tells what is: the document of an
@@ -200,6 +231,11 @@ pub enum News {
         window: WindowId,
         document: DocumentId,
         answer: Answer,
+    },
+    /// The person closes the window, or ends the program, and it is waited for what this attendant has
+    /// not put away ([`Attendant::closing`]). Told at once, between two polls too, and at each try anew.
+    Closing {
+        window: WindowId,
     },
     /// A panel of its extension opened its own window, or closed it, whoever asked: a close comes before
     /// the [`News::Closed`] of the same window and before [`News::Off`].
@@ -318,6 +354,7 @@ impl News {
             | News::Inks { window }
             | News::Simulation { window }
             | News::Unsaved { window, .. }
+            | News::Closing { window }
             | News::PanelWindow { window, .. }
             | News::Focused { window }
             | News::Stopped { window } => Some(*window),
@@ -367,6 +404,7 @@ pub struct Attending<'a> {
     said: Vec<(WindowId, Said)>,
     held: Vec<(DocumentId, Vec<PathBuf>)>,
     over: Vec<(WindowId, DocumentId, PathBuf)>,
+    opened: Vec<PathBuf>,
 }
 
 /// What an attendant does with a window's message, in the order it does.
@@ -411,6 +449,10 @@ impl Attending<'_> {
     /// The save it was asked for ([`Answer::Save`]) does not take place, as where the person closed the
     /// dialog for its file: the document stays, and so does all that was to go with it. Nothing for a
     /// window that no save was asked for in.
+    ///
+    /// Or its draft cannot be put away: after [`News::Closing`] of `window`, and as long as that leaving
+    /// stands, the window stays, and so does the program, whatever [`Attendant::closing`] answers by
+    /// then. Say why in the window.
     pub fn stay(&mut self, window: WindowId) {
         self.said.push((window, Said::Stay));
     }
@@ -455,6 +497,17 @@ impl Attending<'_> {
     /// once the copy is written whole.
     pub fn go_over(&mut self, window: WindowId, document: DocumentId, path: PathBuf) {
         self.over.push((window, document, path));
+    }
+
+    /// The file at `path` is open in the program, or was saved there by it: it goes first in
+    /// File › Open Recent. Say it once for each opening, when the file has really opened; one that
+    /// failed is not said. Its row gives the command of `Window::files` this one path, as a drop of
+    /// the file does, so say only a file that this opens anew: one added to an open job or document
+    /// is not said, for its row would add it to whichever is open by then. Only a file that the
+    /// window takes is listed; another is passed by with a line in the log. A program that shows
+    /// documents has them listed without it.
+    pub fn file_opened(&mut self, path: PathBuf) {
+        self.opened.push(path);
     }
 
     /// Gives a job to View; it runs when `when` allows it, and its end comes to
@@ -632,7 +685,8 @@ struct Seen {
     given: Option<super::simulation::Gift>,
 }
 
-/// What an attendant's part of a step did: its turn answered `changed`, a failure was told.
+/// What an attendant's part of a step did: its turn answered `changed`; a failure or a file opened was
+/// told.
 #[derive(Clone, Copy, Default)]
 struct Did {
     changed: bool,
@@ -686,6 +740,8 @@ pub(super) struct Attendance {
     stays: Vec<WindowId>,
     /// Another drawer stands since the attendants were called last ([`Session::settle_drawers`]).
     owed: bool,
+    /// The windows whose [`News::Closing`] an extension has heard, while that leaving stands.
+    closings: Vec<(WindowId, &'static str)>,
 }
 
 /// What the person answered about the unsaved work on the document of a window, one for a window.
@@ -996,6 +1052,59 @@ impl Session {
         self.attendance.stays.extract_if(.., of).count() > 0
     }
 
+    /// Whether an attendant has something not put away in `window`, or in any ([`Attendant::closing`]);
+    /// never in a window of View's own.
+    pub fn closing_held(&self, window: Option<WindowId>) -> bool {
+        let held = |entry: &Entry| {
+            (self.windows.iter())
+                .filter(|of| window.is_none_or(|window| window == **of))
+                .any(|window| self.holds(entry, *window))
+        };
+        self.middle().is_some() && self.attendance.entries.iter().any(held)
+    }
+
+    fn holds(&self, entry: &Entry, window: WindowId) -> bool {
+        let asked = entry.attendant.as_ref();
+        let asked = asked.filter(|_| entry.told.on && self.attends(entry));
+        asked.is_some_and(|attendant| {
+            let closing = || attendant.closing(window);
+            entry.border.call("attendant.closing", closing).ok() == Some(Closing::Wait)
+        })
+    }
+
+    /// The person leaves `window`, or all of them: [`News::Closing`] to those who hold it, at once.
+    pub fn tell_closing(&mut self, window: Option<WindowId>) {
+        let Some(waker) = self.attendance.waker.clone() else {
+            return;
+        };
+        let windows = window.map_or_else(|| self.windows.clone(), |window| vec![window]);
+        // Out of the session while they read it.
+        let mut entries = std::mem::take(&mut self.attendance.entries);
+        for entry in &mut entries {
+            for window in &windows {
+                if !self.holds(entry, *window) {
+                    continue;
+                }
+                let heard = (*window, entry.border.id);
+                if !self.attendance.closings.contains(&heard) {
+                    self.attendance.closings.push(heard);
+                }
+                let news = News::Closing { window: *window };
+                let call = |attendant: &mut dyn Attendant, cx: &mut Attending<'_>| {
+                    attendant.news(cx, news);
+                };
+                self.attendant_call(entry, "attendant.news", &waker, &mut Did::default(), call);
+            }
+        }
+        self.attendance.entries = entries;
+        waker();
+    }
+
+    /// Nothing is being left any more: a [`Attending::stay`] said from now on is of no leaving.
+    pub fn closing_over(&mut self) {
+        self.attendance.closings.clear();
+    }
+
     /// The documents that were to go and whose place nothing takes any more stay.
     pub(super) fn end_goings(&mut self) {
         self.end_answers(|session, answer| {
@@ -1114,13 +1223,15 @@ impl Session {
             .collect()
     }
 
-    /// The panels of an attendant's extension that are open in their own windows.
+    /// The panels of an attendant's extension that are open in their own windows, or stand in the middle
+    /// of one.
     fn own_windows(&self, entry: &Entry) -> Vec<(WindowId, &'static str)> {
         let own =
             |(_, panel): &&(RowId, &'static str)| self.panel_source(panel) == Some(entry.border.id);
         let of = |(row, panel): &(RowId, &'static str)| Some((self.row_shown(*row)?, *panel));
         (self.panel_windows.iter().filter(own))
             .filter_map(of)
+            .chain(self.middles_of(entry.border.id))
             .collect()
     }
 
@@ -1538,6 +1649,7 @@ impl Session {
             said: Vec::new(),
             held: Vec::new(),
             over: Vec::new(),
+            opened: Vec::new(),
         };
         let answer = (entry.border).call(name, || call(attendant.as_mut(), &mut cx));
         let Attending {
@@ -1545,6 +1657,7 @@ impl Session {
             said,
             held,
             over,
+            opened,
             ..
         } = cx;
         let answer = answer.ok()?;
@@ -1583,7 +1696,11 @@ impl Session {
                     let asked = |answer: &Answered| {
                         answer.window == window && answer.whose.contains(&entry.border.id)
                     };
-                    if self.attendance.answers.iter().any(asked) {
+                    let heard = self
+                        .attendance
+                        .closings
+                        .contains(&(window, entry.border.id));
+                    if heard || self.attendance.answers.iter().any(asked) {
                         self.attendance.stays.push(window);
                     }
                     false
@@ -1601,6 +1718,17 @@ impl Session {
         for (window, document, path) in over {
             self.go_over(window, document, path);
             waker();
+        }
+        for path in opened {
+            let files = self.edges().files.as_ref();
+            if files.is_some_and(|files| files.takes(&path)) {
+                self.opened_recent(Some(&path));
+                did.told = true;
+            } else {
+                // Never the path: no log has one of the list.
+                let extension = path.extension().unwrap_or_default();
+                tracing::info!(?extension, "a file the window does not take is not listed");
+            }
         }
         Some(answer)
     }

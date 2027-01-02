@@ -1,4 +1,5 @@
-//! The strip over the document that tells of its file: a text, a button and a
+//! The strip over the document that tells of its file, and the one that tells of
+//! a profile that is not the file's: a text, a button and a
 //! cross on the bar's ground with its hairline, 32 high and as wide as the document's area. The frame
 //! lays it over the document and moves nothing for it. It takes the pointer only on itself and never
 //! the focus by itself; a screen reader hears its text as it comes or changes. Where the width is short
@@ -31,14 +32,25 @@ const BUTTON: f64 = look::size::BUTTON;
 /// The width of the hairline under the strip.
 const LINE: f64 = look::size::LINE.get();
 
+/// Which of the two strips it is: one stands at a time, each a widget of its own, so that a button in
+/// hand never changes what it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeOf {
+    /// The document's file.
+    File,
+    /// The profile given in place of the file's own.
+    Profile,
+}
+
 /// What the strip shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NoticeShown {
+    pub of: NoticeOf,
     pub text: String,
     pub button: String,
     /// The cross, for a tooltip and a screen reader.
     pub close: String,
-    /// Whether its button acts; gray while a reload runs.
+    /// Whether its button acts; gray while a reload runs, or another profile is being read.
     pub enabled: bool,
 }
 

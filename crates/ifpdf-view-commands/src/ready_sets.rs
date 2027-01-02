@@ -1,66 +1,24 @@
 //! The ready sets of keys beside Standard: each a permanent id,
 //! the message of its name and its entries over Standard. An id, once released, is never renamed or
-//! used for another set: the settings store it.
+//! used for another set: the settings store it. And what the table of the chords is given of what
+//! the registrar holds.
 
-use serde_json::{Map, json};
+use std::sync::Arc;
 
-use crate::keys::{Chord, Key, Mods, Platform};
-use crate::shortcuts::{OwnKeys, RowId};
+use ifpdf_program::ready_set::{At, ReadySet, all, command, not_mac, tool};
+
+use crate::extension::Registrar;
+use crate::keys::{Key, Mods, Platform};
+use crate::layout::Layout;
+use crate::shortcuts::{Declared, Keyed, Shortcuts};
+use crate::{LANGUAGES, Offer};
 
 const PRIMARY: Mods = Mods::PRIMARY;
 const PRIMARY_SHIFT: Mods = Mods::PRIMARY.with(Mods::SHIFT);
 
-/// A row by its id and slot; a slot over 1 that no command and no tool declares is a further row
-/// ([`further_rows`]).
-#[derive(Clone, Copy)]
-enum At {
-    Command(&'static str, u32),
-    /// Show Ink Alone for the ink at a place, its second keys.
-    Ink(u32),
-    Tool(&'static str, u32),
-    Check(&'static str),
-}
-
-struct Entry {
-    at: At,
-    /// The key by its letter or sign, as Standard's.
-    keys: Chord,
-    /// Also on macOS, where some chords are the system's.
-    mac: bool,
-}
-
-/// An entry for every system.
-const fn all(at: At, mods: Mods, key: Key) -> Entry {
-    Entry {
-        at,
-        keys: Chord::new(mods, key),
-        mac: true,
-    }
-}
-
-/// An entry for Windows and Linux.
-const fn not_mac(at: At, mods: Mods, key: Key) -> Entry {
-    Entry {
-        at,
-        keys: Chord::new(mods, key),
-        mac: false,
-    }
-}
-
-const fn command(id: &'static str) -> At {
-    At::Command(id, 1)
-}
-
-const fn tool(id: &'static str) -> At {
-    At::Tool(id, 1)
-}
-
-/// A ready set.
-pub(crate) struct ReadySet {
-    pub id: &'static str,
-    /// The message of its name.
-    pub name: &'static str,
-    entries: &'static [Entry],
+/// Show Ink Alone for the ink at `place`.
+const fn ink(place: u32) -> At {
+    At::Place("ink.alone", place)
 }
 
 /// The ready sets after Standard, in the order they are listed.
@@ -78,15 +36,15 @@ pub(crate) static READY_SETS: [ReadySet; 3] = [
             not_mac(command("window.minimize"), PRIMARY_SHIFT, Key::M),
             all(At::Command("view.place.previous", 3), Mods::NONE, Key::F2),
             all(At::Command("view.place.next", 3), Mods::SHIFT, Key::F2),
-            all(At::Ink(1), PRIMARY, Key::Digit1),
-            all(At::Ink(2), PRIMARY, Key::Digit2),
-            all(At::Ink(3), PRIMARY, Key::Digit3),
-            all(At::Ink(4), PRIMARY, Key::Digit4),
-            all(At::Ink(5), PRIMARY, Key::Digit5),
-            all(At::Ink(6), PRIMARY, Key::Digit6),
-            all(At::Ink(7), PRIMARY, Key::Digit7),
-            all(At::Ink(8), PRIMARY, Key::Digit8),
-            all(At::Ink(9), PRIMARY, Key::Digit9),
+            all(ink(1), PRIMARY, Key::Digit1),
+            all(ink(2), PRIMARY, Key::Digit2),
+            all(ink(3), PRIMARY, Key::Digit3),
+            all(ink(4), PRIMARY, Key::Digit4),
+            all(ink(5), PRIMARY, Key::Digit5),
+            all(ink(6), PRIMARY, Key::Digit6),
+            all(ink(7), PRIMARY, Key::Digit7),
+            all(ink(8), PRIMARY, Key::Digit8),
+            all(ink(9), PRIMARY, Key::Digit9),
             all(At::Command("ink.alone.next", 2), PRIMARY, Key::N),
             all(At::Command("repeat.lines", 2), PRIMARY, Key::R),
             all(command("view.turn.clockwise"), PRIMARY_SHIFT, Key::Equal),
@@ -141,59 +99,40 @@ pub(crate) static READY_SETS: [ReadySet; 3] = [
     },
 ];
 
-impl At {
-    fn slot(self) -> u32 {
-        match self {
-            At::Command(_, slot) | At::Tool(_, slot) => slot,
-            At::Ink(_) => 2,
-            At::Check(_) => 1,
-        }
-    }
-
-    fn row(self) -> RowId {
-        let slot = self.slot();
-        match self {
-            At::Command(id, _) => RowId::Command {
-                command: id.to_string(),
-                slot,
-                settings: Map::new(),
-            },
-            At::Ink(place) => RowId::Command {
-                command: crate::INK_ALONE.as_str().to_string(),
-                slot,
-                settings: Map::from_iter([("place".to_string(), json!(place))]),
-            },
-            At::Tool(id, _) => RowId::Tool {
-                tool: id.to_string(),
-                slot,
-            },
-            At::Check(id) => RowId::check(id),
-        }
+/// What the rows of the keys are made of: everything registered.
+pub(crate) fn keyed(registrar: &Registrar) -> Keyed<'_> {
+    // A tool without a chord that a quality control tool holds has no row, nor has one that a command
+    // of its own id stands for.
+    let held = |id: &str| {
+        registrar.registry().at(id).is_some()
+            || (registrar.checks()).any(|(_, check)| check.tool() == Some(id))
+    };
+    Keyed {
+        catalog: registrar.registry(),
+        tools: (registrar.tools())
+            .filter(|(_, tool)| tool.chord.is_some() || !held(tool.id))
+            .map(|(_, tool)| (tool.id, tool.chord))
+            .collect(),
+        checks: (registrar.checks())
+            .map(|(_, check)| check.spec().id)
+            .collect(),
+        undoes: (registrar.undoes().into_iter().flatten())
+            .map(String::as_str)
+            .collect(),
+        ready: &READY_SETS,
+        texts: registrar.text_tables(),
+        languages: &LANGUAGES,
     }
 }
 
-impl ReadySet {
-    /// The set of the id `id`.
-    pub(crate) fn of(id: &str) -> Option<&'static ReadySet> {
-        READY_SETS.iter().find(|set| set.id == id)
-    }
-
-    /// Its entries on `platform`, the keys by their letters and signs.
-    pub(crate) fn entries(&self, platform: Platform) -> impl Iterator<Item = OwnKeys> {
-        let mac = platform == Platform::MacOs;
-        (self.entries.iter())
-            .filter(move |entry| entry.mac || !mac)
-            .map(|entry| OwnKeys {
-                row: entry.at.row(),
-                keys: Some(entry.keys),
-            })
-    }
+/// Standard's keys of what `offer` lists on the US layout, with no session: the help's pages for a
+/// site.
+pub fn standard_shortcuts(registrar: &Registrar, offer: &Offer, platform: Platform) -> Shortcuts {
+    let declared = Arc::new(Declared::of(&keyed(registrar)));
+    let layout = Layout::default();
+    Shortcuts::made(&declared, |id| offer.lists(id), platform, &layout, &[])
 }
 
-/// The rows after the first that the sets ask for, of every system: a command's or a tool's own
-/// further keys.
-pub(crate) fn further_rows() -> impl Iterator<Item = RowId> {
-    (READY_SETS.iter().flat_map(|set| set.entries))
-        .filter(|entry| entry.at.slot() > 1)
-        .map(|entry| entry.at.row())
-}
+#[cfg(test)]
+#[path = "shortcuts_tests.rs"]
+mod tests;

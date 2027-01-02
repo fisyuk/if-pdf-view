@@ -1,6 +1,9 @@
 //! The kinds of [`Content`] said by what they mean: each structure turns into the kind of its name
-//! ([`From`]), so nothing new crosses to View and the JSON is that of the kind. Named through the
-//! module, as `kinds::Row`, for a name like `Row` is easily a program's own.
+//! ([`From`]). Named through the module, as `kinds::Row`, for a name like `Row` is easily a program's own.
+//!
+//! Most are another way to write a kind that stood before them: nothing new crosses to View and the JSON
+//! is that of the kind. Of these it is not so: the kind holds the structure, which has a JSON of its own:
+//! [`Pinned`], [`MainButton`], [`TwoLines`], [`Controls`].
 //!
 //! These may get fields: write one with `..`, over its `Default` or over its `new`, which takes what
 //! the kind cannot be without.
@@ -17,13 +20,17 @@
 //! # assert!(matches!(row, Content::Row { dimmed: true, .. }));
 //! ```
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
-    Content, EntryRow, EntryTabs, Fact, Hover, Invocation, Lead, ShowRow, Takes, Text, TreeItem,
-    Turn,
+    Content, EntryRow, EntryTabs, Fact, Hover, Invocation, Lead, LengthField, PickOption, ShowRow,
+    Takes, Text, TreeItem, Turn,
 };
 
 /// The height of a row of one line in View's own lists.
 const ROW: f64 = 24.0;
+/// That of a row with [`TwoLines`]: two lines of 18 and 3 above and under them.
+const ROW_OF_TWO: f64 = 42.0;
 
 /// [`Content::Row`]: a row of a list.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -319,6 +326,28 @@ pub struct Rows {
     pub id: String,
     pub count: u32,
     pub show: Option<ShowRow>,
+    /// How many lines of words its rows have: one height for all of them.
+    pub lines: RowLines,
+}
+
+/// The height of the rows of a long list ([`Rows`]).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowLines {
+    #[default]
+    One,
+    /// Rows that may have [`TwoLines`]: in a list of [`RowLines::One`] those stop the extension.
+    Two,
+}
+
+impl RowLines {
+    /// The height in [`Content::Rows`].
+    pub fn height(self) -> f64 {
+        match self {
+            RowLines::One => ROW,
+            RowLines::Two => ROW_OF_TWO,
+        }
+    }
 }
 
 impl Rows {
@@ -327,6 +356,7 @@ impl Rows {
             id: id.into(),
             count,
             show: None,
+            lines: RowLines::default(),
         }
     }
 }
@@ -336,9 +366,116 @@ impl From<Rows> for Content {
         Content::Rows {
             id: rows.id,
             count: rows.count,
-            height: ROW,
+            height: rows.lines.height(),
             show: rows.show,
         }
+    }
+}
+
+/// [`Content::Pinned`]: a panel whose list scrolls between a head and a foot that stay. It is the whole
+/// answer for a panel at [`PanelPlace::Drawer`](crate::PanelPlace::Drawer),
+/// [`Source`](crate::PanelPlace::Source) or [`Work`](crate::PanelPlace::Work); anywhere else, or inside
+/// other content, it stops the extension.
+///
+/// The head and the foot are as high as what is in them, the head at most half of the column and the foot
+/// at most half of what the head leaves; what is higher scrolls within itself.
+///
+/// Give the head and the foot the same number of items each time, a button off rather than gone: with
+/// another number they go to their top. And answer with this kind always, for a panel that turns from it
+/// into a [`Content::List`] or back is built anew, with what was half typed in it lost.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Pinned {
+    /// What stays over the list, under the title of the panel: a total, a filter, a switch. In a column of
+    /// tabs the panel has no title line, and the head begins right under the tabs.
+    pub head: Vec<Content>,
+    /// What scrolls, as the items of a [`Content::List`]: a long list ([`Rows`]) alone or among them, a
+    /// short one, or words where there is nothing to list.
+    pub body: Vec<Content>,
+    /// What stays under it, for the most part buttons.
+    pub foot: Vec<Content>,
+}
+
+impl From<Pinned> for Content {
+    fn from(pinned: Pinned) -> Content {
+        Content::Pinned(pinned)
+    }
+}
+
+/// [`Content::TwoLines`]: the name of a row and, under it, a line that says more, in the gray of a second
+/// word; each cut with "…" and whole under a resting pointer. Written over [`TwoLines::new`].
+///
+/// An item of a [`Row`], one a row: two in one, or one anywhere else, stop the extension. It takes the rest of
+/// the line as a [`Content::Label`] does, and the other items stand at the middle of the row. Without `more`
+/// the name stands at the middle of the same height. In a long list ([`Rows`]) the list says
+/// `lines: RowLines::Two`.
+///
+/// Beside it a [`Content::Toggle`] whose label is the same as `name` draws its box alone, a
+/// [`Content::Count`] has its own width and not half of the row, and a [`Content::Note`] is cut and never goes
+/// under the name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TwoLines {
+    pub name: Text,
+    #[serde(default)]
+    pub more: Option<Text>,
+}
+
+impl TwoLines {
+    /// A name with nothing under it.
+    pub fn new(name: Text) -> TwoLines {
+        TwoLines { name, more: None }
+    }
+}
+
+impl From<TwoLines> for Content {
+    fn from(lines: TwoLines) -> Content {
+        Content::TwoLines(lines)
+    }
+}
+
+/// [`Content::MainButton`]: what one opens the panel for, blue and as wide as the panel's content, or as
+/// wide as its words beside a [`Content::Button`]. The other fields over [`MainButton::new`].
+///
+/// One to a panel: a second one stops the extension, also where it is in a group that is closed. It
+/// is an item of its own, in a panel of any place, in the head or the foot of a [`Pinned`], in a
+/// panel's own window and in a [`Content::Group`]. In a row, a tool's options or the status line it stops
+/// the extension.
+///
+/// (0.56) In all those places it may also be one side of a [`Content::Line`], first or second, whose other
+/// side is a [`Content::Button`]: the two stand side by side from the left, each as wide as its words, or
+/// one under the other, each as wide as the panel's content, where they do not fit. Beside anything else
+/// it stops the extension.
+///
+/// Leave it in the answer with `enabled` off while there is nothing to do or the work is going on:
+/// the label, the tip and `enabled` change in place, and the focus stays on it. Enter in a field of the
+/// panel does not press it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MainButton {
+    pub label: Text,
+    pub run: Invocation,
+    pub enabled: bool,
+    /// Shown under a resting pointer whether it is on or off; a screen reader hears it after the label.
+    #[serde(default)]
+    pub tip: Option<Text>,
+}
+
+impl MainButton {
+    /// One that is on, with no tip.
+    pub fn new(label: Text, run: Invocation) -> MainButton {
+        MainButton {
+            label,
+            run,
+            enabled: true,
+            tip: None,
+        }
+    }
+}
+
+impl From<MainButton> for Content {
+    fn from(button: MainButton) -> Content {
+        Content::MainButton(button)
     }
 }
 
@@ -351,4 +488,137 @@ pub fn nothing(text: Text) -> Content {
 /// cut in between and is whole under a resting pointer.
 pub fn coded(text: Text) -> Content {
     Content::Middle(text)
+}
+
+/// [`Content::Controls`]: controls that belong together, as a comparison and its number, or a language and
+/// a text in it. They stand on one line where all fit whole; else on two, the first alone over the others,
+/// of numbers alone half over half; else each on its own. Only then is a long one cut.
+///
+/// It stands in a panel, by itself, in a [`Content::Group`] or as an item of a [`Row`] of a short list, of a
+/// tree too, where it takes the rest of the line and the row grows with it. In a row of a long list, whose
+/// rows have one height, in a tool's options, in a pop-up, in the status line, in a tab of the Settings
+/// window, or with no control in it, it stops the extension.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Controls {
+    pub controls: Vec<Control>,
+}
+
+/// One of [`Controls`]. Its label is for a screen reader and is not drawn; an empty text alone shows it in
+/// gray.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Control {
+    Pick(Pick),
+    Number(Number),
+    Words(Words),
+}
+
+/// A choice from a list: an option picked runs its own. As wide as its widest option.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pick {
+    pub label: Text,
+    pub options: Vec<PickOption>,
+    /// Which of them is chosen.
+    pub chosen: usize,
+}
+
+impl Pick {
+    pub fn new(label: Text, options: Vec<PickOption>, chosen: usize) -> Pick {
+        Pick {
+            label,
+            options,
+            chosen,
+        }
+    }
+}
+
+/// A number. Enter, and the focus leaving with a typed text, run `run` with what was typed at `key`; a
+/// command of the person's, by a button, a key or a menu, does it too, and comes after it. At `key` is **a
+/// number, or the text itself where it is none**: one View cannot read, one outside `range`, an empty field.
+/// Keep the text and answer with [`Typed::Text`]: the person goes on with it, and until it is a number the
+/// rule is not finished. View tells the person why the field did not take it; the text shown already
+/// runs nothing. The command's schema names both types at `key`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Number {
+    pub label: Text,
+    /// A short word drawn before the field: "C", "from". It is for the eye alone: say it in `label` too.
+    #[serde(default)]
+    pub before: Option<Text>,
+    pub value: Typed,
+    /// Drawn after the field; typed after a number, it is taken off.
+    pub unit: Text,
+    /// The most digits after the point.
+    #[serde(default)]
+    pub decimals: u8,
+    /// The least and the most number, both taken; none below 0 without one.
+    #[serde(default)]
+    pub range: Option<[f64; 2]>,
+    /// The number is a length: as in [`Content::Amount`]. The unit of a number goes out at its key; with a
+    /// text that key is as `run` has it, for the text holds the unit too. The `range` is not read.
+    #[serde(default)]
+    pub length: Option<LengthField>,
+    pub run: Invocation,
+    pub key: String,
+}
+
+impl Number {
+    /// A whole number of no unit.
+    pub fn new(label: Text, value: Typed, key: impl Into<String>, run: Invocation) -> Number {
+        Number {
+            label,
+            before: None,
+            value,
+            unit: Text::Plain(String::new()),
+            decimals: 0,
+            range: None,
+            length: None,
+            run,
+            key: key.into(),
+        }
+    }
+}
+
+/// What the field of a [`Number`] shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Typed {
+    Number(f64),
+    /// The text as the person typed it; "" an empty field.
+    Text(String),
+}
+
+/// Any words, typed or taken from a list: the name of an ink. Enter, and the focus leaving with a typed
+/// text, run `run` with it at `key`, an empty one too, and so does a command of the person's, which comes
+/// after it; a row of the list runs its own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Words {
+    pub label: Text,
+    pub value: Text,
+    /// The list, in groups with a line between two; with none of them a free text, and no arrow.
+    #[serde(default)]
+    pub rows: Vec<Vec<EntryRow>>,
+    pub run: Invocation,
+    pub key: String,
+}
+
+impl Words {
+    /// A free text.
+    pub fn new(label: Text, value: Text, key: impl Into<String>, run: Invocation) -> Words {
+        Words {
+            label,
+            value,
+            rows: Vec::new(),
+            run,
+            key: key.into(),
+        }
+    }
+}
+
+impl From<Controls> for Content {
+    fn from(controls: Controls) -> Content {
+        Content::Controls(controls)
+    }
 }

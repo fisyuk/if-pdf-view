@@ -20,8 +20,8 @@ use crate::Error;
 use crate::WindowId;
 use crate::error::refused_args;
 use crate::extension::{
-    Content, Fact, Hover, Invocation, Lead, Panel, PanelContext, PanelSpec, PanelView, PickOption,
-    Registrar, Text, TreeItem,
+    Content, Ends, Fact, Hover, Invocation, Lead, Panel, PanelContext, PanelSpec, PanelView,
+    PickOption, Registrar, Text, TreeItem,
 };
 use crate::info::{BOXES, InfoState, UNITS};
 use crate::inks::{Inks, ShownKind, ValueSource, percent};
@@ -822,8 +822,11 @@ fn move_ink(ink: &str, to: usize) -> Invocation {
 
 /// Our printer: the layer prints.
 const PRINTER_ICON: Icon = Icon("M7 9V3H17V9M5 9H19V17H5ZM8 14H16V21H8Z");
-/// Our lock: no switch changes the layer.
-const LOCK_ICON: Icon = Icon("M6 11H18V21H6ZM8 11V7C8 3 16 3 16 7V11");
+/// Our lock: no switch changes the layer, and the program fixed a row of the toolbar.
+pub(crate) const LOCK_ICON: Icon = Icon("M6 11H18V21H6ZM8 11V7C8 3 16 3 16 7V11");
+/// Our grip: a row that is dragged, by six dots.
+pub(crate) const GRIP_ICON: Icon =
+    Icon("M9 6H9.1M15 6H15.1M9 12H9.1M15 12H15.1M9 18H9.1M15 18H15.1");
 /// Our ring: one of a set.
 const RING_ICON: Icon = Icon(
     "M12 5C16 5 19 8 19 12C19 16 16 19 12 19C8 19 5 16 5 12C5 8 8 5 12 5ZM12 9C13.7 9 15 10.3 15 \
@@ -1623,6 +1626,7 @@ fn objects(cx: &PanelView<'_>) -> Content {
                 head,
                 items: rows,
                 foot: given.after,
+                ends: Ends::Facts,
             };
         }
     }
@@ -1733,6 +1737,7 @@ fn objects(cx: &PanelView<'_>) -> Content {
         head,
         items: rows,
         foot,
+        ends: Ends::Facts,
     }
 }
 
@@ -2318,7 +2323,7 @@ fn object_properties(
             rows.push(whole_value(label, plain(text.clone())));
         }
     }
-    if let Some((device, _)) = crate::tape::frame(view) {
+    if let Some(device) = view.device() {
         let shown = node
             .corners
             .map(|corner| crate::view::apply(device, corner));
@@ -2668,10 +2673,7 @@ pub(crate) fn nothing_in(document: &Document) -> &'static [&'static str] {
 /// Document, Fonts and Navigator ones are the built-in extensions'.
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     crate::session::objects::register(r)?;
-    r.command(crate::timing::SaveLog)?;
-    r.command(crate::timing::KeepLogs)?;
-    r.command(crate::timing::ShowLog)?;
-    r.command(crate::timing::Report)?;
+    register_log(r)?;
     let panels = [
         Own {
             spec: || PanelSpec::drawer(OBJECTS, OBJECTS_ICON),
@@ -2705,6 +2707,14 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.panel(Box::new(TimingPanel::default()))?;
     r.panel(crate::session::debug::panel())?;
     r.panel(crate::session::quality::panel())
+}
+
+/// Registers the commands of the log.
+pub(crate) fn register_log(r: &mut Registrar) -> Result<(), Error> {
+    r.command(crate::timing::SaveLog)?;
+    r.command(crate::timing::KeepLogs)?;
+    r.command(crate::timing::ShowLog)?;
+    r.command(crate::timing::Report)
 }
 
 /// The Comments drawer: the built-in extension `view.comments`, a guest.
@@ -2960,12 +2970,49 @@ pub(crate) fn lines(texts: &crate::Texts, content: &Content) -> Vec<String> {
                     text(texts, value)
                 ));
             }
-            Content::Button { label, .. } => out.push(format!("{pad}[{}]", text(texts, label))),
+            Content::TwoLines { name, more } => {
+                let more = more.iter().map(|more| format!(" / {}", text(texts, more)));
+                out.push(format!(
+                    "{pad}{}{}",
+                    text(texts, name),
+                    more.collect::<String>()
+                ));
+            }
+            Content::Controls(controls) => {
+                let shown = controls.iter().map(|control| match control {
+                    crate::Control::Pick {
+                        label,
+                        options,
+                        chosen,
+                    } => {
+                        let chosen = options.get(*chosen).map(|one| text(texts, &one.name));
+                        format!("{}: ({})", text(texts, label), chosen.unwrap_or_default())
+                    }
+                    crate::Control::Number {
+                        label, value, unit, ..
+                    } => {
+                        let value = match value {
+                            crate::NumberShown::Number(number) => number.to_string(),
+                            crate::NumberShown::Text(text) => text.clone(),
+                        };
+                        format!("{} [{value}] {}", text(texts, label), text(texts, unit))
+                    }
+                    crate::Control::Words { label, value, .. } => {
+                        format!("{} [{}]", text(texts, label), text(texts, value))
+                    }
+                });
+                out.push(format!("{pad}{}", Vec::from_iter(shown).join(" | ")));
+            }
+            Content::Button { label, .. } | Content::MainButton { label, .. } => {
+                out.push(format!("{pad}[{}]", text(texts, label)));
+            }
             Content::Tool { label, on, .. } => {
                 let pressed = if *on { "(*)" } else { "( )" };
                 out.push(format!("{pad}{pressed} {}", text(texts, label)));
             }
-            Content::Parts { head, items, foot } => {
+            Content::Parts {
+                head, items, foot, ..
+            } => {
                 for item in [head, items, foot].into_iter().flatten() {
                     walk(texts, item, indent, out);
                 }

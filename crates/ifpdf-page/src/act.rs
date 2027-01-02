@@ -9,6 +9,8 @@ use crate::panes::HeadAct;
 pub enum PageAct {
     /// The size of the page's area in logical pixels and the display scale.
     Area { width: f64, height: f64, scale: f64 },
+    /// Where that area's part with nothing laid over it begins, from its top, logical pixels.
+    FreeTop(f64),
     /// A pointer event over the page's area.
     Pointer(PointerEvent),
     /// A widget over the page runs an invocation.

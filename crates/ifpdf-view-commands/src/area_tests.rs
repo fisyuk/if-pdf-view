@@ -442,7 +442,7 @@ fn linked_windows_stand_at_one_user_point() {
     // Mirrored left to right, then turned clockwise by a quarter, y down: x, y to −y, −x.
     // Given to either window, for the corner turned is that of the other.
     let shift = [230.0, 220.0];
-    let pair = json!({ "page": 0, "shift": shift, "zoom": 1.0, "turn": 1, "mirror": true });
+    let pair = json!({ "page": 0, "shift": shift, "size": 1.0, "zoom": 1.0, "turn": 1, "mirror": true, "points": 0 });
     for (own, other, area) in [(one, two, SHEET_CROPS[0]), (two, one, SHEET)] {
         bench.run_in(one, "view.unlink", json!({}));
         stand(&mut bench, other, 8.0, area, [130.0, 110.0]);

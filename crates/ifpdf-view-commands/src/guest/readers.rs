@@ -318,7 +318,7 @@ mod tests {
     use std::thread;
 
     use ifpdf_host::Cancel;
-    use ifpdf_view_document::{Document, FormatError};
+    use ifpdf_view_document::{Document, FormatError, Tilt};
     use ifpdf_view_extension as wire;
 
     use super::*;
@@ -373,6 +373,7 @@ mod tests {
                     extensions: vec!["one".to_string()],
                     starts: Vec::new(),
                     gives: wire::Gives::Pages,
+                    turns: false,
                 }],
                 ..Default::default()
             }
@@ -440,7 +441,7 @@ mod tests {
 
     fn draw(document: &Document) -> Result<Vec<Vec<u8>>, FormatError> {
         let file = document.format().expect("no PDF");
-        file.draw(1, 72, [0, 0, 1, 1], &Cancel::new())
+        file.draw(1, 72, Tilt::NONE, [0, 0, 1, 1], &Cancel::new())
     }
 
     /// the draws of three files at once, five each, take no more instances than

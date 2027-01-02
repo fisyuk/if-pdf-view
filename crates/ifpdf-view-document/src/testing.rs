@@ -650,10 +650,10 @@ pub fn jpeg2000_pdf(count: usize, bytes: usize) -> Vec<u8> {
     objects_pages_pdf("", objects.collect(), &[page])
 }
 
-/// The file with the output intent's `/S` given as `subtype`: header, body, cross-reference
+/// The file with the output intent's `/S` given as `subtype` and its profile as `icc`: header, body, cross-reference
 /// table and trailer (ISO 32000-1, 7.5); the offsets of the table are counted from the bytes
 /// written.
-fn file(subtype: &str) -> Vec<u8> {
+fn file(subtype: &str, icc: &[u8]) -> Vec<u8> {
     let page_1 = b"0 0 0 1 k 10 10 50 50 re f /CS0 cs 1 sc 70 10 50 50 re f \
 BT /F1 12 Tf 10 100 Td (A) Tj ET /CS1 cs 0 0 0 1 sc 130 10 50 50 re f";
     let page_2 = b"/CS0 cs";
@@ -677,7 +677,7 @@ BT /F1 12 Tf 10 100 Td (A) Tj ET /CS1 cs 0 0 0 1 sc 130 10 50 50 re f";
         stream("", page_2),
         b"<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 1 0] /N 1 >>".to_vec(),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
-        stream("/N 4", &profile("Test CMYK", [0x02, 0x10, 0x00, 0x00])),
+        stream("/N 4", icc),
         b"<< /GTS_PDFXVersion (PDF/X-3:2002) >>".to_vec(),
         stream("/N 4", &profile("Test Object CMYK", [0x02, 0x40, 0x00, 0x00])),
     ];
@@ -762,13 +762,24 @@ pub(crate) fn deep_pdf() -> Vec<u8> {
 /// Separation `Unused` and paints nothing. One `GTS_PDFX` output intent `FOGRA39` with an ICC v2.1
 /// profile "Test CMYK"; `/Info` `/GTS_PDFXVersion (PDF/X-3:2002)`.
 pub fn info_pdf() -> Vec<u8> {
-    file("/GTS_PDFX")
+    file("/GTS_PDFX", &intent_icc())
+}
+
+/// [`info_pdf`], whose output intent is left out for its damaged profile, with a sound one of the same
+/// description: for what is not about the intent.
+pub fn info_pdf_sound() -> Vec<u8> {
+    file("/GTS_PDFX", &cmyk_profile("Test CMYK"))
+}
+
+/// The profile of the output intent of [`info_pdf`]: its description, and no table to convert by.
+fn intent_icc() -> Vec<u8> {
+    profile("Test CMYK", [0x02, 0x10, 0x00, 0x00])
 }
 
 /// [`info_pdf`] with the output intent's `/S 5`, which the engine's gs reading keeps as an intent
 /// with no `/S`.
 pub fn info_pdf_broken() -> Vec<u8> {
-    file("5")
+    file("5", &intent_icc())
 }
 
 ///
@@ -4941,6 +4952,7 @@ impl crate::FormatFile for FormulaFile {
         &self,
         page: usize,
         _ppi: u32,
+        _tilt: crate::Tilt,
         region: [u32; 4],
         _cancel: &ifpdf_host::Cancel,
     ) -> Result<Vec<Vec<u8>>, crate::FormatError> {

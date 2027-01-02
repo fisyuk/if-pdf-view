@@ -1109,6 +1109,7 @@ mod tests {
                     limit: 64.0,
                     percent: 200.0,
                     document: 5,
+                    tilt: None,
                 })),
                 other => panic!("asked {other:?}"),
             })

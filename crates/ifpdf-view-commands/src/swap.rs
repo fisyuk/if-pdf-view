@@ -112,7 +112,7 @@ pub(super) struct Blink {
     /// The last look at all of it.
     looked: Option<Instant>,
     /// The panes its window had before it, which it gets back.
-    panes: Vec<WindowId>,
+    pub(super) panes: Vec<WindowId>,
 }
 
 impl Blink {
@@ -225,6 +225,8 @@ impl Session {
         let Some(((shown, row), other)) = shown.zip(self.other_of(window)) else {
             return;
         };
+        // The two are compared without the points.
+        self.leave_points(shown);
         self.stand_in(other, shown);
         match self.colors.get(&shown).cloned() {
             Some(color) => self.colors.insert(other, color),

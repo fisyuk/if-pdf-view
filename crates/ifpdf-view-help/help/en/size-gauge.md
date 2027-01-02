@@ -38,6 +38,7 @@ words: caliper, gauge, type size, x-height, cap height, snap to edges, page box,
 ## Good to know
 
 - To place or move a line freely for a moment, hold Cmd on macOS or Ctrl on Windows and Linux.
+- On a page turned with {page:rotate-to-angle}, a band already placed stays on the artwork, and a new one takes its direction as you see it on the screen.
 - A small hourglass at the pointer marks a line that has snapped to an edge.
 - The ± beside the size tells how exactly the lines could be placed at that zoom. Zoom in and place them again for a smaller one.
 - The band's menu also opens from the keyboard, while the page has the keys: by Shift with {key:F10} or the context menu key, on macOS by Control with {key:Enter} (see {page:the-window}).

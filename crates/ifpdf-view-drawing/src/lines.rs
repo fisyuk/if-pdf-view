@@ -8,6 +8,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use ifpdf_host::Cancel;
+use ifpdf_view_document::Tilt;
 
 use crate::compose::overlap;
 use crate::cover::{CHECKER_CELL, CHECKER_DARK, SubstrateKind, checker};
@@ -279,13 +280,70 @@ pub(crate) fn smooth(
     (inks, shares)
 }
 
+/// A page shown at an angle on its raster: past its four corners the
+/// raster is empty, and View's own lines, which run on past a page's edge, are cut there.
+pub(crate) struct Slant {
+    /// The page's own sides in points, and its way into the box about it ([`Tilt::affine`]).
+    sides: [f64; 2],
+    turn: [f64; 6],
+    /// Pixels a point, and how far down the raster the box begins.
+    scale: f64,
+    down: f64,
+}
+
+impl Slant {
+    /// Of a page of these sides, `down` pixels below the top of its raster; none of an upright one,
+    /// whose edges are the raster's.
+    pub(crate) fn of(tilt: Tilt, sides: [f64; 2], scale: f64, down: f64) -> Option<Slant> {
+        (tilt != Tilt::NONE).then(|| Slant {
+            sides,
+            turn: tilt.affine(sides),
+            scale,
+            down,
+        })
+    }
+
+    /// Whether the page holds this point of its raster.
+    fn holds(&self, [x, y]: [f64; 2]) -> bool {
+        let [a, b, c, d, e, f] = self.turn;
+        let (x, y) = (x / self.scale - e, (y - self.down) / self.scale - f);
+        // A turn undone is its transpose.
+        let ([x, y], [width, height]) = ([a * x + b * y, c * x + d * y], self.sides);
+        (0.0..=width).contains(&x) && (0.0..=height).contains(&y)
+    }
+
+    /// Takes all out of the pixels of `cell` whose middles lie off the page.
+    fn cut(&self, cell: Region, inks: &mut [Vec<u8>], shares: &mut [u8]) {
+        let (x, y) = (f64::from(cell.x), f64::from(cell.y));
+        let (right, bottom) = (x + f64::from(cell.width), y + f64::from(cell.height));
+        if [[x, y], [right, y], [right, bottom], [x, bottom]]
+            .iter()
+            .all(|corner| self.holds(*corner))
+        {
+            return;
+        }
+        let width = cell.width.max(1) as usize;
+        for (at, share) in shares.iter_mut().enumerate() {
+            let middle = [(at % width) as f64 + 0.5, (at / width) as f64 + 0.5];
+            if self.holds([x + middle[0], y + middle[1]]) {
+                continue;
+            }
+            *share = 0;
+            for sample in inks.iter_mut().filter_map(|plane| plane.get_mut(at)) {
+                *sample = 0;
+            }
+        }
+    }
+}
+
 /// Draws the lines of `painted` into `tiles`, cut out of the `planes` of `region` of the page's
 /// raster, on up to `threads` threads, at `weight`: `matrix` leads from default user space to the
-/// raster. A tile whose paths are refused stays the engine's.
+/// raster, and a page shown at an angle is cut at its `slant`. A tile whose paths are refused stays
+/// the engine's.
 pub(crate) fn smooth_tiles(
     tiles: &mut [Tile],
     (painted, weight): (&Painted, LineWeight),
-    matrix: [f64; 6],
+    (matrix, slant): ([f64; 6], Option<&Slant>),
     (region, planes): (Region, &[Plane]),
     threads: usize,
     cancel: &Cancel,
@@ -354,7 +412,10 @@ pub(crate) fn smooth_tiles(
                 weight,
             }),
         };
-        let (inks, share) = smooth((&lines.lines, weight), matrix, cell, raster);
+        let (mut inks, mut share) = smooth((&lines.lines, weight), matrix, cell, raster);
+        if let Some(slant) = slant {
+            slant.cut(cell, &mut inks, &mut share);
+        }
         for (plate, samples) in tile.plates.iter_mut().zip(inks) {
             plate.samples = samples.into();
         }

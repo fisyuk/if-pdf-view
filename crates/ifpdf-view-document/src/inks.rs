@@ -593,6 +593,7 @@ mod tests {
             &self,
             _: usize,
             _: u32,
+            _: crate::Tilt,
             _: [u32; 4],
             _: &Cancel,
         ) -> Result<Vec<Vec<u8>>, FormatError> {

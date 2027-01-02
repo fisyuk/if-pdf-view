@@ -66,7 +66,9 @@ use super::tip::{self, Side};
 
 /// The zoom field's width, a tool's field's, and the height of both.
 pub(crate) const WIDTH: f64 = FIELD_PAD.1 + 2.0 * size::LINE.get() + by_text(52.0) + CHEVRON;
-pub(crate) const ENTRY: f64 = FIELD_PAD.1 + 2.0 * size::LINE.get() + by_text(76.0) + CHEVRON;
+pub(crate) const ENTRY: f64 = BEFORE + by_text(76.0) + CHEVRON;
+/// Of a field with a list, beside its text and the chevron.
+const BEFORE: f64 = FIELD_PAD.1 + 2.0 * size::LINE.get();
 /// A choice's least, wider where one of its values asks for more: a box's name in
 /// either language and the chevron.
 const PICK: f64 = ROOM + by_text(116.0) + CHEVRON;
@@ -180,6 +182,10 @@ pub struct ComboBox {
     full: Option<f64>,
     /// Takes the whole width of its place.
     filling: bool,
+    /// Wants the width of the text it shows too: a name is read whole.
+    reads: bool,
+    /// A choice as wide as its widest value whatever that is.
+    tight: bool,
     /// A choice's: the width its widest value asks for, measured once for a list.
     wants: Option<f64>,
     /// The page field's: the digits its width is measured by.
@@ -254,6 +260,19 @@ impl ComboBox {
         self
     }
 
+    /// A yielding field that wants room for the whole text it shows, and its own width at the least.
+    ///
+    pub fn reading(mut self) -> Self {
+        self.reads = true;
+        self.yielding()
+    }
+
+    /// A choice as wide as its widest value asks, under [`PICK`] too: one that stands beside others.
+    pub fn tight(mut self) -> Self {
+        self.tight = true;
+        self
+    }
+
     /// A choice named `name` showing `given`, the one chosen of the list's `rows`.
     pub fn pick(name: &str, given: String, rows: Vec<Row>) -> Self {
         ComboBox {
@@ -303,7 +322,8 @@ impl ComboBox {
     }
 
     /// The width of a choice that holds whichever of its rows is chosen: that of the widest, never
-    /// under [`PICK`] or [`SETTING`]; none for another field, a split choice's its faces'.
+    /// under [`PICK`] or [`SETTING`], but for a [`ComboBox::tight`] one; none for another field, a split
+    /// choice's its faces'.
     fn wanted(&mut self, ctx: &mut impl TextCtx) -> Option<f64> {
         if self.words.is_none() || self.split.is_some() {
             return None;
@@ -321,7 +341,21 @@ impl ComboBox {
 
     /// The least width of a choice.
     fn least_wide(&self) -> f64 {
-        if self.setting { SETTING } else { PICK }
+        match (self.setting, self.tight) {
+            (true, _) => SETTING,
+            (false, true) => 0.0,
+            (false, false) => PICK,
+        }
+    }
+
+    /// The width a field that gives way wants ([`ComboBox::yielding`], [`ComboBox::reading`]).
+    fn whole(&self, ctx: &mut impl TextCtx) -> Option<f64> {
+        let own = self.full?;
+        if !self.reads {
+            return Some(own);
+        }
+        let text = widest(ctx, [&self.given]);
+        Some(own.max((BEFORE + text + CARET + CHEVRON).ceil()))
     }
 
     fn chosen(name: &str, list: &str, given: String, rows: Vec<Row>) -> Self {
@@ -381,6 +415,8 @@ impl ComboBox {
             width: if of == Of::Tool { ENTRY } else { WIDTH },
             full: None,
             filling: false,
+            reads: false,
+            tight: false,
             wants: None,
             digits: None,
             given,
@@ -797,8 +833,13 @@ impl Widget for ComboBox {
         if press.button != Some(PointerButton::Primary) {
             return;
         }
+        // The menu of the toolbar, which alone has a split one.
+        let down = matches!(event, PointerEvent::Down(_));
+        if self.split.is_some() && down && press::right_press(press) {
+            return;
+        }
         let opens = ctx.local_position(press.state.position).x >= self.opens();
-        if matches!(event, PointerEvent::Down(_)) {
+        if down {
             if opens && self.chevron.is_some() {
                 self.toggle_list(ctx, true);
                 ctx.set_handled();
@@ -1028,13 +1069,13 @@ impl Widget for ComboBox {
             // A long value, the name of an ink or of a curve, widens no column it stands in.
             return match len_req {
                 LenReq::FitContent(space) => wanted.min(space.get()),
-                LenReq::MinContent => LEAST,
+                LenReq::MinContent => LEAST.min(wanted),
                 LenReq::MaxContent => wanted,
             }
             .px();
         }
         if axis == Axis::Horizontal
-            && let Some(full) = self.full
+            && let Some(full) = self.whole(ctx)
         {
             return match len_req {
                 LenReq::FitContent(space) => full.min(space.get()),
@@ -1063,7 +1104,7 @@ impl Widget for ComboBox {
         if let Some(wanted) = self.wanted(ctx) {
             self.width = wanted.min(size.width);
         }
-        if let Some(full) = self.full {
+        if let Some(full) = self.whole(ctx) {
             self.width = full.min(size.width);
         }
         if self.filling {

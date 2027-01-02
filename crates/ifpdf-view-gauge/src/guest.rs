@@ -464,6 +464,10 @@ impl Gauge {
         let Some(shows) = shows(reach, window)? else {
             return Ok(None);
         };
+        let angle = match s.angle {
+            Some(given) if shows.tilt.is_some() => Some(finer(given)),
+            _ => angle,
+        };
         if s.page == 0 || s.page > shows.pages {
             return Err(settings_error(
                 GAUGE_SET,
@@ -476,10 +480,10 @@ impl Gauge {
                 format!("page is the page shown, {}", shows.page),
             ));
         }
-        let Some(device) = shows.device else {
+        let Some(device) = shows.page_device() else {
             return Err(Failure::new("gauge.outside"));
         };
-        let stage = shows.stage;
+        let stage = shows.sheet();
         let (from, to) = ([s.from_x, s.from_y], [s.to_x, s.to_y]);
         let inside = ifpdf_view_tape::inside;
         if !inside(device, stage, from) || !inside(device, stage, to) {
@@ -494,10 +498,9 @@ impl Gauge {
             to: line(to, s.to_near),
             angle: angle.unwrap_or_default(),
         };
-        let o = crate::tool::Orientation::of(shows.turn);
         let gauge = self.gauge(window);
         gauge.held = Some(band);
-        let seen = Some(o.angle_seen(band.angle));
+        let seen = Some(crate::tool::angle_seen(&shows, band.angle));
         if s.next == Some(true) && gauge.angle != seen {
             gauge.angle = seen;
             gauge.epoch += 1;
@@ -564,7 +567,7 @@ impl Gauge {
             let held = view.as_ref().and_then(|view| {
                 let seen = angle?;
                 let band = gauge.held?;
-                turned(view, &band, view.orientation().angle_on_page(seen))
+                turned(view, &band, view.angle_on_page(seen))
             });
             *self.gauge(window) = GaugeState {
                 held,
@@ -594,7 +597,7 @@ impl Gauge {
             unit,
         });
         let held = gauge.held.zip(view.as_ref()).and_then(|(band, view)| {
-            let seen = view.orientation().angle_seen(band.angle);
+            let seen = view.angle_seen(band.angle);
             Some((gauged(view.device()?, &band).size, seen))
         });
         let mm = match s.size {
@@ -803,12 +806,8 @@ impl Gauge {
         if !self.windows.contains_key(&window) {
             return Ok(());
         }
-        if let Some(Shows {
-            device: Some(device),
-            stage,
-            ..
-        }) = shows(reach, window)?
-        {
+        let shows = shows(reach, window)?;
+        if let Some((device, stage)) = shows.and_then(|it| Some((it.page_device()?, it.sheet()))) {
             let off = |end: PagePoint| !ifpdf_view_tape::inside(device, stage, [end.x, end.y]);
             let gauge = self.gauge(window);
             if (gauge.held).is_some_and(|band| off(band.from.at) || off(band.to.at)) {
@@ -906,6 +905,7 @@ impl Guest for Gauge {
                 let mut edge = Edge {
                     reach,
                     window,
+                    shows: view.as_ref().map(|view| view.shows),
                     failed: None,
                 };
                 let reply = tool.pointer(&mut edge, (kept, unit), view.as_ref(), &event);
@@ -989,15 +989,18 @@ impl Guest for Gauge {
                 };
                 let tool = &self.windows.entry(window).or_default().tool;
                 let mut failed = None;
-                let mut letter = |at: [f64; 2]| match reach.ask(Query::Letter { window, at }) {
-                    Ok(Answer::Letter(letter)) => letter,
-                    Ok(_) => {
-                        failed = Some(out_of_place("letter"));
-                        None
-                    }
-                    Err(failure) => {
-                        failed = Some(failure);
-                        None
+                let mut letter = |at: [f64; 2]| {
+                    let at = view.shows.tilted(at);
+                    match reach.ask(Query::Letter { window, at }) {
+                        Ok(Answer::Letter(letter)) => letter,
+                        Ok(_) => {
+                            failed = Some(out_of_place("letter"));
+                            None
+                        }
+                        Err(failure) => {
+                            failed = Some(failure);
+                            None
+                        }
                     }
                 };
                 let popup = tool.popup(&view, &mut letter);
@@ -1124,6 +1127,7 @@ mod tests {
                     ppi: 72,
                     fit: Some(1.0),
                     limit: 64.0,
+                    tilt: None,
                 })),
                 Query::Settings => Answer::Settings(json!({ "snap": false })),
                 Query::Unit => Answer::Unit(Unit::default()),

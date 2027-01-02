@@ -49,6 +49,8 @@ pub const TEXT: Color = Color::from_rgb8(0xdd, 0xdd, 0xdd);
 pub const SCALE: Color = Color::from_rgb8(0xdd, 0xdd, 0xdd);
 /// The text that stands behind the main one: a unit, a hint, a label of values.
 pub const SECONDARY: Color = Color::from_rgb8(0xa0, 0xa0, 0xa0);
+/// The same on [`CURRENT`], where that gray cannot be read.
+pub const SECONDARY_ON_CURRENT: Color = Color::from_rgb8(0xdd, 0xdd, 0xdd);
 /// The name of a setting.
 pub const CAPTION: Color = Color::from_rgb8(0xaa, 0xaa, 0xaa);
 /// The note under a setting or a line.
@@ -93,6 +95,14 @@ pub mod button {
     pub const GROUND: Color = theme::ZYNC_800;
     pub const EDGE: Color = theme::ZYNC_700;
     pub const GROUND_OFF: Color = Color::BLACK;
+}
+
+/// The main button of a panel, [`CURRENT`] at rest: its ground under the pointer and pressed.
+pub mod main_button {
+    use super::Color;
+
+    pub const HOVER: Color = Color::from_rgb8(0x3a, 0x70, 0xb6);
+    pub const PRESSED: Color = Color::from_rgb8(0x26, 0x4d, 0x80);
 }
 
 /// The box of a checkbox.

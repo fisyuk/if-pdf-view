@@ -110,7 +110,8 @@ pub struct Placement {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Trust {
     /// The place is known to the pixel and no other was found that fits. Of made pages placed by the picture none was
-    /// sure and wrong at 150 and 300 ppi; at 600 one of 288 was, a small blank with a line of text.
+    /// sure and wrong at 150 and 300 ppi; at 600 one of 288 was, a small blank with a line of text; at 1200, the pages
+    /// of the same size in millimeters as at 300, none of 288 was.
     ///
     /// Not covered: trim boxes that agree exactly and a second page turned by half that is alike in both turns but for
     /// a little. Equal trims mean no turn unless the picture says better, for a page that is the same in both turns

@@ -12,6 +12,7 @@ use ifpdf_view_commands::{
     SETTINGS_MAX, Session, SettingsTab, Shape, Space, Style, SurfacePoint, Text, TextKey,
     ToolContext, ToolView, Turn, ViewExtension, ViewKind, WindowId,
 };
+use ifpdf_view_document::Tilt;
 use ifpdf_view_extension as wire;
 use serde_json::{Value, json};
 
@@ -1338,6 +1339,46 @@ impl wire::Guest for Repeating {
             }
             _ => wire::Response::Done,
         })
+    }
+}
+
+/// A page at an angle repeats nothing, though the owner of the repeat answers one unasked, and
+/// repeats again once upright.
+#[test]
+fn a_guests_repeat_gives_way_to_an_angle() {
+    let page = Page::new("repeat-angle");
+    let mut r = Registrar::new();
+    let make: ifpdf_view_commands::GuestMaker = Arc::new(|| {
+        Box::new(Repeating {
+            repeat: wire::Repeat {
+                frame: [0.0, 0.0, 20.0, 20.0],
+                step: [20.0, 20.0],
+                repeats: [true, true],
+                cut: None,
+                faults: None,
+            },
+            asked: Arc::default(),
+        })
+    });
+    r.guest_made(Origin::BuiltIn, make)
+        .expect("the repeating guest registers");
+    let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+    r.give_points(&mut session).expect("the points hold");
+    let w = session.open_window();
+    session.set_area(w, 800.0, 600.0, 1.0);
+    let jobs = Jobs::new(1, None);
+    let source = ifpdf_view_commands::Source::Path(page.pdf.clone());
+    session.open(w, source, &jobs);
+    for (thousandths, axes) in [(0, Some([true; 2])), (10_000, None), (0, Some([true; 2]))] {
+        let tilt = Tilt::of(thousandths).expect("an angle");
+        session.look(w, None, |turn, _| (turn, tilt));
+        let seen = |s: &Session| {
+            let view = s.view(w).expect("the window");
+            view.page_size().is_some() && !s.busy()
+        };
+        settle(&mut session, &jobs, &seen, "the page is drawn");
+        let view = session.view(w).expect("the window");
+        assert_eq!((view.tilt(), view.repeat_axes()), (tilt, axes));
     }
 }
 
@@ -3062,15 +3103,18 @@ impl wire::Guest for HearsLinks {
     }
 }
 
-/// a built-in guest links two windows by a `pair` of a turn, a mirror, a shift and a
-/// zoom: its window stands so at once and looks like the other, `Query::Linked` gives the same pair
-/// back and the other window's the inverse, and the news reaches both windows then and at Unlink. A
-/// `pair` the schema refuses stops the guest. Defect: a pair given the wrong way round.
+/// a built-in guest links two windows by a `pair` of a turn, a mirror,
+/// a shift, a size and a zoom, on pages whose crop boxes stand at unlike places: its window stands so
+/// at once and looks like the other, `Query::Linked` gives the same pair back and the other window's
+/// the inverse, and the news reaches both windows then and at Unlink. One with no size has 1; a size
+/// out of its bounds is refused, and a `pair` the schema refuses stops the guest. Defects: a pair given the
+/// wrong way round; a size lost on one of the two ways, or between the corners of the boxes.
 #[test]
 fn a_built_in_guest_links_windows_by_a_pair() {
     let told = Arc::new(Mutex::new(Vec::new()));
     let hears = Box::new(HearsLinks(told.clone()));
-    let mut asked = Asked::with("links", Origin::BuiltIn, Some(hears));
+    let page = Page::of("links", ifpdf_view_document::testing::marked_sheet_pdf());
+    let mut asked = Asked::made(Origin::BuiltIn, Some(hears), page);
     let own = asked.window;
     let path = asked._page.pdf.to_str().unwrap().to_string();
     let other = asked.session.open_window();
@@ -3079,6 +3123,9 @@ fn a_built_in_guest_links_windows_by_a_pair() {
     asked
         .run("file.open", json!({ "path": path }))
         .expect("the other opens");
+    asked
+        .run("view.media", json!({ "shown": true }))
+        .expect("the media box");
     settle(
         &mut asked.session,
         &asked.jobs,
@@ -3090,6 +3137,9 @@ fn a_built_in_guest_links_windows_by_a_pair() {
         .run("view.zoom.set", json!({ "scale": 12.0 }))
         .expect("the other zooms");
     asked.window = own;
+    asked
+        .run("view.page.go", json!({ "page": 2 }))
+        .expect("the page");
     let shows = |asked: &mut Asked, window: WindowId| {
         let query = wire::Query::Shows { window: window.0 };
         let wire::Answer::Shows(Some(shows)) = asked.ask(query).unwrap() else {
@@ -3110,14 +3160,19 @@ fn a_built_in_guest_links_windows_by_a_pair() {
     };
     assert_eq!(link(&mut asked, own), None);
 
-    // The other's page mirrored, turned by a quarter clockwise and brought back over the own one.
+    // The other's page mirrored, turned by a quarter clockwise, made smaller and brought back over
+    // the own one.
     let [_, _, width, height] = shows(&mut asked, other).stage;
+    assert_eq!([width, height], [320.0, 240.0], "the media box");
+    let size = 0.75;
     let pair = wire::LinkPair {
-        page: 0,
-        shift: [height + 3.0, width - 2.0],
+        page: 1,
+        shift: [size * height + 3.0, size * width - 2.0],
+        size,
         zoom: 1.5,
         turn: 1,
         mirror: true,
+        points: 0,
     };
     let settings = json!({ "window": other.0, "pair": pair });
     guest_runs(&mut asked, "view.link", settings).expect("the guest links");
@@ -3126,14 +3181,14 @@ fn a_built_in_guest_links_windows_by_a_pair() {
     let middle = [400.0, 300.0];
     let [x, y] = there.shown(middle);
     // Mirrored, (x, y) is (-x, y); turned clockwise with y down, that is (-y, -x).
-    let due = [pair.shift[0] - y, pair.shift[1] - x];
+    let due = [pair.shift[0] - size * y, pair.shift[1] - size * x];
     let stands = here.shown(middle);
     let near = |a: [f64; 2], b: [f64; 2]| (0..2).all(|at| (a[at] - b[at]).abs() < 1e-6);
     assert!(near(stands, due), "{stands:?} for {due:?}");
     // Alike to the eye: a step on the screen is the same step of the picture in both.
     let [right, start] = [there.shown([415.0, 300.0]), [x, y]];
-    let along = [start[1] - right[1], start[0] - right[0]];
-    let seen = here.shown([400.0 + 15.0 * 1.5, 300.0]);
+    let along = [size * (start[1] - right[1]), size * (start[0] - right[0])];
+    let seen = here.shown([400.0 + 15.0 * 1.5 * size, 300.0]);
     assert!(near([seen[0] - stands[0], seen[1] - stands[1]], along));
 
     let linked = |window: WindowId, pair| {
@@ -3149,22 +3204,140 @@ fn a_built_in_guest_links_windows_by_a_pair() {
         })
     };
     assert_eq!(link(&mut asked, own), linked(other, pair));
-    // A mirrored quarter turn is its own inverse, and it swaps the axes of the shift.
+    // A mirrored quarter turn is its own inverse, and it swaps the axes of the shift, which is in
+    // points of the other's page then.
     let back = link(&mut asked, other).expect("the other's link").windows[0].pair;
-    assert_eq!((back.page, back.turn, back.mirror), (0, 1, true));
-    assert!(near(back.shift, [pair.shift[1], pair.shift[0]]), "{back:?}");
+    assert_eq!((back.page, back.turn, back.mirror), (-1, 1, true));
+    let shift = [pair.shift[1] / size, pair.shift[0] / size];
+    assert!(near(back.shift, shift), "{back:?}");
     assert!((back.zoom * 1.5 - 1.0).abs() < 1e-12);
+    assert!((back.size * size - 1.0).abs() < 1e-12);
     let both = [own.0, other.0];
     assert_eq!(std::mem::take(&mut *told.lock().unwrap()), both);
     guest_runs(&mut asked, "view.unlink", Value::Null).expect("the guest unlinks");
     assert_eq!(std::mem::take(&mut *told.lock().unwrap()), both);
     assert_eq!(link(&mut asked, other), None);
 
+    let mut plain = json!({ "window": other.0, "pair": pair });
+    let left_out = plain["pair"].as_object_mut().unwrap().remove("size");
+    assert!(left_out.is_some());
+    guest_runs(&mut asked, "view.link", plain).expect("a pair with no size");
+    let plain = link(&mut asked, own).expect("linked").windows[0].pair;
+    assert_eq!(plain, wire::LinkPair { size: 1.0, ..pair });
+    for size in [0.0, 21.0] {
+        let out = json!({ "window": other.0, "pair": wire::LinkPair { size, ..pair } });
+        let ran = asked.run("view.link", out).map_err(|error| error.args);
+        let args = ran.expect_err("out of the bounds");
+        let reason = args.iter().find(|(name, _)| *name == "reason");
+        let reason = reason.map(|(_, reason)| reason.as_str());
+        assert_eq!(reason, Some("“size” must be 0.05 to 20"), "{size}");
+    }
+    guest_runs(&mut asked, "view.unlink", Value::Null).expect("the guest unlinks again");
     let none = json!({ "window": other.0, "pair": wire::LinkPair { zoom: 0.0, ..pair } });
     let ran = guest_runs(&mut asked, "view.link", none).map_err(|error| error.code);
     assert_eq!(ran, Err("extension.stopped"));
     assert!(stopped(&asked.r, "asking").is_some());
     assert!(!asked.session.linked(own));
+}
+
+/// `Query::Linked` tells by how many points two files lie on each other by now, and the
+/// news reaches both windows at each change of it, also where no page moves. Defects: a count told only
+/// with a page that moves; one that stays where the place no longer holds by the points.
+#[test]
+fn the_count_of_points_is_told() {
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let hears = Box::new(HearsLinks(told.clone()));
+    let page = Page::of("points", ifpdf_view_document::testing::marked_sheet_pdf());
+    let mut asked = Asked::made(Origin::BuiltIn, Some(hears), page);
+    let own = asked.window;
+    let path = asked._page.pdf.to_str().unwrap().to_string();
+    let other = asked.session.open_window();
+    asked.session.set_area(other, 800.0, 600.0, 2.0);
+    asked.window = other;
+    (asked.run("file.open", json!({ "path": path }))).expect("the other opens");
+    settle(
+        &mut asked.session,
+        &asked.jobs,
+        &|s| !s.busy(),
+        "the page is drawn",
+    );
+    let run = |asked: &mut Asked, window: WindowId, id: &str, settings: Value| {
+        asked.window = window;
+        let ran = asked.run(id, settings);
+        assert!(ran.is_ok(), "{id}: {:?}", ran.err().map(|error| error.args));
+    };
+    for window in [own, other] {
+        run(
+            &mut asked,
+            window,
+            "view.zoom.set",
+            json!({ "scale": 12.0 }),
+        );
+    }
+    run(&mut asked, own, "view.link", json!({ "window": other.0 }));
+    told.lock().unwrap().clear();
+
+    let count = |asked: &mut Asked| {
+        let query = wire::Query::Linked { window: own.0 };
+        let wire::Answer::Linked(Some(linked)) = asked.ask(query).unwrap() else {
+            panic!("the link");
+        };
+        linked.windows[0].pair.points
+    };
+    let point = |page: usize, [x, y]: [f64; 2]| {
+        let point = json!({ "page": page, "at": [x, y], "error": 0.02 });
+        ("view.link.point", point)
+    };
+    let pair = json!({
+        "page": 0, "shift": [2.0, 1.0], "zoom": 1.0, "turn": 0, "mirror": false, "points": 2
+    });
+    let none = || json!({});
+    // B stands at 30 degrees to A: a mirror by hand turns the file by its angle, and both hold. The two are
+    // of one document at one place, so that no page moves by the points of it.
+    let (a, b) = ([100.0, 80.0], [151.96, 110.0]);
+    let (one, two) = (point(1, a), point(1, b));
+    // What is run, in which window, the count then, whether that is news.
+    let rows = [
+        (own, one.clone(), 0, false),
+        (other, one, 1, true),
+        (own, two.clone(), 1, false),
+        (other, two.clone(), 2, true),
+        (other, ("view.link.mirror", none()), 2, true),
+        (other, ("view.link.mirror", none()), 2, true),
+        (own, ("view.page.go", json!({ "page": 2 })), 2, false),
+        (own, point(2, a), 2, false),
+        (other, point(2, a), 1, true),
+        (other, ("view.link.points.clear", none()), 0, true),
+        (own, point(2, a), 0, false),
+        (other, point(2, a), 1, true),
+        (other, ("view.link.alone", none()), 1, true),
+        (other, ("view.link.alone", none()), 1, true),
+        (other, ("view.link.alone", none()), 1, true),
+        (
+            other,
+            ("view.pan", json!({ "dx": 30.0, "dy": 0.0 })),
+            1,
+            false,
+        ),
+        (other, ("view.link.alone", none()), 0, true),
+        (
+            own,
+            ("view.link", json!({ "window": other.0, "pair": pair })),
+            0,
+            true,
+        ),
+    ];
+    for (at, (window, (id, settings), points, news)) in rows.into_iter().enumerate() {
+        run(&mut asked, window, id, settings);
+        assert_eq!(count(&mut asked), points, "row {at}, {id}");
+        let heard = std::mem::take(&mut *told.lock().unwrap());
+        let due = if news {
+            vec![own.0, other.0]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(heard, due, "row {at}, {id}");
+    }
 }
 
 /// A guest that notes the windows told of a change of their tabs.
@@ -4804,6 +4977,8 @@ impl wire::Guest for Listing {
     fn declare(&self) -> wire::Declaration {
         let mut declaration = Treeing(Vec::new()).declare();
         declaration.panels[0].place = self.place.clone();
+        declaration.commands = vec![command("probe.go", None)];
+        declaration.tools = vec![tool("probe.dot")];
         declaration
     }
 
@@ -4813,8 +4988,14 @@ impl wire::Guest for Listing {
         request: wire::Request,
     ) -> Result<wire::Response, wire::Failure> {
         Ok(match request {
-            wire::Request::Panel { .. } => wire::Response::Content(Some(self.content.clone())),
+            wire::Request::Panel { .. } | wire::Request::Options { .. } => {
+                wire::Response::Content(Some(self.content.clone()))
+            }
             wire::Request::Rows { .. } => wire::Response::Rows(self.rows.clone()),
+            wire::Request::Window { .. } => wire::Response::Window(Box::new(
+                wire::WindowContent::new(wire::Text::Plain("Own".to_string()))
+                    .controls(self.content.clone()),
+            )),
             _ => wire::Response::Done,
         })
     }
@@ -4982,6 +5163,315 @@ fn rows_out_of_place_stop_the_guest() {
             stop.as_ref().is_some_and(|stop| stop.contains(reason)),
             "{what}: {stop:?}"
         );
+    }
+}
+
+/// each kind of the three and the main button in each place it may stand in, and out of
+/// it, where it stops the guest with the reason.
+#[test]
+fn a_kind_out_of_its_place_stops_the_guest() {
+    use wire::{PanelPlace, kinds};
+    #[derive(Clone, Copy, Debug)]
+    enum In {
+        Drawer,
+        Source,
+        Work,
+        Structure,
+        Section,
+        OwnWindow,
+        Bar,
+        /// In a row of the long list of a drawer.
+        Row,
+        /// In a row of one whose rows are of two lines.
+        TallRow,
+    }
+    let plain = |text: &str| wire::Text::Plain(text.to_string());
+    let label = || wire::Content::Label(plain("n"));
+    let rows = |id: &str| wire::Content::from(kinds::Rows::new(id, 9));
+    let pinned = |head, body| -> wire::Content {
+        kinds::Pinned {
+            head,
+            body,
+            ..Default::default()
+        }
+        .into()
+    };
+    let list = wire::Content::List;
+    let go = || wire::Invocation::new("probe.go", json!({}));
+    let main = || wire::Content::from(kinds::MainButton::new(plain("Go"), go()));
+    let button = || wire::Content::Button {
+        label: plain("b"),
+        run: go(),
+        enabled: true,
+        tip: None,
+    };
+    let line = |one, other| wire::Content::Line(Box::new(one), Box::new(other));
+    let two = || wire::Content::from(kinds::TwoLines::new(plain("n")));
+    let controls = || -> wire::Content {
+        let number = kinds::Number::new(plain("n"), kinds::Typed::Number(4.0), "n", go());
+        kinds::Controls {
+            controls: vec![kinds::Control::Number(number)],
+        }
+        .into()
+    };
+    let picture = || wire::Content::Picture {
+        id: "p".to_string(),
+        image: None,
+        ratio: 1.0,
+        name: plain("p"),
+    };
+    let group = |content| wire::Content::Group {
+        title: plain("g"),
+        folded: true,
+        run: go(),
+        side: None,
+        content: Box::new(content),
+    };
+    let good = || pinned(vec![label()], vec![rows("l")]);
+    let row_of = |item| -> wire::Content {
+        kinds::Row {
+            items: vec![item],
+            ..Default::default()
+        }
+        .into()
+    };
+
+    let cases: Vec<(&str, In, wire::Content, Option<&str>)> = vec![
+        ("pinned", In::Drawer, good(), None),
+        ("pinned", In::Source, good(), None),
+        ("pinned", In::Work, good(), None),
+        (
+            "pinned, of words",
+            In::Drawer,
+            pinned(vec![], vec![label()]),
+            None,
+        ),
+        ("pinned", In::Structure, good(), Some("a head and a foot")),
+        ("pinned", In::Section, good(), Some("a head and a foot")),
+        ("pinned", In::OwnWindow, good(), Some("a head and a foot")),
+        ("pinned", In::Bar, good(), Some("a head and a foot")),
+        (
+            "pinned in a list",
+            In::Drawer,
+            list(vec![good()]),
+            Some("a head and a foot"),
+        ),
+        ("pinned", In::Row, row_of(good()), Some("a head and a foot")),
+        (
+            "a list in a head",
+            In::Drawer,
+            pinned(vec![rows("l")], vec![]),
+            Some("in the head"),
+        ),
+        (
+            "two lists",
+            In::Drawer,
+            pinned(vec![], vec![rows("l"), rows("m")]),
+            Some("two long lists"),
+        ),
+        ("main", In::Section, main(), None),
+        ("main", In::OwnWindow, main(), None),
+        (
+            "main in a foot",
+            In::Drawer,
+            kinds::Pinned {
+                foot: vec![main()],
+                ..Default::default()
+            }
+            .into(),
+            None,
+        ),
+        (
+            "main in a group",
+            In::Section,
+            list(vec![group(list(vec![label(), main()]))]),
+            None,
+        ),
+        (
+            "two main, one in a closed group",
+            In::Section,
+            list(vec![main(), group(main())]),
+            Some("two main buttons"),
+        ),
+        (
+            "two main, in a head and a list",
+            In::Drawer,
+            pinned(vec![main()], vec![main()]),
+            Some("two main buttons"),
+        ),
+        (
+            "main in a row",
+            In::Section,
+            row_of(main()),
+            Some("a main button"),
+        ),
+        ("main", In::Row, row_of(main()), Some("a main button")),
+        (
+            "main in a line",
+            In::Section,
+            line(label(), main()),
+            Some("a main button"),
+        ),
+        ("main, button", In::Section, line(main(), button()), None),
+        ("button, main", In::OwnWindow, line(button(), main()), None),
+        (
+            "main and a button in a group",
+            In::Section,
+            list(vec![group(list(vec![label(), line(button(), main())]))]),
+            None,
+        ),
+        (
+            "main and a button in a foot",
+            In::Drawer,
+            kinds::Pinned {
+                foot: vec![line(main(), button())],
+                ..Default::default()
+            }
+            .into(),
+            None,
+        ),
+        (
+            "main and a button in a row",
+            In::Section,
+            row_of(line(button(), main())),
+            Some("a main button"),
+        ),
+        (
+            "main, button",
+            In::Bar,
+            line(main(), button()),
+            Some("a main button"),
+        ),
+        (
+            "two main in a line",
+            In::Section,
+            line(main(), main()),
+            Some("a main button"),
+        ),
+        (
+            "two main, one beside a button",
+            In::Section,
+            list(vec![line(button(), main()), main()]),
+            Some("two main buttons"),
+        ),
+        ("main", In::Bar, main(), Some("a main button")),
+        ("two lines", In::Section, row_of(two()), None),
+        (
+            "two lines alone",
+            In::Section,
+            two(),
+            Some("no item of a row"),
+        ),
+        (
+            "two lines twice",
+            In::Section,
+            kinds::Row {
+                items: vec![two(), two()],
+                ..Default::default()
+            }
+            .into(),
+            Some("two names"),
+        ),
+        ("two lines", In::Row, row_of(two()), Some("RowLines::Two")),
+        ("two lines", In::TallRow, row_of(two()), None),
+        ("a picture", In::Row, row_of(picture()), None),
+        (
+            "a picture in a line",
+            In::Row,
+            row_of(wire::Content::Line(Box::new(label()), Box::new(picture()))),
+            Some("a picture out of a panel"),
+        ),
+        (
+            "a picture",
+            In::Section,
+            row_of(picture()),
+            Some("of no long list"),
+        ),
+        ("controls", In::Drawer, controls(), None),
+        ("controls", In::OwnWindow, controls(), None),
+        ("controls in a row", In::Section, row_of(controls()), None),
+        (
+            "controls in a group",
+            In::Section,
+            list(vec![group(controls())]),
+            None,
+        ),
+        (
+            "controls",
+            In::Row,
+            row_of(controls()),
+            Some("side by side"),
+        ),
+        ("controls", In::Bar, controls(), Some("side by side")),
+        (
+            "controls in a bar's row",
+            In::Bar,
+            row_of(controls()),
+            Some("side by side"),
+        ),
+        (
+            "no controls",
+            In::Section,
+            kinds::Controls::default().into(),
+            Some("no control"),
+        ),
+    ];
+    for (what, at, content, reason) in cases {
+        let face = || wire::PanelFace::new("M4 4h16v16H4z");
+        let place = match at {
+            In::Drawer | In::Row | In::TallRow | In::Bar => PanelPlace::Drawer(face().icon),
+            In::Source => PanelPlace::Source(face()),
+            In::Work => PanelPlace::Work(face()),
+            In::Structure => PanelPlace::Structure,
+            In::Section | In::OwnWindow => PanelPlace::Side,
+        };
+        let (content, given) = match at {
+            In::Row => (rows("l"), vec![Some(content)]),
+            In::TallRow => {
+                let mut rows = kinds::Rows::new("l", 9);
+                rows.lines = kinds::RowLines::Two;
+                (rows.into(), vec![Some(content)])
+            }
+            _ => (content, vec![]),
+        };
+        let mut r = view();
+        let guest = Listing {
+            place,
+            content,
+            rows: given,
+        };
+        register(&mut r, Origin::BuiltIn, Box::new(guest)).expect("the guest registers");
+        let mut session = Session::new(Arc::new(ifpdf_view_drawing::EngineRender));
+        r.give_points(&mut session).expect("the points hold");
+        let window = session.open_window();
+        let asked = 2..5;
+        let near = ifpdf_view_commands::RowsNear {
+            panel: "probe.tree".to_string(),
+            id: "l".to_string(),
+            ranges: vec![asked],
+        };
+        session.set_rows_near(window, near);
+        match at {
+            In::Bar => {
+                let tool = r.make_tool("probe.dot").expect("the tool is made");
+                tool.options(&ToolView::new(&session, window));
+            }
+            In::OwnWindow => {
+                session.window_content(window, "probe.tree");
+            }
+            _ => {
+                let panel = r.find_panel("probe.tree").expect("the panel");
+                panel.content(&PanelView::new(&session, window));
+            }
+        }
+        let stop = stopped(&r, "probe");
+        match reason {
+            None => assert_eq!(stop, None, "{what}, {at:?}"),
+            Some(reason) => assert!(
+                stop.as_ref().is_some_and(|stop| stop.contains(reason)),
+                "{what}, {at:?}: {stop:?}"
+            ),
+        }
     }
 }
 

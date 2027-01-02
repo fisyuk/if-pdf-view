@@ -1037,6 +1037,21 @@ impl Hosted {
                 enabled,
                 tip: maybe(tip)?,
             },
+            W::MainButton(button) => {
+                let main = stands.main().ok_or(
+                    "a main button that is no item of its own in a panel: in a row, in a line \
+                     beside what is no button, in a tool's options",
+                )?;
+                if main.replace(true) {
+                    return Err("two main buttons in one panel".to_string());
+                }
+                Content::MainButton {
+                    label: text(button.label)?,
+                    run: run(button.run)?,
+                    enabled: button.enabled,
+                    tip: maybe(button.tip)?,
+                }
+            }
             W::List(contents) => Content::List(self.contents(contents, stands)?),
             // The core's overview: its panel fills it.
             W::Navigator => {
@@ -1050,10 +1065,10 @@ impl Hosted {
                 ratio,
                 name,
             } => {
-                let panel = stands.in_panel().ok_or("a picture out of a panel")?;
                 if self.origin == Origin::Outside {
                     return Err("a picture of an outside extension".to_string());
                 }
+                let panel = stands.in_panel().ok_or("a picture out of a panel")?;
                 if panel.pictures.borrow().contains(&id) {
                     return Err(format!("two pictures `{id}` in one panel"));
                 }
@@ -1159,7 +1174,7 @@ impl Hosted {
                 tree,
                 hover,
             } => Content::Row {
-                items: self.contents(items, stands.deeper())?,
+                items: self.row_items(items, stands)?,
                 selected,
                 dimmed,
                 tooltip: maybe(tooltip)?,
@@ -1328,7 +1343,7 @@ impl Hosted {
                 folded,
                 run: run(invocation)?,
                 side: side.map(boxed).transpose()?,
-                content: boxed(content)?,
+                content: Box::new(self.fill(*content, stands.grouped())?),
             },
             W::Choice {
                 label,
@@ -1352,7 +1367,17 @@ impl Hosted {
                 on,
                 run: run(invocation)?,
             },
-            W::Line(left, right) => Content::Line(boxed(left)?, boxed(right)?),
+            W::Line(left, right) => {
+                // The main button and a gray one stand there as each would alone.
+                let stands = match (&*left, &*right) {
+                    (W::MainButton(_), W::Button { .. }) | (W::Button { .. }, W::MainButton(_)) => {
+                        stands
+                    }
+                    _ => stands.deeper(),
+                };
+                let side = |side: Box<wire::Content>| self.fill(*side, stands).map(Box::new);
+                Content::Line(side(left)?, side(right)?)
+            }
             W::Amount {
                 label,
                 value,
@@ -1375,11 +1400,7 @@ impl Hosted {
                 key,
                 enabled,
                 range: fits::range(range, &length)?,
-                length: length.map(|length| crate::LengthField {
-                    shown: units(length.shown),
-                    decimals: length.decimals,
-                    key: length.key,
-                }),
+                length: length.map(length_field),
                 check: match check {
                     Some((on, invocation)) => Some((on, invocation.map(run).transpose()?)),
                     None => None,
@@ -1464,16 +1485,7 @@ impl Hosted {
                 chosen,
             } => Content::Pick {
                 label: text(label)?,
-                options: (options.into_iter())
-                    .map(|option| -> Result<_, String> {
-                        Ok(crate::PickOption {
-                            name: text(option.name)?,
-                            note: text(option.note)?,
-                            enabled: option.enabled,
-                            run: run(option.run)?,
-                        })
-                    })
-                    .collect::<Result<_, _>>()?,
+                options: self.pick_options(options)?,
                 chosen,
             },
             W::Entry {
@@ -1552,11 +1564,75 @@ impl Hosted {
                 tip: text(tip)?,
                 run: run(invocation)?,
             },
+            // Where it may stand, [`Hosted::shown`] takes it before it comes here.
+            W::TwoLines(_) => {
+                return Err("a name of two lines that is no item of a row".to_string());
+            }
+            W::Controls(controls) => {
+                if !matches!(stands.panel, Some(Within::Panel(_) | Within::Group(_))) {
+                    return Err(ALONE.to_string());
+                }
+                Content::Controls(self.controls(controls)?)
+            }
+            W::Pinned(_) => {
+                return Err(
+                    "a head and a foot that stay, and not as the whole content of a \
+                            drawer, a source or a work"
+                        .to_string(),
+                );
+            }
             W::Tree(nodes) => {
                 fits::tree(&nodes)?;
                 Content::Tree(self.nodes(nodes, stands.deeper())?)
             }
         })
+    }
+
+    /// The items of a row that stands at `stands`.
+    fn row_items(
+        &self,
+        items: Vec<wire::Content>,
+        stands: Stands<'_>,
+    ) -> Result<Vec<Content>, String> {
+        let mut named = false;
+        let item = |item| match item {
+            wire::Content::TwoLines(_) if std::mem::replace(&mut named, true) => {
+                Err("two names of two lines in one row".to_string())
+            }
+            wire::Content::TwoLines(_) if stands.row.is_some_and(|row| !row.tall) => Err(
+                "a name of two lines in a long list whose rows are of one: `RowLines::Two`"
+                    .to_string(),
+            ),
+            wire::Content::TwoLines(lines) => Ok(Content::TwoLines {
+                name: self.text(lines.name)?,
+                more: lines.more.map(|more| self.text(more)).transpose()?,
+            }),
+            wire::Content::Controls(_) if stands.row.is_some() || stands.in_panel().is_none() => {
+                Err(ALONE.to_string())
+            }
+            wire::Content::Controls(controls) => Ok(Content::Controls(self.controls(controls)?)),
+            wire::Content::Picture { .. } if self.origin == Origin::Outside => {
+                Err("a picture of an outside extension".to_string())
+            }
+            // An item of such a row itself is still, so its `id` may repeat; deeper it would be live.
+            wire::Content::Picture {
+                id,
+                image,
+                ratio,
+                name,
+            } => {
+                let row = (stands.row).ok_or("a picture in a row that is of no long list")?;
+                Ok(Content::Picture(crate::PanelPicture {
+                    panel: row.panel.to_string(),
+                    id,
+                    image,
+                    ratio: fits::ratio(ratio),
+                    name: self.text(name)?,
+                }))
+            }
+            item => self.fill(item, stands.deeper()),
+        };
+        items.into_iter().map(item).collect()
     }
 
     /// A tree's nodes as View's, the tree's bounds checked ([`fits::tree`]).
@@ -1602,6 +1678,68 @@ impl Hosted {
                     .collect::<Result<_, _>>()?,
             },
         })
+    }
+
+    fn pick_options(
+        &self,
+        options: Vec<wire::PickOption>,
+    ) -> Result<Vec<crate::PickOption>, String> {
+        (options.into_iter())
+            .map(|option| {
+                Ok(crate::PickOption {
+                    name: self.text(option.name)?,
+                    note: self.text(option.note)?,
+                    enabled: option.enabled,
+                    run: self
+                        .invocation(option.run)
+                        .map_err(|error| error.to_string())?,
+                })
+            })
+            .collect()
+    }
+
+    /// Controls side by side, at least one.
+    fn controls(&self, controls: wire::kinds::Controls) -> Result<Vec<crate::Control>, String> {
+        use wire::kinds::{Control, Typed};
+        let text = |text| self.text(text);
+        let run = |run| self.invocation(run).map_err(|error| error.to_string());
+        if controls.controls.is_empty() {
+            return Err("controls side by side with no control".to_string());
+        }
+        let control = |control| {
+            Ok(match control {
+                Control::Pick(pick) => crate::Control::Pick {
+                    label: text(pick.label)?,
+                    options: self.pick_options(pick.options)?,
+                    chosen: pick.chosen,
+                },
+                Control::Number(number) => crate::Control::Number {
+                    label: text(number.label)?,
+                    before: number.before.map(text).transpose()?,
+                    value: match number.value {
+                        Typed::Number(number) => crate::NumberShown::Number(number),
+                        Typed::Text(text) => crate::NumberShown::Text(text),
+                    },
+                    unit: text(number.unit)?,
+                    decimals: number.decimals,
+                    range: fits::range(number.range, &number.length)?,
+                    length: number.length.map(length_field),
+                    run: run(number.run)?,
+                    key: number.key,
+                },
+                Control::Words(words) => crate::Control::Words {
+                    label: text(words.label)?,
+                    value: text(words.value)?,
+                    rows: (words.rows.into_iter())
+                        .map(|rows| self.entry_rows(rows))
+                        .collect::<Result<_, _>>()?,
+                    run: run(words.run)?,
+                    key: words.key,
+                },
+                _ => return Err("a control this View does not know".to_string()),
+            })
+        };
+        controls.controls.into_iter().map(control).collect()
     }
 
     fn entry_rows(&self, rows: Vec<wire::EntryRow>) -> Result<Vec<crate::EntryRow>, String> {
@@ -2085,6 +2223,10 @@ fn shows(session: &Session, window: u64) -> Option<wire::Shows> {
         limit: crate::navigator::limit(view),
         percent: view.percent(),
         document: view.document?.0,
+        tilt: view.askew().map(|askew| wire::Tilted {
+            degrees: askew.tilt.degrees(),
+            sides: askew.sides,
+        }),
     })
 }
 
@@ -2097,6 +2239,16 @@ struct Stands<'a> {
     /// In a panel or under a check's icon: whether a list of places brought its window nearer
     /// ([`Session::zoomed_in`]), what the zoom button of a [`wire::Content::Places`] does next.
     near: Option<bool>,
+    /// The row of a long list it is in, which is of no panel otherwise.
+    row: Option<LongRow<'a>>,
+}
+
+/// A row of a long list.
+#[derive(Clone, Copy)]
+struct LongRow<'a> {
+    panel: &'a str,
+    /// Whether it is as high as a row of two lines.
+    tall: bool,
 }
 
 /// What a guest's content stands in, where that changes what may stand there.
@@ -2106,6 +2258,9 @@ enum Within<'a> {
     /// Something in a panel that is no list: a row, a tree, a group. No field of several lines
     /// stands there.
     Part(&'a InPanel<'a>),
+    /// The content of a group in a panel: as [`Within::Part`], and its items stand alone, each on a
+    /// line of its own.
+    Group(&'a InPanel<'a>),
     /// A tab of View's in the Settings window: a field takes no focus by itself there.
     ViewTab,
 }
@@ -2113,7 +2268,7 @@ enum Within<'a> {
 impl<'a> Stands<'a> {
     fn in_panel(&self) -> Option<&'a InPanel<'a>> {
         match self.panel {
-            Some(Within::Panel(panel) | Within::Part(panel)) => Some(panel),
+            Some(Within::Panel(panel) | Within::Part(panel) | Within::Group(panel)) => Some(panel),
             Some(Within::ViewTab) | None => None,
         }
     }
@@ -2121,10 +2276,39 @@ impl<'a> Stands<'a> {
     /// Where the content of one that is no list stands.
     fn deeper(self) -> Stands<'a> {
         let panel = match self.panel {
-            Some(Within::Panel(panel)) => Some(Within::Part(panel)),
+            Some(Within::Panel(panel) | Within::Group(panel)) => Some(Within::Part(panel)),
             other => other,
         };
         Stands { panel, ..self }
+    }
+
+    /// Where the content of a group stands.
+    fn grouped(self) -> Stands<'a> {
+        let panel = match self.panel {
+            Some(Within::Panel(panel)) => Some(Within::Group(panel)),
+            other => other,
+        };
+        Stands { panel, ..self }
+    }
+
+    /// Whether its panel has its main button already; none where one cannot stand.
+    fn main(&self) -> Option<&'a std::cell::Cell<bool>> {
+        match self.panel {
+            Some(Within::Panel(panel) | Within::Group(panel)) => Some(&panel.main),
+            Some(Within::Part(_) | Within::ViewTab) | None => None,
+        }
+    }
+}
+
+/// Why [`wire::kinds::Controls`] may not stand there.
+const ALONE: &str = "controls side by side that are neither by themselves in a panel, nor in a group, nor \
+                     in a row of a short list";
+
+fn length_field(length: wire::LengthField) -> crate::LengthField {
+    crate::LengthField {
+        shown: units(length.shown),
+        decimals: length.decimals,
+        key: length.key,
     }
 }
 
@@ -2148,6 +2332,8 @@ struct InPanel<'a> {
     canvas: &'a dyn Fn(&str) -> Result<crate::CanvasKey, String>,
     /// The guest's own pictures and canvases met so far: an id names one.
     pictures: std::cell::RefCell<Vec<String>>,
+    /// Whether its main button is met: one a panel.
+    main: std::cell::Cell<bool>,
 }
 
 /// A command of View's a built-in guest runs by [`wire::Effect::Run`], with its settings read: the
@@ -3035,7 +3221,7 @@ impl Proxies {
                 spec = spec.one_of(of, at.rank);
             }
         }
-        spec.refused_waiting = decl.refused_waiting;
+        spec = spec.refused_waiting(decl.refused_waiting);
         if let Some(title) = &decl.title {
             r.title_command(spec.id, title);
         }
@@ -3200,7 +3386,7 @@ impl Proxies {
             true => Spec::new(frame).mcp(),
             false => Spec::new(frame),
         };
-        spec.refused_waiting = decl.refused_waiting;
+        spec = spec.refused_waiting(decl.refused_waiting);
         r.command_entry(spec, rect, output.clone(), hold, none())?;
         r.command_entry(Spec::new(clear), empty, output, let_go, none())?;
         r.finder(

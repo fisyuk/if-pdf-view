@@ -1,251 +1,28 @@
 //! The registry of commands: everything the application can do, by id, with its
 //! settings and output described by JSON Schema and carried as JSON objects.
 
-use std::collections::{BTreeSet, HashMap};
+use std::ops::Deref;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use schemars::JsonSchema;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Error;
 use crate::jobs::panic_message;
-use crate::keys::Chord;
 use crate::session::given::Given;
 use crate::session::{RunContext, Session, WindowId};
 
 /// The source of a command added by [`Registry::add`] rather than by an extension.
 pub const APPLICATION: &str = "application";
 
-pub use ifpdf_program::{CommandId, Icon};
-
-/// Which switch of the toolbar a button is of: the extension that has it and the text that
-/// names it. Two switches of one wording are two.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SwitchOf {
-    pub owner: &'static str,
-    pub name: &'static str,
-}
-
-/// The name has the form of a command id: words of `[a-z0-9]` joined by `.`, two or more.
-pub(crate) fn is_id(name: &str) -> bool {
-    let mut words = 0;
-    for word in name.split('.') {
-        if word.is_empty()
-            || !word
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        {
-            return false;
-        }
-        words += 1;
-    }
-    words >= 2
-}
-
-/// What a command does to the document: `Reads` changes none (opening, zooming, measuring),
-/// `Writes` changes one (remarks) and needs the host's right to save. What it does to the view
-/// is not an effect.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Effect {
-    Reads,
-    Writes,
-}
-
-/// A menu of the application.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum MenuId {
-    Application,
-    File,
-    Edit,
-    View,
-    Document,
-    Tools,
-    Window,
-    Help,
-}
-
-/// The place of a command in a menu: the menu, the group (separated by lines) and the order in
-/// the group.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct MenuPlace {
-    pub menu: MenuId,
-    pub group: u16,
-    pub order: u16,
-}
-
-impl MenuPlace {
-    pub const fn new(menu: MenuId, group: u16, order: u16) -> MenuPlace {
-        MenuPlace { menu, group, order }
-    }
-}
-
-/// The place of a tool or a command on the toolbar: the group (separated by a hairline) and the
-/// order in the group. Ties keep the order of registration. The two blocks with labels are the
-/// groups [`ToolbarPlace::NAVIGATE`] and [`ToolbarPlace::MEASURE`]; a group after them has no label.
-/// The units stand after every group, at the right edge.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ToolbarPlace {
-    pub group: u16,
-    pub order: u16,
-    /// The first of a run: more room stands before it while the window has it.
-    pub apart: bool,
-    /// When the button goes from a window too narrow for the whole toolbar: 1 at the step after the
-    /// page count, which goes after the labels, 2 at the next; 0 and anything above 2 never. A
-    /// command whose button goes has a menu item. A button that never goes, in a row wider than the
-    /// window, leaves the row cut at the right edge, the units first.
-    pub yields: u8,
-}
-
-impl ToolbarPlace {
-    /// What moves the sheet: the first block.
-    pub const NAVIGATE: u16 = 1;
-    /// What measures it: the second.
-    pub const MEASURE: u16 = 2;
-
-    pub const fn new(group: u16, order: u16) -> ToolbarPlace {
-        ToolbarPlace {
-            group,
-            order,
-            apart: false,
-            yields: 0,
-        }
-    }
-
-    pub const fn apart(mut self) -> ToolbarPlace {
-        self.apart = true;
-        self
-    }
-
-    pub const fn yields(mut self, yields: u8) -> ToolbarPlace {
-        self.yields = yields;
-        self
-    }
-}
-
-/// What the registry knows of a command; built outside the crate only by [`Spec::new`] and its
-/// builder.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Spec {
-    pub id: CommandId,
-    pub effect: Effect,
-    /// Offered by the MCP server.
-    pub mcp: bool,
-    pub menu: Option<MenuPlace>,
-    /// The default hot key, the one the menus and the tooltips show.
-    pub chord: Option<Chord>,
-    /// More default hot keys, each with the settings it runs the command with: bound as
-    /// `chord` is, each a row of its own ([`crate::Shortcuts`]).
-    pub also: Vec<(Chord, Value)>,
-    /// The place on the toolbar and the button's icon.
-    pub toolbar: Option<(ToolbarPlace, Icon)>,
-    /// The button shows the command's title in place of its icon while the toolbar has the room.
-    pub words: bool,
-    /// The button is one of a switch's, exactly one of them pressed at any time. A click on
-    /// it asks the command's `on: true`; a switch of one button is not shown.
-    pub switch: Option<SwitchOf>,
-    /// The button's rank in its switch, by which the switch's buttons stand; 0 with no switch.
-    pub rank: u8,
-    /// Refused while its window waits for its level, as an extension's says of itself; View's own
-    /// are listed ([`crate::session::REFUSED_WAITING`]).
-    pub(crate) refused_waiting: bool,
-    /// The text key of the hint of the command's checkbox in a panel.
-    pub(crate) hint: Option<&'static str>,
-    /// Its held chord runs it again: only what steps does.
-    pub(crate) repeats: bool,
-    /// Acts on no document: [`Spec::application`].
-    application: bool,
-}
-
-impl Spec {
-    /// `Reads`, not for MCP, no menu, no chord, not on the toolbar.
-    pub fn new(id: CommandId) -> Spec {
-        Spec {
-            id,
-            effect: Effect::Reads,
-            mcp: false,
-            menu: None,
-            chord: None,
-            also: Vec::new(),
-            toolbar: None,
-            words: false,
-            switch: None,
-            rank: 0,
-            refused_waiting: false,
-            hint: None,
-            repeats: false,
-            application: false,
-        }
-    }
-
-    /// The command is the application's, whatever window it runs in, and acts on no document. Where it
-    /// asks for a file and its window is closed before the dialog's answer, it runs in the front
-    /// window; one without this mark, a document's, does not run then, and the front window says so.
-    pub fn application(mut self) -> Spec {
-        self.application = true;
-        self
-    }
-
-    /// The command steps: a held chord runs it at every repeat.
-    pub(crate) fn repeats(mut self) -> Spec {
-        self.repeats = true;
-        self
-    }
-
-    /// The hint of the command's checkbox in a panel, by its text key.
-    pub(crate) fn hint(mut self, hint: &'static str) -> Spec {
-        self.hint = Some(hint);
-        self
-    }
-
-    pub fn writes(mut self) -> Spec {
-        self.effect = Effect::Writes;
-        self
-    }
-
-    pub fn mcp(mut self) -> Spec {
-        self.mcp = true;
-        self
-    }
-
-    pub fn menu(mut self, place: MenuPlace) -> Spec {
-        self.menu = Some(place);
-        self
-    }
-
-    pub fn chord(mut self, chord: Chord) -> Spec {
-        self.chord = Some(chord);
-        self
-    }
-
-    /// One more hot key, which runs the command with `settings` (an object).
-    pub fn also(mut self, chord: Chord, settings: Value) -> Spec {
-        self.also.push((chord, settings));
-        self
-    }
-
-    pub fn toolbar(mut self, place: ToolbarPlace, icon: Icon) -> Spec {
-        self.toolbar = Some((place, icon));
-        self
-    }
-
-    /// The toolbar's button as one of the switch `of`, at `rank` in it: [`Spec::switch`].
-    pub(crate) fn one_of(mut self, of: SwitchOf, rank: u8) -> Spec {
-        self.switch = Some(of);
-        self.rank = rank;
-        self
-    }
-
-    /// Every chord of the command, the shown one first.
-    pub(crate) fn chords(&self) -> impl Iterator<Item = Chord> + '_ {
-        (self.chord.into_iter()).chain(self.also.iter().map(|(chord, _)| *chord))
-    }
-}
+pub use ifpdf_program::{
+    Catalog, CommandId, Effect, Icon, MenuId, MenuPlace, NoOutput, NoSettings, Spec, SwitchOf,
+    ToolbarPlace,
+};
+pub(crate) use ifpdf_program::{is_id, settings_keys};
 
 /// A command: a quick change of the session; long work it starts is a job.
 pub trait Command: Send + Sync + 'static {
@@ -261,47 +38,31 @@ pub trait Command: Send + Sync + 'static {
     }
 }
 
-/// The settings of a command that takes none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct NoSettings {}
-
-/// The output of a command that gives none.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct NoOutput {}
-
 pub(crate) type Runner =
     Box<dyn Fn(&mut RunContext<'_>, Value) -> Result<Value, Error> + Send + Sync>;
 pub(crate) type Checker = Box<dyn Fn(&Session, WindowId) -> Option<bool> + Send + Sync>;
 
-struct Entry {
-    spec: Spec,
-    source: String,
-    settings: Value,
-    output: Value,
-    /// The names of the settings schema's `properties`.
-    keys: BTreeSet<String>,
+/// How a declared command runs and is checked.
+struct Runs {
     run: Runner,
     checked: Checker,
 }
 
-/// The settings a command's schema has by name: a call with any other is refused.
-pub(crate) fn settings_keys(settings: &Value) -> BTreeSet<String> {
-    settings
-        .get("properties")
-        .and_then(Value::as_object)
-        .map(|properties| properties.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
-/// The registry of commands.
+/// The registry of commands: the [`Catalog`] and how each of them runs.
 #[derive(Default)]
 pub struct Registry {
-    entries: Vec<Entry>,
-    by_id: HashMap<&'static str, usize>,
-    /// The command that declares a chord: what registration refuses by. What a key runs is asked of
-    /// the map in effect ([`crate::Shortcuts`]).
-    by_chord: HashMap<Chord, usize>,
+    catalog: Catalog,
+    /// How each command runs, by its place in the catalog.
+    runs: Vec<Runs>,
+}
+
+/// What a registry knows of its commands but their running is the catalog's.
+impl Deref for Registry {
+    type Target = Catalog;
+
+    fn deref(&self) -> &Catalog {
+        &self.catalog
+    }
 }
 
 impl Registry {
@@ -356,107 +117,26 @@ impl Registry {
         run: Runner,
         checked: Checker,
     ) -> Result<(), Error> {
-        let id = spec.id.as_str();
-        if !is_id(id) {
-            return Err(Error::new("command.id").arg("id", id).arg("source", source));
-        }
-        if let Some(first) = self.entry(id) {
-            return Err(Error::new("command.taken")
-                .arg("id", id)
-                .arg("first", &first.source)
-                .arg("second", source));
-        }
-        for (at, chord) in spec.chords().enumerate() {
-            let taken = match self.by_chord(chord) {
-                Some(taken) => taken.id.as_str(),
-                None if spec.chords().take(at).any(|before| before == chord) => id,
-                None => continue,
-            };
-            return Err(Error::new("command.chord")
-                .arg("chord", chord)
-                .arg("id", id)
-                .arg("taken", taken));
-        }
-        for (which, schema) in [("settings", &settings), ("output", &output)] {
-            let kind = schema.get("type").and_then(Value::as_str);
-            if kind != Some("object") {
-                return Err(Error::new("command.schema")
-                    .arg("id", id)
-                    .arg("which", which)
-                    .arg("type", kind.unwrap_or("none")));
-            }
-        }
-        let keys = settings_keys(&settings);
-        let at = self.entries.len();
-        self.by_id.insert(id, at);
-        for chord in spec.chords() {
-            self.by_chord.insert(chord, at);
-        }
-        self.entries.push(Entry {
-            spec,
-            source: source.to_string(),
-            settings,
-            output,
-            keys,
-            run,
-            checked,
-        });
+        self.catalog.declare(source, spec, settings, output)?;
+        self.runs.push(Runs { run, checked });
         Ok(())
     }
 
-    fn entry(&self, id: &str) -> Option<&Entry> {
-        self.by_id.get(id).and_then(|&at| self.entries.get(at))
-    }
-
-    /// The entry of `id` for a run: a command the program leaves out for a time
+    /// The command `id` for a run: a command the program leaves out for a time
     /// ([`crate::Availability::withheld`]) is one nobody registered; a gray one is refused as
     /// such, withheld or not ([`offered`]).
-    fn known(&self, cx: &mut RunContext<'_>, id: &str) -> Result<&Entry, Error> {
-        (self.entry(id))
+    fn known(&self, cx: &mut RunContext<'_>, id: &str) -> Result<(&Spec, &Runs), Error> {
+        (self.catalog.at(id))
             .filter(|_| !cx.session().withheld(id) || cx.session().gray(id))
+            .and_then(|at| Some((self.catalog.spec(id)?, self.runs.get(at)?)))
             .ok_or_else(|| Error::new("command.unknown").arg("id", id))
-    }
-
-    /// The commands, in the order they were added.
-    pub fn specs(&self) -> impl Iterator<Item = &Spec> {
-        self.entries.iter().map(|entry| &entry.spec)
-    }
-
-    /// Whether a held chord runs the command `id` again: [`Spec::repeats`].
-    pub fn repeats(&self, id: &str) -> bool {
-        self.entry(id).is_some_and(|entry| entry.spec.repeats)
-    }
-
-    /// Whether the command `id` is the application's: [`Spec::application`].
-    pub fn of_application(&self, id: &str) -> bool {
-        self.entry(id).is_some_and(|entry| entry.spec.application)
-    }
-
-    /// Who added the command `id`: an extension's name or [`APPLICATION`].
-    pub fn source(&self, id: &str) -> Option<&str> {
-        self.entry(id).map(|entry| entry.source.as_str())
-    }
-
-    pub fn settings_schema(&self, id: &str) -> Option<Value> {
-        self.entry(id).map(|entry| entry.settings.clone())
-    }
-
-    pub fn output_schema(&self, id: &str) -> Option<Value> {
-        self.entry(id).map(|entry| entry.output.clone())
     }
 
     /// The check of the command `id` in `window`'s menu ([`Command::checked`]).
     pub fn checked(&self, id: &str, session: &Session, window: WindowId) -> Option<bool> {
-        self.entry(id)
-            .and_then(|entry| (entry.checked)(session, window))
-    }
-
-    /// The command one of whose default chords is `chord`.
-    pub(crate) fn by_chord(&self, chord: Chord) -> Option<&Spec> {
-        self.by_chord
-            .get(&chord)
-            .and_then(|at| self.entries.get(*at))
-            .map(|entry| &entry.spec)
+        (self.catalog.at(id))
+            .and_then(|at| self.runs.get(at))
+            .and_then(|runs| (runs.checked)(session, window))
     }
 
     /// Runs the command `id` with JSON settings (an object; `null` is the empty one). A key the
@@ -469,11 +149,14 @@ impl Registry {
         id: &str,
         settings: Value,
     ) -> Result<Value, Error> {
-        let entry = self.known(cx, id)?;
+        let (spec, runs) = self.known(cx, id)?;
         let settings = match settings {
             Value::Null => Value::Object(serde_json::Map::new()),
             Value::Object(map) => {
-                if let Some(key) = map.keys().find(|key| !entry.keys.contains(*key)) {
+                if let Some(key) = map
+                    .keys()
+                    .find(|key| !self.takes(id, key).unwrap_or_default())
+                {
                     return Err(Error::new("command.settings")
                         .arg("id", id)
                         .arg("reason", format!("no setting `{key}`"))
@@ -488,12 +171,12 @@ impl Registry {
             }
         };
         offered(cx, id)?;
-        preparing(cx, &entry.spec)?;
+        preparing(cx, spec)?;
         let window = cx.window();
         // The timing log's action: begun before the command,
         // its kind read after it.
         let begun = cx.session().action_begin(window, id, &settings);
-        let mut result = bordered(entry, cx, settings);
+        let mut result = bordered(spec, runs, cx, settings);
         // A file `file.open` was given whose name goes to a command: its error is this one's.
         if let Some(given) = cx.take_given()
             && result.is_ok()
@@ -510,24 +193,29 @@ impl Registry {
     /// then for the format's, then while the window waits for its level.
     pub(crate) fn run_given(&self, cx: &mut RunContext<'_>, given: &Given) -> Result<(), Error> {
         let id = given.format.command().unwrap_or_default();
-        let entry = self.known(cx, id)?;
+        let (spec, runs) = self.known(cx, id)?;
         offered(cx, id)?;
         given.format.refusal().map_or(Ok(()), Err)?;
-        preparing(cx, &entry.spec)?;
-        bordered(entry, cx, given.settings()).map(|_| ())
+        preparing(cx, spec)?;
+        bordered(spec, runs, cx, given.settings()).map(|_| ())
     }
 
     /// Whether the command `id` has the setting `path`; `None` where nobody registered it.
     pub(crate) fn takes_path(&self, id: &str) -> Option<bool> {
-        self.entry(id).map(|entry| entry.keys.contains("path"))
+        self.takes(id, "path")
     }
 }
 
-/// Runs an entry; a panic of it is `command.panicked`.
-fn bordered(entry: &Entry, cx: &mut RunContext<'_>, settings: Value) -> Result<Value, Error> {
-    catch_unwind(AssertUnwindSafe(|| (entry.run)(cx, settings))).unwrap_or_else(|payload| {
+/// Runs a command; a panic of it is `command.panicked`.
+fn bordered(
+    spec: &Spec,
+    runs: &Runs,
+    cx: &mut RunContext<'_>,
+    settings: Value,
+) -> Result<Value, Error> {
+    catch_unwind(AssertUnwindSafe(|| (runs.run)(cx, settings))).unwrap_or_else(|payload| {
         Err(Error::new("command.panicked")
-            .arg("id", entry.spec.id.as_str())
+            .arg("id", spec.id.as_str())
             .arg("message", panic_message(payload.as_ref())))
     })
 }

@@ -311,9 +311,13 @@ fn a_move_asks_nothing_and_a_rest_wakes() {
     );
     bench.session.poll(&bench.jobs);
     assert!(!bench.session.busy(), "not before it");
-    bench.session.set_rest(short);
-    std::thread::sleep((at - rest + short).saturating_duration_since(Instant::now()));
+    // The rest over since that poll: due until the next one, which asks.
+    let over = Instant::now();
+    bench.session.set_rest(over - (at - rest));
+    assert_eq!(bench.session.wake_at(), Some(over), "the wake-up is due");
     bench.session.poll(&bench.jobs);
+    assert!(!super::super::wakes_now(&bench.session), "once");
+    bench.session.set_rest(short);
     bench.poll_until(|_| stub.calls() > done);
     assert!(stub.max_k(done) > 1, "the sharp cells");
     bench.drain(&stub);

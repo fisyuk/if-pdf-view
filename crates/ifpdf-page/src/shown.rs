@@ -4,7 +4,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use ifpdf_view_commands::{DeeperShown, Mark, Orientation, PageSheet, Popup, Sign, Tag, Units};
+use ifpdf_view_commands::{
+    Askew, DeeperShown, Mark, Orientation, PageSheet, Popup, Sign, Tag, Units,
+};
 use ifpdf_view_drawing::{Cut, PageBoxes, ViewImage};
 
 use crate::look::Look;
@@ -17,8 +19,8 @@ pub struct Shown {
     pub document: bool,
     /// The status line: page, zoom, the profile the colors are seen by, the drawing state, the message.
     pub status: String,
-    /// The bytes of the status line told in the color of a warning.
-    pub status_warning: Option<Range<usize>>,
+    /// The bytes of the status line told in the color of a warning, part by part.
+    pub status_warning: Vec<Range<usize>>,
     /// The window's last message, as text; empty if none.
     pub message: String,
     /// The command for a terminal that mends what the message tells.
@@ -43,8 +45,12 @@ pub struct Shown {
     pub origin: [f64; 2],
     /// How the page is shown.
     pub orientation: Orientation,
-    /// The page's sides in points, and its color before a picture comes.
+    /// The sides of the page as it is shown, in points: at an angle those of the box about it; and its
+    /// color before a picture comes.
     pub page: Option<[f64; 2]>,
+    /// The angle the page is shown at and its own sides; none of an upright page.
+    ///
+    pub askew: Option<Askew>,
     pub paper: [u8; 3],
     /// The page's frame with its copies while it is repeated, points from the page's top left; the
     /// color of the seam lines while they are shown.
@@ -66,6 +72,8 @@ pub struct Shown {
     pub lit: Option<([f64; 4], [bool; 4])>,
     /// The area the session knows: width and height in logical pixels, the display scale.
     pub area: (f64, f64, f64),
+    /// Where the session knows its free part to begin, from its top.
+    pub free_top: f64,
     /// The current page's boxes, while they are shown over it; the crop box alone while the page is
     /// shown past it and the boxes are not.
     pub boxes: Option<PageBoxes>,

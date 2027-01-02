@@ -21,7 +21,7 @@ words: loupe, magnifier, zoom lens, reticle, crosshair, chevron, type size, prec
 
 | Setting | What it does | Range |
 |---|---|---|
-| Deeper Zoom | How many times closer than the view, in {page:settings}. | 2, 4, 8; 4 at first |
+| Deeper Zoom | How many times closer than the view, on the **Tools** tab of {page:settings}. | 2, 4, 8; 4 at first |
 | Reticle | What marks the point: **Chevron**, which also estimates a type size from the cap height, or **Crosshair**. | **Chevron**, **Crosshair** |
 
 ## Good to know

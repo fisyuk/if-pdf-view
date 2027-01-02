@@ -14,7 +14,7 @@ pub use guest::{
 };
 pub use snap::SnapSettings;
 
-use ifpdf_view_extension::{PagePoint, Unit, apply, invert, length};
+use ifpdf_view_extension::{PagePoint, Shows, Unit, apply, invert, length};
 use schemars::JsonSchema;
 use serde::Serialize;
 
@@ -90,7 +90,20 @@ pub fn coordinate(points: f64, unit: Unit) -> String {
 /// `stage` (shown points: left, top, right, bottom), the page or its copies.
 pub fn measure(device: [f64; 6], stage: [f64; 4], from: PagePoint, to: PagePoint) -> Measure {
     let shown = |p: PagePoint| clamp(apply(device, [p.x, p.y]), stage).map(on_grid);
-    let (a, b) = (shown(from), shown(to));
+    read(shown(from), shown(to))
+}
+
+/// [`measure`] of the page `shows` tells, turned by its angle: the ends clamped to the page itself,
+/// the readings those of the line as it is seen. `None` while the page's boxes are not read.
+pub(crate) fn measured(shows: &Shows, from: PagePoint, to: PagePoint) -> Option<Measure> {
+    let (device, sheet) = (shows.page_device()?, shows.sheet());
+    let held = |p: PagePoint| clamp(apply(device, [p.x, p.y]), sheet);
+    let shown = |p: PagePoint| shows.tilted(held(p)).map(on_grid);
+    Some(read(shown(from), shown(to)))
+}
+
+/// The readings of the line between two shown points.
+fn read(a: [f64; 2], b: [f64; 2]) -> Measure {
     let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
     Measure {
         from: a,

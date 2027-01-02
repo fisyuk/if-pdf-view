@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-use ifpdf_view_document::{Document, FormatError, FormatFile, FormatInk, FormatPage};
+use ifpdf_view_document::{Document, FormatError, FormatFile, FormatInk, FormatPage, Tilt};
 
 use crate::cover::laid;
 use crate::tiles::{Plate, PlatesRequest, Ring, Samples, Tile, TileKey, tile_cells, tile_region};
@@ -89,13 +89,15 @@ pub(crate) fn size(file: &dyn FormatFile, page: usize) -> Result<[f64; 2], DrawE
     Ok(page_of(file, page)?.size)
 }
 
-/// The page's raster at `ppi`: each side × ppi / 72, rounded, at least 1.
+/// The raster at `ppi` of the page turned by `tilt`: each side of the box about it × ppi / 72, rounded,
+/// at least 1.
 pub(crate) fn raster(
     file: &dyn FormatFile,
     page: usize,
+    tilt: Tilt,
     ppi: u32,
 ) -> Result<(u32, u32), DrawError> {
-    let [width, height] = page_of(file, page)?.size;
+    let [width, height] = tilt.size(page_of(file, page)?.size);
     let side = |points: f64| (points * f64::from(ppi) / 72.0).round().max(1.0) as u32;
     Ok((side(width), side(height)))
 }
@@ -138,8 +140,16 @@ pub(crate) fn plates(
     file: &dyn FormatFile,
     request: &PlatesRequest,
 ) -> Result<Vec<Tile>, DrawError> {
+    crate::same_tilt(document, request)?;
+    // The upright page of a reader that knows no angle is never given out for a turned one.
+    if document.tilt() != Tilt::NONE && !file.turns() {
+        return Err(refused(
+            "draw.tilt",
+            "the format's reader draws upright pages alone",
+        ));
+    }
     let page = page_of(file, request.page)?;
-    let raster = raster(file, request.page, request.ppi)?;
+    let raster = raster(file, request.page, document.tilt(), request.ppi)?;
     let region = request.region;
     let cells = tile_cells(region, raster)?;
     let blocks = blocks(&cells, raster);
@@ -167,7 +177,13 @@ pub(crate) fn plates(
             block.y + block.height,
         ];
         let drawn = file
-            .draw(request.page, request.ppi, corners, &request.cancel)
+            .draw(
+                request.page,
+                request.ppi,
+                document.tilt(),
+                corners,
+                &request.cancel,
+            )
             .map_err(|error| match error {
                 FormatError::Refused { code, args } => DrawError::Reader { code, args },
                 _ => DrawError::Canceled,

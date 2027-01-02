@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::snap::{self, Asked, Places, SnapKey, SnapSettings, Snapped};
-use crate::{Measure, angle_text, clamp, coordinate, end_point, inside, measure, on_grid, told};
+use crate::{Measure, angle_text, clamp, coordinate, end_point, inside, measured, on_grid, told};
 
 /// The tool's id, and the extension's.
 pub const TAPE: &str = "view.tape";
@@ -155,13 +155,13 @@ fn shows(reach: &mut dyn Reach, window: u64) -> Result<Option<Shows>, Failure> {
     }
 }
 
-/// The crop box's top left on the page `window` shows, in shown points; 0, 0 while the boxes are not
-/// read.
-fn crop(reach: &mut dyn Reach, window: u64) -> Result<[f64; 2], Failure> {
+/// Where the crop box's top left corner stands on the page `window` shows, in shown points; 0, 0 while
+/// the boxes are not read. The boxes are told of the upright page.
+fn crop(reach: &mut dyn Reach, window: u64, shows: &Shows) -> Result<[f64; 2], Failure> {
     match reach.ask(Query::Boxes { window })? {
         Answer::Boxes(boxes) => Ok(boxes.map_or([0.0, 0.0], |boxes| {
             let [left, top, ..] = boxes.crop.rect;
-            [left, top]
+            shows.tilted([left, top])
         })),
         _ => Err(out_of_place("boxes")),
     }
@@ -263,18 +263,16 @@ impl Sight<'_> {
         Some(apply(self.shows.device?, [x, y]))
     }
 
-    fn stage(&self) -> Option<[f64; 4]> {
-        Some(self.shows.stage)
+    /// A shown point held on what the window shows of the page ([`Shows::sheet`]).
+    fn on_sheet(&self, s: [f64; 2]) -> [f64; 2] {
+        let held = clamp(self.shows.upright(s), self.shows.sheet());
+        self.shows.tilted(held)
     }
 
-    /// The page's device matrix and the stage: the line's readings' frame.
-    fn frame(&self) -> Option<([f64; 6], [f64; 4])> {
-        Some((self.shows.device?, self.shows.stage))
-    }
-
-    /// The page point of a shown point `s`, clamped to the stage ([`end_point`]).
+    /// The page point of a shown point `s`, clamped to the page ([`end_point`]).
     fn end_of(&self, s: [f64; 2]) -> Option<PagePoint> {
-        let [x, y] = end_point(self.shows.device?, self.shows.stage, s)?;
+        let (device, sheet) = (self.shows.page_device()?, self.shows.sheet());
+        let [x, y] = end_point(device, sheet, self.shows.upright(s))?;
         Some(PagePoint {
             page: self.page(),
             x,
@@ -283,14 +281,14 @@ impl Sight<'_> {
     }
 
     /// The point of the page's default user space under a point of the surface, `None` off the
-    /// stage.
+    /// page.
     fn user_point(&self, at: [f64; 2]) -> Option<PagePoint> {
-        let [left, top, right, bottom] = self.shows.stage;
-        let [x, y] = self.page_point(at)?;
+        let [left, top, right, bottom] = self.shows.sheet();
+        let [x, y] = self.shows.upright(self.page_point(at)?);
         if !(left..=right).contains(&x) || !(top..=bottom).contains(&y) {
             return None;
         }
-        let [ux, uy] = apply(invert(self.shows.device?)?, [x, y]);
+        let [ux, uy] = apply(invert(self.shows.page_device()?)?, [x, y]);
         Some(PagePoint {
             page: self.page(),
             x: ux,
@@ -344,13 +342,11 @@ impl Tape {
         }
         // Until the shown page's boxes are read there is no box to hold an end, so every end is
         // outside it: `tape.outside`, not a separate error, as `inside` would give for any end.
-        let Some(device) = shows.device else {
-            return Err(Failure::new("tape.outside"));
-        };
-        let stage = shows.stage;
+        let outside = || Failure::new("tape.outside");
+        let (device, stage) = (shows.page_device().ok_or_else(outside)?, shows.sheet());
         let (from, to) = ([s.from_x, s.from_y], [s.to_x, s.to_y]);
         if !inside(device, stage, from) || !inside(device, stage, to) {
-            return Err(Failure::new("tape.outside"));
+            return Err(outside());
         }
         let point = |[x, y]: [f64; 2]| PagePoint { page: s.page, x, y };
         let line = TapeLine {
@@ -358,8 +354,8 @@ impl Tape {
             to: point(to),
         };
         self.windows.entry(window).or_default().tape.held = Some(line);
-        let measure = measure(device, stage, line.from, line.to);
-        Ok(Some(told(measure, crop(reach, window)?)))
+        let measure = measured(&shows, line.from, line.to).ok_or_else(outside)?;
+        Ok(Some(told(measure, crop(reach, window, &shows)?)))
     }
 
     fn command(
@@ -425,18 +421,14 @@ impl Tape {
         }
     }
 
-    /// A new frame of the repeat: a line with an end off what is shown now measures nothing, and
-    /// a line in progress ends.
+    /// A new frame of the repeat, or another angle: a line with an end off what is shown now measures
+    /// nothing, and a line in progress ends.
     fn restaged(&mut self, reach: &mut dyn Reach, window: u64) -> Result<(), Failure> {
         let Some(Window { tape, .. }) = self.windows.get_mut(&window) else {
             return Ok(());
         };
-        if let Some(Shows {
-            device: Some(device),
-            stage,
-            ..
-        }) = shows(reach, window)?
-        {
+        let shows = shows(reach, window)?;
+        if let Some((device, stage)) = shows.and_then(|it| Some((it.page_device()?, it.sheet()))) {
             let off = |end: PagePoint| !inside(device, stage, [end.x, end.y]);
             if tape.held.is_some_and(|line| off(line.from) || off(line.to)) {
                 tape.held = None;
@@ -545,7 +537,7 @@ impl Guest for Tape {
                 let ends = self.windows.get(&window).is_some_and(|of| of.tape.ends);
                 // The ends' lines alone are told from the crop box.
                 let crop = match ends {
-                    true => crop(reach, window)?,
+                    true => crop(reach, window, &shows)?,
                     false => [0.0, 0.0],
                 };
                 let Window { tape, tool } = self.windows.entry(window).or_default();
@@ -682,10 +674,23 @@ struct TapeMeasure {
     snapped: Option<Snapped>,
 }
 
+/// The way `way` of the page as `shows` shows it, in the frame of the upright page; with `back` from
+/// that frame to the page as shown. Of an upright page the way itself.
+fn way_turned(shows: &Shows, way: [f64; 2], back: bool) -> [f64; 2] {
+    let Some(tilt) = shows.tilt else {
+        return way;
+    };
+    let (sin, cos) = tilt.degrees.to_radians().sin_cos();
+    let sin = if back { sin } else { -sin };
+    [way[0] * cos - way[1] * sin, way[0] * sin + way[1] * cos]
+}
+
 /// The nearest of the eight rays of k · 45° from `f` to `p`, in shown points, y down: the end
-/// `f + t · u`, `t = (p − f) · u`, cut to keep the end inside the stage; and the
-/// degrees of the ray's line, from 0 up to 180.
-fn on_ray(f: [f64; 2], p: [f64; 2], [left, top, right, bottom]: [f64; 4]) -> ([f64; 2], f64) {
+/// `f + t · u`, `t = (p − f) · u`, cut to keep the end on the page; and the
+/// degrees of the ray's line, from 0 up to 180. The rays are those of the page as it is seen; they
+/// are cut in the frame of the upright one.
+fn on_ray(f: [f64; 2], p: [f64; 2], shows: &Shows) -> ([f64; 2], f64) {
+    let [left, top, right, bottom] = shows.sheet();
     let r = std::f64::consts::FRAC_1_SQRT_2;
     let rays = [
         [1.0, 0.0],
@@ -707,7 +712,8 @@ fn on_ray(f: [f64; 2], p: [f64; 2], [left, top, right, bottom]: [f64; 4]) -> ([f
     }
     let mut t = along(best);
     let sides = [(left, right), (top, bottom)];
-    for ((u, f), (low, high)) in best.into_iter().zip(f).zip(sides) {
+    let way = way_turned(shows, best, false);
+    for ((u, f), (low, high)) in way.into_iter().zip(shows.upright(f)).zip(sides) {
         if u > 0.0 {
             t = t.min((high - f) / u);
         } else if u < 0.0 {
@@ -722,26 +728,35 @@ fn on_ray(f: [f64; 2], p: [f64; 2], [left, top, right, bottom]: [f64; 4]) -> ([f
 struct Carried {
     /// Its ends as it stood at the press.
     ends: [[f64; 2]; 2],
-    stage: [f64; 4],
+    shows: Shows,
 }
 
 impl Carried {
     fn of(view: &Sight, line: TapeLine) -> Option<Carried> {
-        let (device, stage) = view.frame()?;
-        let Measure { from, to, .. } = measure(device, stage, line.from, line.to);
-        let ends = [from, to];
-        Some(Carried { ends, stage })
+        let Measure { from, to, .. } = measured(&view.shows, line.from, line.to)?;
+        let (ends, shows) = ([from, to], view.shows);
+        Some(Carried { ends, shows })
     }
 
-    /// The move `by` stopped where an end meets the stage's edge, in whole steps of
-    /// [`crate::GRID`].
-    fn cut(&self, by: [f64; 2]) -> [f64; 2] {
-        let [left, top, right, bottom] = self.stage;
-        let [a, b] = self.ends;
+    /// The move `by` stopped where an end meets the page's edge, in whole steps of
+    /// [`crate::GRID`]; one that `keeps` its way, a level or an upright one as seen, stays on it.
+    fn cut(&self, by: [f64; 2], keeps: bool) -> [f64; 2] {
+        let [left, top, right, bottom] = self.shows.sheet();
+        let [a, b] = self.ends.map(|end| self.shows.upright(end));
+        let way = way_turned(&self.shows, by, false);
         let cut = |i: usize, least: f64, most: f64| {
-            on_grid(by[i].min(most - a[i].max(b[i])).max(least - a[i].min(b[i])))
+            way[i]
+                .min(most - a[i].max(b[i]))
+                .max(least - a[i].min(b[i]))
         };
-        [cut(0, left, right), cut(1, top, bottom)]
+        let cut = [cut(0, left, right), cut(1, top, bottom)];
+        // Over a slanted edge a way cut along one side would turn: it is made shorter instead.
+        if keeps && self.shows.tilt.is_some() {
+            let part = |i: usize| if way[i] == 0.0 { 1.0 } else { cut[i] / way[i] };
+            let part = part(0).min(part(1)).clamp(0.0, 1.0);
+            return by.map(|v| on_grid(v * part));
+        }
+        way_turned(&self.shows, cut, true).map(on_grid)
     }
 
     /// The move by the pointer's way from `taken` to `at`, with Shift by the larger of its two
@@ -754,7 +769,7 @@ impl Carried {
             (true, true) => ([dx, 0.0], Some(0.0)),
             (true, false) => ([0.0, dy], Some(90.0)),
         };
-        (self.cut(by), along)
+        (self.cut(by, shift), along)
     }
 
     /// The move that brings an end to what it is near after the move `free`, its place and what is
@@ -785,7 +800,7 @@ impl Carried {
             }
         }
         let (_, by, end) = best?;
-        let cut = self.cut(by);
+        let cut = self.cut(by, along.is_some());
         // Under what rounding makes of a place on the stage's edge itself.
         let whole = (0..2).all(|i| (cut[i] - by[i]).abs() <= 1e-6);
         whole.then(|| {
@@ -850,13 +865,12 @@ impl TapeMeasure {
         (at, shift): ([f64; 2], bool),
     ) -> Option<([f64; 2], Option<f64>)> {
         let p = view.page_point(at)?;
-        let stage = view.stage()?;
         if shift {
             let fixed = fixed?;
-            let (end, along) = on_ray(view.shown_point(fixed.x, fixed.y)?, p, stage);
-            Some((clamp(end, stage), Some(along)))
+            let (end, along) = on_ray(view.shown_point(fixed.x, fixed.y)?, p, &view.shows);
+            Some((view.on_sheet(end), Some(along)))
         } else {
-            Some((clamp(p, stage), None))
+            Some((view.on_sheet(p), None))
         }
     }
 
@@ -934,7 +948,7 @@ impl TapeMeasure {
                     // On the ray to the last bit, so that the angle reads a whole 45°.
                     let at = if shift {
                         let fixed = fixed?;
-                        on_ray(view.shown_point(fixed.x, fixed.y)?, place.at, view.stage()?).0
+                        on_ray(view.shown_point(fixed.x, fixed.y)?, place.at, &view.shows).0
                     } else {
                         place.at
                     };
@@ -1516,7 +1530,7 @@ fn line_marks(
     ends: Vec<Mark>,
     out: &mut Vec<Mark>,
 ) {
-    let Some((device, stage)) = view.frame() else {
+    let Some(measure) = measured(&view.shows, line.from, line.to) else {
         return;
     };
     let page = line.from.page;
@@ -1526,7 +1540,7 @@ fn line_marks(
         style: Style::Measure,
     });
     out.extend(ends);
-    let m = told(measure(device, stage, line.from, line.to), crop);
+    let m = told(measure, crop);
     out.push(Mark {
         space: Space::Page(page),
         shape: Shape::Label {
@@ -1601,6 +1615,7 @@ mod tests {
                     ppi: 72,
                     fit: Some(1.0),
                     limit: 64.0,
+                    tilt: None,
                 })),
                 Query::Settings => Answer::Settings(json!({ "snap": false })),
                 Query::Unit => Answer::Unit(Unit::default()),

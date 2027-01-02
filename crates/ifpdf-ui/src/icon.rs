@@ -10,6 +10,7 @@ use std::cell::Cell;
 
 use crate::look;
 use crate::look::size::{BUTTON, CORNERS, STROKE};
+use crate::press::right_press;
 use masonry::accesskit::{Action, Node, Role};
 use masonry::core::keyboard::{Key, KeyboardEvent, NamedKey};
 use masonry::core::{
@@ -138,6 +139,11 @@ pub struct IconButton {
     one_of_several: bool,
     /// A button that is on or off, for a screen reader.
     switch: bool,
+    /// What it stands in opens the menu of a right press on it, which is no press of its own.
+    menu_around: bool,
+    /// Of a button that opens and closes what is under it: whether that is open, for a screen reader, and
+    /// the word for it.
+    open: Option<(bool, String)>,
 }
 
 /// The path of an icon, given as its SVG path data; `None`, logged, when it does not parse.
@@ -182,6 +188,8 @@ impl IconButton {
             keys: Keys::None,
             one_of_several: false,
             switch: false,
+            menu_around: false,
+            open: None,
         }
     }
 
@@ -197,6 +205,26 @@ impl IconButton {
     /// The button as one that is on or off: told as a switch, drawn pressed while on.
     pub fn switch(mut self) -> Self {
         self.switch = true;
+        self
+    }
+
+    /// The button with a menu of what it stands in: a right press on it, on macOS one with Control too,
+    /// does nothing here and goes on to that.
+    pub fn menu_around(mut self) -> Self {
+        self.menu_around = true;
+        self
+    }
+
+    /// Whether the focus can be given to it: by Tab, or only by what leads there.
+    pub fn takes_focus(&self) -> bool {
+        self.enabled && self.keys != Keys::None
+    }
+
+    /// The button as one that folds what is under it, `open` now: told so, and a screen reader opens and
+    /// closes it as a row of a tree. The `word` for how it is now is its value where the system has no
+    /// other place for it.
+    pub fn folding(mut self, open: bool, word: String) -> Self {
+        self.open = Some((open, word));
         self
     }
 
@@ -295,6 +323,7 @@ impl Widget for IconButton {
             return;
         }
         match event {
+            PointerEvent::Down(e) if self.menu_around && right_press(e) => {}
             PointerEvent::Down(e) if e.button == Some(PointerButton::Primary) => {
                 if self.keys == Keys::Press {
                     ctx.request_focus();
@@ -341,7 +370,15 @@ impl Widget for IconButton {
         _props: &mut PropertiesMut<'_>,
         event: &AccessEvent,
     ) {
-        if self.enabled && event.action == Action::Click {
+        let open = self.open.as_ref().map(|(open, _)| *open);
+        let asked = match event.action {
+            Action::Click => true,
+            // Windows sends both whichever the node offers.
+            Action::Expand => open == Some(false),
+            Action::Collapse => open == Some(true),
+            _ => false,
+        };
+        if self.enabled && asked {
             Self::pressed(ctx, false);
         }
     }
@@ -478,6 +515,19 @@ impl Widget for IconButton {
             node.add_action(Action::Click);
         } else {
             node.set_disabled();
+        }
+        if let Some((open, word)) = &self.open {
+            node.set_expanded(*open);
+            if cfg!(target_os = "macos") {
+                node.set_value(word.clone());
+            }
+            if self.enabled {
+                node.add_action(if *open {
+                    Action::Collapse
+                } else {
+                    Action::Expand
+                });
+            }
         }
         // The toolkit offers it at a stop of Tab alone.
         if self.keys == Keys::Arrows {

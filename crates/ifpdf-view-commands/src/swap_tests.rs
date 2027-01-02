@@ -9,6 +9,9 @@ use serde_json::json;
 use super::{A4, Bench, Folder, RunContext, Stub, pdf};
 use crate::{FileStatus, WindowId};
 
+#[path = "points_tests.rs"]
+mod points;
+
 /// A row of three documents A, B, C, the one at `first` shown and nobody looked at another yet, and
 /// a fourth document in a window of its own.
 fn row(folder: &Folder, first: usize) -> (Bench, [WindowId; 4]) {

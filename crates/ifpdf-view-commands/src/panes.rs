@@ -150,12 +150,13 @@ impl Session {
     pub(super) fn drawer_offered_in(&self, tab: WindowId, spec: &PanelSpec, unasked: bool) -> bool {
         let foreign = (self.panel_source(spec.id)).is_some_and(|source| !self.owns(source));
         if foreign && self.is_differences(tab) {
-            return spec.holds(Holding::tool(self.tool(tab).unwrap_or_default()));
+            return Holding::tool(self.tool(tab).unwrap_or_default()).shows(spec);
         }
-        spec.holds(Holding {
+        let holding = Holding {
             unasked,
             ..self.holding(tab)
-        })
+        };
+        holding.shows(spec)
     }
 
     /// Whether the drawer `spec` is offered in `window` now, for any of the tabs it is asked of.
@@ -178,8 +179,19 @@ impl Session {
     /// The drawers with a place among the icons or the tabs of `window`, offered now or not: those the
     /// arrangement shows that have something for the file's kind, and the stored one.
     pub(super) fn drawers_placed(&self, window: WindowId) -> Vec<&PanelSpec> {
-        let stored = (self.layout(window)).and_then(|layout| layout.drawer.as_deref());
-        let shown = |id: &str| self.drawer_shown(window, id) && self.drawer_has(window, id);
+        self.drawers_placed_by(window, self.bare(window))
+    }
+
+    /// [`Session::drawers_placed`] by the arrangement in effect or by the `usual` one, which has every
+    /// drawer.
+    pub(super) fn drawers_placed_by(&self, window: WindowId, usual: bool) -> Vec<&PanelSpec> {
+        let layout = match usual {
+            true => self.arrangement(window).map(|form| &form.layout),
+            false => self.layout(window),
+        };
+        let stored = layout.and_then(|layout| layout.drawer.as_deref());
+        let chosen = |id: &str| usual || self.drawer_shown(window, id);
+        let shown = |id: &str| chosen(id) && self.drawer_has(window, id);
         (self.panels.iter())
             .filter(|spec| spec.is_drawer() && (shown(spec.id) || Some(spec.id) == stored))
             .collect()
@@ -237,13 +249,20 @@ impl Session {
     }
 
     /// `window` came into a pane, or another document came to stand there: beside others it is to be
-    /// linked with one of them, once it can be (P.4).
+    /// linked with one of them, once it can be (P.4). One in no pane owes it ([`Linked::owed`]).
+    ///
+    /// [`Linked::owed`]: super::linked::Linked::owed
     pub(super) fn mark_joins(&mut self, window: WindowId) {
-        if self.may_join(window)
-            && !self.is_differences(window)
-            && !self.linked.joins.contains(&window)
-        {
-            self.linked.joins.push(window);
+        if self.is_differences(window) {
+            return;
+        }
+        let (seen, may) = (self.is_seen(window), self.may_join(window));
+        let linked = &mut self.linked;
+        linked.owed.retain(|owed| *owed != window);
+        if !seen {
+            linked.owed.push(window);
+        } else if may && !linked.joins.contains(&window) {
+            linked.joins.push(window);
         }
     }
 
@@ -264,6 +283,9 @@ impl Session {
         let mut joined = false;
         for comer in std::mem::take(&mut self.linked.joins) {
             if !self.may_join(comer) {
+                if !self.is_seen(comer) {
+                    self.mark_joins(comer);
+                }
                 continue;
             }
             let partner = (self.can_link(comer))

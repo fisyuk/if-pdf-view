@@ -1,0 +1,11 @@
+# The label turned by 10 degrees with the tool of the angle in hand.
+sample label
+window 640 400
+run view.turn.to {}
+run view.turn.to {"degrees":10}
+crop window
+callout 1 control view.turn.to
+callout 2 control view.orientation.reset
+callout 3 status
+alt en A label turned by 10°: the field Angle in the options bar (1), Reset Orientation beside it (2) and the status line that tells the turn (3).
+alt ru Этикетка повёрнута на 10°: поле «Угол» в строке параметров (1), кнопка сброса поворота рядом (2) и строка состояния с углом (3).

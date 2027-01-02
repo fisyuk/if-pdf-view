@@ -15,11 +15,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ifpdf_view_document::Tilt;
 use ifpdf_view_drawing::{Drawn, ImageFilter, KeptCounts, Region};
 use ifpdf_view_extension::Level;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
+
+pub use ifpdf_program::LOG_KEEP;
 
 use super::open_files::{OpenFiles, failed, write_streamed, write_whole};
 use super::{AppWindow, Kind, RunContext, Session, WindowId, WindowRequest};
@@ -355,6 +358,7 @@ struct State {
     picture: u64,
     composite: u64,
     orientation: Orientation,
+    tilt: Tilt,
     /// The window's smoothing ceiling.
     smoothing: u8,
     /// The smoothing setting's own ceiling, whatever the window's tool goes by.
@@ -1166,7 +1170,7 @@ fn kind(before: &State, after: &State) -> &'static str {
         "page"
     } else if before.ppi != after.ppi {
         "zoom"
-    } else if before.orientation != after.orientation {
+    } else if (before.orientation, before.tilt) != (after.orientation, after.tilt) {
         "turn"
     } else if before.redraws != after.redraws {
         // Before "layers": the redraw raises the picture generation too.
@@ -1237,6 +1241,7 @@ impl Session {
             picture: view.picture_generation,
             composite: view.composite_generation,
             orientation: view.orientation,
+            tilt: view.tilt,
             smoothing: view.ceiling(),
             set: view.smoothing.ceiling(),
             images: view.images(),
@@ -1255,7 +1260,8 @@ impl Session {
         let id = view.document?;
         let open = self.documents.get(&id)?;
         let ppi = view.ppi();
-        let raster = super::guarded(|| self.render.raster(&open.document, view.page, ppi)).ok()?;
+        let document = view.picture_document(&open.document);
+        let raster = super::guarded(|| self.render.raster(document, view.page, ppi)).ok()?;
         let field = view.field(raster, ppi);
         let visible = view.visible(&field, ppi)?;
         Some(Inputs {
@@ -2314,6 +2320,9 @@ pub struct Paint {
 /// with it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Parts {
+    /// When the first event the window got after its last frame came, a move of the hand, a wheel step or
+    /// a wake; `None` where the frame followed none.
+    pub event: Option<Instant>,
     /// When the renderer began and ended; `None` where it drew nothing.
     pub drawn: Option<(Instant, Instant)>,
     /// The time, a part of what went before `drawn`, in which the scene was brought to the colors of its
@@ -2402,6 +2411,12 @@ impl Session {
             .with("w", window.0)
             .maybe("a", a)
             .with("began", Value::Ms(self.timing.ms_at(began)))
+            .maybe(
+                "event_ms",
+                parts
+                    .event
+                    .map(|event| began.saturating_duration_since(event)),
+            )
             .with("frame_ms", ended.saturating_duration_since(began));
         if let Some((from, to)) = parts.drawn {
             event = event
@@ -4546,9 +4561,6 @@ fn attached_name(path: &Path, document: &ifpdf_view_document::Document) -> Strin
         None => "document".to_string(),
     }
 }
-
-/// `log.keep`: the setting "Keep Timing Logs of Files".
-pub const LOG_KEEP: CommandId = CommandId::new("log.keep");
 
 /// The settings of `log.keep`: on or off; left out, it toggles.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]

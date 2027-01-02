@@ -23,6 +23,7 @@ View notices within a few seconds that another program has saved the file of an 
 3. To have new versions shown by themselves, set {cmd:app.changed} to **Reload at Once** in {page:settings}.
 
 - A file in a tab behind the one shown is looked at when you turn to that tab.
+- Only one strip stands over the page. Where a profile other than the PDF's own is also to be told of ({page:document-and-pages}), the strip of the changed file comes first.
 - After a reload you stay on the same page, at the same place and zoom, with the same rotation, mirroring, tool and panels, and each ink keeps its state by its name. If the new version has fewer pages, its last page is shown. Layers stay as you switched them when the file lists the same layers in the same order; otherwise they are as the file sets them.
 - What belongs to the old version is cleared: the measurements of {tool:view.tape} and {tool:view.gauge}, the points of {tool:view.meter} and the frame held on a barcode.
 - With **Reload at Once** the new version waits while you hold a mouse button, have a menu, a list or the color picker open, or have a value half typed in a field of the document window or of an extension panel's own window. After 10 seconds of waiting, a strip says that the file has changed; **Reload** there shows the new version.
@@ -108,6 +109,7 @@ Turn it on when you want that zoom ready from the start, as for a file you zoom 
 ## Good to know
 
 - **Open Recent** lists the last ten files you opened, the newest first, and keeps them between launches. A file that fails to open is not added. If a listed file was moved or deleted, it stays in the list, and choosing it gives a message. The menu shows only when the list is not empty.
+- On a Mac, the system's Open and Save dialogs and the items macOS itself adds to the menus follow the language of macOS, English or Russian, and not {cmd:app.language} in {page:settings}.
 - A file opened from your system's file manager goes to the View that is running: at first it opens in a new tab of the window in front, and your document stays. To have it replace that document, set **Open Files from Other Programs** to **In the Same Tab** in {page:settings}; to have it open in a window of its own, set **Open Files** to **In a New Window**.
 - A file that does not open leaves no new tab behind: the message is in the window in front. Of several files that open each in a window of its own, one that does not open leaves no window either. One file from another program that was to open in a new window leaves that window there, empty, with the message in it. A file that the check or a command of the window takes when dropped on its page, such as a curve file, still goes to that window.
 - Where View is the only program for DXF drawings, a double click on a drawing opens it in View; Windows may first ask which program to use.

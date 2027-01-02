@@ -290,19 +290,19 @@ pub(crate) fn page_rect(page: usize, [left, bottom, right, top]: [f64; 4]) -> Pa
     }
 }
 
-/// The part of `rect`, of the page `view` shows, that the page shows: cut to the shown box as
-/// [`View::shown_point`] measures it, a line or a point staying one; the whole of it where it is off
+/// The part of `rect`, of the page `view` shows, that the page shows: cut to the page's own box,
+/// upright whatever angle it is shown at, a line or a point staying one; the whole of it where it is off
 /// the page wholly or the page's boxes are not read. Bounds are taken before clipping: those of a
 /// background or a line far past the page must not shrink the page to a few pixels.
 pub(crate) fn part_shown(view: &View, rect: PageRect) -> PageRect {
     let cut = || {
-        let [width, height] = view.page_size()?;
-        let whole = meter::shown_rect(view, rect)?;
+        let [width, height] = view.upright?;
+        let whole = meter::upright_rect(view, rect)?;
         let part = meter::cut(whole, [0.0, 0.0, width, height])?;
         if part == whole {
             return None;
         }
-        let back = invert(view.device()?)?;
+        let back = invert(view.page_device()?)?;
         let [x0, y0, x1, y1] = part;
         let ([ax, ay], [bx, by]) = (apply(back, [x0, y0]), apply(back, [x1, y1]));
         let bounds = [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)];

@@ -277,6 +277,47 @@ fn a_frame_in_a_copy_is_read_at_home() {
     assert!((right - points(seam)).abs() < 1e-3, "{right} at the seam");
 }
 
+/// a code found in a frame drawn on a page shown at an angle has its
+/// frame and its pop-up where it is. Defect: both moved by what lies between the two pages.
+#[test]
+fn a_code_is_framed_where_it_is_at_an_angle() {
+    let stub = Arc::new(Stub::default());
+    *stub.page.lock().unwrap() = SEAMLESS_PAGE.map(|mm| points(f64::from(mm)));
+    let mut bench = Bench::with(stub.clone(), stub, "askew", &seamless_pdf());
+    let w = bench.window;
+    bench.session.set_area(w, 900.0, 700.0, 1.0);
+    bench.session.set_zoom(w, Zoom::Scale(1.0), None);
+    picked(&mut bench);
+    let back = invert(bench.session.views[&w].device().unwrap()).unwrap();
+    let corners = [[17.0, 14.0], [58.0, 30.0]].map(|[x, y]| apply(back, [points(x), points(y)]));
+    let tilt = ifpdf_view_document::Tilt::of(30_000).expect("within 45 degrees");
+    (bench.session).look(w, None, |orientation, _| (orientation, tilt));
+    bench.settle();
+
+    let mut tool = barcode(&bench);
+    let [a, b] = corners.map(|corner| surface(&bench, corner));
+    let Reply::Run(run) = drag(&bench, tool.as_mut(), a, b) else {
+        panic!("a run")
+    };
+    bench.run(&run.id, run.settings);
+    bench.settle();
+    let (_, found) = bench.session.code_frame(w).unwrap();
+    let codes: Vec<[[f64; 2]; 4]> = found.codes.iter().map(|code| code.page).collect();
+    assert_eq!(codes.len(), 1, "the first code");
+    let tags = tags(&bench, &FrameDrag::new(Finder::BARCODES));
+    let boxes: Vec<[[f64; 2]; 4]> = tags.iter().map(|tag| tag.corners).collect();
+    for (what, shown) in [
+        ("the frame", code_frames(&bench, tool.as_ref())),
+        ("the box", boxes),
+    ] {
+        assert_eq!(shown.len(), 1, "{what}");
+        for (one, other) in shown[0].iter().zip(&codes[0]) {
+            let off = (one[0] - other[0]).hypot(one[1] - other[1]);
+            assert!(off < 1e-6, "{what}: {one:?} for {other:?}");
+        }
+    }
+}
+
 /// The tool and the check of a window.
 fn hand(bench: &Bench, window: WindowId) -> (String, Option<&'static str>) {
     let tool = bench.session.tool(window).unwrap_or_default().to_string();

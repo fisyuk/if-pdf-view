@@ -7,20 +7,84 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-# What the tests of a crate above ask of the widgets here.
-testing = ["dep:masonry_testing", "ifpdf-program/testing", "ifpdf-ui/testing"]
+# A document window with no display (`testing::Bench`), for a program's tests of its extensions.
+#
+testing = ["dep:masonry_testing", "ifpdf-page/testing", "ifpdf-program/testing", "ifpdf-ui/testing", "ifpdf-view-drawing/testing"]
 
 [dependencies]
+ifpdf-page = { path = "../ifpdf-page" }
 ifpdf-program = { path = "../ifpdf-program" }
 ifpdf-ui = { path = "../ifpdf-ui" }
+ifpdf-view-commands = { path = "../ifpdf-view-commands" }
 ifpdf-view-extension = { path = "../ifpdf-view-extension" }
+ifpdf-view-drawing = { path = "../ifpdf-view-drawing" }
+ifpdf-view-help = { path = "../ifpdf-view-help" }
+ifpdf-view-updates = { path = "../ifpdf-view-updates" }
+image-webp = { workspace = true }
+imaging_vello = { workspace = true }
+imaging_vello_cpu = { workspace = true }
+imaging_wgpu = { workspace = true }
+log = { workspace = true }
 masonry = { workspace = true }
 masonry_testing = { workspace = true, optional = true }
 masonry_winit = { workspace = true }
+mimalloc = { workspace = true }
+png = { workspace = true }
+pollster = { workspace = true }
+rfd = { workspace = true }
 serde_json = { workspace = true }
+# The hash of a display's profile (`src/platform/screen_color`), and of the package of the updates' tests.
+sha2 = { workspace = true }
+tiny-skia = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+ui-events-winit = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { workspace = true }
+dispatch2 = { workspace = true }
+objc2 = { workspace = true }
+objc2-app-kit = { workspace = true, features = ["NSGraphics", "NSPasteboard", "NSPasteboardItem", "NSTextInputContext", "NSView", "NSWindow"] }
+objc2-foundation = { workspace = true, features = ["NSData", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "block2"] }
+rustix = { workspace = true, features = ["fs", "process", "time"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+muda = { workspace = true }
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+copypasta = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+# The color space of a display's output (`src/platform/screen_color/windows.rs`): `windows-sys` has no COM.
+windows = { workspace = true }
+windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Ole", "Win32_System_Pipes", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_UI_ColorSystem", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs", "mm", "process", "time"] }
+smithay-client-toolkit = { workspace = true }
+wayland-backend = { workspace = true }
+wayland-client = { workspace = true }
+wayland-protocols = { workspace = true }
+xkbcommon-dl = { workspace = true }
+zbus = { workspace = true }
+x11rb = { workspace = true }
 
 [dev-dependencies]
-ifpdf-program = { path = "../ifpdf-program", features = ["testing"] }
-ifpdf-ui = { path = "../ifpdf-ui", features = ["testing"] }
+# The updates' tests sign their descriptions with a key of their own.
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["zeroize"] }
+ifpdf-host = { workspace = true }
+# Itself with the bench, and the look and the page with theirs.
+ifpdf-window = { path = ".", features = ["testing"] }
+ifpdf-view-drawing = { path = "../ifpdf-view-drawing", features = ["testing"] }
+ifpdf-view-document = { path = "../ifpdf-view-document", features = ["testing"] }
+ifpdf-view-gauge = { path = "../ifpdf-view-gauge", features = ["testing"] }
+ifpdf-view-host = { path = "../ifpdf-view-host", features = ["testing"] }
+ifpdf-view-qc = { path = "../ifpdf-view-qc" }
 masonry_testing = { workspace = true }
+# The settings of a command of a test's own.
+schemars = { workspace = true }
+serde = { workspace = true }
+# `tests/form.rs` reads the sources: what a program above is given, as one digest.
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }

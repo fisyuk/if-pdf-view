@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
-use ifpdf_view_document::{Document, InkKind, PROCESS};
+use ifpdf_view_document::{Document, InkKind, PROCESS, Tilt};
 use ifpdf_view_drawing::{
     AreaCell, AreaPlanes, Beneath, Composite, Covered, Cut, DrawError, Field, Finer, GAP,
     LineWeight, Look, OVERLAP, Offsets, OwnColor, Part, Plate, PlatesRequest, ROUGH_K, Region,
@@ -121,12 +121,14 @@ pub(crate) struct ShownKey {
     pub what: What,
     /// The inks it is in: [`View::ink_generation`].
     pub inks: u64,
+    /// The angle the page stands at in it.
+    pub tilt: Tilt,
 }
 
 impl ShownKey {
-    /// Whether the image is of that page, ppi and weight of lines.
+    /// Whether the image is of that page, ppi, weight of lines and angle.
     pub(crate) fn is_of(&self, of: PictureOf) -> bool {
-        (self.page, self.ppi, self.weight) == of
+        (self.page, self.ppi, self.weight, self.tilt) == of
     }
 }
 
@@ -442,7 +444,7 @@ impl Session {
         let raster = field.sheet;
         let (visible, region) = (need.visible, need.region);
         let (cells, screen) = (need.cells(), need.cells_of(visible));
-        let document = open.document.clone();
+        let document = view.picture_document(&open.document).clone();
         let render = Arc::clone(&self.render);
         let cache = self.cache.clone();
         view.flight_call = Arc::new(Mutex::new(None));
@@ -720,7 +722,7 @@ impl Session {
         let want = shared
             .filter(|_| !need.quick(ceiling))
             .unwrap_or(usize::MAX);
-        let document = open.document.clone();
+        let document = (view.tilted.as_ref()).unwrap_or(&open.document).clone();
         let render = Arc::clone(&self.render);
         let cache = self.cache.clone();
         let timed = self.timing.on();
@@ -1167,7 +1169,7 @@ impl Session {
         );
         let census = view.document.and_then(|id| self.info.get(&id));
         request.spots = census_spots(census, page);
-        let document = open.document.clone();
+        let document = view.picture_document(&open.document).clone();
         let render = Arc::clone(&self.render);
         let cache = self.cache.clone();
         view.around.in_flight = true;
@@ -1296,8 +1298,8 @@ impl Session {
     }
 
     /// Whether a window's level may run but for the order and the room: not `Off`, a disk
-    /// store that takes the document's tiles, memory pressure `Normal`, a page shown and not
-    /// stopped nor refused, no Piece Size redraw's filter, the document's disk share not reached,
+    /// store that takes the document's tiles, memory pressure `Normal`, a page shown upright
+    /// (the tiles of a turned one stay in memory) and not stopped nor refused, no Piece Size redraw's filter, the document's disk share not reached,
     /// at rest its budget not spent.
     pub(super) fn prepare_may(&self, window: WindowId) -> bool {
         if self.prepare == Prepare::Off || self.pressure != super::Pressure::Normal {
@@ -1309,6 +1311,7 @@ impl Session {
         if view.fresh.is_some()
             || view.comes()
             || view.size.is_none()
+            || view.tilt != Tilt::NONE
             || matches!(view.state, DrawState::Stopped | DrawState::Refused(_))
         {
             return false;
@@ -1938,7 +1941,8 @@ impl Session {
             return false;
         };
         let page = view.page;
-        let Ok(sheet) = guarded(|| self.render.raster(&open.document, page, ppi)) else {
+        let document = view.picture_document(&open.document);
+        let Ok(sheet) = guarded(|| self.render.raster(document, page, ppi)) else {
             return false;
         };
         let field = view.field(sheet, ppi);
@@ -2006,7 +2010,7 @@ impl Session {
         } else {
             cap.saturating_sub(open.map_bytes)
         };
-        let document = open.document.clone();
+        let document = view.picture_document(&open.document).clone();
         let render = Arc::clone(&self.render);
         let cache = self.cache.clone();
         // No state of the view's: the status line never hears of the map.
@@ -2150,8 +2154,8 @@ impl Session {
         let Some(open) = view.document.and_then(|id| self.documents.get(&id)) else {
             return;
         };
-        let cap =
-            guarded(|| ground_ppi(self.render.as_ref(), &open.document, page, frame.as_ref())).ok();
+        let document = view.picture_document(&open.document);
+        let cap = guarded(|| ground_ppi(self.render.as_ref(), document, page, frame.as_ref())).ok();
         if let Some(view) = self.views.get_mut(&window) {
             view.ground.cap = Some((page, frame, cap));
         }
@@ -2192,7 +2196,8 @@ impl Session {
         let page = view.page;
         let drawn = view.drawn_at(ppi);
         let of = (page, ppi, drawn.clone(), view.repetition());
-        let Ok(raster) = guarded(|| self.render.raster(&open.document, page, ppi)) else {
+        let document = view.picture_document(&open.document);
+        let Ok(raster) = guarded(|| self.render.raster(document, page, ppi)) else {
             view.ground.refused = Some(of);
             return;
         };
@@ -2203,7 +2208,7 @@ impl Session {
             plates_request(page, ppi, whole, (1, 4), &open.kept, drawn, Cancel::new());
         let census = view.document.and_then(|id| self.info.get(&id));
         request.spots = census_spots(census, page);
-        let document = open.document.clone();
+        let document = view.picture_document(&open.document).clone();
         let render = Arc::clone(&self.render);
         let cache = self.cache.clone();
         view.ground.in_flight = Some(of);
@@ -2420,7 +2425,7 @@ impl Session {
         };
         let due = |parts: &Parts, cell: &PictureCell| parts.owed(cell, &view.composites);
         let shown_next = || -> Option<Wanted> {
-            let [seen, margin] = self.stand_cells(view, &open.document);
+            let [seen, margin] = self.stand_cells(view, view.picture_document(&open.document));
             let (tiles, stands) = if seen.is_empty() {
                 (owed(&due, false), margin)
             } else {
@@ -2518,7 +2523,7 @@ impl Session {
                 (standing.cells.len(), cells, None, Some(standing))
             }
         };
-        let document = open.document.clone();
+        let document = view.picture_document(&open.document).clone();
         let render = Arc::clone(&self.render);
         let ppi = match (purpose, held) {
             (Purpose::Ground, _) => view.ground.held.as_ref().map(|ground| ground.ppi),
@@ -2720,6 +2725,7 @@ impl Session {
                 continue;
             }
             let picture = ViewImage::of_finer(partial.need.field, &composite);
+            let picture = picture.at(partial.need.drawn.tilt);
             partial.stands.insert(cell, Arc::new(picture));
             made += 1;
             bytes += u64::from(region.width) * u64::from(region.height) * 4;
@@ -2773,6 +2779,7 @@ impl Session {
             k: held.k(),
             what: Self::want(view),
             inks: view.ink_generation,
+            tilt: held.need.drawn.tilt,
         };
         // No image, and no apply job, for a need the view left: their shared cells
         // come as the new need's tile pictures.
@@ -2822,7 +2829,8 @@ impl Session {
             && parts.done(map)
         {
             let image_start = Instant::now();
-            let mut image = ViewImage::new(key.page, key.ppi, held.need.field, key.region);
+            let image = ViewImage::new(key.page, key.ppi, held.need.field, key.region);
+            let mut image = image.at(key.tilt);
             for composite in parts.shown().filter_map(|cell| map.get(&cell.key)) {
                 image.place(composite);
             }
@@ -2897,7 +2905,9 @@ impl Session {
         if cells.iter().any(|cell| made(cell).is_none()) {
             return goes;
         }
-        let mut image = ViewImage::new(ground.page, ground.ppi, ground.field, whole);
+        // The ground held is of the view's own angle: a step of it takes the ground away.
+        let image = ViewImage::new(ground.page, ground.ppi, ground.field, whole);
+        let mut image = image.at(view.tilt);
         for composite in cells.iter().filter_map(made) {
             image.place(composite);
         }
@@ -2970,7 +2980,8 @@ impl Session {
             return false;
         };
         let ppi = view.ppi();
-        let Ok(raster) = guarded(|| self.render.raster(&open.document, view.page, ppi)) else {
+        let document = view.picture_document(&open.document);
+        let Ok(raster) = guarded(|| self.render.raster(document, view.page, ppi)) else {
             return false;
         };
         let field = view.field(raster, ppi);
@@ -3001,7 +3012,7 @@ impl Session {
                     _ => on(v, axis).floor().max(0.0),
                 };
                 let region = picture.region;
-                picture.page == view.page
+                (picture.page, picture.tilt) == (view.page, view.tilt)
                     && start(x0, 0) >= f64::from(region.x)
                     && start(y0, 1) >= f64::from(region.y)
                     && end(x1, 0, picture.raster.0) <= f64::from(region.x + region.width)
@@ -3019,7 +3030,7 @@ impl Session {
         let Some(open) = view.document.and_then(|id| self.documents.get(&id)) else {
             return false;
         };
-        let document = open.document.clone();
+        let document = view.picture_document(&open.document).clone();
         let Some((shown, _)) = view.tried_inks() else {
             return false;
         };
@@ -3082,6 +3093,7 @@ impl Session {
             }
             _ => ViewImage::new(key.page, key.ppi, held.need.field, key.region),
         };
+        let image = image.at(key.tilt);
         trial.applying = true;
         let render = Arc::clone(&self.render);
         let handle = jobs.spawn(Job::new(move |_| {
@@ -3325,7 +3337,8 @@ impl Session {
         let Some(open) = view.document.and_then(|id| self.documents.get(&id)) else {
             return false;
         };
-        let Ok(raster) = guarded(|| self.render.raster(&open.document, view.page, ppi)) else {
+        let document = view.picture_document(&open.document);
+        let Ok(raster) = guarded(|| self.render.raster(document, view.page, ppi)) else {
             return false;
         };
         let field = view.field(raster, ppi);
@@ -3802,7 +3815,7 @@ fn place_pictures(view: &mut View) -> (usize, u64, u8) {
         if !meets(region, need.region) || !wanted {
             continue;
         }
-        let picture = ViewImage::of_cell(now.field, composite);
+        let picture = ViewImage::of_cell(now.field, composite).at(now.drawn.tilt);
         partial.pictures.insert(cell, Arc::new(picture));
         made += 1;
         bytes += u64::from(region.width) * u64::from(region.height) * 4;
@@ -3834,7 +3847,7 @@ pub(super) fn lies_under(partial: &Partial, image: &ViewImage) -> bool {
         })
     };
     let field = &partial.need.field;
-    partial.need.page == image.page
+    (partial.need.page, partial.need.drawn.tilt) == (image.page, image.tilt)
         && partial.need.ppi == image.ppi
         && (field.raster, field.corner) == (image.raster, image.corner)
         && tile_cells(image.region, image.raster).is_ok_and(|cells| cells.iter().all(over))

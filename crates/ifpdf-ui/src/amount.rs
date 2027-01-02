@@ -194,7 +194,7 @@ fn text_action(edit: &mut Option<String>, ctx: &mut ActionCtx<'_>, action: &Eras
 /// Either way the edit is forgotten: the area's text set back sends no change, so an edit kept
 /// would be said again by a Tab only passing through.
 fn focus_moved(
-    (edit, given, many): (&mut Option<String>, &str, bool),
+    (edit, given, known, many): (&mut Option<String>, &str, Option<&str>, bool),
     area: WidgetId,
     ctx: &mut UpdateCtx<'_>,
     event: &Update,
@@ -212,7 +212,7 @@ fn focus_moved(
         Update::ChildFocusChanged(false) => {
             // A field the window hides or disables takes nothing: the user did not leave it.
             let ended = ctx.is_stashed() || ctx.is_disabled();
-            let left = taken(edit, given, many).filter(|_| !ended);
+            let left = taken(edit, known, many).filter(|_| !ended);
             let given = given.to_string();
             ctx.mutate_later(area, move |mut area| {
                 TextEdit::reset_text(&mut area.downcast::<TextEdit>(), &given);
@@ -223,15 +223,12 @@ fn focus_moved(
     }
 }
 
-/// The edit, forgotten, unless it is the value in effect `given`: the blanks at the ends of a text of
+/// The edit, forgotten, unless it is the text `known`, the value in effect: the blanks at the ends of a text of
 /// `many` lines count.
-fn taken(edit: &mut Option<String>, given: &str, many: bool) -> Option<String> {
+fn taken(edit: &mut Option<String>, known: Option<&str>, many: bool) -> Option<String> {
     let text = |text: &String| {
-        if many {
-            *text != given
-        } else {
-            text.trim() != given
-        }
+        let text = if many { text } else { text.trim() };
+        known != Some(text)
     };
     edit.take().filter(text)
 }
@@ -260,6 +257,8 @@ pub struct Amount {
     name: String,
     /// The text typed since the field took the focus.
     edit: Option<String>,
+    /// A text typed that is the value in effect is said too ([`Amount::echoing`]).
+    echoes: bool,
 }
 
 /// A field named `name` with `given` in it at its `side`, and its text area.
@@ -291,7 +290,18 @@ impl Amount {
         unit: String,
         enabled: bool,
     ) -> Amount {
-        let given = shown(value, decimals);
+        Amount::showing(name, tip, (shown(value, decimals), decimals), unit, enabled)
+    }
+
+    /// The same showing `given`, which may be no number: a text typed by half that the program keeps.
+    ///
+    pub fn showing(
+        name: String,
+        tip: Option<Tip>,
+        (given, decimals): (String, u8),
+        unit: String,
+        enabled: bool,
+    ) -> Amount {
         let (input, area) = input(&name, &given, TextAlign::End);
         let label = Elided::told(name.clone());
         let label = NewWidget::new(if enabled {
@@ -314,7 +324,15 @@ impl Amount {
             wants: None,
             name,
             edit: None,
+            echoes: false,
         }
+    }
+
+    /// The same that says a text typed also where it is the one the field shows: that may be one refused
+    /// before, and is refused again.
+    pub fn echoing(mut self) -> Amount {
+        self.echoes = true;
+        self
     }
 
     /// The same of a field that takes the numbers of `range` alone: where they may be negative, never
@@ -350,6 +368,7 @@ impl Amount {
             wants: None,
             name,
             edit: None,
+            echoes: false,
         }
     }
 
@@ -404,7 +423,9 @@ impl Amount {
     /// The edit, for a chord taken from the field: the typed text unless it is the
     /// value in effect, which is shown again.
     pub fn take(this: &mut WidgetMut<'_, Self>) -> Option<String> {
-        let edit = taken(&mut this.widget.edit, &this.widget.given, false);
+        let widget = &mut *this.widget;
+        let known = (!widget.echoes).then_some(widget.given.as_str());
+        let edit = taken(&mut widget.edit, known, false);
         Self::restore(this);
         edit
     }
@@ -490,7 +511,9 @@ impl Widget for Amount {
     // However the focus left, Enter and Escape too: a typed text never stays where it is not the
     // value in effect.
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
-        focus_moved((&mut self.edit, &self.given, false), self.area, ctx, event);
+        let known = (!self.echoes).then_some(self.given.as_str());
+        let edit = (&mut self.edit, self.given.as_str(), known, false);
+        focus_moved(edit, self.area, ctx, event);
     }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
@@ -655,6 +678,15 @@ pub struct Typed {
     area: WidgetId,
     given: String,
     edit: Option<String>,
+    /// The text a command has just taken from the field with the focus, until it is given or something else
+    /// happens to the field: the caret and the scroll go back to where they stood in it.
+    took: Option<Took>,
+}
+
+/// What [`Typed::take`] took, and where the scroll of many lines stood; the text area knows the caret's place.
+struct Took {
+    text: String,
+    offset: f64,
 }
 
 impl Typed {
@@ -667,6 +699,7 @@ impl Typed {
             area,
             given,
             edit: None,
+            took: None,
         }
     }
 
@@ -685,12 +718,27 @@ impl Typed {
             area: id,
             given,
             edit: None,
+            took: None,
         }
     }
 
     /// The text area.
     pub fn area(&self) -> WidgetId {
         self.area
+    }
+
+    /// Where the scroll of many lines stands, which goes on to `to`, if anywhere, at the next layout.
+    fn scrolled(this: &mut WidgetMut<'_, Self>, to: Option<f64>) -> f64 {
+        if !this.widget.many {
+            return 0.0;
+        }
+        let mut input = this.ctx.get_mut(&mut this.widget.input);
+        let mut lines = input.downcast::<Scroll<TextBox>>();
+        let offset = lines.widget.offset();
+        if let Some(to) = to {
+            Scroll::moves(&mut lines, to - offset);
+        }
+        offset
     }
 
     /// Shows `text`, no edit of the person's.
@@ -708,7 +756,8 @@ impl Typed {
 
     /// Replaces the given text and shows it; a text being typed stays, and the given one shows when
     /// its edit ends. The one it has already changes nothing: the caret stays where the person put it
-    /// while something beside the field changes.
+    /// while something beside the field changes. So it does in the text [`Typed::take`] took, once the
+    /// command has given it.
     pub fn set_given(this: &mut WidgetMut<'_, Self>, given: &str) {
         if this.widget.given == given {
             return;
@@ -717,15 +766,43 @@ impl Typed {
         if this.widget.typing() {
             return;
         }
-        Self::show(this, given);
+        let many = this.widget.many;
+        let took = this.widget.took.take().filter(|took| match many {
+            true => took.text == given,
+            false => took.text.trim() == given,
+        });
+        let Some(took) = took else {
+            return Self::show(this, given);
+        };
+        Self::scrolled(this, Some(took.offset));
+        let blanks = match many {
+            true => 0,
+            false => took.text.len() - took.text.trim_start().len(),
+        };
+        let text = given.to_string();
+        this.ctx.mutate_later(this.widget.area, move |mut area| {
+            TextEdit::put_back(&mut area.downcast(), &text, blanks);
+        });
     }
 
     /// The edit, as [`Amount::take`]: the typed text unless it is the given one, which is shown
-    /// again.
+    /// again until the command gives the other.
     pub fn take(this: &mut WidgetMut<'_, Self>) -> Option<String> {
-        let edit = taken(&mut this.widget.edit, &this.widget.given, this.widget.many);
+        let edit = taken(
+            &mut this.widget.edit,
+            Some(&this.widget.given),
+            this.widget.many,
+        );
         let given = this.widget.given.clone();
-        Self::show(this, &given);
+        let Some(text) = edit.clone() else {
+            Self::show(this, &given);
+            return edit;
+        };
+        let offset = Self::scrolled(this, None);
+        this.widget.took = Some(Took { text, offset });
+        this.ctx.mutate_later(this.widget.area, move |mut area| {
+            TextEdit::give_up(&mut area.downcast(), &given);
+        });
         edit
     }
 }
@@ -762,13 +839,17 @@ impl Widget for Typed {
         _source: WidgetId,
     ) {
         if !in_view(ctx, action) {
+            self.took = None;
             text_action(&mut self.edit, ctx, action);
         }
     }
 
     fn update(&mut self, ctx: &mut UpdateCtx<'_>, _props: &mut PropertiesMut<'_>, event: &Update) {
+        if matches!(event, Update::ChildFocusChanged(_)) {
+            self.took = None;
+        }
         focus_moved(
-            (&mut self.edit, &self.given, self.many),
+            (&mut self.edit, &self.given, Some(&self.given), self.many),
             self.area,
             ctx,
             event,

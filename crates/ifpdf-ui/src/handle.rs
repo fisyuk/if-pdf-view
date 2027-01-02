@@ -8,7 +8,7 @@ use crate::look;
 use crate::look::color::HAIRLINE;
 use crate::look::size::BOUNDARY;
 use crate::press;
-use masonry::accesskit::{Action, ActionData, Node, Role};
+use masonry::accesskit::{Action, ActionData, Node, Orientation, Role};
 use masonry::core::keyboard::{Key, NamedKey};
 use masonry::core::{
     AccessCtx, AccessEvent, ChildrenIds, CursorIcon, EventCtx, LayoutCtx, MeasureCtx, PaintCtx,
@@ -234,6 +234,7 @@ impl Widget for Handle {
         node: &mut Node,
     ) {
         node.set_label(self.name.clone());
+        node.set_orientation(Orientation::Vertical);
         let [width, least, most] = self.width;
         node.set_numeric_value(width.round());
         node.set_min_numeric_value(least);

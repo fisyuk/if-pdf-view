@@ -102,9 +102,11 @@ impl Session {
     }
 
     /// The bytes of the engine's stores: the documents', the finders' and those of the pages in
-    /// small. Under Unlimited the tiles have what they leave.
+    /// small; and of the plates of a comparison at a chosen resolution. Under Unlimited the
+    /// tiles have what they leave.
     pub(crate) fn engine_held(&self) -> u64 {
-        self.kept_held() + self.finders_held() + self.small_held()
+        let engine = self.kept_held() + self.finders_held() + self.small_held();
+        engine + self.differences_beside_tiles()
     }
 
     fn small_held(&self) -> u64 {

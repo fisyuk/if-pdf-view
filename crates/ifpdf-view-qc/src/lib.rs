@@ -407,8 +407,11 @@ pub struct Differ {
     pub side: Side,
     /// The pairs of inks shown, in the order of the comparison.
     pub shown: Vec<bool>,
-    /// The resolution of the comparison.
+    /// The resolution this page was compared at.
     pub ppi: u32,
+    /// The width of the raster this page was compared in, where that was its mirror image: what lay at
+    /// the left of the page lay at the right of it.
+    pub mirror: Option<u32>,
     /// How many pixels further the marks reach in a picture coarser than the comparison, so that a
     /// small one is seen.
     pub grow: u32,
@@ -419,6 +422,7 @@ impl PartialEq for Differ {
     fn eq(&self, other: &Differ) -> bool {
         Arc::ptr_eq(&self.unlike, &other.unlike)
             && (self.side, self.ppi, self.grow) == (other.side, other.ppi, other.grow)
+            && self.mirror == other.mirror
             && self.shown == other.shown
     }
 }
@@ -438,8 +442,28 @@ pub fn differ(tile: &Tile, what: &Differ) -> Vec<u8> {
         true => what.grow,
         false => 0,
     };
-    let region = [x, y, x + width, y + height];
-    (what.unlike).mask(what.side, region, tile.key.ppi, &what.shown, grow)
+    let ppi = tile.key.ppi;
+    let marks = |left: u32, right: u32| {
+        let region = [left, y, right, y + height];
+        (what.unlike).mask(what.side, region, ppi, &what.shown, grow)
+    };
+    let Some(mirror) = what.mirror else {
+        return marks(x, x + width);
+    };
+    // The raster of the comparison as wide as it is at this resolution: the same place from its right.
+    let wide = f64::from(mirror) * f64::from(ppi) / f64::from(what.ppi.max(1));
+    let from_right = |x: u32| (wide.round() as u32).saturating_sub(x);
+    let (left, right) = (from_right(x + width), from_right(x));
+    let found = marks(left, right);
+    // Rounded, the page may be a pixel wider than that raster: nothing is marked there.
+    let mut mask = vec![0; width as usize * height as usize];
+    let rows = found.chunks_exact(((right - left) as usize).max(1));
+    for (row, found) in mask.chunks_exact_mut((width as usize).max(1)).zip(rows) {
+        for (to, from) in row.iter_mut().zip(found.iter().rev()) {
+            *to = *from;
+        }
+    }
+    mask
 }
 
 /// What a picture is marked by: the one tool that is on.

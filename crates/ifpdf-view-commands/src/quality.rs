@@ -11,6 +11,8 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+pub use ifpdf_program::CHECK_PICK;
+
 use super::{RunContext, Session, WindowId};
 use crate::arrangement::Arrangement;
 use crate::registry::{Command, CommandId, NoOutput, Spec};
@@ -20,8 +22,6 @@ use crate::{
     PanelSpec, PanelView, Registrar, Text,
 };
 
-/// `check.pick`: the quality control tool that is on in the window.
-pub const CHECK_PICK: CommandId = CommandId::new("check.pick");
 /// The Quality Control section.
 pub const QUALITY: &str = "view.quality";
 /// The tool Total ink coverage: the places over the total coverage limit, marked.

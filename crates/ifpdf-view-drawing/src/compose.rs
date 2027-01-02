@@ -4,6 +4,8 @@
 //! and the places a tool finds marked over it all.
 //!
 
+use ifpdf_view_document::Tilt;
+
 use crate::Region;
 use crate::colors::OwnColor;
 use crate::cover::{
@@ -200,6 +202,9 @@ pub struct ViewImage {
     /// it ([`Field::corner`]): a turned view turns the image about the page.
     pub sheet: (u32, u32),
     pub corner: [i64; 2],
+    /// The angle the page was drawn turned by: the raster is of the box about it.
+    ///
+    pub tilt: Tilt,
     /// The rectangle of the raster the image shows.
     pub region: Region,
     /// 4 bytes a pixel, `region.width` a row; paper where no tile was placed.
@@ -217,6 +222,7 @@ impl PartialEq for ViewImage {
         self.page == other.page
             && self.ppi == other.ppi
             && (self.raster, self.sheet, self.corner) == (other.raster, other.sheet, other.corner)
+            && self.tilt == other.tilt
             && self.region == other.region
             && self.rgba == other.rgba
     }
@@ -233,11 +239,17 @@ impl ViewImage {
             raster: field.raster,
             sheet: field.sheet,
             corner: field.corner,
+            tilt: Tilt::NONE,
             region,
             rgba: vec![255; pixel_count(region) * 4],
             k: u8::MAX,
             stand_in: false,
         }
+    }
+
+    /// The image as one of the page drawn turned by `tilt`.
+    pub fn at(self, tilt: Tilt) -> ViewImage {
+        ViewImage { tilt, ..self }
     }
 
     /// The least k of the tiles placed in the image; `u8::MAX` when none was.
@@ -256,6 +268,7 @@ impl ViewImage {
             raster: field.raster,
             sheet: field.sheet,
             corner: field.corner,
+            tilt: Tilt::NONE,
             region: composite.region,
             rgba,
             k: composite.k,

@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use ifpdf_view_document::info::{Context, Pages};
-use ifpdf_view_document::{ColorFacts, ColorWalk, Document, FileInfo, NotRead, UnreadProfile};
+use ifpdf_view_document::{
+    ColorFacts, ColorWalk, Document, FileInfo, NotRead, Tilt, UnreadProfile,
+};
 use ifpdf_view_drawing::{
     Conversion, Drawn, ImageFilter, LayerChoice, LineWeight, ObjectProfiles, PaintsOut, TileCache,
     kept_intent, output_key, plates_key, simulation_sha256,
@@ -73,6 +75,18 @@ pub(crate) fn read(document: &Document, info: &FileInfo, stopped: impl Fn() -> b
         readings.take(sha256, description, used.pages.clone(), conversion);
     }
     readings.list
+}
+
+/// Whether a CMYK object has another embedded profile than `own`, the file's: by `info`, and by what
+/// the walk of the pages told, `walked`, once it has ended. A damaged one counts: it is not read here.
+pub(crate) fn others(info: &FileInfo, walked: Option<&ColorFacts>, own: &[u8; 32]) -> bool {
+    let used = info.profiles().unwrap_or_default();
+    let named = used.iter().any(|used| {
+        used.components == 4
+            && used.contexts.iter().any(|of| *of != Context::Smask)
+            && digest(&used.profile.sha256).as_ref() != Some(own)
+    });
+    named || walked.is_some_and(|facts| facts.profiles().any(|(of, _)| of.sha256 != *own))
 }
 
 /// The profiles the walk of the pages found.
@@ -326,6 +340,7 @@ impl Known {
                     output: output_key(document),
                     media: document.shows_media(),
                     paints_out: PaintsOut::default(),
+                    tilt: Tilt::NONE,
                 };
                 for (page, notes) in cache.drawn_notes(document, &drawn) {
                     for profile in notes.profiles() {
@@ -543,6 +558,9 @@ impl Session {
             return;
         }
         self.draw_anew(window, |view| view.profiles = used);
+        if let Some(id) = self.views.get(&window).and_then(|view| view.document) {
+            self.warn_of_colors(id);
+        }
         self.tell_guests(window, |window| wire::Request::Simulation { window });
     }
 

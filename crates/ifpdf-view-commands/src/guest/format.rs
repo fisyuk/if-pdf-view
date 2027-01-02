@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use ifpdf_host::Cancel;
 use ifpdf_view_document::{
     Document, FormatError, FormatFile, FormatInk, FormatPage, Guard, LONGEST_PDF, MadeOf,
-    NotOpened, format_hash, length_refused, pages_hash, sha256,
+    NotOpened, Tilt, format_hash, length_refused, pages_hash, sha256,
 };
 use ifpdf_view_drawing::{Render, canceled};
 use ifpdf_view_extension as wire;
@@ -973,6 +973,10 @@ impl FormatFile for ReaderFile {
         self.share.most()
     }
 
+    fn turns(&self) -> bool {
+        self.format.decl.turns
+    }
+
     fn stands(&self, stop: &Cancel) -> bool {
         let mut calls = self.first();
         // A reload of a broken one is a new try, though nothing on the disk changed.
@@ -993,6 +997,7 @@ impl FormatFile for ReaderFile {
         &self,
         page: usize,
         ppi: u32,
+        tilt: Tilt,
         region: [u32; 4],
         cancel: &Cancel,
     ) -> Result<Vec<Vec<u8>>, FormatError> {
@@ -1015,6 +1020,7 @@ impl FormatFile for ReaderFile {
             ppi,
             region,
             inks: self.inks.len(),
+            turn: tilt.degrees(),
         };
         let drawn = (reach.call(guest.as_mut(), request)).and_then(|response| {
             match (response, reach.plates()) {
@@ -1572,6 +1578,7 @@ mod tests {
                 })
                 .collect(),
             gives: wire::Gives::Pages,
+            turns: false,
         }
     }
 

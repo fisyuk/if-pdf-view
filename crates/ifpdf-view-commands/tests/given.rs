@@ -47,6 +47,7 @@ fn to_command() -> wire::FormatDecl {
             id: "works.load".to_string(),
             several: false,
         },
+        turns: false,
     }
 }
 

@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use ifpdf_view_extension as wire;
 
-use super::{Hosted, InPanel, Look, Origin, Stands, Within, fits, icon, keep, tree_item};
+use super::{Hosted, InPanel, LongRow, Look, Origin, Stands, Within, fits, icon, keep, tree_item};
 use crate::extension::{
-    Content, Holding, Overlay, Panel, PanelContext, PanelPlace, PanelSpec, PanelView,
+    Content, Holding, Overlay, Panel, PanelContext, PanelMeaning, PanelPlace, PanelSpec, PanelView,
 };
 use crate::session::canvas::CanvasAt;
 use crate::session::panel_window::WindowContent;
@@ -17,7 +17,7 @@ use crate::session::quality::{ColorPick, MarkColor, MarkPick};
 use crate::session::rows::{kept, moved_ranges, twice};
 use crate::session::{Session, WindowId};
 use crate::{
-    Error, Invocation, Own, PanelRows, RowsHeld, RowsMoved, ShowRow, Text, TextKey, ViewKind,
+    Ends, Error, Invocation, Own, PanelRows, RowsHeld, RowsMoved, ShowRow, Text, TextKey, ViewKind,
 };
 
 /// A guest's panel.
@@ -40,6 +40,12 @@ impl GuestPanel {
             wire::PanelPlace::Structure => PanelPlace::Structure,
             _ => return Err(strange("a panel's place")),
         };
+        let meaning = match &decl.place {
+            wire::PanelPlace::Source(_) => Some(PanelMeaning::Source),
+            wire::PanelPlace::Detail(_) => Some(PanelMeaning::Detail),
+            wire::PanelPlace::Work(_) => Some(PanelMeaning::Work),
+            _ => None,
+        };
         let contexts = (decl.contexts.iter()).map(|context| match context {
             wire::PanelContext::Tool(tool) => Ok(PanelContext::Tool(keep(tool.clone()))),
             wire::PanelContext::Asked => Ok(PanelContext::Asked),
@@ -50,17 +56,15 @@ impl GuestPanel {
             wire::PanelPlace::Source(face) | wire::PanelPlace::Work(face) => Some(face),
             _ => None,
         };
-        let spec = PanelSpec {
-            id: keep(decl.id.clone()),
-            place,
-            contexts: contexts.collect::<Result<_, _>>()?,
-            full_mode: decl.full_mode,
-            debug_only: false,
-            window: decl.window.as_ref().map(|own| keep(own.command.clone())),
-            work: matches!(decl.place, wire::PanelPlace::Work(_)),
-            word: face.and_then(|face| face.word.clone()).map(keep),
-            wide: face.is_some_and(|face| face.wide),
-        };
+        let mut spec = PanelSpec::side(keep(decl.id.clone()));
+        spec.place = place;
+        spec.contexts = contexts.collect::<Result<_, _>>()?;
+        spec.full_mode = decl.full_mode;
+        spec.window = decl.window.as_ref().map(|own| keep(own.command.clone()));
+        spec.work = matches!(decl.place, wire::PanelPlace::Work(_));
+        spec.word = face.and_then(|face| face.word.clone()).map(keep);
+        spec.wide = face.is_some_and(|face| face.wide);
+        spec.meaning = meaning;
         Ok(GuestPanel { hosted, spec })
     }
 }
@@ -150,6 +154,7 @@ impl Hosted {
                 session.canvas_key(panel, id, CanvasAt { window, own_window })
             },
             pictures: std::cell::RefCell::default(),
+            main: std::cell::Cell::default(),
         };
         let content = match self.call(&mut reach, request) {
             Ok(wire::Response::Content(content)) => {
@@ -183,6 +188,7 @@ impl Hosted {
         let stands = Stands {
             panel: Some(Within::Panel(place)),
             near: Some(session.zoomed_in(window)),
+            ..Stands::default()
         };
         let mut item = |content| match content {
             wire::Content::Rows {
@@ -216,20 +222,34 @@ impl Hosted {
             }
             content => self.fill(content, stands),
         };
-        match content {
-            wire::Content::List(items) => {
-                let mut shown = Vec::with_capacity(items.len());
-                for content in items {
-                    match content {
-                        wire::Content::CommentButtons(n)
-                            if place.drawer && self.origin == Origin::BuiltIn =>
-                        {
-                            shown.extend(session.comment_buttons(window, n));
-                        }
-                        content => shown.push(item(content)?),
+        let mut listed = |items: Vec<wire::Content>| -> Result<Vec<Content>, String> {
+            let mut shown = Vec::with_capacity(items.len());
+            for content in items {
+                match content {
+                    wire::Content::CommentButtons(n)
+                        if place.drawer && self.origin == Origin::BuiltIn =>
+                    {
+                        shown.extend(session.comment_buttons(window, n));
                     }
+                    content => shown.push(item(content)?),
                 }
-                Ok(Content::List(shown))
+            }
+            Ok(shown)
+        };
+        match content {
+            wire::Content::List(items) => listed(items).map(Content::List),
+            // The place of Structure has three parts of its own ([`Session::in_structure`]).
+            wire::Content::Pinned(pinned) if place.drawer && !place.structure => {
+                let end = |which: &str, items| {
+                    (self.contents(items, stands))
+                        .map_err(|reason| format!("in the {which} of a list: {reason}"))
+                };
+                Ok(Content::Parts {
+                    head: end("head", pinned.head)?,
+                    items: listed(pinned.body)?,
+                    foot: end("foot", pinned.foot)?,
+                    ends: Ends::Given,
+                })
             }
             content => item(content),
         }
@@ -315,7 +335,8 @@ impl Hosted {
         let mut rows = rows.into_iter();
         let of = list.apart.then_some((session, window));
         let row = |index| {
-            let row = rows.next().flatten().map(|row| self.list_row(row, of));
+            let row = rows.next().flatten();
+            let row = row.map(|row| self.list_row(row, list, of));
             Ok((index, row.transpose()?))
         };
         Ok(Given {
@@ -440,10 +461,18 @@ impl Hosted {
     fn list_row(
         &self,
         row: wire::Content,
+        list: &PanelRows,
         of: Option<(&Session, WindowId)>,
     ) -> Result<Content, String> {
+        let stands = Stands {
+            row: Some(LongRow {
+                panel: &list.panel,
+                tall: list.height >= wire::kinds::RowLines::Two.height(),
+            }),
+            ..Stands::default()
+        };
         let row = match (row, of) {
-            (row @ wire::Content::Row { .. }, _) => self.content(row),
+            (row @ wire::Content::Row { .. }, _) => self.fill(row, stands),
             (row @ wire::Content::LayerRow { .. }, Some(of)) => self.layer_row(row, of),
             _ => return Err("a row of a long list that is none".to_string()),
         };
@@ -524,6 +553,35 @@ fn keys(given: &[Given]) -> impl Iterator<Item = (u32, u64)> {
 }
 
 impl Hosted {
+    /// What the guest shows of its `panel` at the end of the status line of a program's window
+    /// ([`crate::Edges`]): a few things in one row, each a label, a mark, a link or a button. Anything
+    /// else has no room in the line and stops it.
+    pub(crate) fn state(&self, session: &Session, window: WindowId, panel: &str) -> Vec<Content> {
+        let place = PanelPlace::Side;
+        let items = match self.answered(session, window, (panel, place)) {
+            Some(Content::List(items)) => items,
+            one => one.into_iter().collect(),
+        };
+        let stands = |item: &Content| {
+            matches!(
+                item,
+                Content::Label(_)
+                    | Content::Mark { .. }
+                    | Content::Link { .. }
+                    | Content::Press { .. }
+                    | Content::Button { .. }
+            )
+        };
+        if items.iter().all(stands) {
+            return items;
+        }
+        self.stop(format!(
+            "`{panel}` shows in the status line what does not stand there: a label, a mark, a link, a \
+             press and a button do, alone or in a list"
+        ));
+        Vec::new()
+    }
+
     /// What the guest shows in the own window of its `panel` ([`wire::Request::Window`]); nothing where
     /// it is stopped or fails, or its extension is off. A part out of place stops it, and so does an
     /// outside guest's answer, which has no way to open a window.
@@ -555,10 +613,12 @@ impl Hosted {
                 session.canvas_key(panel, id, CanvasAt { window, own_window })
             },
             pictures: std::cell::RefCell::default(),
+            main: std::cell::Cell::default(),
         };
         let stands = Stands {
             panel: Some(Within::Panel(&place)),
             near: Some(session.zoomed_in(window)),
+            ..Stands::default()
         };
         let part = |content: Option<wire::Content>| {
             (content.map(|content| self.fill(content, stands))).transpose()
@@ -631,6 +691,7 @@ impl Hosted {
         let stands = Stands {
             panel: Some(Within::ViewTab),
             near: None,
+            ..Stands::default()
         };
         let Ok(content) = self.settings_answer(session, tab, stands) else {
             return Vec::new();
@@ -743,7 +804,7 @@ impl Session {
         let of = |spec: &&&PanelSpec| spec.place == PanelPlace::Structure;
         let offered = self.offered_panels();
         let spec = offered.iter().find(of)?;
-        if self.is_differences(window) || !spec.holds(self.holding(window)) {
+        if self.is_differences(window) || !self.holding(window).shows(spec) {
             return None;
         }
         let hosted = self.guest(self.panel_source(spec.id)?)?;

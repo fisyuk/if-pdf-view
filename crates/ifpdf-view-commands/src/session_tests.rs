@@ -8,8 +8,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
-use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{inks_pdf, layers_pdf, pages_pdf};
+use ifpdf_view_document::{Document, Tilt};
 use ifpdf_view_drawing::{
     Composite, DrawError, EngineRender, Field, GROUND_PIXELS, GROUND_SIDE, KEPT_BYTES, Kept,
     OVERVIEW, OwnColor, PageBoxes, PlatesRequest, Region, Render, ShownBox, ShownInks, ShownRect,
@@ -98,6 +98,8 @@ struct Call {
     plain: bool,
     /// How thick it draws the lines of a page of lines.
     lines: ifpdf_view_drawing::LineWeight,
+    /// The angle its document's pages are turned by, and the one it asks.
+    tilts: [Tilt; 2],
     /// The most strips the call may go in.
     strips: usize,
     /// The threads the call may ask of a budget without end: its job's share, at least a call's
@@ -338,6 +340,7 @@ impl Render for Stub {
                 kept: request.kept.clone(),
                 plain: request.drawn == ifpdf_view_drawing::Drawn::default(),
                 lines: request.drawn.lines,
+                tilts: [document.tilt(), request.drawn.tilt],
                 strips: ifpdf_view_drawing::work::strips_most(),
                 want: want_now(&request.cancel),
                 worker: std::thread::current().id(),
@@ -428,7 +431,7 @@ impl Render for Stub {
         Ok(testing::to_lab(color))
     }
 
-    fn size(&self, _: &Document, page: usize) -> Result<[f64; 2], DrawError> {
+    fn size(&self, document: &Document, page: usize) -> Result<[f64; 2], DrawError> {
         assert!(
             self.mode.load(Ordering::SeqCst) != 3,
             "the stub panics in size"
@@ -439,7 +442,7 @@ impl Render for Stub {
                 message: "a stub's empty page".to_string(),
             });
         }
-        Ok(self.page_size(page))
+        Ok(document.tilt().size(self.page_size(page)))
     }
 
     /// The stub's own boxes for page 1, the refusal `draw.boxes` for every other.
@@ -454,7 +457,7 @@ impl Render for Stub {
         }
     }
 
-    fn raster(&self, _: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
+    fn raster(&self, document: &Document, page: usize, ppi: u32) -> Result<(u32, u32), DrawError> {
         assert!(
             self.mode.load(Ordering::SeqCst) != 4,
             "the stub panics in raster"
@@ -466,7 +469,7 @@ impl Render for Stub {
             });
         }
         self.rasters.fetch_add(1, Ordering::SeqCst);
-        let [w, h] = self.page_size(page);
+        let [w, h] = document.tilt().size(self.page_size(page));
         let side = |pt: f64| (pt * f64::from(ppi) / 72.0).ceil() as u32;
         Ok((side(w), side(h)))
     }
@@ -933,6 +936,146 @@ fn fit_is_of_a_whole_ppi() {
         }
     }
     assert!(whole > 0 && small > 0);
+}
+
+/// The view's angle set to `thousandths` of a degree, its orientation left.
+fn lean(bench: &mut Bench, thousandths: i32) {
+    let tilt = Tilt::of(thousandths).expect("within 45 degrees");
+    (bench.session).look(bench.window, None, |orientation, _| (orientation, tilt));
+}
+
+/// a page turned by an angle keeps the point in the middle, Fit holds
+/// the whole box about it, another page keeps the angle, Back and Reset give the upright page, and
+/// what is drawn is asked of the turned document under its angle. Defects: the page thrown aside by a
+/// step of the angle; a corner out of the window; an upright tile under a turned one's key.
+#[test]
+fn a_page_at_an_angle_keeps_its_place() {
+    let (mut bench, stub, _folder) = tiles_bench("page-at-an-angle", &[[595, 842], [842, 595]]);
+    let w = bench.window;
+    bench.run("view.zoom.set", json!({ "scale": 2.0 }));
+    bench.run("view.pan", json!({ "dx": -120.0, "dy": 150.0 }));
+    bench.drain(&stub);
+    let middle = |bench: &Bench| {
+        let view = bench.view();
+        let at = view.user_point(view.center()).expect("on the page");
+        [at.x, at.y]
+    };
+    let same = |one: [f64; 2], other: [f64; 2]| {
+        assert!(
+            close(one[0], other[0]) && close(one[1], other[1]),
+            "{one:?}, not {other:?}"
+        );
+    };
+    let settle = |bench: &mut Bench| {
+        bench.session.with_view(w, |view| view.history.settle());
+    };
+    let (upright, from) = (middle(&bench), stub.calls());
+    assert!(bench.view().tilted.is_none(), "an upright page");
+
+    settle(&mut bench);
+    lean(&mut bench, 30_000);
+    let tilt = Tilt::of(30_000).expect("within 45 degrees");
+    same(middle(&bench), upright);
+    assert_eq!(bench.view().page_size(), Some(tilt.size(A4)));
+    bench.drain(&stub);
+    let calls = stub.calls();
+    assert!(calls > from, "another picture");
+    for call in &stub.calls.lock().unwrap()[from..] {
+        assert_eq!(call.tilts, [tilt; 2], "the turned document, by its angle");
+    }
+    assert!(bench.session.covered(w));
+
+    // Steps of one second are one.
+    settle(&mut bench);
+    for thousandths in [30_100, 30_200, 30_300] {
+        lean(&mut bench, thousandths);
+    }
+    same(middle(&bench), upright);
+    for (back, due) in [(true, tilt), (true, Tilt::NONE), (false, tilt)] {
+        bench.session.step_view(w, back);
+        assert_eq!(bench.view().tilt, due, "back: {back}");
+        assert_eq!(bench.view().tilted.is_some(), due != Tilt::NONE);
+        same(middle(&bench), upright);
+    }
+
+    bench.session.set_zoom(w, Zoom::Fit, None);
+    for page in [1, 2] {
+        bench.session.go_to_page(w, |_, _| page);
+        let view = bench.view();
+        let sides = stub.page_size(page);
+        assert_eq!(
+            (view.tilt, view.page_size()),
+            (tilt, Some(tilt.size(sides)))
+        );
+        let [width, height] = sides;
+        for corner in [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]] {
+            let at = crate::view::apply(tilt.affine(sides), corner);
+            let [x, y] = view.area_point(at).expect("a page");
+            let within = |at: f64, room: f64| (-1e-6..=room + 1e-6).contains(&at);
+            assert!(
+                within(x, 800.0) && within(y, 600.0),
+                "page {page}: {x}, {y}"
+            );
+        }
+    }
+    bench.run("view.orientation.reset", json!({}));
+    assert_eq!(bench.view().tilt, Tilt::NONE);
+    assert!(bench.view().tilted.is_none());
+    assert_eq!(bench.view().page_size(), Some(stub.page_size(2)));
+}
+
+/// an angle of none asked of an upright page is no change: the engine's calls are those
+/// of the same turn without it, in number and arguments.
+#[test]
+fn no_angle_asks_nothing() {
+    let way = |leans: bool| {
+        let name = format!("no-angle-{leans}");
+        let (mut bench, stub, _folder) = tiles_bench(&name, &[[595, 842]]);
+        for _ in 0..3 {
+            (bench.session).orient(bench.window, |orientation| orientation.turned(1));
+            if leans {
+                lean(&mut bench, 0);
+            }
+            bench.drain(&stub);
+        }
+        assert!(bench.view().tilted.is_none());
+        let calls = stub.calls.lock().unwrap();
+        let of = |call: &Call| {
+            let r = call.region;
+            let region = (r.x, r.y, r.width, r.height);
+            (
+                call.page, call.ppi, region, call.max_k, call.rough, call.tilts,
+            )
+        };
+        calls.iter().map(of).collect::<Vec<_>>()
+    };
+    assert_eq!(way(true), way(false));
+}
+
+/// a reduction begun before a step of the angle is not taken after it, and
+/// the small picture of the page before the step goes. Defect: the small picture of an upright page
+/// beside a turned one.
+#[test]
+fn a_reduction_of_another_angle_is_not_taken() {
+    let (mut bench, stub, _folder) = small_bench("reduction-at-an-angle", &pdf(&[[595, 842]]));
+    let w = bench.window;
+    let section = json!({ "id": NAVIGATOR, "open": true });
+    bench.run("window.section", section);
+    bench.drain(&stub);
+    assert_small(&bench, bench.view().shown(), "upright");
+
+    // Another picture of the whole page, whose reduction is under way as the angle changes.
+    bench
+        .session
+        .restart_picture(w, |view| view.overview = None);
+    bench.session.poll(&bench.jobs);
+    assert!(small(&bench).1, "a reduction runs");
+    lean(&mut bench, 300);
+    assert!(small(&bench).0.is_none());
+    bench.poll_until(|session| !session.overview_jobs.contains_key(&w));
+    assert!(small(&bench).0.is_none(), "of the upright page");
+    bench.drain(&stub);
+    assert_small(&bench, bench.view().shown(), "at the angle");
 }
 
 /// One zoom by `factor` about `at`, as the wheel tells it.
@@ -3090,7 +3233,7 @@ fn the_words_name_the_profile_of_the_picture() {
             [
                 "-",
                 "  ISO Coated v2 (built-in)",
-                "Output intent not used: damaged",
+                "Output intent not used: profile damaged",
                 "----",
             ],
         ),
@@ -3251,7 +3394,7 @@ fn the_file_information_in_the_panels() {
         "Simulation profile".to_string(),
         "-".to_string(),
         "  ISO Coated v2 (built-in)".to_string(),
-        "Output intent not used: damaged".to_string(),
+        "Output intent not used: profile damaged".to_string(),
         "----".to_string(),
         format!("Color spaces ({spaces})"),
     ];
@@ -3957,6 +4100,8 @@ mod places;
 
 #[path = "area_tests.rs"]
 mod area;
+#[path = "askew_tests.rs"]
+mod askew;
 #[path = "repeat_tests.rs"]
 mod repeat;
 
@@ -7105,12 +7250,20 @@ fn frames_show_milestones_met_before_they_began() {
     let frame = frames.iter().rev().find(|e| e.name == "frame").unwrap();
     assert_eq!(frame.int("a"), Some(a), "the frame carries the open action");
     assert_eq!(frame.int("pieces"), Some(4));
-    for field in ["scene_ms", "draw_ms", "screen_ms", "nodes", "told_ms"] {
+    for field in [
+        "event_ms",
+        "scene_ms",
+        "draw_ms",
+        "screen_ms",
+        "nodes",
+        "told_ms",
+    ] {
         assert!(frame.get(field).is_none(), "{field} with nothing drawn");
     }
     // the frame's parts by the renderer's two instants, three lengths.
     let (began, end) = (after + tick, after + 12 * tick);
     let parts = Parts {
+        event: Some(began - 2 * tick),
         drawn: Some((began + tick, began + 4 * tick)),
         nodes: Some(5),
         told: Some(9 * tick),
@@ -7122,6 +7275,7 @@ fn frames_show_milestones_met_before_they_began() {
     let frames = log(&bench);
     let frame = frames.iter().rev().find(|e| e.name == "frame").unwrap();
     for (field, ticks) in [
+        ("event_ms", 2),
         ("scene_ms", 1),
         ("draw_ms", 3),
         ("screen_ms", 7),
@@ -8432,6 +8586,7 @@ fn the_settings_tabs_in_their_order() {
     let own = [
         "view",
         "color",
+        "tools",
         "controls",
         "log",
         "memory",
@@ -8439,6 +8594,47 @@ fn the_settings_tabs_in_their_order() {
         "extensions",
     ];
     assert_eq!(ids[..own.len()], own);
+}
+
+/// the rows of the two tabs the settings were sorted between, by their commands and in their order.
+/// Defect: a row lost in the move, or standing twice.
+#[test]
+fn every_setting_stands_on_its_tab() {
+    use crate::{Content, SettingsTab};
+    let bench = Bench::new(Stub::new(A4, false), 1);
+    let ids = |tab| -> Vec<String> {
+        let runs = |control| match control {
+            Content::Choice { options, .. } => options[0].1.id.clone(),
+            Content::Pick { options, .. } => options[0].run.id.clone(),
+            Content::Field { run, .. } => run.id,
+            // No window is on a display.
+            Content::Label(_) => "display".to_string(),
+            other => format!("{other:?}"),
+        };
+        let rows = controls(&bench.session.settings_content(tab, None));
+        rows.into_iter().map(runs).collect()
+    };
+    let view = [
+        "app.language",
+        "view.units",
+        "app.files.new",
+        "app.files.outside",
+        "app.changed",
+        "display",
+        "app.smoothing",
+        "app.lineweight",
+        "app.process",
+        "app.piece",
+        "app.prepare",
+    ];
+    assert_eq!(ids(SettingsTab::View), view);
+    let tools = [
+        "meter.ppi",
+        "differences.ppi",
+        "app.deeper",
+        "app.deeper.reticle",
+    ];
+    assert_eq!(ids(SettingsTab::Tools), tools);
 }
 
 /// (a) every option of every choice of every tab, run through the
@@ -8480,7 +8676,7 @@ fn the_settings_tabs_follow_the_session() {
     ));
     bench.run("meter.ppi", json!({ "ppi": 600 }));
     let fields: Vec<(String, Value, String)> =
-        controls(&bench.session.settings_content(SettingsTab::View, None))
+        controls(&bench.session.settings_content(SettingsTab::Tools, None))
             .into_iter()
             .filter_map(|control| match control {
                 Content::Field {
@@ -8944,6 +9140,93 @@ fn the_sharp_pass_waits_for_the_rest() {
     bench.poll_until(|_| stub.calls() == quick + 2);
     assert!(stub.max_k(quick + 1) > 1, "(a) the full call at the rest");
     assert_eq!(bench.session.wake_at(), None, "(d) none once it started");
+    bench.drain(&stub);
+}
+
+/// The session's rest ends now: after the last poll, which held its work back for a rest still
+/// ahead, and before anything asks when to wake. The instant of that end.
+pub(crate) fn rest_ends(session: &mut Session) -> Instant {
+    let moved = session.session_rest().expect("a move") - session.rest;
+    let over = Instant::now();
+    session.set_rest(over - moved);
+    over
+}
+
+/// Whether a wake-up is due at once.
+pub(crate) fn wakes_now(session: &Session) -> bool {
+    (session.wake_at()).is_some_and(|at| at <= Instant::now())
+}
+
+/// work that waits for the session's rest alone, which ends after the last poll and before
+/// the question when to wake. The wake-up is due, its poll begins the work (`begun`), and then none
+/// is due.
+pub(crate) fn a_rest_unseen_wakes(
+    session: &mut Session,
+    jobs: &Jobs,
+    begun: impl Fn(&Session) -> bool,
+) {
+    session.poll(jobs);
+    assert!(!begun(session), "held back for the rest");
+    let over = rest_ends(session);
+    assert_eq!(session.wake_at(), Some(over), "the wake-up is due");
+    session.poll(jobs);
+    assert!(begun(session), "the work begins");
+    assert!(!wakes_now(session), "nothing is due after it");
+}
+
+/// the rest ends after the poll that held the sharp pass back for it and before the
+/// question when to wake. The wake-up is due; its poll asks the sharp pass, and then none is due.
+#[test]
+fn a_rest_over_since_the_last_poll_wakes_for_the_sharp_pass() {
+    let (mut bench, stub, _folder, quick) = rest_bench("rest-over-sharp");
+    let w = bench.window;
+    bench.release(&stub, quick);
+    bench.poll_until(|s| s.view(w).unwrap().shown_quick);
+    let sharp = |session: &Session| {
+        let asked = session.views[&w].in_flight.as_ref();
+        asked.is_some_and(|need| need.max_k > 1)
+    };
+    a_rest_unseen_wakes(&mut bench.session, &bench.jobs, sharp);
+    bench.drain(&stub);
+}
+
+/// The same for the ring and the level drawn ahead, and for the mark of a window that waits, whose
+/// time is its own.
+#[test]
+fn a_time_over_since_the_last_poll_wakes_for_what_is_drawn_ahead() {
+    let hour = Duration::from_secs(3600);
+    let runs = |kind: Kind| move |s: &Session| s.running.iter().any(|job| job.kind == kind);
+
+    let order = crate::RestOrder::Sharp;
+    let (mut bench, stub, _folder, _store) = ring_bench("rest-over-ring", order, 1 << 30);
+    bench.session.set_around(crate::Around::Off);
+    bench.run("view.zoom.set", json!({ "scale": 4.0 }));
+    bench.drain(&stub);
+    bench.session.set_rest(hour);
+    bench.session.set_around(crate::Around::One);
+    a_rest_unseen_wakes(&mut bench.session, &bench.jobs, runs(Kind::Around));
+    bench.drain(&stub);
+
+    let share = (520.0, 64, true);
+    let (mut bench, stub, _folder, _store) =
+        prepare_bench("rest-over-level", crate::Prepare::Off, share, |_| {});
+    bench.drain(&stub);
+    bench.session.set_rest(hour);
+    bench.session.set_prepare(crate::Prepare::Rest);
+    a_rest_unseen_wakes(&mut bench.session, &bench.jobs, runs(Kind::Prepare));
+    bench.session.set_prepare(crate::Prepare::Off);
+    bench.drain(&stub);
+
+    let (mut bench, stub, _folder, _store) =
+        prepare_bench("rest-over-mark", crate::Prepare::Open, share, |_| {});
+    bench.session.poll(&bench.jobs);
+    let since = bench.view().prepare.waits.expect("the window waits");
+    let over = Instant::now();
+    bench.session.set_prepare_mark(over - since);
+    assert_eq!(bench.session.wake_at(), Some(over), "the mark's time");
+    bench.session.poll(&bench.jobs);
+    assert!(!wakes_now(&bench.session), "once");
+    bench.session.set_prepare(crate::Prepare::Off);
     bench.drain(&stub);
 }
 
@@ -12009,6 +12292,49 @@ mod walks {
                 .map(|remark| first(remark["text"].as_str().expect("a text")))
                 .collect(),
         )
+    }
+
+
+
+    #[test]
+    fn a_rest_over_since_the_last_poll_wakes_for_the_walk() {
+        use super::{a_rest_unseen_wakes, rest_ends, wakes_now};
+        let folder = Folder::new("rest-over-walk");
+        let path = file(&folder, "three.pdf", &[RGB, LAB, RGB]);
+        let stub = Stub::new(A4, false);
+        let (mut bench, walker) = bench(&stub, |_| (), false);
+        bench.open(&path);
+        bench.poll_until(|_| walker.walks().begun.len() == 3);
+        let hour = Duration::from_secs(3600);
+        bench.session.set_rest(hour);
+        bench.run("view.zoom.set", json!({ "scale": 2.0 }));
+        // The guard alone: a walk is no work that `Wait::polled` counts.
+        let start = crate::hang_tests::start();
+        while bench.session.walk_job.is_some() {
+            bench.session.poll(&bench.jobs);
+            if walker.stopped(2) && walker.stopped(3) {
+                walker.free(1..=3);
+            }
+            start.check("the walk gives way");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The sharp pass first: it too waits for the rest. Memory short holds the walk back.
+        bench.session.on_pressure(crate::Pressure::Critical);
+        bench.session.set_rest(Duration::ZERO);
+        bench.drain(&stub);
+        let begun = |session: &Session| session.walk_job.is_some();
+        assert!(bench.session.walk_due() && !begun(&bench.session));
+        bench.session.set_rest(hour);
+        bench.session.poll(&bench.jobs);
+        let over = rest_ends(&mut bench.session);
+        assert_eq!(bench.session.wake_at(), Some(over));
+        bench.session.poll(&bench.jobs);
+        assert!(!begun(&bench.session) && !wakes_now(&bench.session));
+
+        bench.session.on_pressure(crate::Pressure::Normal);
+        bench.session.set_rest(hour);
+        a_rest_unseen_wakes(&mut bench.session, &bench.jobs, begun);
+        bench.drain(&stub);
     }
 
     /// The sentence of today until the walk ends, its kinds in the same place then: with the map

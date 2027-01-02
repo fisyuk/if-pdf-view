@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ifpdf_host::Cancel;
-use ifpdf_view_document::Document;
 use ifpdf_view_document::testing::{
     ACV_UNTOUCHED, CSV_POINTS, MADE_ACV, MADE_POINTS, acv_file, amp_file, amp_untouched,
     curve_file, made_acv, made_amp, made_amp_tables, made_csv, made_curve, mm, pages_pdf,
 };
+use ifpdf_view_document::{Document, Tilt};
 use ifpdf_view_drawing::{
     Drawn, EngineRender, InkKind, PREVIEW_OPTIONS, Plate, PlatesRequest, Print, Region, Render,
     ShownInk, ShownInks, TILE_SIDE, Tile, TileCache, TileKey, fetch, print, tile_region,
@@ -1165,6 +1165,7 @@ fn no_two_inks_further_apart_than_d() {
         microns,
         document: [file; 32],
         seed,
+        tilt: Tilt::NONE,
     };
     let mut ways = std::collections::HashSet::new();
     for seed in 0..200 {

@@ -23,12 +23,12 @@ use std::time::Duration;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_document::{
-    ColorFacts, ColorWalk, Document, Guard, NotOpened, WalkEnd, WalkStop, refused,
+    ColorFacts, ColorWalk, Document, Guard, NotOpened, Tilt, WalkEnd, WalkStop, refused,
 };
 use ifpdf_view_drawing::{
     CUT_PAGE_BYTES, DrawError, FREED_AT_ONCE, FoundBeside, InkKind, KEPT_BYTES, Kept, KeptCounts,
-    OVERVIEW, PictureProfile, Render, ShownInks, TILE_CACHE_BYTES, TileCache, TileStore, ViewImage,
-    output_key, overview, plates_key,
+    LayerChoice, OVERVIEW, PictureProfile, Render, ShownInks, TILE_CACHE_BYTES, TileCache,
+    TileStore, ViewImage, output_key, overview, plates_key,
 };
 use ifpdf_view_host::disk::DiskHost;
 use ifpdf_view_host::watch::Look;
@@ -40,7 +40,7 @@ use crate::Error;
 use crate::around::{Around, RestOrder};
 use crate::arrangement::Arrangement;
 use crate::display::Display;
-use crate::extension::{Check, Invocation, PanelContext, PanelSpec};
+use crate::extension::{Check, Invocation, PanelContext, PanelSpec, Text};
 use crate::history::Spot;
 use crate::info::InfoState;
 use crate::inks::Inks;
@@ -55,7 +55,7 @@ use crate::texts::Texts;
 use crate::units::Units;
 use crate::view::{
     Coming, DocumentId, DrawState, Ground, Held, Keep, Loose, Need, Orientation, Overview,
-    PictureOf, View, Zoom, asked, contains,
+    PictureOf, View, Zoom, apply, asked, contains,
 };
 
 /// The commands the registry refuses while their window waits for its level, beside the
@@ -81,6 +81,10 @@ pub(crate) const REFUSED_WAITING: &[&str] = &[
     "repeat.on",
     "tool.deeper",
     "view.link",
+    "view.link.mirror",
+    "view.link.point",
+    "view.link.points.clear",
+    "view.link.turn",
 ];
 
 #[path = "area.rs"]
@@ -112,6 +116,8 @@ pub(crate) mod debug;
 pub(crate) mod deeper;
 #[path = "differences.rs"]
 pub(crate) mod differences;
+#[path = "edges.rs"]
+pub(crate) mod edges;
 #[path = "ended.rs"]
 mod ended;
 #[path = "file_question.rs"]
@@ -126,8 +132,6 @@ pub(crate) mod geometry;
 pub(crate) mod given;
 #[path = "held_frame.rs"]
 pub(crate) mod held_frame;
-#[path = "key_file.rs"]
-pub(crate) mod key_file;
 #[path = "key_sets.rs"]
 pub(crate) mod key_sets;
 #[path = "letters.rs"]
@@ -192,6 +196,8 @@ pub(crate) mod swap;
 pub(crate) mod thumbnails;
 #[path = "timing.rs"]
 pub mod timing;
+#[path = "toolbar.rs"]
+pub(crate) mod toolbar;
 #[path = "trial.rs"]
 pub(crate) mod trial;
 #[path = "turn.rs"]
@@ -210,13 +216,14 @@ pub(crate) const QUICK_FIRST: bool = true;
 /// than the exact one after it.
 const ROUGH_FIRST: bool = true;
 
-/// A reduction in flight: the document, the page and the frame repeated it is of, and the image it
-/// reads.
+/// A reduction in flight: the document, the page, the frame repeated and the angle it is of, and the
+/// image it reads.
 struct OverviewJob {
     of: (
         Option<DocumentId>,
         usize,
         Option<ifpdf_view_drawing::Repeat>,
+        Tilt,
     ),
     source: Weak<ViewImage>,
     handle: JobHandle,
@@ -307,7 +314,7 @@ fn on_bottom_row(document: &Document) -> bool {
 }
 
 /// A sheet asked for and what it is of; `None` where the engine gave none.
-type KeptSheet = ((DocumentId, usize, u32), Option<PageSheet>);
+type KeptSheet = ((DocumentId, usize, u32, Tilt), Option<PageSheet>);
 
 /// The version of a file that a window shows, as an append names it ([`Session::base`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,6 +353,9 @@ struct Open {
     /// The remarks about it ([`crate::remarks`]): what the maker of a made PDF says of it, errors
     /// first; of any other View's own warnings, once its information has arrived.
     remarks: Vec<Remark>,
+    /// The words of the strip over its pages: it is seen through a profile that is not the file's, and
+    /// its colors may no longer match by it. Made with its warnings alone.
+    foreign: Option<Text>,
     /// What the person answered about it ([`file_question`](file_question)): given to every
     /// making of it from then on, kept nowhere else.
     answer: Option<serde_json::Value>,
@@ -452,7 +462,6 @@ impl Open {
         info: &ifpdf_view_document::FileInfo,
         profiles: object_profiles::Gathered,
     ) -> bool {
-        self.warn_of_colors(info);
         self.profiles.set_read(profiles);
         if std::mem::replace(&mut self.walk_made, true) {
             return false;
@@ -467,26 +476,6 @@ impl Open {
                 done: Vec::new(),
             });
         self.walking.is_some()
-    }
-
-    /// Puts View's own warnings by the document's information, `info`, and by the walk of its pages,
-    /// once that has ended, among its remarks. A made PDF has none: its colors are its maker's, and
-    /// no other program will convert it.
-    fn warn_of_colors(&mut self, info: &ifpdf_view_document::FileInfo) {
-        if self.document.made().is_some() {
-            return;
-        }
-        // The profile the plates are made by: the warnings tell of ink values.
-        let own = match self.picture.of_plates() {
-            PictureProfile::Own { .. } => self.document.intent_profile().and_then(Result::ok),
-            // Under a given profile no output intent's is used.
-            PictureProfile::BuiltIn(_) | PictureProfile::Given { .. } => None,
-        };
-        let used = own.map(|own| &own.sha256);
-        if let Some(colors) = info.print_colors(used, self.walked.as_deref()) {
-            let pages = self.document.page_count();
-            self.remarks = crate::remarks::of_colors(&colors, &self.picture, pages);
-        }
     }
 }
 
@@ -619,6 +608,8 @@ struct Next {
     anchors: Arc<[[f64; 2]]>,
     boxes: Option<Result<ifpdf_view_drawing::PageBoxes, Error>>,
     given: Option<simulation::Gift>,
+    /// [`View::strip_closed`].
+    strip_closed: bool,
     output: Option<[u8; 32]>,
     /// [`Document::shows_media`].
     media: bool,
@@ -763,6 +754,9 @@ struct Frame {
     /// The ids of an arrangement with the column and of the drawer that stood in it as the last round
     /// settled it ([`Session::settle_drawers`]); not stored.
     stands: Option<(&'static str, Option<&'static str>)>,
+    /// The id of an arrangement whose column had no tab to show then: the window has the rail and the
+    /// drawers of the usual one while it stays so; not stored.
+    bare: Option<&'static str>,
     /// Whether anybody sees it, as the Window last said ([`Session::set_seen`]).
     seen: bool,
     /// What the long lists of its panels have places for, by panel ([`Session::set_rows_near`]):
@@ -899,6 +893,13 @@ pub struct Session {
     /// Who registered each panel, by its id: apart from `owners`, a panel's id being also a
     /// command's.
     panel_sources: HashMap<&'static str, &'static str>,
+    /// The panel in the middle of a window made of parts, not among `panels`.
+    middle: Option<&'static str>,
+    /// What the program's window has beside it, and the panel of its status line, not among `panels`.
+    edges: edges::Edges,
+    state_panel: Option<&'static str>,
+    /// The toolbars the program gives.
+    toolbars: toolbar::Toolbars,
     /// The registered quality control tools, in the palette's order.
     checks: Vec<Arc<dyn Check>>,
     /// The owners of the composite's fields `Repeat` and `Outlines`: the registrar's, else,
@@ -936,14 +937,9 @@ pub struct Session {
     words: HashMap<WindowId, &'static str>,
     /// Another arrangement is in effect somewhere than at the last poll.
     rearranged: bool,
-    /// The system whose keys are in effect, its keyboard layout once told, the rows a key can run, and
-    /// the map of them with the chosen set, made anew only as one of them changes.
-    platform: crate::Platform,
-    layout: Option<crate::Layout>,
-    declared_keys: Arc<crate::shortcuts::Declared>,
-    shortcuts: Arc<crate::Shortcuts>,
-    /// The stored keys without effect are still to be told in the log.
-    keys_untold: bool,
+    /// The sets of keys with the map in effect; the stored pieces are in the start's
+    /// arrangement.
+    keys: ifpdf_program::key_sets::KeySets,
     /// An arrangement changed since the last [`Session::take_arrangement_change`].
     changed: bool,
     /// The file information of each open document.
@@ -1016,6 +1012,9 @@ pub struct Session {
     touched: Vec<WindowId>,
     /// This poll's stages.
     stages: PollStages,
+    /// The instant the last poll began to start work: a rest or a wait over by then was seen by it, a
+    /// later one brings the next poll ([`Session::wakes`]).
+    polled: std::time::Instant,
     /// How long no move makes a view's rest: 0 here, so
     /// that every bench and test sees today's turns; the application sets its own.
     rest: Duration,
@@ -1079,8 +1078,6 @@ pub struct Session {
     copied: Option<String>,
     /// The read of a curve file of Simulate Flexo on its way, and the look after it.
     curve: curve::CurveState,
-    /// The files of key sets on their way, and what is told of the last one.
-    key_files: key_sets::KeyFiles,
     /// The last unit in effect that was not points, where a click on the toolbar's units goes from
     /// points; never stored.
     units_back: Units,
@@ -1170,6 +1167,10 @@ impl Session {
             listing: settings::Listing::default(),
             panels: Vec::new(),
             panel_sources: HashMap::new(),
+            middle: None,
+            edges: edges::Edges::default(),
+            state_panel: None,
+            toolbars: Default::default(),
             checks: Vec::new(),
             fields,
             modes,
@@ -1187,11 +1188,7 @@ impl Session {
             named: Vec::new(),
             words: HashMap::new(),
             rearranged: false,
-            platform: crate::Platform::current(),
-            layout: None,
-            declared_keys: Arc::default(),
-            shortcuts: Arc::default(),
-            keys_untold: false,
+            keys: ifpdf_program::key_sets::KeySets::new(&crate::ready_sets::READY_SETS),
             changed: false,
             info: HashMap::new(),
             shared: Default::default(),
@@ -1225,6 +1222,7 @@ impl Session {
             reopening: crate::reopen::Reopening::default(),
             touched: Vec::new(),
             stages: PollStages::new(std::time::Instant::now()),
+            polled: std::time::Instant::now(),
             rest: Duration::ZERO,
             search_store: barcodes::KEPT,
             window_bytes: HashMap::new(),
@@ -1251,7 +1249,6 @@ impl Session {
             measuring: HashSet::new(),
             copied: None,
             curve: curve::CurveState::new(),
-            key_files: key_sets::KeyFiles::default(),
             units_back: Units::default(),
             recent: crate::Recent::default(),
             recent_changes: Vec::new(),
@@ -1503,7 +1500,7 @@ impl Session {
     pub(crate) fn refuses_waiting(&self, window: Option<WindowId>, spec: &crate::Spec) -> bool {
         let id = spec.id.as_str();
         window.is_some_and(|window| self.waiting(window))
-            && (spec.refused_waiting
+            && (spec.refuses_waiting()
                 || REFUSED_WAITING.iter().any(|refused| {
                     id == *refused || (refused.ends_with('.') && id.starts_with(refused))
                 }))
@@ -1653,8 +1650,9 @@ impl Session {
     }
 
     /// The earliest instant at which work waiting for a view's rest may start: the shell
-    /// wakes its loop then, so that a view at rest gets its work with no further event. `None`
-    /// when no work waits for a rest.
+    /// wakes its loop then, so that a view at rest gets its work with no further event. Past already
+    /// where the rest ended after the last poll, until a poll has seen it over. `None` when
+    /// no work waits for a rest.
     pub fn wake_at(&self) -> Option<std::time::Instant> {
         self.wakes(true)
     }
@@ -1669,9 +1667,12 @@ impl Session {
     /// [`Session::wake_at`], the map's rest and the readers' end counted with `with_map`.
     fn wakes(&self, with_map: bool) -> Option<std::time::Instant> {
         let now = std::time::Instant::now();
+        // What the last poll held back is waked for until a poll has seen its time come: against
+        // `now`, a time that came between the two would be lost.
+        let polled = self.polled;
         // The ring waits for the session's rest.
         let ring = self.session_rest().filter(|at| {
-            *at > now
+            *at > polled
                 && self.windows.iter().any(|window| {
                     matches!(self.need(*window), Ok(None)) && self.around_ready(*window)
                 })
@@ -1679,7 +1680,7 @@ impl Session {
         // So does the map.
         let map = self.session_rest().filter(|at| {
             with_map
-                && *at > now
+                && *at > polled
                 && self
                     .windows
                     .iter()
@@ -1688,21 +1689,21 @@ impl Session {
         // So does the walk for the warnings of colors.
         let walk = self
             .session_rest()
-            .filter(|at| with_map && *at > now && self.walk_due());
+            .filter(|at| with_map && *at > polled && self.walk_due());
         // So does the level; a waiting window's mark shows after its first
         // `PREPARE_MARK`.
         let level = self.session_rest().filter(|at| {
-            *at > now && (self.windows.iter()).any(|window| self.prepare_ready(*window))
+            *at > polled && (self.windows.iter()).any(|window| self.prepare_ready(*window))
         });
         let shown = || (self.windows.iter()).filter(|window| !self.hidden(**window));
         let mark = shown().filter_map(|window| {
             let at = self.views.get(window)?.prepare.waits? + self.prepare_mark;
-            (at > now).then_some(at)
+            (at > polled).then_some(at)
         });
         // So does a tool's search: with no ring nothing else wakes it.
-        let search = self
-            .session_rest()
-            .filter(|at| *at > now && (self.windows.iter()).any(|window| self.search_due(*window)));
+        let search = self.session_rest().filter(|at| {
+            *at > polled && (self.windows.iter()).any(|window| self.search_due(*window))
+        });
         // A format's reader at rest is let go when its time is over. A measurement does not wait for
         // it, as it does not for the map.
         let readers = self.readers.wake().filter(|_| with_map);
@@ -1711,8 +1712,8 @@ impl Session {
                 let view = self.views.get(window)?;
                 let (_, moved) = view.moved.as_ref()?;
                 let at = *moved + self.rest;
-                (at > now
-                    && matches!(self.need(*window), Ok(None))
+                (at > polled
+                    && matches!(self.need_at(*window, Some(polled)), Ok(None))
                     && matches!(self.need_at(*window, None), Ok(Some(_))))
                 .then_some(at)
             })
@@ -1721,16 +1722,16 @@ impl Session {
             .chain(walk)
             .chain(level)
             .chain(mark)
-            .chain(self.deeper_wakes(now))
+            .chain(self.deeper_wakes(polled))
             // The end of a movement of the zoom, due or not: no other poll is sure to come.
             .chain(shown().filter_map(|window| {
                 let view = self.views.get(window)?;
                 view.lands_at(self.rest)
             }))
             .chain(search)
-            .chain(self.check_wake(now))
-            .chain(self.differences_wake(now))
-            .chain(self.thumbnails_wake(now))
+            .chain(self.check_wake(polled))
+            .chain(self.differences_wake(polled))
+            .chain(self.thumbnails_wake(polled))
             .chain(self.readings_wake(now))
             .chain(self.door_opens().then_some(now))
             .chain(readers)
@@ -1740,7 +1741,7 @@ impl Session {
             // Nor for the places the rows of a page turned from hold in Objects.
             .chain(self.objects_wake().filter(|_| with_map))
             .chain(self.beat_wake().filter(|_| with_map))
-            .chain(self.frame_wakes(now))
+            .chain(self.frame_wakes(polled))
             .chain(self.attendance_waits().then_some(now))
             .chain(self.attendance_wakes())
             .chain(self.updates.wake())
@@ -1861,7 +1862,8 @@ impl Session {
         let view = self.views.get(&window)?;
         let open = view.document.and_then(|id| self.documents.get(&id))?;
         let ppi = view.ppi();
-        let raster = guarded(|| self.render.raster(&open.document, view.page, ppi)).ok()?;
+        let document = view.picture_document(&open.document);
+        let raster = guarded(|| self.render.raster(document, view.page, ppi)).ok()?;
         let visible = view.reads(&view.field(raster, ppi), ppi)?;
         Some((
             view.page,
@@ -2058,6 +2060,9 @@ impl Session {
     /// alone: the round that hands it to the Window may bring another one.
     pub(crate) fn note_asked_over(&mut self, request: &WindowRequest) {
         let (WindowRequest::SaveFile {
+            window, invocation, ..
+        }
+        | WindowRequest::SaveFileIn {
             window, invocation, ..
         }
         | WindowRequest::OpenFile {
@@ -2325,6 +2330,14 @@ impl Session {
         self.registered = extensions;
     }
 
+    /// Whether the command `id` is registered, gray or not: what runs one that is not is not shown.
+    /// The Window's own, which no registry has (`display.calibrate`), is not. A session that no registrar
+    /// gave its points to ([`Registrar::give_points`](crate::Registrar::give_points)) cannot tell and
+    /// says yes.
+    pub fn registered(&self, id: &str) -> bool {
+        self.commands.is_empty() || self.commands.contains(id)
+    }
+
     /// The tools' gates, by id: the registrar's way, with its points.
     pub fn set_gates(&mut self, gates: HashMap<&'static str, crate::ToolGate>) {
         self.gates = gates;
@@ -2343,8 +2356,10 @@ impl Session {
     /// what no reader of a format gives, smoothing and outlines, over a document that is not a PDF,
     /// the modes' by any extension; nor
     /// smoothing over pages of lines alone, which are drawn with none ([`View::ceiling`]); nor the
-    /// embedded profiles of CMYK objects where the document has none that differs; nor Arrange with
-    /// one window; nor the link's with no window to link with, or none linked. The one
+    /// embedded profiles of CMYK objects where the document has none that differs; nor the return to the
+    /// file's own profile where none is given, or one is being read; nor Simulate Seamless Print over a page
+    /// shown at an angle; nor the angle where the page stands upright ([`Session::can_turn`]); nor Arrange
+    /// with one window; nor the link's with no window to link with, or none linked. The one
     /// predicate of the menus' and the toolbar's graying and of the window's run of a command, by a
     /// key too. A gray one ([`Session::gray`]) has not, whatever it would act on.
     pub fn command_available(&self, window: WindowId, id: &str) -> bool {
@@ -2355,6 +2370,9 @@ impl Session {
         let smooths = || SMOOTHS.iter().any(|of| of.as_str() == id);
         if id == crate::viewing::RELOAD.as_str() {
             return self.can_reload(window);
+        }
+        if id == simulation::SIMULATION_OWN.as_str() {
+            return self.has_foreign_profile(window);
         }
         if ARRANGES.iter().any(|of| of.as_str() == id) {
             return self.frames.len() >= 2;
@@ -2368,13 +2386,34 @@ impl Session {
         if let Some(available) = self.tab_available(window, id) {
             return available;
         }
+        if id == crate::viewing::TURN_TO.as_str() {
+            return self.can_turn(window);
+        }
         let Some(view) = self.views.get(&window) else {
             return true;
         };
+        // It repeats an upright frame.
+        if id == repeat::REPEAT_ON.as_str() && !view.repeats() && view.askew().is_some() {
+            return false;
+        }
         if object_profiles::PROFILES_USED.as_str() == id {
             return self.has_object_profiles(window);
         }
         !((view.means || view.lines) && smooths() || view.means && self.mode_entry(id).is_some())
+    }
+
+    /// Whether the page of `window` can be shown at any angle: not
+    /// with no page, not while the window repeats its page, not in the tab Differences, and not where the
+    /// file's reader draws upright pages alone.
+    pub(crate) fn can_turn(&self, window: WindowId) -> bool {
+        let Some(view) = self.views.get(&window) else {
+            return false;
+        };
+        let turns = || {
+            let open = view.document.and_then(|id| self.documents.get(&id));
+            open.is_some_and(|open| open.document.turns())
+        };
+        !view.repeats() && !self.is_differences(window) && turns()
     }
 
     /// The window's tool in hand gives way to the Hand once it cannot be taken.
@@ -2500,7 +2539,7 @@ impl Session {
     /// The commands this system cannot carry out: on Linux those of Window › Arrange, for on Wayland
     /// a client cannot place a window and on X11 View knows no work area.
     pub(crate) fn not_here(&self) -> &'static [crate::CommandId] {
-        match self.platform {
+        match self.keys.platform() {
             crate::Platform::Linux => &ARRANGES,
             _ => &[],
         }
@@ -2534,12 +2573,18 @@ impl Session {
             }
         }
         self.tools = tools;
+        let first = self.panel_sources.is_empty();
         self.panel_sources = (panels.iter())
             .map(|(source, spec)| (spec.id, *source))
             .collect();
-        self.panels = panels.into_iter().map(|(_, spec)| spec).collect();
+        self.panels = (panels.into_iter().map(|(_, spec)| spec))
+            .filter(|spec| ![self.middle, self.state_panel].contains(&Some(spec.id)))
+            .collect();
         let start = std::mem::replace(&mut self.start, Arrangement::defaults(&[]));
         self.start = start.merge(&self.panels);
+        if first && self.middle.is_some() {
+            self.start.layout = self.first_layout();
+        }
         for frame in self.frames.values_mut() {
             let arrangement = std::mem::replace(&mut frame.arrangement, self.start.clone());
             frame.arrangement = arrangement.merge(&self.panels);
@@ -2587,7 +2632,7 @@ impl Session {
         // the keys it kept before, once and here alone.
         self.settings_from_before();
         self.remake_shortcuts();
-        self.keys_untold = true;
+        self.keys.tell_unread_later();
         self.tell_unread_keys();
     }
 
@@ -2693,6 +2738,10 @@ impl Session {
         let Some(was) = self.hand(window).map(|hand| hand.tool.clone()) else {
             return;
         };
+        // The points are set in files that stand still.
+        if tool == linked::LINK_POINTS.as_str() {
+            self.stop_blinking(window);
+        }
         // Of a layout not in effect the tabs that have it are asked: a guest may offer its drawer in
         // one of them and not in this one.
         let holds = |session: &Session, of: Option<&'static str>, open: &str| {
@@ -2774,7 +2823,7 @@ impl Session {
     }
 
     /// The registered panels' specs, in registration order, those of an extension off among
-    /// them: what an arrangement is merged with. What a window offers is
+    /// them, without the one in the middle ([`Session::middle`]): what an arrangement is merged with. What a window offers is
     /// [`Session::offered_panels`].
     pub fn panels(&self) -> &[PanelSpec] {
         &self.panels
@@ -2869,6 +2918,9 @@ impl Session {
         let differences = self.tabs.compared(id);
         self.stop_blinking_of(id);
         let before = self.windows.len();
+        if self.unopened(id) {
+            self.pane_goes_back(id);
+        }
         self.keep_closed(id);
         self.work_goes(id);
         if self.windows.contains(&id) {
@@ -2998,7 +3050,7 @@ impl Session {
             || !self.at_door.is_empty()
             || self.thumbnailing.runs()
             || self.curve.busy()
-            || self.key_files.busy()
+            || self.keys.busy()
             || self.files.reading()
     }
 
@@ -3011,6 +3063,56 @@ impl Session {
     /// view shows.
     pub fn picture_profile(&self, document: DocumentId) -> Option<&PictureProfile> {
         self.documents.get(&document).map(|open| &open.picture)
+    }
+
+    /// Whether the window shows its page at an angle with an image that asks to be smoothed where it is
+    /// enlarged: the engine has no such filter on a slant; or is of
+    /// a link with a file at an angle, and is drawn without it. Not said before the
+    /// file's record is read.
+    pub fn images_unsmoothed(&self, window: WindowId) -> bool {
+        (self.views.get(&window))
+            .is_some_and(|view| (view.tilt != Tilt::NONE || view.unsmoothed) && self.smooths(view))
+    }
+
+    /// Whether the page `view` shows has an image that asks to be smoothed, once the file's record tells.
+    fn smooths(&self, view: &View) -> bool {
+        let info = view.document.and_then(|id| self.info.get(&id));
+        info.is_some_and(|info| match info {
+            InfoState::Ready(info) => {
+                info.filters_images(view.page, view.layers.choice == LayerChoice::Document)
+            }
+            InfoState::Reading | InfoState::Failed(_) => false,
+        })
+    }
+
+    /// All files of a link of which one is at an angle are drawn without the smoothing of images, where
+    /// the page shown has such an image: on a slant the engine has none,
+    /// and an image slanted in its file, which the angle brings upright, would be smoothed alone. The tab
+    /// Differences as its second file. Whether one changed.
+    fn unsmooth_linked(&mut self) -> bool {
+        let leans = |view: &View| view.tilt != Tilt::NONE;
+        if !(self.views.values()).any(|view| leans(view) || view.unsmoothed) {
+            return false;
+        }
+        let unsmoothed = |view: &View, window: WindowId| {
+            let others = self.linked.links.others(window);
+            let mut others = others
+                .iter()
+                .filter_map(|other| self.views.get(other))
+                .peekable();
+            let at_an_angle = others.peek().is_some() && (leans(view) || others.any(leans));
+            at_an_angle && self.smooths(view)
+        };
+        let changed = self.views.iter().filter_map(|(window, view)| {
+            let mark = unsmoothed(view, *window);
+            (mark != view.unsmoothed).then_some((*window, mark))
+        });
+        let changed: Vec<(WindowId, bool)> = changed.collect();
+        for (window, mark) in &changed {
+            self.restart_picture(*window, |view| view.unsmoothed = *mark);
+            self.forget_prepared(*window);
+        }
+        !changed.is_empty()
     }
 
     /// The status line's words on the picture of a window: by which profile it is.
@@ -3139,6 +3241,17 @@ impl Session {
     pub fn set_area(&mut self, window: WindowId, width: f64, height: f64, scale: f64) {
         let area = area_of(width, height, scale);
         self.place_told(window, Some(area), None);
+    }
+
+    /// The Window reports where the free part of the document area of a window begins, below the bars and
+    /// strips that lie over its top, logical pixels from there. The page stands where it stood; its signs stand below
+    /// ([`Session::signs`]).
+    pub fn set_free_top(&mut self, window: WindowId, top: f64) {
+        for tab in self.area_of_tab(window) {
+            if let Some(view) = self.views.get_mut(&tab) {
+                view.free_top = top;
+            }
+        }
     }
 
     /// The Window reports the display its window is on; none where the system names none.
@@ -3543,7 +3656,9 @@ impl Session {
         view.state = DrawState::Idle;
         match size {
             Some(Ok(size)) => {
-                view.size = Some(size);
+                if let Some(open) = self.documents.get(&id) {
+                    view.take_page(&open.document, size);
+                }
                 self.lay_out(window);
             }
             Some(Err(error)) => refuse_page(view, &error),
@@ -3708,6 +3823,36 @@ impl Session {
     /// document, nothing. It stops nothing: the page and, but for a Fit that changes the scale,
     /// the ppi stay, and the shown picture stands at once in the new orientation.
     pub fn orient(&mut self, window: WindowId, f: impl FnOnce(Orientation) -> Orientation) {
+        self.look(window, None, |orientation, tilt| (f(orientation), tilt));
+    }
+
+    /// [`Session::orient`] with the angle the page is shown turned by beside the orientation,
+    /// keeping the page point at `at` (logical pixels of the area;
+    /// the center by default). Another angle is another picture: the one shown stands until the new one
+    /// comes. While the window repeats its page the angle stays as it is (10), and so does that of a linked
+    /// file, whatever `f` gives; one whose reader draws no page at an angle (15) stands
+    /// upright.
+    pub fn look(
+        &mut self,
+        window: WindowId,
+        at: Option<[f64; 2]>,
+        f: impl FnOnce(Orientation, Tilt) -> (Orientation, Tilt),
+    ) {
+        let linked = self.linked(window);
+        self.turn_linked(window, at, |orientation, tilt| {
+            let (orientation, to) = f(orientation, tilt);
+            (orientation, if linked { tilt } else { to })
+        });
+    }
+
+    /// [`Session::look`] that gives a linked file another angle too: who calls it writes the stands made
+    /// for that angle in the same run.
+    pub(super) fn turn_linked(
+        &mut self,
+        window: WindowId,
+        at: Option<[f64; 2]>,
+        f: impl FnOnce(Orientation, Tilt) -> (Orientation, Tilt),
+    ) {
         if self.refused_waiting(window) {
             return;
         }
@@ -3718,10 +3863,21 @@ impl Session {
         if view.document.is_none() {
             return;
         }
-        let center = view.center();
-        let point = view.page_point(center);
+        let center = at.unwrap_or_else(|| view.center());
+        let mut point = view.page_point(center);
         let back = view.orientation.back();
-        view.orientation = f(view.orientation);
+        let (orientation, tilt) = f(view.orientation, view.tilt);
+        view.orientation = orientation;
+        let open = view.document.and_then(|id| self.documents.get(&id));
+        let turns = open.is_some_and(|open| open.document.turns());
+        let tilt = if turns { tilt } else { Tilt::NONE };
+        let leans = tilt != view.tilt && !view.repeats();
+        if let Some(open) = open.filter(|_| leans) {
+            let upright = point.and_then(|point| view.upright_point(point));
+            view.lean_anew(&open.document, tilt);
+            point =
+                (upright.zip(view.upright)).map(|(point, size)| apply(tilt.affine(size), point));
+        }
         // The side reverses an Opaque ink's covering: the covered composites and the
         // trial's bases of the other side are stale. Technical and Varnish inks lie over all.
         if view.orientation.back() != back
@@ -3737,7 +3893,40 @@ impl Session {
         }
         view.relayout(Keep::At(center));
         resume(view);
+        if leans {
+            self.leant(window);
+            // At once: the tab is led by the file below, as a page of its sides.
+            if let Some(of) = self.differences_of(window).filter(|of| of.second == window) {
+                self.lean_as(of.tab, window);
+            }
+        }
         self.moved_from(window, from);
+    }
+
+    /// The page of `window` stands at another angle ([`View::lean_anew`]).
+    fn leant(&mut self, window: WindowId) {
+        self.restart_picture(window, |_| ());
+        // The way the inks are shifted by turns with the page.
+        self.sync_over(window);
+        self.tell_guests(window, |window| ifpdf_view_extension::Request::Frame {
+            window,
+        });
+    }
+
+    /// The view `window` leans as `as_file` does, both on one document.
+    pub(super) fn lean_as(&mut self, window: WindowId, as_file: WindowId) {
+        let Some((document, tilt)) =
+            (self.views.get(&as_file)).and_then(|view| Some((view.document?, view.tilt)))
+        else {
+            return;
+        };
+        let view = (self.views.get_mut(&window))
+            .filter(|view| view.document == Some(document) && view.tilt != tilt);
+        if let Some((view, open)) = view.zip(self.documents.get(&document)) {
+            view.lean_anew(&open.document, tilt);
+            view.relayout(Keep::Place);
+            self.leant(window);
+        }
     }
 
     /// Moves the page by `(dx, dy)` logical pixels within the pan limits.
@@ -3805,7 +3994,7 @@ impl Session {
     pub(crate) fn go_to_spot(&mut self, window: WindowId, to: &Spot) {
         self.in_one_step(window, |session| {
             session.go_to_page(window, |_, _| to.page);
-            session.orient(window, |_| to.orientation);
+            session.look(window, None, |_, _| (to.orientation, to.tilt));
             session.set_zoom(window, to.zoom, None);
             // The last of all: the pan limits are those of the page, the turn and the scale.
             if let Some(view) = session.views.get_mut(&window)
@@ -3933,10 +4122,12 @@ impl Session {
         }
         changed |= self.join_panes();
         let applied = std::time::Instant::now();
+        self.polled = applied;
         self.stamp_moves(applied);
         changed |= self.land(applied);
         // Before the treatments are made: no later poll is sure to come.
         changed |= self.differences_as_file();
+        changed |= self.unsmooth_linked();
         self.settle_check();
         self.settle_differences();
         self.go_on_beside(applied);
@@ -4235,6 +4426,7 @@ impl Session {
         let before = std::mem::replace(state, read);
         let state = state.clone();
         self.know(id, &state, profiles);
+        self.warn_of_colors(id);
         if matches!(before, InfoState::Ready(_)) {
             self.drop_and_reclaim(before, true);
         }
@@ -4474,10 +4666,8 @@ impl Session {
         };
         let gone = (open.walking.take(), walked.pages);
         open.walked = Some(Arc::new(facts));
-        if let Some(InfoState::Ready(info)) = self.info.get(&id) {
-            open.warn_of_colors(info);
-        }
         open.profiles.set_walked(profiles, job.output);
+        self.warn_of_colors(id);
         self.drop_and_reclaim(gone, true);
         true
     }
@@ -4516,7 +4706,7 @@ impl Session {
                     None => {
                         self.overview_jobs.insert(*window, job);
                     }
-                    Some(result) if job.of == (view.document, view.page, view.repetition()) => {
+                    Some(result) if job.of == overview_of(view) => {
                         if let Ok(Ok(image)) = result.map(|value| value.downcast::<ViewImage>()) {
                             view.overview = Some(Overview {
                                 image: Arc::new(*image),
@@ -4544,7 +4734,7 @@ impl Session {
                 continue;
             }
             let job = OverviewJob {
-                of: (view.document, view.page, view.repetition()),
+                of: overview_of(view),
                 source: Arc::downgrade(&source),
                 handle: jobs.spawn(Job::new(move |_| Ok(Box::new(overview(&source, OVERVIEW))))),
             };
@@ -4566,8 +4756,9 @@ impl Session {
     }
 
     /// The remarks about the file `window` shows: what the maker of its PDF says of it, errors,
-    /// warnings, notes, each in the order given; of a file that is a PDF itself View's own warnings of
-    /// the colors it converts, none until its information has arrived.
+    /// warnings, notes, each in the order given; of a file that is a PDF itself View's own warnings:
+    /// of its output intent left out, and of the colors View converts once its information has
+    /// arrived.
     pub(crate) fn remarks(&self, window: WindowId) -> &[Remark] {
         let id = self.views.get(&window).and_then(|view| view.document);
         id.and_then(|id| self.documents.get(&id))
@@ -4737,6 +4928,7 @@ impl Session {
         self.turn_area(window);
         if let Some(view) = self.views.get_mut(&window) {
             view.message = Some(error.clone());
+            view.unopened = view.document.is_none();
         }
         self.opening_ended(window, generation, Opening::Failed(error, generation));
     }
@@ -4774,7 +4966,7 @@ impl Session {
     /// Whether the page `view` shows has the size it had in `new`.
     fn page_holds(&self, view: &View, new: &Document) -> bool {
         let size = guarded(|| self.render.size(new, view.page));
-        view.size.is_some() && size.ok() == view.size
+        view.upright.is_some() && size.ok() == view.upright
     }
 
     /// Whether the places on the pages of the document `window` shows hold in `new`, written anew by
@@ -4802,6 +4994,8 @@ impl Session {
         // First of all: nothing is asked of the document under another profile. A file the person
         // opens has its own, or the one that stands for the files opened.
         let gift = self.gift_for(window, &way, &opened.picture);
+        let strip_closed = !matches!(way, Way::Opening)
+            && (self.views.get(&window)).is_some_and(|view| view.strip_closed);
         opened.seen_through(gift.as_ref());
         if let (Way::Opening, Some(gift)) = (&way, &gift) {
             simulation::log_in_force(window, Some(gift.by), &opened.document);
@@ -4939,6 +5133,7 @@ impl Session {
                 beside,
                 version: opened.version,
                 remarks: opened.remarks,
+                foreign: None,
                 answer: opened.answer,
                 about: opened.about,
                 reader: opened.reader,
@@ -4950,7 +5145,6 @@ impl Session {
         self.keep_open_tiles();
         match information {
             Some(Arrived { state, profiles }) => {
-                // Arrived with the version, not by the job of the information: the same warnings.
                 self.know(id, &state, profiles);
                 self.info.insert(id, state);
             }
@@ -4975,6 +5169,7 @@ impl Session {
             anchors,
             boxes,
             given: gift,
+            strip_closed,
             output,
             media,
             waits,
@@ -4998,12 +5193,14 @@ impl Session {
             let old = std::mem::replace(view, next);
             let place = old.spot();
             let held = old.held();
-            let was = (old.page, old.size);
+            let was = (old.page, old.upright);
             old_view = Some(old);
             match size {
                 None => view.message = Some(Error::new("open.empty").arg("name", &opened.name)),
                 Some(Ok(size)) => {
-                    view.size = Some(size);
+                    if let Some(open) = self.documents.get(&id) {
+                        view.take_page(&open.document, size);
+                    }
                     if again {
                         if view.repeats() {
                             self.treat(window);
@@ -5020,6 +5217,9 @@ impl Session {
             }
         }
         self.drop_unused_with(old_view, Vec::new());
+        // By the information that came with a version too, and by what the window chose of profiles:
+        // its new view stands.
+        self.warn_of_colors(id);
         // What came with the document, or was carried over, may be of a profile taken back or given
         // since.
         self.ask_information(id);
@@ -5060,6 +5260,7 @@ impl Session {
         View {
             line_width: self.line_width(),
             area: view.area,
+            free_top: view.free_top,
             units: view.units,
             smoothing: view.smoothing,
             boxes_shown: view.boxes_shown,
@@ -5104,6 +5305,7 @@ impl Session {
             },
             boxes: next.boxes,
             given: next.given,
+            strip_closed: next.strip_closed,
             output: next.output,
             media: next.media,
             // A list shown whole stays with its document.
@@ -5495,20 +5697,21 @@ impl Session {
     }
 
     /// The sheet of the window's page at the view's ppi now, that of the tiles to come: right in
-    /// the first frame after a zoom, before any poll. The engine is asked once a page
-    /// and ppi. `None` with no page, or where the engine gives no raster.
+    /// the first frame after a zoom, before any poll. The engine is asked once a page,
+    /// ppi and angle. `None` with no page, or where the engine gives no raster.
     pub fn sheet(&self, window: WindowId) -> Option<PageSheet> {
         let view = self.views.get(&window)?;
         view.size?;
         let id = view.document?;
         let open = self.documents.get(&id)?;
-        let of = (id, view.page, view.ppi());
+        let of = (id, view.page, view.ppi(), view.tilt);
         let mut kept = (self.sheets.lock()).unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((_, sheet)) = kept.get(&window).filter(|(kept, _)| *kept == of) {
             return *sheet;
         }
-        let sides = guarded(|| self.render.raster(&open.document, view.page, of.2)).ok();
-        let sheet = sides.map(|sides| PageSheet::of(&open.document, sides));
+        let document = view.picture_document(&open.document);
+        let sides = guarded(|| self.render.raster(document, view.page, of.2)).ok();
+        let sheet = sides.map(|sides| PageSheet::of(document, sides));
         kept.insert(window, (of, sheet));
         sheet
     }
@@ -5545,7 +5748,8 @@ impl Session {
         };
         let ceiling = view.ceiling();
         let ppi = view.ppi();
-        let sheet = guarded(|| self.render.raster(&open.document, view.page, ppi))?;
+        let document = view.picture_document(&open.document);
+        let sheet = guarded(|| self.render.raster(document, view.page, ppi))?;
         let field = view.field(sheet, ppi);
         let past = view.past(&field, ppi);
         // What the window shows, and with a shift what that reads.
@@ -5634,8 +5838,15 @@ impl Session {
     /// generation raised, the shown image kept, a refused or stopped page asked again, the held
     /// reading dropped, the levels drawn ahead by the old way planned anew.
     pub(crate) fn draw_anew(&mut self, window: WindowId, change: impl FnOnce(&mut View)) {
+        let document = (self.views.get(&window))
+            .and_then(|view| view.document.filter(|_| view.tilted.is_some()))
+            .and_then(|id| Some(self.documents.get(&id)?.document.clone()));
         self.restart_picture(window, |view| {
             change(view);
+            // The document may be seen through another profile: so is the one turned.
+            if let Some(document) = &document {
+                view.lean(document, view.tilt);
+            }
             if (view.message.as_ref()).is_some_and(|message| message.code.starts_with("draw.")) {
                 view.message = None;
             }
@@ -5877,6 +6088,18 @@ fn whole_page(view: &View) -> bool {
         })
 }
 
+/// What a reduction of the page `view` shows is of ([`OverviewJob`]).
+fn overview_of(
+    view: &View,
+) -> (
+    Option<DocumentId>,
+    usize,
+    Option<ifpdf_view_drawing::Repeat>,
+    Tilt,
+) {
+    (view.document, view.page, view.repetition(), view.tilt)
+}
+
 impl View {
     /// The whole-page picture the view already holds, the navigator's source:
     /// the shown one when it is of the whole raster in the
@@ -5895,7 +6118,8 @@ impl View {
                 && !self.shown_gives_way()
                 && key.is_some_and(|key| matches!(key.what, schedule::What::Shown(_)))
         });
-        (shown.or(self.ground.image.as_ref())).filter(|image| image.page == self.page)
+        (shown.or(self.ground.image.as_ref()))
+            .filter(|image| (image.page, image.tilt) == (self.page, self.tilt))
     }
 
     /// Whether a whole-page picture can still come where the view shows a part of the page: not
@@ -6821,6 +7045,15 @@ pub enum WindowRequest {
         invocation: Invocation,
         key: &'static str,
         name: String,
+    },
+    /// As [`WindowRequest::SaveFile`], the dialog open at `folder`, an absolute path. Nobody asks the disk
+    /// for it: where the folder is gone the dialog opens where it would have opened without one.
+    SaveFileIn {
+        window: WindowId,
+        invocation: Invocation,
+        key: &'static str,
+        name: String,
+        folder: PathBuf,
     },
     /// Ask the person for a file to read by the system's dialog, of one of `extensions`; the
     /// answer runs `invocation` again, once: the mirror of `SaveFile`, another document

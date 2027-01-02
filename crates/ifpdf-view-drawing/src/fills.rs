@@ -1092,12 +1092,57 @@ mod tests {
             drawn: Drawn {
                 lines,
                 output: crate::output_key(document),
+                tilt: document.tilt(),
                 ..Drawn::default()
             },
             ..crate::tiles::tests::need(0, 0, 1, 1)
         };
         let drawn = EngineRender.plates(document, &request).expect("the tiles");
         drawn.into_iter().next().expect("one tile")
+    }
+
+    /// of a page of lines alone shown at an angle nothing is drawn past its four
+    /// corners, though its lines run on there. Defect: lines over the surround, which the page's own
+    /// edge cuts when it is upright.
+    #[test]
+    fn lines_end_at_the_corners_of_a_page_at_an_angle() {
+        let lines: String = (0..12)
+            .map(|row| format!("-200 {0} m 300 {0} l S ", 4 + 8 * row))
+            .collect();
+        let pdf = page(&format!("4 w 1 0 0 RG {}", in_level(0, &lines)));
+        let tilt = ifpdf_view_document::Tilt::of(30_000).expect("within 45 degrees");
+        let document = of_lines(pdf).tilted(tilt);
+        let raster = EngineRender.raster(&document, 1, 72).expect("the raster");
+        let (width, height) = raster;
+        let whole = Region {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let (tile, _) = tile_in(&document, whole, LineWeight::default());
+
+        let sides = [f64::from(SIDE); 2];
+        let [a, b, c, d, e, f] = tilt.affine(sides);
+        let down = f64::from(height) - tilt.size(sides)[1];
+        let share = &tile.lines.as_ref().expect("lines of View's own").share;
+        let (mut inside, mut off) = (0, 0);
+        for at in 0..(width * height) as usize {
+            let x = f64::from(at as u32 % width) + 0.5 - e;
+            let y = f64::from(at as u32 / width) + 0.5 - down - f;
+            let on = [a * x + b * y, c * x + d * y];
+            let drawn = share[at] > 0 || tile.plates.iter().any(|plate| plate.samples[at] > 0);
+            match on.iter().all(|at| (0.0..=sides[0]).contains(at)) {
+                true => inside += usize::from(drawn),
+                false => {
+                    assert!(!drawn, "drawn off the page at {at} of {raster:?}");
+                    off += 1;
+                }
+            }
+        }
+        // Each of the 12 lines is a pixel wide at least; at 30 degrees the corners are 0.87 of the page.
+        let least = (12 * SIDE as usize, (SIDE * SIDE / 2) as usize);
+        assert!(inside > least.0 && off > least.1, "{inside} and {off}");
     }
 
 

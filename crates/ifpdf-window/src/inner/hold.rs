@@ -3,6 +3,8 @@
 //! and the least tops of a list's items, which keep the place of the lines that went blank. No blank is
 //! left over a row: with a row, or what stands under one, under the pointer, the rows close up
 //! as with the pointer elsewhere; only within a row that stays open do its own lines leave their place.
+//! Nor is there a large one: past [`MOST_BLANK`] in sight all of them close, and what is under the
+//! pointer keeps its place by the scroll alone, as far as that goes.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -14,17 +16,21 @@ use masonry::kurbo::{Point, Rect};
 use masonry::layout::AsUnit;
 use masonry::widgets::{Flex, SizedBox};
 
-use crate::content::{Bound, Close, RowKey, Stood};
+use crate::inner::content::{Bound, Close, RowKey, Stood};
 use ifpdf_ui::listing::Listing;
 use ifpdf_ui::root::Tree;
 use ifpdf_ui::scroll::{Blank, Scroll};
+
+/// What the blanks in sight take of the height of the scroll's view together at most, a line or two that
+/// come and go and not a part of the panel that went at once.
+const MOST_BLANK: f64 = 0.25;
 
 /// How an item of a list as it is now is one of the list as it was.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Same {
     /// They are equal.
     pub equal: bool,
-    /// They are one row, of an equal [`RowKey`](crate::content::RowKey), or the texts under one.
+    /// They are one row, of an equal [`RowKey`](crate::inner::content::RowKey), or the texts under one.
     pub key: bool,
     /// They are rows: another order of the list is told by its rows alone, for a line of the row that
     /// closed may well be equal to one of the row that opened.
@@ -110,12 +116,43 @@ pub struct Pointer {
     over: Cell<Option<WidgetId>>,
     /// The scrolls the window shows and their boxes.
     scrolls: RefCell<Vec<(WidgetId, Rect)>>,
+    /// Those of a panel in the middle of the window, their boxes from its corner ([`Pointer::inside`]).
+    inside: RefCell<Vec<(WidgetId, Rect)>>,
     /// The contents of sections kept higher than they are, for what is under them to stay, each with
     /// its own height.
     higher: RefCell<Vec<(WidgetId, f64)>>,
+    /// What went up from under the pointer, the panel having nothing more to scroll by, until the pointer
+    /// moves or presses.
+    owed: Cell<Option<Owed>>,
+    /// How many times the person has pressed, scrolled or struck a key.
+    acts: Cell<u64>,
+    /// The field whose Enter gave the focus up, which Tab goes on from until a press puts that place
+    /// elsewhere ([`Entered`](crate::inner::fields::Entered)).
+    entered: Cell<Option<WidgetId>>,
+}
+
+/// A control of a panel that is to stand lower by `short` once there is room: what went over it may come
+/// back in another shape, as a list that is empty for a moment.
+#[derive(Clone, Copy)]
+struct Owed {
+    scroll: WidgetId,
+    /// The offset it was left at.
+    offset: f64,
+    widget: WidgetId,
+    short: f64,
 }
 
 impl Pointer {
+    /// The field whose Enter gave the focus up last, where no press came since.
+    pub fn entered(&self) -> Option<WidgetId> {
+        self.entered.get()
+    }
+
+    /// Enter gave the focus of `field` up, or Tab goes on from none.
+    pub fn enter(&self, field: Option<WidgetId>) {
+        self.entered.set(field);
+    }
+
     /// Where the pointer is, in the window.
     pub fn at(&self) -> Option<Point> {
         self.at.get()
@@ -126,8 +163,21 @@ impl Pointer {
         self.over.get()
     }
 
+    /// How many times the person has acted so far: what is kept for one wait ends with the next act.
+    pub fn acts(&self) -> u64 {
+        self.acts.get()
+    }
+
+    /// The person pressed, scrolled or struck a key.
+    pub fn act(&self) {
+        self.acts.update(|acts| acts.wrapping_add(1));
+    }
+
     /// The root sees `event` before it goes to a widget.
     pub fn capture(&self, ctx: &mut EventCtx<'_>, event: &PointerEvent) {
+        if matches!(event, PointerEvent::Down(_)) {
+            self.enter(None);
+        }
         let at = match event {
             PointerEvent::Down(e) | PointerEvent::Up(e) => Some(e.state.position),
             PointerEvent::Move(e) => Some(e.current.position),
@@ -136,7 +186,14 @@ impl Pointer {
             PointerEvent::Leave(_) | PointerEvent::Cancel(_) => None,
             PointerEvent::Enter(_) => return,
         };
-        self.at.set(at.map(|at| ctx.local_position(at)));
+        let at = at.map(|at| ctx.local_position(at));
+        let acts = matches!(event, PointerEvent::Down(_) | PointerEvent::Scroll(_));
+        if acts {
+            self.act();
+        }
+        if self.at.replace(at) != at || acts {
+            self.owed.set(None);
+        }
         for (scroll, over) in self.moved() {
             ctx.mutate_later(scroll, move |scroll| tell(scroll, over));
         }
@@ -148,6 +205,18 @@ impl Pointer {
         for (scroll, over) in self.moved() {
             ctx.mutate_later(scroll, move |scroll| tell(scroll, over));
         }
+    }
+
+    /// A panel in the middle has laid its `scrolls` out, before the root that holds it and places it.
+    pub fn inside(&self, scrolls: Vec<(WidgetId, Rect)>) {
+        self.inside.replace(scrolls);
+    }
+
+    /// The scrolls of the middle, which stands at `at`, for the root's [`Pointer::placed`].
+    pub fn of_middle(&self, at: Point) -> Vec<(WidgetId, Rect)> {
+        let inside = self.inside.borrow();
+        let placed = |(id, place): &(WidgetId, Rect)| (*id, *place + at.to_vec2());
+        inside.iter().map(placed).collect()
     }
 
     /// The scroll the pointer has left and the one it has come over since the last time.
@@ -171,9 +240,19 @@ fn tell(mut scroll: WidgetMut<'_, dyn Widget>, over: bool) {
     Scroll::pointed(&mut scroll.downcast::<Scroll<Flex>>(), over);
 }
 
+/// An end of a panel in parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum End {
+    Head,
+    Foot,
+}
+
 /// A panel in a scroll: the drawer, a section of the side panel, the rows of a panel in its own window.
 pub struct Panel<'b, 'a> {
     pub id: &'a str,
+    /// Of a drawer in parts what keeps its place over or under the scroll, where a control of it is
+    /// looked for ([`control`]).
+    pub end: Option<End>,
     pub folded: bool,
     /// The bindings of its title.
     pub head: &'b [(WidgetId, Bound)],
@@ -477,6 +556,8 @@ struct Anchor<'a> {
     /// Whether it is a long list, which keeps its place by itself.
     long: bool,
     top: f64,
+    /// How much lower it is to stand than that, by the scroll alone: no blank is made for it.
+    short: f64,
     item: Option<usize>,
     /// The item of the row it is, or stands under.
     under: Option<usize>,
@@ -495,6 +576,8 @@ fn row_over(parts: &Parts<'_, '_>, at: usize) -> Option<usize> {
 /// The panels of the scroll under the pointer as a refresh begins ([`before`]).
 pub struct Before<'a> {
     anchor: Option<Anchor<'a>>,
+    /// What is owed its place, where nothing else stands under the pointer.
+    owed: Option<Anchor<'a>>,
     panels: Vec<Was<'a>>,
 }
 
@@ -519,12 +602,24 @@ pub fn before<'a>(tree: &impl Tree, pointer: &Pointer, panels: &[Panel<'_, 'a>])
     });
     let was: Vec<Was<'a>> = was.collect();
     let at = pointer.at();
-    let anchor = at.and_then(|at| {
+    let under = at.and_then(|at| {
         let mut panels = panels.iter().zip(&was).enumerate();
-        panels.find_map(|(index, (panel, was))| anchor(tree, (index, panel, was), at))
+        panels.find_map(|(index, (panel, was))| anchor(tree, (index, panel, was), On::At(at)))
+    });
+    let owed = pointer.owed.get().filter(|owed| {
+        let stays = offset(tree, owed.scroll).is_some_and(|now| (now - owed.offset).abs() < 0.5);
+        under.is_none() && pointer.over() == Some(owed.scroll) && stays
+    });
+    let owed = owed.and_then(|owed| {
+        let on = On::Widget(owed.widget);
+        let mut panels = panels.iter().zip(&was).enumerate();
+        let own = panels.find_map(|(index, (panel, was))| anchor(tree, (index, panel, was), on));
+        let short = owed.short;
+        own.map(|own| Anchor { short, ..own })
     });
     Before {
-        anchor,
+        anchor: under,
+        owed,
         panels: was,
     }
 }
@@ -537,26 +632,45 @@ pub fn under(tree: &impl Tree, pointer: &Pointer, panels: &[Panel<'_, '_>]) -> O
         .map(|anchor| anchor.long)
 }
 
-/// What of a panel is held with the pointer at `at`: the row under it, whatever in the row it is on, or
-/// the row over the text under it; else the innermost control that does something.
+/// What is looked for in a panel, to be held.
+#[derive(Clone, Copy)]
+enum On {
+    At(Point),
+    Widget(WidgetId),
+}
+
+/// What of a panel is held with the pointer at a point: the row under it, whatever in the row it is on, or
+/// the row over the text under it; else the innermost control that does something. Or a control by itself.
 fn anchor<'a>(
     tree: &impl Tree,
     (panel, of, was): (usize, &Panel<'_, 'a>, &Was<'a>),
-    at: Point,
+    on: On,
 ) -> Option<Anchor<'a>> {
     let parts = of.parts(tree);
-    let item = was.list.as_ref().and_then(|(top, stand)| {
-        let y = at.y - top;
-        (stand.iter()).position(|(top, high)| *top <= y && y < top + high)
-    });
-    let row = item.and_then(|item| parts.items.get(item)?.row.as_ref());
-    let (item, widget, stood, row) = if let Some((row, _)) = row {
-        let (_, (widget, _)) = parts.rows.iter().find(|(item, _)| item == row)?;
+    let row = match on {
+        On::At(at) => {
+            let item = was.list.as_ref().and_then(|(top, stand)| {
+                let y = at.y - top;
+                (stand.iter()).position(|(top, high)| *top <= y && y < top + high)
+            });
+            let row = item.and_then(|item| parts.items.get(item)?.row.as_ref());
+            row.map(|(row, _)| *row)
+        }
+        On::Widget(own) => {
+            let mut rows = parts.rows.iter();
+            rows.find(|(_, (id, _))| *id == own).map(|(row, _)| *row)
+        }
+    };
+    let (item, widget, stood, row) = if let Some(row) = row {
+        let (_, (widget, _)) = parts.rows.iter().find(|(item, _)| *item == row)?;
         let stood = Stood::of(&bare(&parts.rows), *widget, false)?;
-        (Some(*row), *widget, stood, true)
+        (Some(row), *widget, stood, true)
     } else {
         let under = parts.others.iter().filter_map(|(item, (widget, _))| {
-            let place = place(tree, *widget).filter(|place| place.contains(at))?;
+            let place = place(tree, *widget).filter(|place| match on {
+                On::At(at) => place.contains(at),
+                On::Widget(own) => own == *widget,
+            })?;
             Some((place.area(), *item, *widget))
         });
         let (_, item, widget) = under.min_by(|a, b| a.0.total_cmp(&b.0))?;
@@ -571,6 +685,7 @@ fn anchor<'a>(
         long: (parts.others.iter())
             .any(|(_, (id, bound))| *id == widget && matches!(bound, Bound::Rows)),
         top: place(tree, widget)?.y0,
+        short: 0.0,
         item,
         under: item.and_then(|item| row_over(&parts, item)),
         items: parts.items,
@@ -582,24 +697,52 @@ fn anchor<'a>(
 /// the scroll goes by the rest. Of a row and of what stands under one the rows close up instead: the
 /// scroll goes by the lines that came, back by no more than the rule has scrolled, and what is held does
 /// not go out at the top of the view. Where nothing of the panels is left in view, the scroll goes back
-/// to their end.
+/// to their end. Whether a control is held that is no long list.
 pub fn after(
     tree: &mut impl Tree,
     pointer: &Pointer,
     before: Before<'_>,
     panels: &[Panel<'_, '_>],
-) {
-    let Some(scroll) = pointer.over() else { return };
+) -> bool {
+    let Some(scroll) = pointer.over() else {
+        return false;
+    };
+    pointer.owed.set(None);
     // Off before the heights are compared: a section that has grown again would be cut.
     for body in pointer.higher.take() {
         tree.edit_id(body.0, |mut body| {
             SizedBox::unset_height(&mut body.downcast())
         });
     }
-    let long = (before.anchor.as_ref()).and_then(|own| own.long.then_some(own.widget));
-    match before.anchor {
+    // What is owed its place, where the change brings it nearer to that.
+    let owed = before.owed.map(|own| {
+        let now = (before.panels.get(own.panel))
+            .and_then(|was| panels.iter().find(|panel| panel.id == was.id))
+            .and_then(|panel| found(&own, &panel.parts(tree)))
+            .and_then(|(_, widget)| Some((widget, place(tree, widget)?.y0)));
+        let nearer = now.is_some_and(|(_, now)| now > own.top + 0.5);
+        (own, now.map(|(widget, _)| widget), nearer)
+    });
+    let (anchor, waits) = match owed {
+        Some((own, _, true)) => (Some(own), None),
+        Some((own, widget, false)) => (
+            before.anchor,
+            widget.map(|widget| (widget, own.top + own.short)),
+        ),
+        None => (before.anchor, None),
+    };
+    let long = (anchor.as_ref()).and_then(|own| own.long.then_some(own.widget));
+    let held = match anchor {
         Some(anchor) => put_back(tree, scroll, pointer, (anchor, &before.panels), panels),
-        None => told(tree, scroll, pointer, panels, 0.0),
+        None => {
+            told(tree, scroll, pointer, panels, (None, 0.0));
+            false
+        }
+    };
+    if let Some((widget, top)) = waits
+        && let Some(now) = place(tree, widget)
+    {
+        owe(tree, pointer, scroll, (widget, top - now.y0));
     }
     let under = |list| {
         pointer
@@ -618,51 +761,72 @@ pub fn after(
             Scroll::to_end(&mut scroll.downcast::<Scroll<Flex>>());
         });
     }
+    held && long.is_none()
 }
 
-/// The part of [`after`] for `anchor`, what was under the pointer, among the panels as they stood, `before`.
+fn offset(tree: &impl Tree, scroll: WidgetId) -> Option<f64> {
+    tree.look(scroll, |scroll| {
+        Some(scroll.downcast::<Scroll<Flex>>()?.inner().offset())
+    })?
+}
+
+/// Notes that `widget` stands higher than its place by `short`.
+fn owe(tree: &impl Tree, pointer: &Pointer, scroll: WidgetId, (widget, short): (WidgetId, f64)) {
+    let owed = offset(tree, scroll).filter(|_| short > 0.5);
+    pointer.owed.set(owed.map(|offset| Owed {
+        scroll,
+        offset,
+        widget,
+        short,
+    }));
+}
+
+/// What `anchor` is among the `parts` of its panel now, with its item.
+fn found(anchor: &Anchor<'_>, parts: &Parts<'_, '_>) -> Option<(Option<usize>, WidgetId)> {
+    if anchor.row {
+        let row = anchor.stood.find(&bare(&parts.rows), false)?;
+        let mut rows = parts.rows.iter();
+        return (rows.find(|(_, (id, _))| *id == row)).map(|(item, (id, _))| (Some(*item), *id));
+    }
+    let others = parts.controls();
+    let stays = others.iter().any(|(id, _)| *id == anchor.widget);
+    let other = match stays {
+        true => anchor.widget,
+        false => anchor.stood.find(&others, false)?,
+    };
+    let mut others = parts.others.iter();
+    (others.find(|(_, (id, _))| *id == other)).map(|(item, (id, _))| (*item, *id))
+}
+
+/// The part of [`after`] for `anchor`, what was under the pointer, among the panels as they stood,
+/// `before`. Whether it is held.
 fn put_back(
     tree: &mut impl Tree,
     scroll: WidgetId,
     pointer: &Pointer,
     (anchor, before): (Anchor<'_>, &[Was<'_>]),
     panels: &[Panel<'_, '_>],
-) {
+) -> bool {
     let Some(was) = before.get(anchor.panel) else {
-        return;
+        return false;
     };
     let Some(index) = panels.iter().position(|panel| panel.id == was.id) else {
-        return;
+        return false;
     };
     let Some(panel) = panels.get(index) else {
-        return;
+        return false;
     };
     let parts = panel.parts(tree);
-    let found = match anchor.row {
-        true => {
-            let row = anchor.stood.find(&bare(&parts.rows), false);
-            let of = |(_, (id, _)): &&(usize, (WidgetId, Bound))| Some(*id) == row;
-            (parts.rows.iter().find(of)).map(|(item, (id, _))| (Some(*item), *id))
-        }
-        false => {
-            let others = parts.controls();
-            let stays = others.iter().any(|(id, _)| *id == anchor.widget);
-            let other = match stays {
-                true => Some(anchor.widget),
-                false => anchor.stood.find(&others, false),
-            };
-            let of = |(_, (id, _)): &&(Option<usize>, (WidgetId, Bound))| Some(*id) == other;
-            (parts.others.iter().find(of)).map(|(item, (id, _))| (*item, *id))
-        }
-    };
-    let Some((item, widget)) = found else {
-        told(tree, scroll, pointer, panels, 0.0);
-        return;
+    let Some((item, widget)) = found(&anchor, &parts) else {
+        told(tree, scroll, pointer, panels, (None, 0.0));
+        return false;
     };
     let rows = anchor
         .under
         .zip(item.and_then(|item| row_over(&parts, item)));
-    if let (Some(was_at), Some(at), Some((old_top, old))) = (anchor.item, item, &was.list)
+    let alone = anchor.short > 0.0;
+    if !alone
+        && let (Some(was_at), Some(at), Some((old_top, old))) = (anchor.item, item, &was.list)
         && let Some((top, now)) = stand(tree, panel.list, &parts.leaves)
         && let Some(own) = place(tree, widget)
         && let (Some((old_item, _)), Some((new_item, _))) = (old.get(was_at), now.get(at))
@@ -688,13 +852,13 @@ fn put_back(
         }
         hold(tree, list, &parts.leaves, least.as_deref());
         if least.is_none() {
-            told(tree, scroll, pointer, panels, 0.0);
-            return;
+            told(tree, scroll, pointer, panels, (None, 0.0));
+            return false;
         }
     }
     let over = panels.get(..index).unwrap_or_default();
     let olds = before.get(..anchor.panel).unwrap_or_default();
-    for panel in over {
+    for panel in over.iter().filter(|_| !alone) {
         let as_was = |was: &&Was<'_>| was.id == panel.id && was.folded == panel.folded;
         if let Some(body) = panel.body
             && let Some(high) = olds.iter().find(as_was).and_then(|was| was.body)
@@ -733,14 +897,16 @@ fn put_back(
     });
     let moved = extents(new_tops) - extents(old_tops.collect());
     let Some(now) = place(tree, widget) else {
-        return;
+        return false;
     };
-    let by = now.y0 - anchor.top - moved;
+    let to = anchor.top + anchor.short;
+    let by = now.y0 - to - moved;
     let by = match rows {
-        Some(_) => closed_up(tree, scroll, by, (anchor.top, now.y0)),
+        Some(_) => closed_up(tree, scroll, by, (to, now.y0)),
         None => by,
     };
-    told(tree, scroll, pointer, panels, by);
+    told(tree, scroll, pointer, panels, (Some(widget), by));
+    true
 }
 
 /// The part of `by` that the `scroll` goes by where the rows closed up, with what is held from `was` to
@@ -784,17 +950,20 @@ fn close_up(
     }
 }
 
-/// Has the scroll go by `by` and tells it what is blank in it now.
+/// Has the scroll go by `by` and tells it what is blank in it now; where that is too much of what is in
+/// sight all of it closes first, and the scroll goes by that too, for what is `held` to stand where it was
+/// to, or with nothing held what is at the top of the view.
 fn told(
     tree: &mut impl Tree,
     scroll: WidgetId,
     pointer: &Pointer,
     panels: &[Panel<'_, '_>],
-    by: f64,
+    (held, mut by): (Option<WidgetId>, f64),
 ) {
-    let Some(top) = place(tree, scroll).map(|scroll| scroll.y0) else {
+    let Some(view) = place(tree, scroll) else {
         return;
     };
+    let top = view.y0;
     let (mut blanks, mut places) = (Vec::new(), Vec::new());
     for panel in panels {
         let grid = panel.items.iter().copied().flatten();
@@ -820,7 +989,13 @@ fn told(
                 Some(list.downcast::<Listing>()?.inner().blanks())
             });
             let blank = blank.flatten().unwrap_or_default();
-            if !blank.is_empty() {
+            if blank.is_empty() {
+                // Nothing would close what is held there once the pointer has left: lines that came now and
+                // go then would leave a blank.
+                tree.edit_id(list, |mut list| {
+                    Listing::hold(&mut list.downcast(), Vec::new());
+                });
+            } else {
                 blanks.push(Blank {
                     id: list,
                     close: |mut list| Listing::hold(&mut list.downcast(), Vec::new()),
@@ -840,6 +1015,27 @@ fn told(
             places.push([own.y0 - top + high, own.height() - high]);
         }
     }
+    let offset = offset(tree, scroll).unwrap_or_default();
+    // No further up than its top.
+    let gone = by.max(-offset);
+    let seen = places.iter().map(|[y, high]| {
+        let (from, to) = (y - gone, y - gone + high);
+        (to.min(view.height()) - from.max(0.0)).max(0.0)
+    });
+    if seen.sum::<f64>() > view.height() * MOST_BLANK {
+        let stands = |tree: &_| held.and_then(|held| place(tree, held)).map(|own| own.y0);
+        let was = stands(tree);
+        for blank in std::mem::take(&mut blanks) {
+            tree.edit_id(blank.id, blank.close);
+        }
+        pointer.higher.take();
+        let over = places.iter().map(|[y, high]| (-y).clamp(0.0, *high));
+        by += match stands(tree).zip(was) {
+            Some((now, was)) => now - was,
+            None => -over.sum::<f64>(),
+        };
+        places.clear();
+    }
     tree.edit_id(scroll, |mut scroll| {
         let mut scroll = scroll.downcast::<Scroll<Flex>>();
         let offset = scroll.widget.offset();
@@ -848,11 +1044,15 @@ fn told(
         }
         Scroll::hold(&mut scroll, by, (blanks, places));
     });
+    if let Some(held) = held {
+        owe(tree, pointer, scroll, (held, -(offset + by)));
+    }
 }
 
 /// A control of a panel that acted, as it is looked for once the panels have changed.
 pub struct Control {
     panel: String,
+    end: Option<End>,
     /// The row it is of, and in it the control itself, but for the row's own click.
     row: Option<Stood>,
     own: Option<Stood>,
@@ -887,6 +1087,7 @@ pub fn control(tree: &impl Tree, panels: &[Panel<'_, '_>], widget: WidgetId) -> 
         };
         Some(Control {
             panel: panel.id.to_string(),
+            end: panel.end,
             row,
             own,
         })
@@ -903,7 +1104,8 @@ impl Control {
     ) -> Option<WidgetId> {
         let at = pointer.at()?;
         let on = |id: &WidgetId| place(tree, *id).is_some_and(|place| place.contains(at));
-        let panel = panels.iter().find(|panel| panel.id == self.panel)?;
+        let of = |panel: &&Panel<'_, '_>| panel.id == self.panel && panel.end == self.end;
+        let panel = panels.iter().find(of)?;
         let parts = panel.parts(tree);
         let Some(row) = &self.row else {
             let own = self.own.as_ref()?.find(&parts.controls(), false);

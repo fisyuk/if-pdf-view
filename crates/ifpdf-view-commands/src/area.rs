@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use ifpdf_view_document::{Document, GivenProfile};
+use ifpdf_view_document::{Document, GivenProfile, Tilt};
 
 use super::file_shares::Weighs;
 use super::meter::MeterMark;
@@ -19,6 +19,7 @@ use super::{
 };
 use crate::extension::PagePoint;
 use crate::history::Spot;
+use crate::view::apply;
 
 /// What an opening's end needs of its window: how much a kept store may hold beside files of a usual
 /// length, whether the window wishes the whole media box, by what its file is weighed, and the
@@ -58,15 +59,20 @@ impl View {
         self.whole_media
     }
 
-    /// The crop box's top left corner in the page's points; 0, 0 while the crop box is the area
-    /// shown, and with no page read.
+    /// The crop box's top left corner in the points of the page as it is shown; 0, 0 while the crop
+    /// box is the area shown upright, and with no page read.
     pub(crate) fn corner(&self) -> [f64; 2] {
         let boxes = self.page_boxes().and_then(|boxes| boxes.as_ref().ok());
-        boxes.map_or([0.0, 0.0], |boxes| boxes.corner())
+        let corner = boxes.map_or([0.0, 0.0], |boxes| boxes.corner());
+        match self.upright.filter(|_| self.tilt != Tilt::NONE) {
+            Some(size) => apply(self.tilt.affine(size), corner),
+            None => corner,
+        }
     }
 
     /// A page point as it is kept and told: from the crop box's top left, so that it is the same
-    /// place whichever area is shown.
+    /// place whichever area is shown. Of a page shown at an angle it
+    /// is turned with it, about that corner.
     pub(crate) fn told(&self, at: [f64; 2]) -> [f64; 2] {
         let [x, y] = self.corner();
         [at[0] - x, at[1] - y]
@@ -80,7 +86,11 @@ impl View {
 
     /// The area's point where the middle of `spot`, a place of the page shown, lies now.
     pub(crate) fn spot_at(&self, spot: &Spot) -> Option<[f64; 2]> {
-        self.area_point(self.untold(spot.center?))
+        let mut center = spot.center?;
+        if spot.tilt != self.tilt {
+            center = self.tilt.turn(spot.tilt.back().turn(center));
+        }
+        self.area_point(self.untold(center))
     }
 
     /// This view of the document `old` shows by its other area, with what the person has there. What
@@ -104,7 +114,7 @@ impl View {
 
     /// Whether `point` lies in the area of the page shown, its copies left out.
     fn in_area(&self, point: PagePoint) -> bool {
-        let frame = self.device().zip(self.page_size());
+        let frame = self.page_device().zip(self.upright);
         frame.is_some_and(|(device, [width, height])| {
             let area = [0.0, 0.0, width, height];
             crate::tape::inside(device, area, [point.x, point.y])
@@ -216,7 +226,7 @@ impl Session {
         view.in_flight = None;
         view.composing = None;
         let (page, name) = (view.page, view.name.clone().unwrap_or_default());
-        let given = view.given.clone();
+        let (given, strip_closed) = (view.given.clone(), view.strip_closed);
         let Some(open) = self.documents.remove(&old) else {
             return;
         };
@@ -233,6 +243,7 @@ impl Session {
                 guarded(|| self.render.boxes(&document, page)).map_err(|error| draw_error(&error)),
             ),
             given,
+            strip_closed,
             output: ifpdf_view_drawing::output_key(&document),
             media: document.shows_media(),
             waits: None,
@@ -247,6 +258,14 @@ impl Session {
         if let Some(next) = self.next_view(window, next)
             && let Some(view) = self.views.get_mut(&window)
         {
+            // Its sides and its angle first: the corner that what is kept moves by is turned too.
+            let mut next = View {
+                tilt: view.tilt,
+                ..next
+            };
+            if let (Ok(size), Some(open)) = (&size, self.documents.get(&id)) {
+                next.take_page(&open.document, *size);
+            }
             let next = View {
                 coming: view.coming,
                 ..next.of_other_area(view)
@@ -255,8 +274,7 @@ impl Session {
             let place = old.spot();
             old_view = Some(old);
             match size {
-                Ok(size) => {
-                    view.size = Some(size);
+                Ok(_) => {
                     self.stay(window, place, None);
                     self.drop_outside(window);
                 }

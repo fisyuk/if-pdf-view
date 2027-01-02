@@ -10,7 +10,7 @@ use ifpdf_view_drawing::{Cut, ViewImage};
 use serde_json::json;
 
 use crate::extension::Invocation;
-use crate::view::{Orientation, View, Zoom};
+use crate::view::{Askew, Orientation, View, Zoom};
 use crate::viewing::{PAN, WHEEL_ZOOM, ZOOM_FIT, ZOOM_RECT, ZOOM_SET};
 
 /// The navigator's section: a guest of its own crate, which places the overview and the zoom row;
@@ -26,6 +26,9 @@ pub struct Navigator {
     pub paper: [u8; 3],
     /// The sides of the page as shown, points; `None` for a page whose size is not known.
     pub sides: Option<[f64; 2]>,
+    /// The page's angle and its own sides while it is shown at one: what lies outside it in the box is
+    /// no page.
+    pub askew: Option<Askew>,
     pub orientation: Orientation,
     /// What the window shows: left, top, right, bottom in shown points. Along an axis where the
     /// page moves, the window's own extent, past the page's edge too, so that its middle is the
@@ -163,6 +166,7 @@ pub(crate) fn overview(session: &crate::Session, window: crate::WindowId) -> Opt
         picture: view.overview().cloned(),
         paper: view.paper(),
         sides: stage.map(|(sides, _)| sides),
+        askew: view.askew(),
         orientation: view.orientation(),
         frame,
         seams: session.seams(window),

@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use ifpdf_program::settings::{Setting, language_setting, log_setting};
 use ifpdf_view_drawing::{DiskPlace, Dropped, FREED_AT_ONCE};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
@@ -18,11 +19,19 @@ use ifpdf_view_drawing::{LineWeight, Overlay};
 use ifpdf_view_extension::{Level, SettingsPlace};
 use serde_json::json;
 
+use super::debug::APP_DEBUG;
+use super::deeper::{APP_DEEPER, APP_DEEPER_RETICLE};
+use super::differences::{ComparisonPpi, RESOLUTION, resolution_options};
+use super::key_sets::KEYS_SET;
+use super::meter::METER_PPI_SET;
 use super::object_profiles::APP_PROFILES;
+use super::smoothing::APP_SMOOTHING;
+use super::timing::LOG_KEEP;
+use super::toolbar::own::TOOLBAR_PLACE;
 use super::{AppWindow, RunContext, Session, WindowId, WindowRequest};
 use crate::arrangement::{Arrangement, NO_TILE_MEMORY, TILE_DISK_GIB, TILE_MEMORY_MIB};
 use crate::availability::Lacking;
-use crate::display::{DisplayShown, Measure};
+use crate::display::{APP_DISPLAY_PROFILE, APP_DISPLAY_SIZE, DisplayShown, Measure};
 use crate::extension::{LengthField, PickOption, SettingNote, Takes};
 use crate::guest::{GuestTab, Hosted, OpacityField, Origin};
 use crate::info::UNITS;
@@ -31,12 +40,11 @@ use crate::registry::{Command, CommandId, Icon, MenuId, MenuPlace, NoOutput, NoS
 use crate::split::CallRule;
 use crate::texts::{Language, TextKey};
 use crate::units::Units;
+use crate::updates::{UPDATE_CHECK, UPDATE_CHECKS};
 use crate::view_kinds::ViewKind;
 use crate::{Chord, Key, Mods};
 use crate::{Content, Error, Invocation, Registrar, Text};
 
-/// `app.settings`: the Settings window, Primary+Comma; `menu.rs` places it per platform.
-pub const APP_SETTINGS: CommandId = CommandId::new("app.settings");
 /// `app.extensions`: the Settings window at its Extensions tab.
 ///
 pub const APP_EXTENSIONS: CommandId = CommandId::new("app.extensions");
@@ -47,8 +55,6 @@ pub const APP_PIECE: CommandId = CommandId::new("app.piece");
 /// `app.lineweight`: how thick the lines of drawings are shown, in every window;
 /// no menu place, no chord, no MCP tool.
 pub const APP_LINEWEIGHT: CommandId = CommandId::new("app.lineweight");
-/// `app.language`: the interface's language.
-pub const APP_LANGUAGE: CommandId = CommandId::new("app.language");
 /// `app.cache.memory`: the memory cache's bound.
 pub const APP_CACHE_MEMORY: CommandId = CommandId::new("app.cache.memory");
 /// `app.cache.disk`: the disk store's bound.
@@ -587,7 +593,7 @@ pub struct ChangedSettings {
     pub does: FileChanged,
 }
 
-pub use ifpdf_program::LanguageChoice;
+pub use ifpdf_program::{APP_LANGUAGE, APP_SETTINGS, LanguageChoice};
 
 /// The settings of `app.language`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
@@ -755,7 +761,10 @@ impl Session {
     pub(crate) fn with_primary(&self, message: &str) -> Text {
         Text::Message {
             key: TextKey::message(message),
-            args: vec![("key", crate::keys::primary_name(self.platform).to_string())],
+            args: vec![(
+                "key",
+                crate::keys::primary_name(self.keys.platform()).to_string(),
+            )],
         }
     }
 
@@ -765,42 +774,32 @@ impl Session {
         self.with_primary("settings-note-wheel")
     }
 
-    /// The Controls tab's three rows of the wheel.
-    fn wheel_rows(&self) -> Vec<Content> {
-        WheelHeld::ALL
-            .into_iter()
-            .map(|held| {
-                let label = match held {
+    /// The Controls tab's three settings of the wheel.
+    fn wheel_settings(&self) -> Vec<Setting> {
+        let of = |held: WheelHeld| {
+            let options = held.choices().iter().map(|does| {
+                let words = json!({ "held": held.name(), "does": does.name() });
+                let text = key(&format!("settings-wheel-{}", does.name()));
+                (text, invocation(APP_WHEEL, words))
+            });
+            let done = self.wheel_does(held);
+            let chosen = held.choices().iter().position(|does| *does == done);
+            let note = self.wheel_note();
+            let setting = Setting::one_of(APP_WHEEL, "", options.collect(), chosen);
+            Setting {
+                label: match held {
                     WheelHeld::None => key("settings-wheel"),
                     WheelHeld::Shift => key("settings-wheel-shift"),
                     WheelHeld::Primary => self.with_primary("settings-wheel-primary"),
-                };
-                let options = held
-                    .choices()
-                    .iter()
-                    .map(|does| {
-                        let words = json!({ "held": held.name(), "does": does.name() });
-                        let text = key(&format!("settings-wheel-{}", does.name()));
-                        (text, invocation(APP_WHEEL, words))
-                    })
-                    .collect();
-                let done = self.wheel_does(held);
-                let chosen = held.choices().iter().position(|does| *does == done);
-                let note = self.wheel_note();
-                Content::Setting {
-                    label: label.clone(),
-                    control: Box::new(Content::Choice {
-                        label,
-                        options,
-                        chosen,
-                    }),
-                    note: Some(match held {
-                        WheelHeld::None => SettingNote::About(note),
-                        WheelHeld::Shift | WheelHeld::Primary => SettingNote::Shared(note),
-                    }),
-                }
-            })
-            .collect()
+                },
+                note: Some(match held {
+                    WheelHeld::None => SettingNote::About(note),
+                    WheelHeld::Shift | WheelHeld::Primary => SettingNote::Shared(note),
+                }),
+                ..setting
+            }
+        };
+        WheelHeld::ALL.map(of).to_vec()
     }
 
     /// Where a new file opens, the stored setting's.
@@ -818,8 +817,8 @@ impl Session {
         FileChanged::of(&self.start.file_changed)
     }
 
-    /// The View tab's row of [`Session::files_new`], after Units.
-    fn files_new_row(&self) -> Content {
+    /// The View tab's setting of [`Session::files_new`], after Units.
+    fn files_new_setting(&self) -> Setting {
         let options = FilesNew::ALL.map(|new| {
             let text = key(&format!("settings-files-new-{}", new.name()));
             (text, invocation(APP_FILES_NEW, json!({ "in": new })))
@@ -827,16 +826,18 @@ impl Session {
         let chosen = FilesNew::ALL
             .iter()
             .position(|one| *one == self.files_new());
-        setting(
+        Setting::one_of(
+            APP_FILES_NEW,
             "settings-files-new",
-            choice("settings-files-new", options.to_vec(), chosen),
-            about("settings-note-files-new"),
+            options.to_vec(),
+            chosen,
         )
+        .about("settings-note-files-new")
     }
 
-    /// The View tab's row of [`Session::files_outside`], right under [`Session::files_new_row`].
-    /// Its words follow that row's value, its own stays.
-    fn files_outside_row(&self) -> Content {
+    /// The View tab's setting of [`Session::files_outside`], right under [`Session::files_new_setting`].
+    /// Its words follow that setting's value, its own stays.
+    fn files_outside_setting(&self) -> Setting {
         let new = self.files_new().name();
         let options = FilesOutside::ALL.map(|outside| {
             let text = format!("settings-files-outside-{}-{new}", outside.name());
@@ -848,15 +849,17 @@ impl Session {
         let chosen = FilesOutside::ALL
             .iter()
             .position(|one| *one == self.files_outside());
-        setting(
+        Setting::one_of(
+            APP_FILES_OUTSIDE,
             "settings-files-outside",
-            choice("settings-files-outside", options.to_vec(), chosen),
-            about(&format!("settings-note-files-outside-{new}")),
+            options.to_vec(),
+            chosen,
         )
+        .about(&format!("settings-note-files-outside-{new}"))
     }
 
-    /// The View tab's row of [`Session::file_changed`], right under [`Session::files_outside_row`].
-    fn changed_row(&self) -> Content {
+    /// The View tab's setting of [`Session::file_changed`], right under [`Session::files_outside_setting`].
+    fn changed_setting(&self) -> Setting {
         let options = FileChanged::ALL.map(|does| {
             let text = key(&format!("settings-changed-{}", does.name()));
             (text, invocation(APP_CHANGED, json!({ "do": does })))
@@ -864,11 +867,8 @@ impl Session {
         let chosen = FileChanged::ALL
             .iter()
             .position(|one| *one == self.file_changed());
-        setting(
-            "settings-changed",
-            choice("settings-changed", options.to_vec(), chosen),
-            about("settings-note-changed"),
-        )
+        Setting::one_of(APP_CHANGED, "settings-changed", options.to_vec(), chosen)
+            .about("settings-note-changed")
     }
 
     /// The interface's language, the stored setting's.
@@ -1200,9 +1200,10 @@ impl Session {
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TabSettings {
-    /// The tab to show: `view`, `log`, `memory`, `methods`, `extensions`, or the id of a page of an
-    /// extension's settings, for one on the Color tab that tab; `language` is the top of `view`. Left
-    /// out, the window opens on its first and keeps the one it shows.
+    /// The tab to show: `view`, `toolbar`, `color`, `tools`, `controls`, `log`, `updates`, `memory`, `methods`,
+    /// `extensions`, or the id of a page of an extension's settings, for one on the Color tab that
+    /// tab; `language` is the top of `view`. Left out, the window opens on its first and keeps the one
+    /// it shows.
     #[serde(default)]
     pub tab: Option<String>,
 }
@@ -1416,7 +1417,7 @@ impl Session {
         self.listing.left_out.contains(&id) && self.guest(id).is_none()
     }
 
-    fn asked_settings(&mut self, tab: Option<SettingsTab>) {
+    pub(super) fn asked_settings(&mut self, tab: Option<SettingsTab>) {
         self.settings_asked = (self.settings_asked.0 + 1, tab);
     }
 
@@ -1490,13 +1491,32 @@ impl Session {
             .collect()
     }
 
-    /// View's own tabs; the updates' only with a source of them.
+    /// View's own tabs; the updates' only with a source of them, any other only where it has a row
+    /// ([`Session::has_rows`]).
     fn own_tabs(&self) -> impl Iterator<Item = SettingsTab> {
         let updates = self.has_updates();
-        SettingsTab::ALL.into_iter().flat_map(move |tab| {
+        let tabs = SettingsTab::ALL.into_iter().flat_map(move |tab| {
             let after = (updates && tab == SettingsTab::Log).then_some(SettingsTab::Updates);
             [Some(tab), after].into_iter().flatten()
-        })
+        });
+        tabs.filter(|tab| self.has_rows(*tab))
+    }
+
+    /// Whether the tab has a row in this program: a row stands where its command is registered, one of
+    /// an extension on the Color tab where the extension is on, those of the updates with their source, and
+    /// the toolbar's where there is anything to put on one.
+    fn has_rows(&self, tab: SettingsTab) -> bool {
+        let any = |ids: &[CommandId]| ids.iter().any(|id| self.registered(id.as_str()));
+        match tab {
+            SettingsTab::Color => {
+                let on = (self.listing.guests.iter()).filter(|guest| self.extension_on(guest.id()));
+                let mut tabs = on.flat_map(|guest| guest.tabs());
+                any(tab.commands()) || tabs.any(|tab| tab.place == SettingsPlace::Color)
+            }
+            SettingsTab::Updates | SettingsTab::Module(_) => true,
+            SettingsTab::Toolbar => any(tab.commands()) && self.has_toolbar(),
+            _ => any(tab.commands()),
+        }
     }
 
     /// The tab `id`, as `app.settings` asks for it: refused where there is none
@@ -1520,7 +1540,7 @@ impl Session {
     /// none, but the Color tab asked for by the page a guest has on it. The language, a tab of its
     /// own once, is the first row of View; the keys, once the tab Shortcuts, stand on Controls.
     fn asked_tab(&self, id: &str) -> Option<(SettingsTab, Option<&Arc<Hosted>>)> {
-        if let Some(own) = (SettingsTab::ALL.into_iter()).find(|tab| tab.id() == id) {
+        if let Some(own) = self.own_tabs().find(|tab| tab.id() == id) {
             return Some((own, None));
         }
         if id == LANGUAGE {
@@ -2318,6 +2338,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(ShowExtensions)?;
     r.command(SwitchExtension)?;
     super::key_sets::register(r)?;
+    super::toolbar::own::register(r)?;
     super::deeper::register(r)?;
     r.command(Piece)?;
     r.command(PrepareOnOpen)?;
@@ -2366,8 +2387,12 @@ pub struct SettingsPage {
 pub enum SettingsTab {
     #[default]
     View,
+    /// What stands on the toolbar.
+    Toolbar,
     /// By what the colors of a page are shown.
     Color,
+    /// What the tools and the comparison of two files work with.
+    Tools,
     /// What a person controls the program with: the mouse wheel and the keyboard shortcuts.
     Controls,
     Log,
@@ -2384,9 +2409,11 @@ pub enum SettingsTab {
 impl SettingsTab {
     /// View's own tabs in the window's order, but [`SettingsTab::Updates`], which not every
     /// program has: it stands after the log.
-    pub const ALL: [SettingsTab; 7] = [
+    pub const ALL: [SettingsTab; 9] = [
         SettingsTab::View,
+        SettingsTab::Toolbar,
         SettingsTab::Color,
+        SettingsTab::Tools,
         SettingsTab::Controls,
         SettingsTab::Log,
         SettingsTab::Memory,
@@ -2398,7 +2425,9 @@ impl SettingsTab {
     pub fn id(self) -> &'static str {
         match self {
             SettingsTab::View => "view",
+            SettingsTab::Toolbar => "toolbar",
             SettingsTab::Color => "color",
+            SettingsTab::Tools => "tools",
             SettingsTab::Controls => "controls",
             SettingsTab::Log => "log",
             SettingsTab::Updates => "updates",
@@ -2406,6 +2435,45 @@ impl SettingsTab {
             SettingsTab::Methods => "methods",
             SettingsTab::Extensions => "extensions",
             SettingsTab::Module(id) => id,
+        }
+    }
+
+    /// The commands the rows of one of View's own run, in the order a person sees the rows in:
+    /// [`Session::own_rows`] and [`Session::settings_told`] go by this list. Of a tab that stands or
+    /// goes whole, and of the pages of the keys and of the toolbar, which the Window makes, the first.
+    pub(crate) fn commands(self) -> &'static [CommandId] {
+        match self {
+            SettingsTab::View => &[
+                APP_LANGUAGE,
+                UNITS,
+                APP_FILES_NEW,
+                APP_FILES_OUTSIDE,
+                APP_CHANGED,
+                APP_DISPLAY_SIZE,
+                APP_SMOOTHING,
+                APP_LINEWEIGHT,
+                APP_PROCESS,
+                APP_PIECE,
+                APP_PREPARE,
+            ],
+            SettingsTab::Toolbar => &[TOOLBAR_PLACE],
+            SettingsTab::Color => &[APP_DISPLAY_PROFILE, APP_PROFILES, APP_OVERLAY],
+            SettingsTab::Tools => &[METER_PPI_SET, RESOLUTION, APP_DEEPER, APP_DEEPER_RETICLE],
+            SettingsTab::Controls => &[KEYS_SET, APP_WHEEL],
+            SettingsTab::Log => &[LOG_KEEP, APP_DEBUG],
+            SettingsTab::Memory => &[
+                APP_CACHE_MEMORY,
+                APP_CACHE_DISK,
+                APP_CACHE_DISK_LOCATION,
+                APP_CACHE_FREE,
+                APP_CACHE_FREE_DISK,
+                APP_CACHE_CLEAR,
+            ],
+            SettingsTab::Methods => &[APP_METHOD_ADD],
+            SettingsTab::Extensions => &[APP_EXTENSION],
+            // They stand with the source of the updates.
+            SettingsTab::Updates => &[UPDATE_CHECKS, UPDATE_CHECK],
+            SettingsTab::Module(_) => &[],
         }
     }
 
@@ -2426,28 +2494,13 @@ fn invocation(id: CommandId, settings: serde_json::Value) -> Invocation {
     }
 }
 
-/// The explanation of a row, under its icon.
-fn about(message: &str) -> Option<SettingNote> {
-    Some(SettingNote::About(key(message)))
-}
-
-/// A row of the form.
+/// A row of the form made by hand.
 fn setting(label: &str, control: Content, note: Option<SettingNote>) -> Content {
     Content::Setting {
         label: key(label),
         control: Box::new(control),
         note,
     }
-}
-
-/// The two buttons of `label`, whose texts are `label-on` and `label-off`: what `id` sets by `on`.
-fn on_or_off(label: &str, id: CommandId, on: bool) -> Content {
-    let options = [true, false].map(|on| {
-        let name = if on { "on" } else { "off" };
-        let text = key(&format!("{label}-{name}"));
-        (text, invocation(id, json!({ "on": on })))
-    });
-    choice(label, options.to_vec(), Some(usize::from(!on)))
 }
 
 /// The percent Semi-opaque begins with where a method brings none, as in the ink's window.
@@ -2549,30 +2602,6 @@ fn method_read(method: &MethodName, brought: Brought) -> Vec<Content> {
         .collect()
 }
 
-/// A choice of `options`, each its text and its invocation, `chosen` by its place.
-fn choice(label: &str, options: Vec<(Text, Invocation)>, chosen: Option<usize>) -> Content {
-    Content::Choice {
-        label: key(label),
-        options,
-        chosen,
-    }
-}
-
-/// A choice of `options` from a list, each its text and its invocation, `chosen` by its place.
-fn pick(label: &str, options: Vec<(Text, Invocation)>, chosen: usize) -> Content {
-    let option = |(name, run)| PickOption {
-        name,
-        note: Text::Plain(String::new()),
-        enabled: true,
-        run,
-    };
-    Content::Pick {
-        label: key(label),
-        options: options.into_iter().map(option).collect(),
-        chosen,
-    }
-}
-
 /// The Edge Smoothing options, each its text and `command` with its mode: the Settings window's
 /// `app.smoothing`, the Debug drawer's `view.smoothing.set`.
 pub(crate) fn smoothing_options(command: CommandId) -> Vec<(Text, Invocation)> {
@@ -2644,6 +2673,14 @@ fn size_in_use(bytes: u64) -> (String, String) {
         (format!("{mib:.0}"), "mb".to_string())
     } else {
         (format!("{:.1}", bytes as f64 / GIB), "gb".to_string())
+    }
+}
+
+/// The number `n` with the unit the message `unit` names.
+fn size(n: u32, unit: &str) -> Text {
+    Text::Message {
+        key: TextKey::message(unit),
+        args: vec![("n", n.to_string())],
     }
 }
 
@@ -2740,10 +2777,7 @@ impl Session {
         };
         let ruler = Content::from(ruler);
         // The field adds the length typed and its unit; the button runs it as it is.
-        let size = invocation(
-            crate::display::APP_DISPLAY_SIZE,
-            json!({ "display": display, "drawn": mm }),
-        );
+        let size = invocation(APP_DISPLAY_SIZE, json!({ "display": display, "drawn": mm }));
         let field = Content::Amount {
             label: key("settings-display-measured"),
             value: mm,
@@ -2779,42 +2813,19 @@ impl Session {
         ]
     }
 
-    /// The Color tab: on macOS the system applies the display's profile, so nothing is chosen there.
-    fn color_rows(&self) -> Vec<Content> {
-        let display = match self.platform {
-            crate::Platform::MacOs => setting(
-                "settings-display-profile",
-                Content::Label(key("settings-display-profile-system")),
-                None,
-            ),
-            crate::Platform::Windows | crate::Platform::Linux => setting(
-                "settings-display-profile",
-                on_or_off(
-                    "settings-display-profile",
-                    crate::display::APP_DISPLAY_PROFILE,
-                    self.start.display_profile,
-                ),
-                about("settings-note-display-profile"),
-            ),
-        };
-        let overlay = (OverlayMode::ALL.iter()).position(|mode| *mode == self.overlay_mode());
-        vec![
-            display,
-            setting(
-                "settings-profiles",
-                on_or_off(
-                    "settings-profiles",
-                    APP_PROFILES,
-                    self.start.object_profiles,
-                ),
-                about("settings-note-profiles"),
-            ),
-            setting(
-                "settings-overlay",
-                choice("settings-overlay", overlay_options(), overlay),
-                about("settings-note-overlay"),
-            ),
-        ]
+    /// The Color tab's setting of the display's profile: on macOS the system applies it, so nothing is
+    /// chosen there.
+    fn display_profile_setting(&self) -> Setting {
+        let (id, label) = (APP_DISPLAY_PROFILE, "settings-display-profile");
+        match self.keys.platform() {
+            crate::Platform::MacOs => {
+                Setting::words(id, label, key("settings-display-profile-system"))
+            }
+            crate::Platform::Windows | crate::Platform::Linux => {
+                Setting::on_or_off(id, label, self.start.display_profile)
+                    .about("settings-note-display-profile")
+            }
+        }
     }
 
     /// The content of a tab of the Settings window, from the stored settings: never a
@@ -2822,190 +2833,157 @@ impl Session {
     /// `display` is the Settings window's own, as the Window reports it,
     /// for the View tab's Display Size, with whether it is being measured there. An extension's
     /// tab is its guest's answer ([`Hosted::settings_tab`]), nothing while the extension is off; under
-    /// View's own rows of the Color tab stand those of the extensions ([`Hosted::color_rows`]).
+    /// View's own rows of the Color tab stand those of the extensions ([`Hosted::color_rows`]). A row
+    /// whose command is not registered is not there.
     pub fn settings_content(&self, tab: SettingsTab, display: Option<DisplayShown<'_>>) -> Content {
+        if let SettingsTab::Module(id) = tab {
+            let guest = (self.tab_guest(id)).filter(|(guest, _)| self.extension_on(guest.id()));
+            return guest.map_or_else(
+                || Content::List(Vec::new()),
+                |(guest, tab)| guest.settings_tab(self, tab.id),
+            );
+        }
+        let mut rows = Vec::new();
+        if self.has_rows(tab) {
+            let own = self.own_rows(tab, display).into_iter();
+            rows.extend(own.filter_map(|(id, row)| self.stands(tab, id).then_some(row)));
+        }
+        if tab == SettingsTab::Color {
+            rows.extend(self.guests_color_rows());
+        }
+        Content::List(rows)
+    }
+
+    /// Whether a row of `tab` stands by the command `id`: where it is registered, and those of the
+    /// updates with their source.
+    fn stands(&self, tab: SettingsTab, id: CommandId) -> bool {
+        tab == SettingsTab::Updates || self.registered(id.as_str())
+    }
+
+    /// The rows of one of View's own tabs, each with the command it stands by.
+    pub(crate) fn own_rows(
+        &self,
+        tab: SettingsTab,
+        display: Option<DisplayShown<'_>>,
+    ) -> Vec<(CommandId, Content)> {
+        let rows = |id: CommandId| match id {
+            APP_DISPLAY_SIZE => self.display_rows(display),
+            APP_METHOD_ADD => self.methods_content(),
+            APP_EXTENSION => self.extensions_content(),
+            _ => (self.settings_of(id).into_iter())
+                .map(Setting::row)
+                .collect(),
+        };
+        (tab.commands().iter())
+            .flat_map(|id| rows(*id).into_iter().map(|row| (*id, row)))
+            .collect()
+    }
+
+    /// The settings of one of View's own tabs as data, in their order, but for the rows made by hand:
+    /// the display's size, the page of the keys, the printing methods and the extensions.
+    #[doc(hidden)]
+    pub fn settings_told(&self, tab: SettingsTab) -> Vec<Setting> {
+        (tab.commands().iter())
+            .filter(|id| self.stands(tab, **id))
+            .flat_map(|id| self.settings_of(*id))
+            .collect()
+    }
+
+    /// The settings the command `id` sets; none for one whose rows are made by hand.
+    fn settings_of(&self, id: CommandId) -> Vec<Setting> {
         let start = &self.start;
-        let rows = match tab {
-            SettingsTab::View => {
-                let stored =
-                    super::smoothing::Smoothing::stored(start.smoothing, start.smoothing_grid);
-                let smoothing = smoothing_options(super::smoothing::APP_SMOOTHING);
-                let mode = smoothing_chosen(stored.mode());
-                let width = self.line_width();
-                let width = LineWidth::ALL.iter().position(|one| *one == width);
-                let pieces = piece_options();
-                let piece = self.piece_chosen();
-                let ppi = start.meter_ppi;
+        let one = match id {
+            // The first, for one who cannot read the window.
+            APP_LANGUAGE => language_setting(start),
+            UNITS => {
                 let units = Units::ALL.map(|unit| {
                     let name = key(&format!("units-{}", unit.short()));
                     (name, invocation(UNITS, json!({ "unit": unit })))
                 });
                 let unit = Units::ALL.iter().position(|unit| *unit == self.units());
-                let languages = LanguageChoice::ALL
-                    .iter()
-                    .map(|choice| {
-                        let run = invocation(APP_LANGUAGE, json!({ "language": choice.tag() }));
-                        (Text::Plain(choice.own_name().to_string()), run)
-                    })
-                    .collect();
-                let language = LanguageChoice::ALL
-                    .iter()
-                    .position(|choice| choice.tag() == start.language);
-                let mut rows = vec![
-                    // The first, for one who cannot read the window.
-                    setting(
-                        "settings-language",
-                        choice("settings-language", languages, language),
-                        None,
-                    ),
-                    setting(
-                        "settings-units",
-                        choice("settings-units", units.to_vec(), unit),
-                        None,
-                    ),
-                    self.files_new_row(),
-                    self.files_outside_row(),
-                    self.changed_row(),
-                ];
-                rows.extend(self.display_rows(display));
-                rows.extend([
-                    setting(
-                        "settings-smoothing",
-                        choice("settings-smoothing", smoothing, mode),
-                        about("settings-note-smoothing"),
-                    ),
-                    setting(
-                        "settings-line-weight",
-                        pick(
-                            "settings-line-weight",
-                            line_width_options(),
-                            width.unwrap_or(0),
-                        ),
-                        about("settings-note-line-weight"),
-                    ),
-                    setting(
-                        "settings-process",
-                        choice(
-                            "settings-process",
-                            [("file", false), ("all", true)]
-                                .map(|(name, on)| {
-                                    let text = key(&format!("settings-process-{name}"));
-                                    (text, invocation(APP_PROCESS, json!({ "on": on })))
-                                })
-                                .to_vec(),
-                            Some(usize::from(start.process)),
-                        ),
-                        about("settings-note-process"),
-                    ),
-                    setting(
-                        "settings-piece",
-                        choice("settings-piece", pieces, piece),
-                        about("settings-note-piece"),
-                    ),
-                    setting(
-                        "settings-prepare",
-                        on_or_off("settings-prepare", APP_PREPARE, start.prepare),
-                        about("settings-note-prepare"),
-                    ),
-                    setting(
-                        "settings-ppi",
-                        Content::Field {
-                            label: Text::Plain(String::new()),
-                            value: json!(ppi),
-                            run: invocation(super::meter::METER_PPI_SET, json!({ "ppi": ppi })),
-                            key: "ppi".to_string(),
-                        },
-                        None,
-                    ),
-                    setting(
-                        "settings-deeper",
-                        self.deeper_options(),
-                        about("deeper-zoom-note"),
-                    ),
-                    setting(
-                        "settings-reticle",
-                        self.reticle_options(),
-                        about("reticle-note"),
-                    ),
-                ]);
-                rows
+                Setting::one_of(id, "settings-units", units.to_vec(), unit)
             }
-            SettingsTab::Color => {
-                let mut rows = self.color_rows();
-                rows.extend(self.guests_color_rows());
-                rows
+            APP_FILES_NEW => self.files_new_setting(),
+            APP_FILES_OUTSIDE => self.files_outside_setting(),
+            APP_CHANGED => self.changed_setting(),
+            APP_SMOOTHING => {
+                let stored =
+                    super::smoothing::Smoothing::stored(start.smoothing, start.smoothing_grid);
+                let mode = smoothing_chosen(stored.mode());
+                Setting::one_of(id, "settings-smoothing", smoothing_options(id), mode)
+                    .about("settings-note-smoothing")
             }
+            APP_LINEWEIGHT => {
+                let width = self.line_width();
+                let width = LineWidth::ALL.iter().position(|one| *one == width);
+                Setting::from_list(id, "settings-line-weight", line_width_options(), width)
+                    .about("settings-note-line-weight")
+            }
+            APP_PROCESS => {
+                let options = [("file", false), ("all", true)].map(|(name, on)| {
+                    let text = key(&format!("settings-process-{name}"));
+                    (text, invocation(APP_PROCESS, json!({ "on": on })))
+                });
+                let chosen = Some(usize::from(start.process));
+                Setting::one_of(id, "settings-process", options.to_vec(), chosen)
+                    .about("settings-note-process")
+            }
+            APP_PIECE => {
+                Setting::one_of(id, "settings-piece", piece_options(), self.piece_chosen())
+                    .about("settings-note-piece")
+            }
+            APP_PREPARE => Setting::on_or_off(id, "settings-prepare", start.prepare)
+                .about("settings-note-prepare"),
+            APP_DISPLAY_PROFILE => self.display_profile_setting(),
+            APP_PROFILES => Setting::on_or_off(id, "settings-profiles", start.object_profiles)
+                .about("settings-note-profiles"),
+            APP_OVERLAY => {
+                let mode = (OverlayMode::ALL.iter()).position(|one| *one == self.overlay_mode());
+                Setting::one_of(id, "settings-overlay", overlay_options(), mode)
+                    .about("settings-note-overlay")
+            }
+            METER_PPI_SET => {
+                let ppi = start.meter_ppi;
+                let run = invocation(id, json!({ "ppi": ppi }));
+                Setting::number(id, "settings-ppi", json!(ppi), run, "ppi")
+            }
+            RESOLUTION => {
+                let ppi = self.comparison_ppi();
+                let chosen = ComparisonPpi::ALL.iter().position(|choice| *choice == ppi);
+                let label = "settings-differences-ppi";
+                Setting::one_of(id, label, resolution_options(), chosen)
+                    .about("settings-note-differences-ppi")
+            }
+            APP_DEEPER => self.deeper_setting(),
+            APP_DEEPER_RETICLE => self.reticle_setting(),
             // The rows of the mouse; the Window makes the page of the keys under them itself.
-            SettingsTab::Controls => self.wheel_rows(),
-            SettingsTab::Log => {
-                let on = start.keep_logs;
-                // Show Debug Panel under Keep Timing Logs.
-                let debug = start.debug_panel;
-                vec![
-                    setting(
-                        "settings-log",
-                        Content::Toggle {
-                            label: Text::Key(TextKey::command_title(super::timing::LOG_KEEP)),
-                            on,
-                            run: invocation(super::timing::LOG_KEEP, json!({ "on": !on })),
-                            enabled: true,
-                            hint: None,
-                        },
-                        None,
-                    ),
-                    setting(
-                        "settings-debug",
-                        Content::Toggle {
-                            label: Text::Key(TextKey::command_title(super::debug::APP_DEBUG)),
-                            on: debug,
-                            run: invocation(super::debug::APP_DEBUG, json!({ "on": !debug })),
-                            enabled: true,
-                            hint: None,
-                        },
-                        about("settings-note-debug"),
-                    ),
-                ]
+            APP_WHEEL => return self.wheel_settings(),
+            LOG_KEEP => log_setting(start),
+            // Show Debug Panel under Keep Timing Logs.
+            APP_DEBUG => Setting::checkbox(id, "settings-debug", start.debug_panel)
+                .about("settings-note-debug"),
+            UPDATE_CHECKS => self.checks_setting(),
+            UPDATE_CHECK => {
+                let now = Setting::act(id, "update-check-now", Invocation::bare(id.as_str()));
+                // The act in the controls' column, under the last check.
+                return vec![
+                    Setting::words(id, "update-last", self.last_check_text()),
+                    now,
+                ];
             }
-            SettingsTab::Updates => vec![
-                self.checks_row(),
-                setting("update-last", Content::Label(self.last_check_text()), None),
-                // In the controls' column, under the last check.
-                Content::Setting {
-                    label: Text::Plain(String::new()),
-                    control: Box::new(Content::Button {
-                        label: key("update-check-now"),
-                        run: Invocation::bare(crate::updates::UPDATE_CHECK.as_str()),
-                        enabled: true,
-                        tip: None,
-                    }),
-                    note: None,
-                },
-            ],
-            SettingsTab::Memory => {
-                let size = |n: u32, unit: &str| Text::Message {
-                    key: TextKey::message(unit),
-                    args: vec![("n", n.to_string())],
-                };
-                let offered = memory_offered(self.machine_memory);
-                let memory = offered
+            APP_CACHE_MEMORY => self.memory_setting(),
+            APP_CACHE_DISK => {
+                let disk = TILE_DISK_GIB.map(|gib| {
+                    let run = invocation(APP_CACHE_DISK, json!({ "gib": gib }));
+                    (size(gib, "settings-gb"), run)
+                });
+                let chosen = TILE_DISK_GIB
                     .iter()
-                    .map(|&mib| {
-                        let text = match mib {
-                            UNLIMITED => key("settings-unlimited"),
-                            1..1024 => size(mib, "settings-mb"),
-                            _ => size(mib / 1024, "settings-gb"),
-                        };
-                        (text, invocation(APP_CACHE_MEMORY, json!({ "mib": mib })))
-                    })
-                    .collect();
-                let mib = memory_choice(start.tile_memory_mib, self.machine_memory);
-                let disk = TILE_DISK_GIB
-                    .iter()
-                    .map(|&gib| {
-                        let run = invocation(APP_CACHE_DISK, json!({ "gib": gib }));
-                        (size(gib, "settings-gb"), run)
-                    })
-                    .collect();
+                    .position(|gib| *gib == start.tile_disk_gib);
+                Setting::from_list(id, "settings-disk", disk.to_vec(), chosen)
+                    .about("settings-note-disk")
+            }
+            APP_CACHE_DISK_LOCATION => {
                 let place = CacheIn::ALL.map(|place| {
                     let text = key(&format!("settings-disk-location-{}", place.name()));
                     let run = invocation(APP_CACHE_DISK_LOCATION, json!({ "in": place }));
@@ -3013,102 +2991,67 @@ impl Session {
                 });
                 let cache_in = CacheIn::of(&start.tile_disk_place);
                 let placed = CacheIn::ALL.iter().position(|one| *one == cache_in);
+                Setting::from_list(id, "settings-disk-location", place.to_vec(), placed).about(
+                    match self.sandbox {
+                        // The document portal gives a file without its folder.
+                        Some(_) => "settings-note-disk-location-flatpak",
+                        None => "settings-note-disk-location",
+                    },
+                )
+            }
+            APP_CACHE_FREE => Setting::checkbox(id, "settings-close", start.free_on_close)
+                .about("settings-note-free-on-close"),
+            APP_CACHE_FREE_DISK => Setting::checkbox(id, "", start.free_disk_on_close)
+                .about("settings-note-free-disk-on-close"),
+            APP_CACHE_CLEAR => {
                 let on_disk = self.cache.store().and_then(|store| store.in_use());
                 let in_use = in_use(self.cache.stats().bytes, on_disk);
-                // Its line stands under every size where Unlimited is offered, so that nothing
-                // moves with the choice.
-                let unlimited = offered.contains(&UNLIMITED).then(|| {
-                    if mib != UNLIMITED {
-                        return Text::Plain(String::new());
-                    }
-                    let half = memory_bound(mib, self.machine_memory) as f64 / GIB;
-                    // A whole number of GB is said without a decimal.
-                    let whole = format!("{half:.1}").ends_with(".0");
-                    let places = usize::from(!whole);
-                    Text::Message {
-                        key: TextKey::message("settings-note-unlimited"),
-                        args: vec![("n", format!("{half:.places$}"))],
-                    }
-                });
-                let at = |list: &[u32], value: u32| {
-                    list.iter().position(|item| *item == value).unwrap_or(0)
-                };
-                vec![
-                    setting(
-                        "settings-memory",
-                        pick("settings-memory", memory, at(&offered, mib)),
-                        unlimited.map(SettingNote::InSight),
-                    ),
-                    setting(
-                        "settings-disk",
-                        pick(
-                            "settings-disk",
-                            disk,
-                            at(&TILE_DISK_GIB, start.tile_disk_gib),
-                        ),
-                        about("settings-note-disk"),
-                    ),
-                    setting(
-                        "settings-disk-location",
-                        pick(
-                            "settings-disk-location",
-                            place.to_vec(),
-                            placed.unwrap_or(0),
-                        ),
-                        about(match self.sandbox {
-                            // The document portal gives a file without its folder.
-                            Some(_) => "settings-note-disk-location-flatpak",
-                            None => "settings-note-disk-location",
-                        }),
-                    ),
-                    setting(
-                        "settings-close",
-                        Content::Toggle {
-                            label: Text::Key(TextKey::command_title(APP_CACHE_FREE)),
-                            on: start.free_on_close,
-                            run: invocation(APP_CACHE_FREE, json!({ "on": !start.free_on_close })),
-                            enabled: true,
-                            hint: None,
-                        },
-                        about("settings-note-free-on-close"),
-                    ),
-                    Content::Setting {
-                        label: Text::Plain(String::new()),
-                        control: Box::new(Content::Toggle {
-                            label: Text::Key(TextKey::command_title(APP_CACHE_FREE_DISK)),
-                            on: start.free_disk_on_close,
-                            run: invocation(
-                                APP_CACHE_FREE_DISK,
-                                json!({ "on": !start.free_disk_on_close }),
-                            ),
-                            enabled: true,
-                            hint: None,
-                        }),
-                        note: about("settings-note-free-disk-on-close"),
-                    },
-                    Content::Setting {
-                        label: Text::Plain(String::new()),
-                        control: Box::new(Content::Button {
-                            label: key("settings-clear"),
-                            run: invocation(APP_CACHE_CLEAR, json!({})),
-                            enabled: true,
-                            tip: None,
-                        }),
-                        note: Some(SettingNote::InSight(in_use)),
-                    },
-                ]
+                let clear = Setting::act(id, "settings-clear", invocation(id, json!({})));
+                Setting {
+                    note: Some(SettingNote::InSight(in_use)),
+                    ..clear
+                }
             }
-            SettingsTab::Methods => self.methods_content(),
-            SettingsTab::Extensions => self.extensions_content(),
-            SettingsTab::Module(id) => {
-                let guest = (self.tab_guest(id)).filter(|(guest, _)| self.extension_on(guest.id()));
-                return guest.map_or_else(
-                    || Content::List(Vec::new()),
-                    |(guest, tab)| guest.settings_tab(self, tab.id),
-                );
-            }
+            _ => return Vec::new(),
         };
-        Content::List(rows)
+        vec![one]
+    }
+
+    /// The Memory tab's setting of the cache in memory.
+    fn memory_setting(&self) -> Setting {
+        let offered = memory_offered(self.machine_memory);
+        let options = (offered.iter())
+            .map(|&mib| {
+                let text = match mib {
+                    UNLIMITED => key("settings-unlimited"),
+                    1..1024 => size(mib, "settings-mb"),
+                    _ => size(mib / 1024, "settings-gb"),
+                };
+                (text, invocation(APP_CACHE_MEMORY, json!({ "mib": mib })))
+            })
+            .collect();
+        let mib = memory_choice(self.start.tile_memory_mib, self.machine_memory);
+        // Its line stands under every size where Unlimited is offered, so that nothing
+        // moves with the choice.
+        let unlimited = offered.contains(&UNLIMITED).then(|| {
+            if mib != UNLIMITED {
+                return Text::Plain(String::new());
+            }
+            let half = memory_bound(mib, self.machine_memory) as f64 / GIB;
+            // A whole number of GB is said without a decimal.
+            let whole = format!("{half:.1}").ends_with(".0");
+            let places = usize::from(!whole);
+            Text::Message {
+                key: TextKey::message("settings-note-unlimited"),
+                args: vec![("n", format!("{half:.places$}"))],
+            }
+        });
+        let chosen = offered.iter().position(|item| *item == mib);
+        let setting = Setting::from_list(APP_CACHE_MEMORY, "settings-memory", options, chosen);
+        Setting {
+            note: unlimited.map(SettingNote::InSight),
+            ..setting
+        }
     }
 
     /// The rows of the Printing Methods tab: the note, the field that adds a method,

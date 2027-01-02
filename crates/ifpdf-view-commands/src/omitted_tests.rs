@@ -509,6 +509,27 @@ fn frames(marks: &[Mark]) -> Vec<(Space, [[f64; 2]; 4], bool)> {
         .collect()
 }
 
+/// a page shown at an angle keeps its rows in Messages, those of the
+/// upright page with the open one open, and no moment without them. Defects: the rows, or the open one,
+/// known by the angle too.
+#[test]
+fn a_page_at_an_angle_keeps_its_rows() {
+    let mut bench = Bench::new("askew", noted());
+    bench.go(3);
+    bench.run("omitted.show", json!({ "page": 3, "at": 1 }));
+    bench.settle();
+    let upright = bench.messages();
+    assert!(
+        upright.iter().any(|row| row.starts_with(">!")),
+        "{upright:?}"
+    );
+    let tilt = ifpdf_view_document::Tilt::of(30_000).expect("within 45 degrees");
+    (bench.session).look(bench.window, None, |orientation, _| (orientation, tilt));
+    assert_eq!(bench.messages(), upright, "at once");
+    bench.settle();
+    assert_eq!(bench.messages(), upright, "once it is drawn");
+}
+
 /// what the engine left out of the part of the page the window shows, by the window's
 /// document and layers: a row per object in Messages under its last message with our reason and
 /// the fold of the engine's notes, the marks in Pages, in the status line and at the page, the

@@ -21,8 +21,8 @@ use masonry::peniko::Color;
 use tracing::{Span, trace_span};
 
 use crate::surface::{
-    MEASURE, Piece, SELECTION_TINT, crisp_rect, paint_cut_lines, piece_rect, pieces, places_on,
-    seam_lines,
+    MEASURE, Piece, SELECTION_TINT, corners_by, crisp_rect, paint_cut_lines, paint_off_page,
+    piece_rect, pieces, places_on, seam_lines,
 };
 
 /// The gray box's height over its width, and the least room between the page and its edge.
@@ -382,6 +382,16 @@ impl Widget for NavigatorView {
                     .brush_transform(Some(map * Affine::translate(at)))
                     .draw();
             }
+        }
+        // Of a page at an angle what of its box is no page, as in the window.
+        if let Some(askew) = self.drawn.askew {
+            let shown = orientation.affine(askew.tilt.size(askew.sides));
+            let map = Affine::translate(place.rect.origin().to_vec2())
+                * Affine::scale_non_uniform(place.scale[0], place.scale[1])
+                * Affine::new(shown)
+                * Affine::new(askew.tilt.affine(askew.sides));
+            let [width, height] = askew.sides;
+            paint_off_page(painter, &corners_by(map, width, height), ctx.content_box());
         }
         if let Some([r, g, b]) = self.drawn.seams {
             let color = Color::from_rgb8(r, g, b);

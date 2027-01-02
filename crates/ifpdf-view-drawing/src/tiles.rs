@@ -3,13 +3,14 @@
 //! kept in memory by the file's hash, least recently used first, the tiles a window holds pinned;
 //! behind it the disk store.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
-use ifpdf_view_document::Document;
+use ifpdf_view_document::{Document, Tilt};
 
 use crate::colors::{OwnColor, picture_alone};
 use crate::compose::ShownInks;
@@ -196,8 +197,8 @@ impl Default for LineWeight {
 }
 
 /// How a page is drawn: its layers, the filter of its images, the profiles of its CMYK objects,
-/// the weight of its lines, the given profile it is drawn by, the box it is shown by and the objects
-/// left out of it. Part of every tile's key.
+/// the weight of its lines, the given profile it is drawn by, the box it is shown by, the objects left
+/// out of it and the angle it is turned by. Part of every tile's key.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Drawn {
     pub layers: LayerChoice,
@@ -221,6 +222,10 @@ pub struct Drawn {
     /// The objects of the page an extension leaves out; a request with those of another page is
     /// refused.
     pub paints_out: PaintsOut,
+    /// The angle the page is turned by: `Document::tilt` of the document, and a request with another is
+    /// refused. The tiles of a turned page stay in memory: they are neither written to the disk store
+    /// nor looked up there.
+    pub tilt: Tilt,
 }
 
 impl Drawn {
@@ -230,11 +235,12 @@ impl Drawn {
     /// makes of it the first 8 bytes, big-endian, of SHA-256 over that value as 8 bytes big-endian,
     /// then its letter: `I`, `P`, `O`, `C`. Then a weight of lines that is not the default adds `W` and its
     /// number as a byte in the same way, a scaled one its ratio in 16ths as a byte after it, an `output`
-    /// adds `G` and its 32 bytes, `media` adds `M`, and last `paints_out` that is not empty adds `L`
-    /// and the 32 bytes of its names' SHA-256.
+    /// adds `G` and its 32 bytes, `media` adds `M`, `paints_out` that is not empty adds `L`
+    /// and the 32 bytes of its names' SHA-256, and last a `tilt` adds `T` and its thousandths of a
+    /// degree as 4 bytes big-endian.
     /// Stable across processes.
     pub fn options(&self) -> u64 {
-        self.options_by(self.lines)
+        self.options_by(self.lines, self.tilt)
     }
 
     /// The same with nothing left out: how the page is drawn whole.
@@ -246,20 +252,21 @@ impl Drawn {
         }
     }
 
-    /// The options the notes of a page are kept and asked under, whatever its lines' weight: what a page
-    /// leaves out does not depend on it, and a picture finer than the window's pixels has a weight of
-    /// its own at each zoom.
+    /// The options the notes of a page are kept and asked under, whatever its lines' weight and its tilt:
+    /// what a page leaves out does not depend on them, and a picture finer than the window's pixels has
+    /// a weight of its own at each zoom.
     fn noted(&self) -> u64 {
-        self.options_by(LineWeight::default())
+        self.options_by(LineWeight::default(), Tilt::NONE)
     }
 
-    /// [`Drawn::options`] with its lines of the weight `lines`.
-    fn options_by(&self, lines: LineWeight) -> u64 {
+    /// [`Drawn::options`] with its lines of the weight `lines` and the page turned by `tilt`.
+    fn options_by(&self, lines: LineWeight, tilt: Tilt) -> u64 {
         let weight = [b'W', lines.pixels, lines.finer];
         let weight = weight.get(..if lines.scaled() { 3 } else { 2 });
         let output = [b"G".as_slice(), &self.output.unwrap_or_default()].concat();
         let paints_out = [b"L".as_slice(), self.paints_out.digest()].concat();
-        let letters: [(bool, &[u8]); 8] = [
+        let [a, b, c, d] = tilt.thousandths().to_be_bytes();
+        let letters: [(bool, &[u8]); 9] = [
             (self.images == ImageFilter::Off, b"I"),
             (self.profiles == ObjectProfiles::Ignored, b"P"),
             (self.opaque, b"O"),
@@ -268,6 +275,7 @@ impl Drawn {
             (self.output.is_some(), &output),
             (self.media, b"M"),
             (!self.paints_out.is_empty(), &paints_out),
+            (tilt != Tilt::NONE, &[b'T', a, b, c, d]),
         ];
         (letters.into_iter().filter(|(set, _)| *set)).fold(
             self.layers.options(),
@@ -1013,6 +1021,17 @@ impl TileCache {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// The cache a page drawn so has its tiles in: of a turned one memory alone ([`Drawn::tilt`]).
+    pub(crate) fn of(&self, drawn: &Drawn) -> Cow<'_, TileCache> {
+        if drawn.tilt == Tilt::NONE {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(TileCache {
+            store: None,
+            ..self.clone()
+        })
+    }
+
     /// The disk store behind the cache.
     pub fn store(&self) -> Option<&TileStore> {
         self.store.as_ref()
@@ -1055,7 +1074,7 @@ impl TileCache {
     pub fn finest(&self, document: &Document, page: usize, drawn: &Drawn) -> Option<u32> {
         let key = (document.hash(), drawn.options(), page);
         let memory = self.lock().finest.get(&key).copied();
-        let disk = self.store.as_ref().and_then(|store| store.finest_k1(key));
+        let disk = (self.of(drawn).store.as_ref()).and_then(|store| store.finest_k1(key));
         memory.max(disk)
     }
 
@@ -1521,6 +1540,7 @@ pub fn lookup(
     cells: &[(u32, u32)],
     fresh: Option<&HashSet<TileKey>>,
 ) -> Result<Found, DrawError> {
+    let cache = &cache.of(&request.drawn);
     let raster = render.raster(document, request.page, request.ppi)?;
     let hash = document.hash();
     cache.asked_under(document, request.drawn.output);
@@ -1827,6 +1847,7 @@ pub fn render_awaiting(
     cells: &[(u32, u32)],
     awaited: &[(u32, u32)],
 ) -> Result<Drew, DrawError> {
+    let cache = &cache.of(&request.drawn);
     let hash = document.hash();
     let beside = (cache.store()).is_some_and(|store| !store.beside(&hash).is_empty());
     if !beside || awaited.is_empty() || cells.is_empty() {
@@ -2050,6 +2071,7 @@ pub fn render_around(
     cells: &[(u32, u32)],
     share: (usize, u64),
 ) -> Result<AroundCall, DrawError> {
+    let cache = &cache.of(&request.drawn);
     let hash = document.hash();
     let Some(store) = cache.taking(&hash) else {
         return Ok(AroundCall::default());
@@ -2088,6 +2110,7 @@ pub fn render_level(
     cells: &[(u32, u32)],
     share: (usize, u64),
 ) -> Result<AroundCall, DrawError> {
+    let cache = &cache.of(&request.drawn);
     let hash = document.hash();
     let Some(store) = cache.taking(&hash) else {
         return Ok(AroundCall::default());
@@ -2120,6 +2143,7 @@ pub fn render_k1(
     missing: &[(u32, u32)],
     (plates, room): (usize, u64),
 ) -> Result<AroundCall, DrawError> {
+    let cache = &cache.of(&request.drawn);
     let mut done = AroundCall::default();
     let hash = document.hash();
     let Some(store) = cache.taking(&hash) else {
@@ -2177,6 +2201,7 @@ pub fn lacking(
     request: &PlatesRequest,
     cells: &[(u32, u32)],
 ) -> Vec<(u32, u32)> {
+    let cache = &cache.of(&request.drawn);
     let k = cache.ppi_k(request.ppi_key(document.hash()));
     lacking_at(cache, document, request, cells, k, TileStore::has)
 }
@@ -2190,6 +2215,7 @@ pub fn lacking_near(
     request: &PlatesRequest,
     cells: &[(u32, u32)],
 ) -> Vec<(u32, u32)> {
+    let cache = &cache.of(&request.drawn);
     let k = cache.memory_k(request.ppi_key(document.hash()));
     lacking_at(cache, document, request, cells, k, TileStore::known)
 }
@@ -2279,6 +2305,7 @@ pub fn render_map(
     cells: &[(u32, u32)],
     (plates, pin, room): (usize, u64, u64),
 ) -> Result<MapCall, DrawError> {
+    let cache = &cache.of(&request.drawn);
     let hash = document.hash();
     let store = cache.taking(&hash);
     let mut done = MapCall {
@@ -2393,6 +2420,7 @@ pub fn quick_first(
     cells: &[(u32, u32)],
     fresh: Option<&HashSet<TileKey>>,
 ) -> bool {
+    let cache = &cache.of(&request.drawn);
     let hash = document.hash();
     let k = match fresh {
         Some(_) => cache.memory_k(request.ppi_key(hash)),
@@ -3039,6 +3067,7 @@ pub(crate) mod tests {
                         output: None,
                         media: false,
                         paints_out: PaintsOut::default(),
+                        tilt: Tilt::NONE,
                     };
                     seen.push(drawn(1).options());
                     thick.extend([2, 8].map(|pixels| drawn(pixels).options()));
@@ -3115,7 +3144,56 @@ pub(crate) mod tests {
             seen.sort_unstable();
             seen.dedup();
             assert_eq!(seen.len(), 40, "{layers:?}: a key for the paints left out");
+            // so is each angle, and the notes of a page are the same at any.
+            let tilted = |thousandths| Drawn {
+                layers: layers.clone(),
+                tilt: Tilt::of(thousandths).expect("within 45 degrees"),
+                ..Drawn::default()
+            };
+            seen.extend([300, -300].map(|angle| tilted(angle).options()));
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), 42, "{layers:?}: a key for each angle");
+            assert_eq!(tilted(0).options(), layers.options());
+            assert_eq!(tilted(300).noted(), tilted(0).noted());
         }
+        // The document's 32 bytes, two words, three numbers of 4 bytes and the k, to a whole word.
+        assert_eq!(size_of::<super::TileKey>(), 64);
+    }
+
+    /// the tiles of a page shown at an angle are not written to the disk store, by a draw,
+    /// the ring, the level ahead or the map, and a tile that lies there under their key is not taken.
+    #[test]
+    fn a_turned_page_stays_in_memory() {
+        let tilt = Tilt::of(300).expect("within 45 degrees");
+        let one = document(1).tilted(tilt);
+        let folder = std::env::temp_dir().join(format!("ifpdf-view-turned-{}", std::process::id()));
+        std::fs::remove_dir_all(&folder).ok();
+        let store = TileStore::open(&folder, u64::MAX).unwrap();
+        let cache = TileCache::new(u64::MAX, Some(store.clone()));
+        let render = Counting::new(1);
+        let mut request = need(0, 0, 1, 1);
+        request.drawn.tilt = tilt;
+
+        let held = fetch(&cache, &render, &one, &request).unwrap();
+        let room = (1, u64::MAX);
+        render_around(&cache, &render, &one, &request, &[(1, 0)], room).unwrap();
+        render_level(&cache, &render, &one, &request, &[(2, 0)], room).unwrap();
+        let map = (1, u64::MAX, u64::MAX);
+        let map = render_map(&cache, &render, &one, &request, &[(3, 0)], map).unwrap();
+        assert_eq!(map.pinned.len(), 1, "the map's tile is in memory");
+        store.settle();
+        assert_eq!(store.used(), 0, "nothing on disk");
+
+        let notes = cache.notes(&one, 1, &request.drawn).expect("the notes");
+        store.write(Arc::clone(&held[0]), notes, request.ceiling);
+        store.settle();
+        assert!(store.used() > 0);
+        let fresh = TileCache::new(u64::MAX, Some(store.clone()));
+        assert!(quick_first(&fresh, &one, &request, &[(0, 0)], None));
+        let looked = lookup(&fresh, &render, &one, &request, &[(0, 0)], None).unwrap();
+        assert_eq!((looked.0.len(), looked.1), (0, vec![(0, 0)]));
+        std::fs::remove_dir_all(&folder).ok();
     }
 
 

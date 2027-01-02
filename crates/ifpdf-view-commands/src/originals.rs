@@ -112,7 +112,8 @@ impl Session {
         };
         let (page, ppi, region, k) = (reading.page, reading.ppi, reading.region, *k);
         let inks = meter_inks(view);
-        let (document, kept) = (open.document.clone(), open.kept.clone());
+        let document = view.picture_document(&open.document).clone();
+        let kept = open.kept.clone();
         let drawn = view.picture_drawn();
         let spots = census_spots(view.document.and_then(|id| self.info.get(&id)), page);
         let (render, cache) = (Arc::clone(&self.render), self.cache.clone());

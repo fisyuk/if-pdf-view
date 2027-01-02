@@ -3,7 +3,7 @@
 //! View's panels (`panels`) and View's text tables. Each built-in
 //! command here only asks the Window for something.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -25,10 +25,10 @@ pub const RUSSIAN_TEXTS: &str = concat!(
     include_str!("../../ifpdf-program/texts/ru.ftl")
 );
 
+pub use ifpdf_program::{ABOUT, MINIMIZE, QUIT};
+
 /// The ids of the built-in commands.
-pub const QUIT: CommandId = CommandId::new("app.quit");
 pub const NEW_WINDOW: CommandId = CommandId::new("window.new");
-pub const MINIMIZE: CommandId = CommandId::new("window.minimize");
 pub const CLOSE_WINDOW: CommandId = CommandId::new("window.close");
 /// The window of the system with every document in it; [`CLOSE_WINDOW`] closes the one document.
 ///
@@ -58,7 +58,6 @@ pub const WINDOW_FRONT: CommandId = CommandId::new("window.front");
 /// and no menu on Linux ([`Session::offers`](crate::Session::offers)).
 pub(crate) const ARRANGE_SIDE: CommandId = CommandId::new("window.arrange.side");
 pub(crate) const ARRANGE_STACKED: CommandId = CommandId::new("window.arrange.stacked");
-pub const ABOUT: CommandId = CommandId::new("help.about");
 /// The Help window at a page, or at what the window works with.
 pub const HELP_SHOW: CommandId = CommandId::new("help.show");
 /// The Help window at What's New, and at Keyboard Shortcuts: the help's generated pages
@@ -101,103 +100,7 @@ impl Extension for ViewWithout {
         r.leave_out(self.0);
         r.texts(Language::ENGLISH, ENGLISH_TEXTS)?;
         r.texts(Language::RUSSIAN, RUSSIAN_TEXTS)?;
-        r.command(Request {
-            spec: Spec::new(QUIT)
-                .menu(MenuPlace::new(MenuId::Application, 9, 0))
-                .chord(Chord::new(Mods::PRIMARY, Key::Q)),
-            request: |_| Ok(WindowRequest::Quit),
-        })?;
-        r.command(Request {
-            spec: Spec::new(MINIMIZE)
-                .menu(MenuPlace::new(MenuId::Window, 0, 0))
-                .chord(Chord::new(Mods::PRIMARY, Key::M)),
-            request: |window| {
-                window
-                    .map(WindowRequest::Minimize)
-                    .ok_or_else(|| Error::new("command.window").arg("id", MINIMIZE.as_str()))
-            },
-        })?;
-        r.command(Request {
-            spec: Spec::new(NEW_WINDOW)
-                .menu(MenuPlace::new(MenuId::Window, 0, 1))
-                .chord(Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::N)),
-            request: |_| Ok(WindowRequest::NewWindow),
-        })?;
-        r.command(NewTab)?;
-        // Their rows are a submenu, which the Window makes. No MCP tool: a window means nothing
-        // to an MCP client.
-        r.command(Request {
-            spec: Spec::new(ARRANGE_SIDE),
-            request: |window| arrange(window, ARRANGE_SIDE, false),
-        })?;
-        r.command(Request {
-            spec: Spec::new(ARRANGE_STACKED),
-            request: |window| arrange(window, ARRANGE_STACKED, true),
-        })?;
-        r.command(Request {
-            spec: Spec::new(CLOSE_WINDOW)
-                .menu(MenuPlace::new(MenuId::File, 9, 0))
-                .chord(Chord::new(Mods::PRIMARY, Key::W)),
-            request: |window| {
-                window
-                    .map(WindowRequest::Close)
-                    .ok_or_else(|| Error::new("command.window").arg("id", CLOSE_WINDOW.as_str()))
-            },
-        })?;
-        r.command(Request {
-            spec: Spec::new(CLOSE_ALL_TABS)
-                .menu(MenuPlace::new(MenuId::File, 9, 1))
-                .chord(Chord::new(PRIMARY_SHIFT, Key::W)),
-            request: |window| match window {
-                Some(window) => Ok(WindowRequest::CloseAll(window)),
-                None => Err(no_window(CLOSE_ALL_TABS)),
-            },
-        })?;
-        // No MCP tool among them: a window means nothing to an MCP client.
-        r.command(StepTab { back: false })?;
-        r.command(StepTab { back: true })?;
-        crate::session::swap::register(r)?;
-        crate::session::differences::register(r)?;
-        crate::session::panes::register(r)?;
-        r.command(MoveTab)?;
-        r.command(MergeWindows)?;
-        r.command(Request {
-            spec: Spec::new(TAB_CLOSE_OTHERS),
-            request: |window| match window {
-                Some(window) => Ok(WindowRequest::CloseOthers(window)),
-                None => Err(no_window(TAB_CLOSE_OTHERS)),
-            },
-        })?;
-        r.command(BringToFront)?;
-        r.command(Request {
-            spec: Spec::new(ABOUT).menu(MenuPlace::new(MenuId::Application, 0, 1)),
-            request: |_| Ok(WindowRequest::Show(AppWindow::About)),
-        })?;
-        r.command(ShowHelp)?;
-        r.command(Request {
-            spec: Spec::new(HELP_NEWS).menu(MenuPlace::new(MenuId::Help, 0, 1)),
-            request: |window| {
-                Ok(WindowRequest::Help {
-                    window,
-                    page: Some("whats-new".into()),
-                })
-            },
-        })?;
-        r.command(Request {
-            spec: Spec::new(HELP_SHORTCUTS).menu(MenuPlace::new(MenuId::Help, 0, 2)),
-            request: |window| {
-                Ok(WindowRequest::Help {
-                    window,
-                    page: Some("keyboard-shortcuts".into()),
-                })
-            },
-        })?;
-        r.command(ShowSite)?;
-        // Not offered to MCP, since it opens a program.
-        r.command(Request {
-            spec: Spec::new(HELP_LICENSES).menu(MenuPlace::new(MenuId::Help, 3, 0)),
-            request: |window| Ok(WindowRequest::Licenses { window }),
-        })?;
+        application(r)?;
         crate::viewing::register(r)?;
         crate::session::smoothing::register(r)?;
         crate::session::modes::register(r)?;
@@ -208,6 +111,7 @@ impl Extension for ViewWithout {
         crate::inks::register(r)?;
         crate::layers::register(r)?;
         crate::session::object_profiles::register(r)?;
+        crate::session::simulation::register(r)?;
         crate::substrate::register(r)?;
         crate::session::quality::register(r)?;
         // The press's minimum dot, which Highlight Break and Simulate Flexo both read.
@@ -229,6 +133,107 @@ impl Extension for ViewWithout {
         crate::problem::register(r)?;
         crate::panels::register(r)
     }
+}
+
+/// Registers the commands of the application, its windows and its help, the first of View's own.
+pub(crate) fn application(r: &mut Registrar) -> Result<(), Error> {
+    r.command(Request {
+        spec: Spec::new(QUIT)
+            .menu(MenuPlace::new(MenuId::Application, 9, 0))
+            .chord(Chord::new(Mods::PRIMARY, Key::Q)),
+        request: |_| Ok(WindowRequest::Quit),
+    })?;
+    r.command(Request {
+        spec: Spec::new(MINIMIZE)
+            .menu(MenuPlace::new(MenuId::Window, 0, 0))
+            .chord(Chord::new(Mods::PRIMARY, Key::M)),
+        request: |window| {
+            window
+                .map(WindowRequest::Minimize)
+                .ok_or_else(|| Error::new("command.window").arg("id", MINIMIZE.as_str()))
+        },
+    })?;
+    r.command(Request {
+        spec: Spec::new(NEW_WINDOW)
+            .menu(MenuPlace::new(MenuId::Window, 0, 1))
+            .chord(Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::N)),
+        request: |_| Ok(WindowRequest::NewWindow),
+    })?;
+    r.command(NewTab)?;
+    // Their rows are a submenu, which the Window makes. No MCP tool: a window means nothing
+    // to an MCP client.
+    r.command(Request {
+        spec: Spec::new(ARRANGE_SIDE).listed_after(TAB_NEW),
+        request: |window| arrange(window, ARRANGE_SIDE, false),
+    })?;
+    r.command(Request {
+        spec: Spec::new(ARRANGE_STACKED).listed_after(TAB_NEW),
+        request: |window| arrange(window, ARRANGE_STACKED, true),
+    })?;
+    r.command(Request {
+        spec: Spec::new(CLOSE_WINDOW)
+            .menu(MenuPlace::new(MenuId::File, 9, 0))
+            .chord(Chord::new(Mods::PRIMARY, Key::W)),
+        request: |window| {
+            window
+                .map(WindowRequest::Close)
+                .ok_or_else(|| Error::new("command.window").arg("id", CLOSE_WINDOW.as_str()))
+        },
+    })?;
+    r.command(Request {
+        spec: Spec::new(CLOSE_ALL_TABS)
+            .menu(MenuPlace::new(MenuId::File, 9, 1))
+            .chord(Chord::new(PRIMARY_SHIFT, Key::W)),
+        request: |window| match window {
+            Some(window) => Ok(WindowRequest::CloseAll(window)),
+            None => Err(no_window(CLOSE_ALL_TABS)),
+        },
+    })?;
+    // No MCP tool among them: a window means nothing to an MCP client.
+    r.command(StepTab { back: false })?;
+    r.command(StepTab { back: true })?;
+    crate::session::swap::register(r)?;
+    crate::session::differences::register(r)?;
+    crate::session::panes::register(r)?;
+    r.command(MoveTab)?;
+    r.command(MergeWindows)?;
+    r.command(Request {
+        spec: Spec::new(TAB_CLOSE_OTHERS),
+        request: |window| match window {
+            Some(window) => Ok(WindowRequest::CloseOthers(window)),
+            None => Err(no_window(TAB_CLOSE_OTHERS)),
+        },
+    })?;
+    r.command(BringToFront)?;
+    r.command(Request {
+        spec: Spec::new(ABOUT).menu(MenuPlace::new(MenuId::Application, 0, 1)),
+        request: |_| Ok(WindowRequest::Show(AppWindow::About)),
+    })?;
+    r.command(ShowHelp)?;
+    r.command(Request {
+        spec: Spec::new(HELP_NEWS).menu(MenuPlace::new(MenuId::Help, 0, 1)),
+        request: |window| {
+            Ok(WindowRequest::Help {
+                window,
+                page: Some("whats-new".into()),
+            })
+        },
+    })?;
+    r.command(Request {
+        spec: Spec::new(HELP_SHORTCUTS).menu(MenuPlace::new(MenuId::Help, 0, 2)),
+        request: |window| {
+            Ok(WindowRequest::Help {
+                window,
+                page: Some("keyboard-shortcuts".into()),
+            })
+        },
+    })?;
+    r.command(ShowSite)?;
+    // Not offered to MCP, since it opens a program.
+    r.command(Request {
+        spec: Spec::new(HELP_LICENSES).menu(MenuPlace::new(MenuId::Help, 3, 0)),
+        request: |window| Ok(WindowRequest::Licenses { window }),
+    })
 }
 
 /// Refuses the first of `ids` that no built-in extension has (`command.settings`), with what it was
@@ -433,6 +438,10 @@ pub const BUILT_IN: [BuiltIn; 17] = [
 
 /// The name a message is told under where no program has given its own.
 const VIEW: &str = "ifPDF View";
+
+/// The ids of [`BUILT_IN`].
+pub(crate) static BUILT_IN_IDS: LazyLock<[&str; BUILT_IN.len()]> =
+    LazyLock::new(|| BUILT_IN.map(|extension| extension.id));
 
 /// The texts a registrar begins with: no table yet, View's name and the titles of the built-in
 /// extensions. What the program or an extension gives later wins.
@@ -647,7 +656,7 @@ impl Command for MergeWindows {
     type Output = NoOutput;
 
     fn spec(&self) -> Spec {
-        Spec::new(MERGE_WINDOWS).menu(MenuPlace::new(MenuId::Window, 1, 9))
+        Spec::new(MERGE_WINDOWS).menu(MenuPlace::new(MenuId::Window, 1, 10))
     }
 
     fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {

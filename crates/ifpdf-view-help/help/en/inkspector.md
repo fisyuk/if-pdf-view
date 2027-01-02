@@ -23,7 +23,7 @@ words: densitometer, eyedropper, color picker, ink values, separation values, pe
 | Setting | What it does | Range |
 |---|---|---|
 | What to measure | **Points** by clicks, or an area by a rectangle. | **Points**, **Area** |
-| Inkspector Resolution, ppi | The resolution points and areas are read at (on a DXF drawing, areas alone), in {page:settings}; {check:view.coverage} uses it too, with **At Inkspector resolution** on. | 72 to 1200 ppi, 300 at first |
+| Inkspector Resolution, ppi | The resolution points and areas are read at (on a DXF drawing, areas alone), on the **Tools** tab of {page:settings}; {check:view.coverage} uses it too, with **At Inkspector resolution** on. | 72 to 1200 ppi, 300 at first |
 
 ## Good to know
 

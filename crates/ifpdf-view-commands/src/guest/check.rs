@@ -273,7 +273,10 @@ fn shown_box(shape: &Shape, device: [f64; 6]) -> Option<[f64; 4]> {
             [*left, *top],
         ]),
         Shape::Polygon(points) => of(points),
-        Shape::Label { at, .. } | Shape::Number { at, .. } | Shape::Ring { at } => of(&[*at]),
+        Shape::Label { at, .. }
+        | Shape::Number { at, .. }
+        | Shape::Letter { at, .. }
+        | Shape::Ring { at } => of(&[*at]),
         Shape::Frame { corners, .. } => of(corners),
         Shape::Lines(_) | Shape::Band { .. } => None,
     }
@@ -297,6 +300,7 @@ impl Check for GuestCheck {
         let stands = Stands {
             panel: None,
             near: Some(cx.session().zoomed_in(cx.window())),
+            ..Stands::default()
         };
         let rows = match response {
             Some(wire::Response::Contents(rows)) => self.hosted.contents(rows, stands),

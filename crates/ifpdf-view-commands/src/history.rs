@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use ifpdf_view_document::Tilt;
+
+use crate::link::{leaned, swung};
 use crate::view::{Orientation, Zoom};
 
 /// How long a view stands still to count as looked at.
@@ -23,16 +26,40 @@ pub(crate) struct Spot {
     /// The scale the zoom gave: only to tell two spots apart.
     pub scale: f64,
     pub orientation: Orientation,
+    /// The angle the page is shown turned by: written where there is one alone, so that the place of an
+    /// upright page reads as it did before there were angles.
+    #[serde(default, skip_serializing_if = "upright", with = "thousandths")]
+    pub tilt: Tilt,
     /// The page point at the middle of the area, from the crop box's top left (`View::told`); none
     /// without a page size.
     pub center: Option<[f64; 2]>,
+}
+
+fn upright(tilt: &Tilt) -> bool {
+    *tilt == Tilt::NONE
+}
+
+/// An angle as its thousandths of a degree. One past what there is, in a file somebody else wrote, is
+/// none.
+mod thousandths {
+    use ifpdf_view_document::Tilt;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(tilt: &Tilt, to: S) -> Result<S::Ok, S::Error> {
+        to.serialize_i32(tilt.thousandths())
+    }
+
+    pub(super) fn deserialize<'a, D: Deserializer<'a>>(from: D) -> Result<Tilt, D::Error> {
+        Ok(Tilt::of(i32::deserialize(from)?).unwrap_or_default())
+    }
 }
 
 impl Spot {
     /// Whether `other` looks the same to within `pixels` logical pixels. Fit to Window of one
     /// page is one place at every size of the window.
     pub(crate) fn near(&self, other: &Spot, pixels: f64) -> bool {
-        if self.page != other.page || self.orientation != other.orientation {
+        let look = |of: &Spot| (of.page, of.orientation, of.tilt);
+        if look(self) != look(other) {
             return false;
         }
         if self.zoom == Zoom::Fit && other.zoom == Zoom::Fit {
@@ -47,6 +74,19 @@ impl Spot {
                 (None, None) => true,
                 _ => false,
             }
+    }
+
+    /// This place of a view that took `by` before its own orientation, and whose page turned by so many
+    /// thousandths of a degree clockwise: the same artwork seen the same way, turned with the page.
+    pub(crate) fn turned(self, by: Orientation, swing: i32) -> Spot {
+        let (quarter, tilt) = leaned(self.tilt, swing);
+        let swing = tilt.thousandths() - self.tilt.thousandths();
+        Spot {
+            orientation: self.orientation.after(by).after(quarter),
+            tilt,
+            center: self.center.map(|at| swung(at, swing)),
+            ..self
+        }
     }
 }
 
@@ -104,6 +144,15 @@ impl History {
         within
     }
 
+    /// The view was turned or mirrored against the files linked with it:
+    /// each place kept goes with it ([`Spot::turned`]), so that going back to one
+    /// undoes no such turn.
+    pub(crate) fn turn(&mut self, by: Orientation, swing: i32) {
+        for spot in self.behind.iter_mut().chain(&mut self.ahead) {
+            *spot = spot.turned(by, swing);
+        }
+    }
+
     /// As if the view had stood still for long: the next move is a step of its own.
     pub(crate) fn settle(&mut self) {
         self.since = None;
@@ -121,6 +170,7 @@ mod tests {
             zoom: Zoom::Scale(2.0),
             scale: 2.0,
             orientation: Orientation::default(),
+            tilt: Tilt::NONE,
             center: Some([x / 2.0, 100.0]),
         }
     }
@@ -133,6 +183,42 @@ mod tests {
             Some(here)
         })
         .collect()
+    }
+
+    /// the place of an upright page is written as it was before there were
+    /// angles and one written then is read; an angle comes back, one past what there is is none.
+    #[test]
+    fn an_upright_place_is_written_as_before() {
+        /// The fields of a place as they were.
+        #[derive(Serialize)]
+        struct Before {
+            page: usize,
+            zoom: Zoom,
+            scale: f64,
+            orientation: Orientation,
+            center: Option<[f64; 2]>,
+        }
+        let here = at(40.0);
+        let before = serde_json::to_string(&Before {
+            page: here.page,
+            zoom: here.zoom,
+            scale: here.scale,
+            orientation: here.orientation,
+            center: here.center,
+        });
+        let before = before.expect("written");
+        assert_eq!(serde_json::to_string(&here).expect("written"), before);
+        let read = |text: &str| serde_json::from_str::<Spot>(text).expect("read");
+        assert_eq!(read(&before), here);
+
+        let leaning = Spot {
+            tilt: Tilt::of(-300).expect("within 45 degrees"),
+            ..here
+        };
+        let text = serde_json::to_string(&leaning).expect("written");
+        assert_eq!(read(&text), leaning);
+        assert!(!leaning.near(&here, 1.0), "another place");
+        assert_eq!(read(&text.replace("-300", "90000")), here);
     }
 
     /// what is one step, by a clock of the test's own.

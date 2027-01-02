@@ -67,14 +67,12 @@ fn stored_arrangements_merge_and_read_back() {
     ];
     let mut folded = state("test.c");
     folded.folded = true;
-    let stored = Arrangement {
-        layout: PanelLayout {
-            drawer: Some("test.gone".to_string()),
-            side_width: 9000.0,
-            sections: vec![state("test.x"), folded, state("test.a")],
-            ..PanelLayout::defaults(&[])
-        },
-        ..Arrangement::defaults(&[])
+    let mut stored = Arrangement::defaults(&[]);
+    stored.layout = PanelLayout {
+        drawer: Some("test.gone".to_string()),
+        side_width: 9000.0,
+        sections: vec![state("test.x"), folded, state("test.a")],
+        ..PanelLayout::defaults(&[])
     };
     let merged = stored.merge(&panels);
     assert_eq!(
@@ -82,12 +80,10 @@ fn stored_arrangements_merge_and_read_back() {
         ["test.x", "test.b", "test.c", "test.a"],
         "a new section stands before the one registered after it"
     );
-    let last = Arrangement {
-        layout: PanelLayout {
-            sections: vec![state("test.x"), state("test.b"), state("test.a")],
-            ..PanelLayout::defaults(&[])
-        },
-        ..Arrangement::defaults(&[])
+    let mut last = Arrangement::defaults(&[]);
+    last.layout = PanelLayout {
+        sections: vec![state("test.x"), state("test.b"), state("test.a")],
+        ..PanelLayout::defaults(&[])
     };
     assert_eq!(
         ids(&last.merge(&panels).layout.sections),
@@ -225,10 +221,12 @@ fn a_store_that_names_the_tools_that_left_is_read() {
 }
 
 /// a form as a build from before the layout was a type of
-/// its own wrote it: read and written it is the same text, key for key, and has no new key.
+/// its own wrote it: read and written it has the same keys with the same values and no new one, in
+/// whatever order. And one with the keys of the application that the first, at their defaults, does
+/// not have.
 #[test]
 fn the_stored_form_is_written_as_before() {
-    let stored = r#"{
+    let bare = r#"{
   "version": 1,
   "toolbar": false,
   "side": true,
@@ -262,8 +260,60 @@ fn the_stored_form_is_written_as_before() {
   "choices_only_all": true,
   "modes_parted": true
 }"#;
-    let read = Arrangement::from_json(stored).expect("it reads");
-    assert_eq!(read.to_json(), stored);
+    let chosen = r#"{
+  "version": 1,
+  "toolbar": true,
+  "side": false,
+  "drawer": null,
+  "drawer_width": 240.0,
+  "side_width": 280.0,
+  "sections": [],
+  "arrangements": {
+    "test.work": {
+      "side": true,
+      "drawer": "test.list",
+      "drawer_width": 250.0,
+      "side_width": 290.0,
+      "sections": [],
+      "column_width": 400.0,
+      "chosen": {
+        "test.list": true
+      }
+    }
+  },
+  "keep_logs": false,
+  "checks": "manual",
+  "help_text": 150,
+  "extension_settings": {
+    "test.shop": {
+      "size": 7
+    }
+  },
+  "extensions": {
+    "test.shop": false
+  },
+  "key_set": "4",
+  "key_sets": [
+    {
+      "id": "4",
+      "keys": [
+        {
+          "command": "view.mirror",
+          "keys": "F4"
+        }
+      ],
+      "name": "Night"
+    }
+  ],
+  "choices_only": true,
+  "choices_only_all": true,
+  "modes_parted": true
+}"#;
+    for stored in [bare, chosen] {
+        let read = Arrangement::from_json(stored).expect("it reads");
+        let value = |text: &str| serde_json::from_str::<Value>(text).expect("it is JSON");
+        assert_eq!(value(&read.to_json()), value(stored));
+    }
 }
 
 

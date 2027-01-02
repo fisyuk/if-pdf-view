@@ -144,6 +144,46 @@ pub struct LengthField {
     pub key: String,
 }
 
+/// One of [`Content::Controls`]; its label is for a screen reader.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Control {
+    /// As [`Content::Pick`].
+    Pick {
+        label: Text,
+        options: Vec<PickOption>,
+        chosen: usize,
+    },
+    /// A number field: Enter, the focus leaving with a typed text, or a command of the person's, which
+    /// comes after it, runs `run` with the number at `key`, or with the text there where that is no number the field takes, and the person is told why.
+    Number {
+        label: Text,
+        /// A word drawn before the field, which no screen reader hears.
+        before: Option<Text>,
+        value: NumberShown,
+        unit: Text,
+        decimals: u8,
+        range: Option<[f64; 2]>,
+        length: Option<LengthField>,
+        run: Invocation,
+        key: String,
+    },
+    /// Any words, typed or taken from a list, as [`Content::Entry`] has them; a free text without `rows`.
+    Words {
+        label: Text,
+        value: Text,
+        rows: Vec<Vec<EntryRow>>,
+        run: Invocation,
+        key: String,
+    },
+}
+
+/// What the field of a [`Control::Number`] shows: a number, or a text as it was typed.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NumberShown {
+    Number(f64),
+    Text(String),
+}
+
 /// The width of a `Content::Entry` that is `wide`, a note's.
 pub const NOTE_FIELD: f64 = 250.0;
 
@@ -313,6 +353,18 @@ pub enum Fact {
     },
 }
 
+/// How high the head and the foot of a [`Content::Parts`] are, and when they go to their top.
+///
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ends {
+    /// View's, of Objects: a head without a limit and a foot never low; the foot goes to its top with
+    /// another first item, for there the facts of another row begin.
+    Facts,
+    /// A program's: each as high as its content, the head at most half of the column and the foot at
+    /// most half of what it leaves. They go to their top with another count alone.
+    Given,
+}
+
 /// A node of a tree of a panel.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TreeNode {
@@ -351,8 +403,25 @@ pub enum Content {
         enabled: bool,
         tip: Option<Text>,
     },
-    /// A field bound to the setting `key` of `run`: Enter, or the focus leaving with a typed text,
-    /// runs it with the new value, a number where `run` holds one (left with no number, nothing);
+    /// The main button of a program's panel, one to a panel: a [`Content::Button`] in another look, as
+    /// wide as the panel's content, or as its words beside a [`Content::Button`] in a [`Content::Line`],
+    /// which keeps the focus as it goes off and on.
+    MainButton {
+        label: Text,
+        run: Invocation,
+        enabled: bool,
+        tip: Option<Text>,
+    },
+    /// In a row: its name, and under it a line that says more, each cut with "…".
+    TwoLines {
+        name: Text,
+        more: Option<Text>,
+    },
+    /// Controls that belong together, on one line where they fit whole, else one under another.
+    ///
+    Controls(Vec<Control>),
+    /// A field bound to the setting `key` of `run`: Enter, the focus leaving with a typed text, or a
+    /// command of the person's, which comes after it, runs it with the new value, a number where `run` holds one (left with no number, nothing);
     /// Escape shows `value` again.
     Field {
         label: Text,
@@ -362,8 +431,8 @@ pub enum Content {
     },
     /// A field of a text of several lines bound to the setting `key` of `run`, under its
     /// label and as wide as its place, three lines high to eight by its text, then scrolled. Enter
-    /// makes a new line; the focus leaving with a changed text, or Enter with Command, on Windows and
-    /// Linux with Ctrl, runs `run` with the text as typed; Escape shows `value` again. Another `value`
+    /// makes a new line; the focus leaving with a changed text, a command of the person's, which comes
+    /// after it, or Enter with Command, on Windows and Linux with Ctrl, runs `run` with the text as typed; Escape shows `value` again. Another `value`
     /// alone, in `run` too, is set in place: a text being typed stays, and the new value shows when its
     /// edit ends. With `focus` it takes the focus once, in the refresh that first gives it.
     ///
@@ -376,11 +445,13 @@ pub enum Content {
     },
     List(Vec<Content>),
     /// A drawer in three lists: `items` scroll between `head` and `foot`, which keep their
-    /// places; the foot scrolls in itself where it has no room. View's own alone, the whole of a drawer.
+    /// places and scroll in themselves where they have no room. The whole of a drawer: View's own, or a
+    /// program's by `kinds::Pinned`, and `ends` says whose rule holds.
     Parts {
         head: Vec<Content>,
         items: Vec<Content>,
         foot: Vec<Content>,
+        ends: Ends,
     },
     /// A picture an extension draws, set in place as the
     /// navigator is; what the person does with it goes to the extension's attendant.
@@ -608,8 +679,8 @@ pub enum Content {
     /// near the right edge, `unit` after it; with `tip`, a small (i) after the label shows it on
     /// hover. The field takes digits with at most `decimals` after a point or a comma, either side
     /// of it may be empty (`.4`); with `length`, a length as [`Takes::Length`] says. Enter, the
-    /// focus leaving with a typed text and a chord taken from the field run `run` with the number
-    /// at `key`, a whole one as an integer; Escape drops the text. It shows the value in
+    /// focus leaving with a typed text and a command of the person's, which comes after it, run `run`
+    /// with the number at `key`, a whole one as an integer; Escape drops the text. It shows the value in
     /// effect again at each. Not `enabled`: it shows its value, takes no focus and runs nothing.
     Amount {
         label: Text,
@@ -633,8 +704,8 @@ pub enum Content {
     },
     /// A number among a row's items: a field at least 44 wide
     /// showing `value`, `unit` after it; `label` is its accessible name. Enter, the focus leaving
-    /// with a typed text and a chord taken from the field run `run` with the trimmed words at `key`,
-    /// unless they are empty or `value`: what a number is, the command says; Escape drops the text.
+    /// with a typed text and a command of the person's, which comes after it, run `run` with the trimmed
+    /// words at `key`, unless they are empty or `value`: what a number is, the command says; Escape drops the text.
     /// It shows `value` again as an [`Content::Amount`]'s field does. In a row it takes the free
     /// width.
     Count {
@@ -681,8 +752,8 @@ pub enum Content {
     /// The toolbar's zoom field, 104 wide, for a tool, 68 for
     /// [`Takes::Angle`]. `value` is
     /// what is in effect ("Free", "1.20 mm", a name); where it is empty the field shows `label` in
-    /// gray. Enter, the focus leaving with a typed text and a chord taken from the field run `run`
-    /// with what was typed at `key`, unless it is `value` or is not what the field `takes`; Escape
+    /// gray. Enter, the focus leaving with a typed text and a command of the person's, which comes after
+    /// it, run `run` with what was typed at `key`, unless it is `value` or is not what the field `takes`; Escape
     /// and a press on the chevron drop the text; each shows `value` again. The chevron,
     /// named `list`, opens the rows, a line between two groups; a row runs its own. With no rows,
     /// no chevron. `tabs` stand last in the list: a line, their places, the chosen one's rows.
@@ -869,7 +940,9 @@ impl Content {
     fn rows<'a>(&'a mut self, out: &mut Vec<&'a mut Content>) {
         match self {
             Content::List(items) => items.iter_mut().for_each(|item| item.rows(out)),
-            Content::Parts { head, items, foot } => {
+            Content::Parts {
+                head, items, foot, ..
+            } => {
                 let all = head.iter_mut().chain(items).chain(foot);
                 all.for_each(|item| item.rows(out));
             }

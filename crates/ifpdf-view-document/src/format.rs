@@ -13,7 +13,7 @@ use sha2::{Digest as _, Sha256};
 
 use crate::info::{Data, DefSource, FileData, InkData, InkDefData, MetadataData, Pages, Report};
 use crate::inks::PROCESS;
-use crate::{Claims, Document, FileInfo, FileValues, Layers, Screens, info};
+use crate::{Claims, Document, FileInfo, FileValues, Layers, Screens, Tilt, info};
 
 /// A file open by a format's reader. What it says of the file is checked before a document is
 /// made of it: one page at least, the inks of a page distinct places in [`FormatFile::inks`].
@@ -28,12 +28,20 @@ pub trait FormatFile: Send + Sync {
     fn at_once(&self) -> usize {
         1
     }
-    /// The plates of `region` (left, top, right, bottom, pixels) of `page` (from 1) at `ppi`: one
-    /// for each of the page's inks, in their order there, row by row.
+    /// Whether its reader draws a page at any angle; else [`FormatFile::draw`] is asked for upright
+    /// pages alone.
+    fn turns(&self) -> bool {
+        false
+    }
+    /// The plates of `region` (left, top, right, bottom, pixels) of `page` (from 1), turned by `tilt`,
+    /// at `ppi`: one for each of the page's inks, in their order there, row by row. The region is in
+    /// the raster of the box about the turned page ([`Tilt::size`], [`Tilt::affine`]), which stands on
+    /// its top row.
     fn draw(
         &self,
         page: usize,
         ppi: u32,
+        tilt: Tilt,
         region: [u32; 4],
         cancel: &Cancel,
     ) -> Result<Vec<Vec<u8>>, FormatError>;

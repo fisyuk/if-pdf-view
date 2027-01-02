@@ -604,10 +604,8 @@ fn the_work_at_rest_starts_by_itself() {
         let mut seen = bench.woken.load(Ordering::SeqCst);
         let mut polled = false;
         // As the window's loop: a poll at a job's result or at `wake_at`, and none else; the
-        // engine answers the view's calls only after the rest. The loop holds the instant it was
-        // told, for `wake_at` names one only while it is ahead. A rest that ends between the poll
-        // and the question is neither seen by the poll nor named after it: the loop holds that
-        // instant too, which the window's loop does not.
+        // engine answers the view's calls only after the rest. A rest that ends between the poll and
+        // the question is named after it.
         let mut held: Option<Instant> = None;
         while !(map && (ring || around == Around::Off)) {
             let woken = bench.woken.load(Ordering::SeqCst);
@@ -625,13 +623,7 @@ fn the_work_at_rest_starts_by_itself() {
                 held = held.filter(|_| !due);
                 bench.session.poll(&bench.jobs);
                 let wake = bench.session.wake_at();
-                // Read once `wake_at` has answered: read before it, the gap stays.
-                let now = Instant::now();
-                let missed = bench
-                    .session
-                    .session_rest()
-                    .filter(|at| *at > began && *at <= now);
-                held = [held, wake, missed].into_iter().flatten().min();
+                held = [held, wake].into_iter().flatten().min();
             }
             if moved.elapsed() > rest + Duration::from_millis(30) {
                 stub.open_all();
@@ -656,6 +648,21 @@ fn the_work_at_rest_starts_by_itself() {
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+/// a rest over since the last poll wakes for the map.
+#[test]
+fn a_rest_over_since_the_last_poll_wakes_for_the_map() {
+    let (mut bench, stub, _folder) = map_bench("rest-over-map");
+    // The sharp pass first: it too waits for the rest.
+    bench.session.set_rest(Duration::ZERO);
+    bench.drain(&stub);
+    bench.session.set_rest(Duration::from_secs(3600));
+    bench.session.set_map(true);
+    let begun = |session: &crate::Session| session.running.iter().any(|job| job.kind == Kind::Map);
+    crate::session::tests::a_rest_unseen_wakes(&mut bench.session, &bench.jobs, begun);
+    bench.session.set_map(false);
+    bench.drain(&stub);
 }
 
 /// while another copy of the program has the cache's folder nothing is drawn ahead for it: no

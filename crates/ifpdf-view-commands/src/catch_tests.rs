@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use ifpdf_view_document::Tilt;
 use ifpdf_view_document::testing::{EDGES_PAGE, EDGES_PANEL, EDGES_X, edges_pdf};
 use ifpdf_view_qc::{BUDGET, LATE_BUDGET};
 use serde_json::json;
@@ -315,4 +316,29 @@ fn a_late_catch() {
     assert!(!asks(&bench, after(15)), "after a redraw");
     assert!(asks(&bench, after(30)));
     assert!(!asks(&bench, after(31)), "16 ms after the last fill");
+}
+
+/// the answer held for a place of the screen is of the angle it was
+/// asked at; after a step of the angle it is asked anew. Defect: the edge caught where it was.
+#[test]
+fn a_step_of_the_angle_asks_again() {
+    let folder = Folder::new("late-catch-askew");
+    let mut bench = opened(&folder, &edges_pdf());
+    let lean = |bench: &mut Bench, thousandths: i32| {
+        let tilt = Tilt::of(thousandths).expect("within 45 degrees");
+        (bench.session).look(bench.window, None, |orientation, _| (orientation, tilt));
+        settle(bench);
+    };
+    lean(&mut bench, 1_000);
+    bench.session.set_catch_work(0, LATE_BUDGET);
+    let [x, y] = shown(&bench, EDGES_X);
+    let at = [x + 1.7, y + 4.0 * pixel(&bench)];
+    lines(&bench, Frame, at);
+    comes(&mut bench);
+    let (first, open) = lines(&bench, Kept, at);
+    assert!(first.is_some() && !open);
+    assert_eq!(lines(&bench, Later, at), (first, true), "held");
+
+    lean(&mut bench, 1_500);
+    assert_eq!(lines(&bench, Later, at), (None, true), "asked anew");
 }

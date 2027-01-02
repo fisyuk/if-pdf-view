@@ -231,7 +231,7 @@ impl Session {
         let part = Part {
             render: Arc::clone(&self.render),
             cache: self.cache.clone(),
-            document: open.document.clone(),
+            document: view.picture_document(&open.document).clone(),
             kept: open.kept.clone(),
             page: view.page(),
             drawn: view.drawn(),

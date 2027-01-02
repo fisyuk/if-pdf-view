@@ -820,7 +820,8 @@ impl ZoneJob {
                     after,
                 );
                 if let Some(marks) = &mut room.marks {
-                    marks.add(more_in(before, after), [at_x, at_y]);
+                    let more = before.abs_diff(after);
+                    marks.add_common(more_in(before, after), [at_x, at_y], more);
                 }
             }
         }

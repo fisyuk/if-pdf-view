@@ -1,0 +1,7 @@
+# The Settings window on the tab Toolbar: the two lists and the buttons under them.
+sample label
+window 640 400
+run app.settings {"tab":"toolbar"}
+crop settings
+alt en The Toolbar tab of the Settings window: the lists “On the toolbar” and “Not on the toolbar”, under them Add Divider, Add Space and Restore Toolbar.
+alt ru Вкладка «Панель инструментов»: списки «На панели инструментов» и «Не на панели инструментов», под ними кнопки черты, промежутка и возврата.

@@ -344,6 +344,7 @@ pub fn finer(
     (ceiling, rough): (u8, bool),
     (cells, most): (&[(u32, u32)], usize),
 ) -> Result<(Vec<Finer>, usize), DrawError> {
+    let cache = &cache.of(drawn);
     let of = (document.hash(), drawn.options(), page);
     let mut held: BTreeMap<u32, Cells> = BTreeMap::new();
     let last = u64::from(ppi) * u64::from(FINER_RATIO) * 101 / 100;

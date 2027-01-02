@@ -9,7 +9,7 @@ use ifpdf_view_commands::jobs::Jobs;
 use ifpdf_view_commands::{
     AbsentRow, Availability, Chord, HELP_COPY, HELP_SELECT_ALL, HelpTextStep, INKS, Key, Language,
     MAGNIFIER, Mods, Offer, Platform, Registrar, RunContext, Session, Shortcuts, TAPE, Text,
-    TextKey, Unavailable, ViewExtension, ZOOM_IN,
+    TextKey, Unavailable, ViewExtension, ZOOM_IN, standard_shortcuts,
 };
 use ifpdf_view_extension as wire;
 use ifpdf_view_help::site::{self, Drawn, Pictures, Stamp};
@@ -31,7 +31,7 @@ fn registrar() -> Registrar {
 
 /// Standard's keys of what `offer` lists, for a context of a test.
 fn standard(registrar: &Registrar, offer: &Offer, platform: Platform) -> &'static Shortcuts {
-    Box::leak(Box::new(Shortcuts::standard(registrar, offer, platform)))
+    Box::leak(Box::new(standard_shortcuts(registrar, offer, platform)))
 }
 
 fn cx(registrar: &Registrar, language: Language, platform: Platform) -> Context<'_> {

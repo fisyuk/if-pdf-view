@@ -390,6 +390,124 @@ fn a_sheet_and_a_pdf_of_the_same_page_show_the_same() {
     );
 }
 
+/// a reader that says `turns` is told the angle, and by the formulas
+/// of `Request::Draw` its page lies where the PDF of the same rectangles does. With one that does not
+/// the command is not available and its page stays upright.
+#[test]
+fn a_reader_turns_its_page() {
+    /// The page of `rects` by the crate's words alone: each pixel's middle, taken back to the page.
+    fn drawn(rects: Rects, ink: u32, ppi: u32, region: [u32; 4], turn: f64) -> Vec<u8> {
+        let (s, c) = turn.to_radians().sin_cos();
+        let [w, h] = SIZE.map(f64::from);
+        let (left, top) = ((h * s).max(0.0), (-w * s).max(0.0));
+        let [x0, y0, x1, y1] = region;
+        let sample = |x: u32, y: u32| {
+            let [x, y] = [x, y].map(|v| (f64::from(v) + 0.5) * 72.0 / f64::from(ppi));
+            let (x, y) = (x - left, y - top);
+            let (x, y) = (x * c + y * s, y * c - x * s);
+            let over = rects.iter().rev().find(|(of, _, [l, t, r, b])| {
+                let [l, t, r, b] = [l, t, r, b].map(|v| f64::from(*v));
+                *of == ink as usize && (l..r).contains(&x) && (t..b).contains(&y)
+            });
+            over.map_or(0, |(_, tint, _)| *tint)
+        };
+        (y0..y1)
+            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+            .map(|(x, y)| sample(x, y))
+            .collect()
+    }
+
+    let asked: Arc<Mutex<Vec<f64>>> = Arc::default();
+    for (turns, degrees) in [(true, 10.0), (true, -30.0), (false, 10.0)] {
+        let asked = Arc::clone(&asked);
+        asked.lock().unwrap().clear();
+        let make: GuestMaker = {
+            let asked = Arc::clone(&asked);
+            Arc::new(move || {
+                let (mut reader, asked) = (sheet::Reader::default(), Arc::clone(&asked));
+                Box::new(Reads {
+                    format: wire::FormatDecl {
+                        turns,
+                        ..sheet::declaration()
+                    },
+                    read: Box::new(move |reach, request| {
+                        let wire::Request::Draw {
+                            page,
+                            ppi,
+                            region,
+                            turn,
+                            ..
+                        } = request
+                        else {
+                            return reader.answer(reach, request).expect("about a format");
+                        };
+                        asked.lock().unwrap().push(*turn);
+                        let inks: &[u32] = if *page == 1 { &[0, 1] } else { &[1] };
+                        for ink in inks {
+                            let plate = drawn(PAGES[page - 1], *ink, *ppi, *region, *turn);
+                            reach.plate(*ink, plate)?;
+                        }
+                        Ok(wire::Response::Done)
+                    }),
+                })
+            })
+        };
+        let mut bench = Bench::new("turned", make);
+        let (of_sheet, of_pdf) = (bench.window, bench.window());
+        bench.open(of_sheet, "turned.sheet", &sheet_file());
+        bench.open(of_pdf, "turned.pdf", &pdf_file());
+        bench.settle();
+        let can = |bench: &Bench, window| bench.session.command_available(window, "view.turn.to");
+        assert_eq!(
+            [of_sheet, of_pdf].map(|window| can(&bench, window)),
+            [turns, true]
+        );
+        for window in [of_sheet, of_pdf] {
+            bench.session.set_zoom(window, Zoom::Pixels(72.0), None);
+            bench.run(window, "view.turn.to", json!({ "degrees": degrees }));
+        }
+        bench.settle();
+        let view = |window| bench.session.view(window).expect("the window");
+        let asked = asked.lock().unwrap();
+        if !turns {
+            assert!(asked.iter().all(|turn| *turn == 0.0), "{asked:?}");
+            assert_eq!(view(of_sheet).page_size(), Some(SIZE.map(f64::from)));
+            continue;
+        }
+        assert!(asked.contains(&degrees), "{asked:?}");
+        assert_eq!(view(of_sheet).page_size(), view(of_pdf).page_size());
+        let (s, c) = degrees.to_radians().sin_cos();
+        let [w, h] = SIZE.map(f64::from);
+        let (a, b) = (bench.tiles(of_sheet), bench.tiles(of_pdf));
+        assert_eq!(a.len(), b.len());
+        let mut inked = 0;
+        for (a, b) in a.iter().zip(&b) {
+            assert_eq!(a.region, b.region);
+            for (one, other) in a.plates.iter().zip(&b.plates) {
+                assert_eq!(one.name, other.name);
+                for (at, (one_v, other_v)) in one.samples.iter().zip(&other.samples).enumerate() {
+                    let at = at as u32;
+                    let x = f64::from(a.region.x + at % a.region.width) + 0.5;
+                    let y = f64::from(a.region.y + at / a.region.width) + 0.5;
+                    inked += usize::from(*one_v > 0);
+                    if one_v == other_v {
+                        continue;
+                    }
+                    // The PDF's page stands up to a pixel lower, and its edges are smooth.
+                    let (x, y) = (x - (h * s).max(0.0), y - (-w * s).max(0.0));
+                    let at = [x * c + y * s, y * c - x * s];
+                    let near = PAGES[0].iter().any(|(_, _, [l, t, r, b])| {
+                        let off = |v: f64, edge: &u32| (v - f64::from(*edge)).abs() <= 2.0;
+                        off(at[0], l) || off(at[0], r) || off(at[1], t) || off(at[1], b)
+                    });
+                    assert!(near, "{}: {one_v} and {other_v} at {at:?}", one.name);
+                }
+            }
+        }
+        assert!(inked > 10_000, "the rectangles are drawn: {inked}");
+    }
+}
+
 /// The tiles' plates are the same, name, equivalent and samples, but within a pixel of an edge of
 /// the page's rectangles.
 fn same_tiles(a: &[Arc<Tile>], b: &[Arc<Tile>], page: usize, what: &str) {
@@ -502,6 +620,7 @@ fn a_hostile_reader_breaks_its_file_alone() {
                     extensions: vec!["hostile".to_string()],
                     starts: Vec::new(),
                     gives: wire::Gives::Pages,
+                    turns: false,
                 },
                 read: Box::new(move |reach, request| {
                     let hostile = hostile.as_ref().expect("a reader made for a file");
@@ -1585,6 +1704,7 @@ fn a_format_that_leads_nowhere_is_refused() {
                     lines: false,
                 },
             },
+            turns: false,
         };
         let formats: Vec<_> = formats.iter().enumerate().map(decl).collect();
         let make: GuestMaker = Arc::new(move || Box::new(Declares(formats.clone())));

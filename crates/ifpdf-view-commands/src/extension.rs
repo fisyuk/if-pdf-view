@@ -8,11 +8,12 @@ use std::sync::Arc;
 
 pub use ifpdf_program::Invocation;
 pub use ifpdf_program::content::{
-    Content, EntryRow, EntryTab, EntryTabs, Fact, Graph, GraphLine, GraphMark, Hover, Lead,
-    LengthField, NOTE_FIELD, Own, PaletteGroup, PaletteItem, PickOption, SettingNote, Stands,
-    Takes, Text, TreeItem, TreeNode,
+    Content, Control, Ends, EntryRow, EntryTab, EntryTabs, Fact, Graph, GraphLine, GraphMark,
+    Hover, Lead, LengthField, NOTE_FIELD, NumberShown, Own, PaletteGroup, PaletteItem, PickOption,
+    SettingNote, Stands, Takes, Text, TreeItem, TreeNode,
 };
 pub use ifpdf_program::input::{Button, KeyEvent};
+pub use ifpdf_program::panels::{PanelContext, PanelMeaning, PanelPlace, PanelSpec};
 pub use ifpdf_view_extension::Lines;
 use ifpdf_view_extension::{Level, Place, PlacePoint};
 use serde_json::Value;
@@ -441,6 +442,14 @@ pub enum Shape {
         at: [f64; 2],
         n: u16,
     },
+    /// The letter of a point linked files are aligned by: a disk as [`Shape::Number`]'s with
+    /// `letter` in white; white with the letter in its color while the point is not `whole`. Not of the
+    /// interface.
+    Letter {
+        at: [f64; 2],
+        letter: Text,
+        whole: bool,
+    },
     /// A band over the whole view: through `from` and
     /// `to` two lines at `angle` degrees on the surface, counterclockwise from the level, 0 up to
     /// 180 (90 upright), from edge to edge, both outside the band; outside them the page faded
@@ -529,34 +538,6 @@ impl<'a> PanelView<'a> {
     }
 }
 
-/// Where a panel stands: a section of the side panel, or a drawer on the left whose button on
-/// the strip shows the icon, or a tab of the column ([`Session::column`]); or in a drawer of View's.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PanelPlace {
-    Side,
-    Drawer(Icon),
-    /// In the drawer Objects, in place of its list of Structure: a built-in or a module's guest's alone,
-    /// one in the program ([`ifpdf_view_extension::PanelPlace::Structure`]).
-    Structure,
-}
-
-
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PanelContext {
-    /// While this tool is the window's current tool.
-    Tool(&'static str),
-    /// While the panel's guest answers that it is offered
-    /// ([`ifpdf_view_extension::Request::Offered`]).
-    Asked,
-    /// On a tab Differences and on the tabs of its two files.
-    Compared,
-    /// Where the document is a drawing of lines an extension makes: it keeps its layers in a section
-    /// of their own.
-    Drawing,
-}
-
 /// What holds in a window for its panels' contexts.
 #[derive(Clone, Copy)]
 pub struct Holding<'a> {
@@ -577,148 +558,36 @@ impl<'a> Holding<'a> {
             unasked: false,
         }
     }
-}
 
-/// What a panel is: its id (the form of a command id), its place and the contexts it shows in
-/// (none: every context). Its title is the message `panel-<id, '.' replaced by '-'>`.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PanelSpec {
-    pub id: &'static str,
-    pub place: PanelPlace,
-    pub contexts: Vec<PanelContext>,
-    /// The section or the drawer has a full mode beside its short one (`window.section.full`).
-    pub full_mode: bool,
-    /// A drawer shown only while the setting Show Debug Panel is on;
-    /// no effect on a section.
-    pub debug_only: bool,
-    /// The section's header has a button before its ×, Show in Its Own Window, running this
-    /// command.
-    pub window: Option<&'static str>,
-    /// A drawer the person works in for a while: an arrangement by name it belongs to has the column
-    /// ([`Session::column`]).
-    pub work: bool,
-    /// The message with the one word its tab has; none, its title.
-    pub word: Option<&'static str>,
-    /// It is read in a wide column.
-    pub wide: bool,
-}
-
-impl PanelSpec {
-    /// A section of the side panel, shown in every context.
-    pub fn side(id: &'static str) -> PanelSpec {
-        PanelSpec {
-            id,
-            place: PanelPlace::Side,
-            contexts: Vec::new(),
-            full_mode: false,
-            debug_only: false,
-            window: None,
-            work: false,
-            word: None,
-            wide: false,
-        }
-    }
-
-    /// A drawer whose strip button shows `icon`, shown in every context.
-    pub fn drawer(id: &'static str, icon: Icon) -> PanelSpec {
-        PanelSpec {
-            id,
-            place: PanelPlace::Drawer(icon),
-            contexts: Vec::new(),
-            full_mode: false,
-            debug_only: false,
-            window: None,
-            work: false,
-            word: None,
-            wide: false,
-        }
-    }
-
-    /// The section or the drawer has a full mode, switched by `window.section.full`.
-    pub fn with_full_mode(mut self) -> PanelSpec {
-        self.full_mode = true;
-        self
-    }
-
-    /// The section's header gains Show in Its Own Window, running `command`.
-    ///
-    pub fn with_window(mut self, command: &'static str) -> PanelSpec {
-        self.window = Some(command);
-        self
-    }
-
-    /// The drawer is one to work in ([`PanelSpec::work`]).
-    pub fn worked_in(mut self) -> PanelSpec {
-        self.work = true;
-        self
-    }
-
-    /// The drawer's tab has the message `word` in place of its title.
-    pub fn with_word(mut self, word: &'static str) -> PanelSpec {
-        self.word = Some(word);
-        self
-    }
-
-    /// The drawer is read in a wide column.
-    pub fn read_wide(mut self) -> PanelSpec {
-        self.wide = true;
-        self
-    }
-
-    /// The drawer shows only while the setting Show Debug Panel is on.
-    pub fn debug_only(mut self) -> PanelSpec {
-        self.debug_only = true;
-        self
-    }
-
-    /// The panel shows in `context` too; repeatable.
-    pub fn when(mut self, context: PanelContext) -> PanelSpec {
-        self.contexts.push(context);
-        self
-    }
-
-    /// The panel shows in what holds: it names no context, or one of its contexts holds. Its guest
+    /// The panel `spec` shows in this: it names no context, or one of its contexts holds. Its guest
     /// is asked at an [`PanelContext::Asked`] alone.
-    pub fn holds(&self, holding: Holding<'_>) -> bool {
+    #[doc(hidden)]
+    pub fn shows(self, spec: &PanelSpec) -> bool {
         // On the tab Differences there are View's own alone.
-        let off = (holding.asks).is_some_and(|(session, window)| {
-            session.is_differences(window) && session.of_another(self.id)
+        let off = (self.asks).is_some_and(|(session, window)| {
+            session.is_differences(window) && session.of_another(spec.id)
         });
         if off {
             return false;
         }
-        self.contexts.is_empty()
-            || self.contexts.iter().any(|context| match context {
-                PanelContext::Tool(id) => *id == holding.tool,
+        spec.contexts.is_empty()
+            || spec.contexts.iter().any(|context| match context {
+                PanelContext::Tool(id) => *id == self.tool,
                 PanelContext::Asked => {
-                    (holding.asks).is_some_and(|(session, window)| match holding.unasked {
-                        true => session.guest_runs(self.id),
-                        false => session.guest_offers(window, self.id),
+                    (self.asks).is_some_and(|(session, window)| match self.unasked {
+                        true => session.guest_runs(spec.id),
+                        false => session.guest_offers(window, spec.id),
                     })
                 }
                 PanelContext::Compared => {
-                    (holding.asks).is_some_and(|(session, window)| session.compares(window))
+                    (self.asks).is_some_and(|(session, window)| session.compares(window))
                 }
                 PanelContext::Drawing => {
-                    (holding.asks).is_some_and(|(session, window)| session.layers_aside(window))
+                    (self.asks).is_some_and(|(session, window)| session.layers_aside(window))
                 }
+                // A context this crate does not know does not hold.
+                _ => false,
             })
-    }
-
-    /// A section of the side panel.
-    pub fn is_side(&self) -> bool {
-        self.place == PanelPlace::Side
-    }
-
-    /// A drawer, with its button on the strip.
-    pub fn is_drawer(&self) -> bool {
-        matches!(self.place, PanelPlace::Drawer(_))
-    }
-
-    /// It stands in the view Structure of the drawer Objects.
-    pub fn in_structure(&self) -> bool {
-        self.place == PanelPlace::Structure
     }
 }
 
@@ -1067,6 +936,14 @@ pub struct Registrar {
     places: Vec<Place>,
     /// The built-in extensions left out ([`crate::ViewWithout`]).
     left_out: &'static [&'static str],
+    /// While the base registers: the commands a program takes of View's own ([`crate::base::Base`]).
+    only: Option<&'static [crate::CommandId]>,
+    /// The panel in the middle of the program's window ([`Registrar::middle`]).
+    middle: Option<String>,
+    /// What the window has beside it ([`Registrar::edges`]).
+    pub(crate) edges: crate::Edges,
+    /// The toolbars the program gives ([`Registrar::toolbar`]).
+    pub(crate) toolbars: crate::session::toolbar::Toolbars,
     /// How many tables of texts were added.
     tables: usize,
     /// While a module's own part registers: the border of its extension, which each command, tool
@@ -1112,6 +989,10 @@ impl Default for Registrar {
             refused: Vec::new(),
             places: Vec::new(),
             left_out: &[],
+            only: None,
+            middle: None,
+            edges: crate::Edges::default(),
+            toolbars: Default::default(),
             tables: 0,
             border: None,
             part: None,
@@ -1338,6 +1219,19 @@ impl Registrar {
         self.left_out
     }
 
+    /// Runs `register`, of whose commands those of `ids` alone are registered: any other does not
+    /// exist, and its chord is free.
+    pub(crate) fn only(
+        &mut self,
+        ids: &'static [crate::CommandId],
+        register: impl FnOnce(&mut Registrar) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.only = Some(ids);
+        let done = register(self);
+        self.only = None;
+        done
+    }
+
     /// Runs a built-in's own part, whose attendant is called within `border`.
     pub(crate) fn built_in_part(
         &mut self,
@@ -1402,11 +1296,15 @@ impl Registrar {
 
     /// Registers a command; of every chord of it refuses one the systems' menus own
     /// (`command.reserved`), plain Space and one a tool already holds (`command.chord`), then
-    /// whatever [`Registry::add`] refuses.
+    /// whatever [`Registry::add`] refuses. While the base registers, one that is not of its list is
+    /// passed by ([`crate::base::Base`]).
     pub fn command<C: Command>(&mut self, command: C) -> Result<(), Error> {
         let spec = command.spec();
+        if self.only.is_some_and(|ids| !ids.contains(&spec.id)) {
+            return Ok(());
+        }
         self.chords_free(&spec)?;
-        if let Some(hint) = spec.hint {
+        if let Some(hint) = spec.hinted() {
             (self.hints.write())
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .insert(spec.id.as_str(), hint);
@@ -1595,6 +1493,54 @@ impl Registrar {
             },
         );
         Ok(())
+    }
+
+    /// The window of this program is made of parts, with no document: the content of `panel` stands in
+    /// its middle, and in no other place. What the panel shows is asked by
+    /// [`wire::Request::Window`](ifpdf_view_extension::Request::Window). Whether it can be so is told by
+    /// [`Registrar::give_points`], once every extension has registered. A second is refused
+    /// (`point.taken`).
+    pub fn middle(&mut self, panel: impl Into<String>) -> Result<(), Error> {
+        let panel = panel.into();
+        if let Some(first) = &self.middle {
+            return Err(Error::new("point.taken")
+                .arg("point", "window")
+                .arg("name", panel)
+                .arg("second", self.current)
+                .arg("first", first));
+        }
+        self.middle = Some(panel);
+        Ok(())
+    }
+
+    /// The panel in the middle of the window, if the program's is made of parts. Refused are one nobody
+    /// registered (`panel.unknown`), one with a window of its own, whose command would show the same
+    /// twice, and a declared format, whose files would never come (`extension.failed`).
+    fn middle_that_stands(&self) -> Result<Option<&'static str>, Error> {
+        let Some(panel) = &self.middle else {
+            return Ok(None);
+        };
+        let Some(entry) = self.panels.iter().find(|p| p.spec.id == panel) else {
+            return Err(Error::new("panel.unknown").arg("id", panel));
+        };
+        let failed = |of: &str, reason: String| {
+            Err(Error::new("extension.failed")
+                .arg("id", of)
+                .arg("reason", reason))
+        };
+        if entry.spec.window.is_some() {
+            let reason = format!("the panel `{panel}` of the program's window has one of its own");
+            return failed(entry.source, reason);
+        }
+        if let Some(format) = self.formats.first() {
+            let id = &format.decl().id;
+            let reason = format!(
+                "the format `{id}`, in a program whose window has no document: the files brought to \
+                 it go to the command of `Window::files`"
+            );
+            return failed(format.extension(), reason);
+        }
+        Ok(Some(entry.spec.id))
     }
 
     /// Refuses `panel` of `source` where another holds the place [`PanelPlace::Structure`].
@@ -1926,12 +1872,28 @@ impl Registrar {
             .map(|t| &t.spec)
     }
 
-    /// The panels: who registered each and the panel.
+    /// The panels but the one in the middle ([`Registrar::middle`]) and the one of the status line: who
+    /// registered each and the panel.
     pub fn panels(&self) -> impl Iterator<Item = (&'static str, &dyn Panel)> {
-        self.panels.iter().map(|p| (p.source, p.panel.as_ref()))
+        (self.panels.iter())
+            .filter(|p| {
+                let apart = [&self.middle, &self.edges.state];
+                !apart.into_iter().flatten().any(|id| id == p.spec.id)
+            })
+            .map(|p| (p.source, p.panel.as_ref()))
     }
 
-    /// The panel `id`.
+    /// Who registered the panel `id`, and the panel's own word of itself.
+    pub(crate) fn panel_of(&self, id: &str) -> Option<(&'static str, &PanelSpec)> {
+        let entry = self.panels.iter().find(|p| p.spec.id == id)?;
+        Some((entry.source, &entry.spec))
+    }
+
+    pub(crate) fn is_middle(&self, panel: &str) -> bool {
+        self.middle.as_deref() == Some(panel)
+    }
+
+    /// The panel `id`, the one in the middle too.
     pub fn find_panel(&self, id: &str) -> Option<&dyn Panel> {
         self.panels
             .iter()
@@ -1949,6 +1911,12 @@ impl Registrar {
     /// go to the first session that takes the points; one given them again gets those registered
     /// since and keeps those it has.
     pub fn give_points(&self, session: &mut Session) -> Result<(), Error> {
+        session.set_middle(self.middle_that_stands()?);
+        session.set_edges(self.edges.clone(), self.edges_that_stand()?);
+        session.set_toolbars(self.toolbars_made());
+        for remark in self.toolbar_remarks() {
+            tracing::info!("{remark}");
+        }
         let tools = self.tools.iter().map(|t| t.spec.id).collect();
         let panels = self
             .panels

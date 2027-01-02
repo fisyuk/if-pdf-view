@@ -585,21 +585,22 @@ impl Session {
         Some(*at + self.rest)
     }
 
-    /// When the next picture that waits for a rest alone, or for the file information, may be drawn.
-    pub(super) fn thumbnails_wake(&self, now: Instant) -> Option<Instant> {
+    /// When the next picture that waits for a rest alone, or for the file information, may be drawn,
+    /// where the last poll, at `polled`, came before it.
+    pub(super) fn thumbnails_wake(&self, polled: Instant) -> Option<Instant> {
         let nears = self.nears();
         if nears.is_empty() {
             return None;
         }
         let patience = (nears.iter())
             .filter_map(|(_, document, _)| self.patience_ends(*document))
-            .filter(|at| *at > now);
+            .filter(|at| *at > polled);
         let session = self.session_rest();
         let due = |one: Wanted| {
             let size = one.again.then(|| self.size_rest(one.window)).flatten();
-            session.max(size).filter(|at| *at > now)
+            session.max(size).filter(|at| *at > polled)
         };
-        let wanted = self.thumbnails_wanted(now).into_iter().filter_map(due);
+        let wanted = self.thumbnails_wanted(polled).into_iter().filter_map(due);
         wanted.chain(patience).min()
     }
 

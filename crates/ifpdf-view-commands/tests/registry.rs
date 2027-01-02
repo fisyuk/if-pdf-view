@@ -5,13 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
+use ifpdf_view_commands::base::BASE;
 use ifpdf_view_commands::jobs::{Job, JobError, Jobs};
 use ifpdf_view_commands::{
     Chord, Command, CommandId, Content, ENGLISH_TEXTS, ERROR_CODES, Error, Extension, GuestMaker,
     HAND, Icon, Key, Language, MINIMIZE, MIRROR, Mods, NoOutput, NoSettings, Offer, Panel,
     PanelContext, PanelSpec, PanelView, Platform, PointerEvent, PointerShape, RUSSIAN_TEXTS,
-    Registrar, Registry, Reply, RunContext, Session, Shortcuts, Spec, TextKey, Texts, Tool,
-    ToolContext, ToolSpec, ViewExtension,
+    Registrar, Registry, Reply, RunContext, Session, Spec, TextKey, Texts, Tool, ToolContext,
+    ToolSpec, ViewExtension, standard_shortcuts,
 };
 use ifpdf_view_extension as wire;
 use schemars::JsonSchema;
@@ -227,7 +228,7 @@ fn registration_refusals_name_both_sides() {
         Spec::new(CommandId::new("view.more")).also(more, place.clone()),
     ))
     .expect("a further chord registers");
-    let keys = Shortcuts::standard(&own, &Offer::default(), Platform::current());
+    let keys = standard_shortcuts(&own, &Offer::default(), Platform::current());
     let run = keys.run_of(more).expect("the further chord is bound");
     assert_eq!((run.id.as_str(), &run.settings), ("view.more", &place));
     let further = Spec::new(CommandId::new("view.further"));
@@ -612,11 +613,11 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        496,
-        "eighteen built-in commands, among them New Tab, five of the help, the swap and the blinking of two files, their tab Differences with \
-         its fading and its marks on the files, the files side by side and the pane closed, twenty-five of viewing, three of the linked windows, three of edge smoothing, twenty-six of \
-         the application's settings, six of the debug panel, twenty of the \
-         frame, three of the information, thirteen of the inks, seven of the layers, one of the embedded profiles, four of the \
+        520,
+        "nineteen built-in commands, among them New Tab, five of the help, the swap and the blinking of two files, their tab Differences with \
+         its fading, its resolution and its marks on the files, the files side by side and the pane closed, twenty-six of viewing, eight of the linked windows, three of edge smoothing, twenty-six of \
+         the application's settings, four of the toolbar, six of the debug panel, twenty of the \
+         frame, three of the information, thirteen of the inks, seven of the layers, one of the embedded profiles, one of the file's own simulation profile, four of the \
          substrate, seven of the meter and twenty-two of quality control, eight of the barcodes, thirteen of the repeat, \
          four of the tape, twelve of the gauge, three of the deeper zoom, the size of the help's text and four of \
          the timing log, eight of \
@@ -633,8 +634,8 @@ fn every_text_is_in_english_and_russian() {
     }
     assert_eq!(
         keys.len(),
-        496 + 12 + 14,
-        "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, each a title and a \
+        520 + 16 + 14,
+        "the hand, the magnifier, the ink meter, the tape measure, the size gauge, the barcode tool, the points of linked files, the angle, each a title and a \
          description, and fourteen panels, the navigator one, Ink Details, Fonts, Annotations and Differences"
     );
     for (_, check) in r.checks() {
@@ -673,6 +674,8 @@ fn every_text_is_in_english_and_russian() {
         "status-stopped",
         "status-opening",
         "status-turned",
+        "turn-angle",
+        "status-images-unsmoothed",
         "status-mirrored",
         "status-back",
         "status-inks-some",
@@ -950,6 +953,9 @@ fn every_text_is_in_english_and_russian() {
         "frame-fold",
         "frame-drawers",
         "row-hidden",
+        "row-selected",
+        "fold-expanded",
+        "fold-collapsed",
         "frame-close",
         "frame-zoom",
         "frame-zoom-list",
@@ -1005,6 +1011,7 @@ fn every_text_is_in_english_and_russian() {
         "info-unused-class",
         "info-unused-large",
         "info-unused-damaged",
+        "info-unused-many",
         "info-spaces-title",
         "info-spaces",
         "info-profiles-title",
@@ -1080,6 +1087,9 @@ fn every_text_is_in_english_and_russian() {
         "magnifier-hint",
         "settings-debug",
         "settings-note-debug",
+        "settings-tab-tools",
+        "settings-differences-ppi",
+        "settings-note-differences-ppi",
         "settings-deeper",
         "deeper-zoom-note",
         "settings-reticle",
@@ -1128,6 +1138,7 @@ fn every_text_is_in_english_and_russian() {
         "profiles-mark-tip",
         "status-simulation",
         "status-simulation-built-in",
+        "status-built-in",
         "status-profiles-ignored",
         // The linked windows: their menu, their sign, the status line.
         "menu-link-with",
@@ -1151,6 +1162,9 @@ fn every_text_is_in_english_and_russian() {
         "differences-fading",
         "differences-on-files",
         "differences-unsure",
+        "differences-unmarked-points",
+        "differences-unmarked-size",
+        "differences-unmarked-turned",
         "differences-beyond",
         "differences-ppi",
         "status-differences-looking",
@@ -1387,6 +1401,12 @@ fn every_text_is_in_english_and_russian() {
         "intents-differ-none",
         "intents-built-in",
         "intents-given",
+        "intent-previewed",
+        "intent-previewed-built-in",
+        // A profile that is not the file's: the strip and the warning.
+        "foreign-profile",
+        "foreign-colors",
+        "foreign-converted",
         "profiles-same-name-given",
         // Custom Ink Opacity, whose tables are View's.
         "extension-view-opacity",
@@ -1436,7 +1456,7 @@ fn primary_m_is_minimize_only() {
         .map(|spec| spec.id)
         .collect();
     assert_eq!(bound, [MINIMIZE]);
-    let keys = Shortcuts::standard(&r, &Offer::default(), Platform::current());
+    let keys = standard_shortcuts(&r, &Offer::default(), Platform::current());
     let of = |chord| keys.by_chord(chord).map(|row| row.id.id());
     assert_eq!(of(primary_m), Some(MINIMIZE.as_str()));
     let primary_shift_m = Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::M);
@@ -1651,4 +1671,35 @@ fn every_code_of_the_updates_is_listed() {
         .filter(|code| *code != "update.busy" && !ERROR_CODES.contains(code))
         .collect();
     assert!(unlisted.is_empty(), "not in ERROR_CODES: {unlisted:#?}");
+}
+
+/// the base is told of a command of View's own by a mark
+/// or by who hands it in, never by its id. Three ids stand there for every program: the command that
+/// opens a file, and the two the stored rows of tools and of quality control tools run.
+#[test]
+fn the_base_names_no_command_of_views_own() {
+    let mut r = Registrar::new();
+    r.add(&ViewExtension).expect("View registers");
+    let shared = ["file.open", "tool.pick", "check.pick"];
+    let own: Vec<String> = (r.registry().specs())
+        .filter(|spec| !BASE.contains(&spec.id) && !shared.contains(&spec.id.as_str()))
+        .map(|spec| format!("\"{}\"", spec.id.as_str()))
+        .collect();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut folders = vec![root.join("../ifpdf-program/src")];
+    let mut sources = 0;
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).expect("the sources") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if path.extension().is_some_and(|end| end == "rs") {
+                sources += 1;
+                let text = std::fs::read_to_string(&path).expect("a source");
+                let named: Vec<_> = own.iter().filter(|id| text.contains(*id)).collect();
+                assert!(named.is_empty(), "{path:?} names {named:?}");
+            }
+        }
+    }
+    assert!(sources > 0 && own.len() > sources);
 }

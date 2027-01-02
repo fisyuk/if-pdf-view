@@ -1,6 +1,7 @@
-//! What View alone reads of this crate. Its items name the toolkit, so nothing of them is promised
-//! (G3), and there is no digest and no list of changes yet: both come with the first public form for the
-//! programs above, which goes into the crate's root.
+//! The builder of a window: the widgets made of declared content and what they run, the focus, the fields
+//! half typed, the root of a panel. It knows nothing of the session and of what stands around it in this
+//! crate.
+//! What is View's own it takes as a parameter ([`content::Kinds`]).
 
 pub mod content;
 pub mod fields;

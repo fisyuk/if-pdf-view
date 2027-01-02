@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{Change, Declared, OwnKeys, Refusal, RowId, Shortcuts};
 use crate::keys::{Chord, Key, Mods, Platform};
 use crate::layout::Layout;
 use crate::panels::alone_key;
-use crate::ready_sets::READY_SETS;
+use crate::ready_sets::{READY_SETS, keyed};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, NoSettings, Spec};
 use crate::session::RunContext;
+use crate::shortcuts::{Change, Declared, OwnKeys, Refusal, RowId, Shortcuts};
 use crate::{Error, Extension, Registrar, ViewExtension};
 
 const SYSTEMS: [Platform; 3] = [Platform::MacOs, Platform::Windows, Platform::Linux];
@@ -74,7 +74,7 @@ impl Extension for Three {
 fn declared(extension: &dyn Extension) -> Arc<Declared> {
     let mut r = Registrar::new();
     r.add(extension).expect("the extension registers");
-    Arc::new(Declared::of(&r))
+    Arc::new(Declared::of(&keyed(&r)))
 }
 
 fn row(id: &str) -> RowId {

@@ -4,10 +4,12 @@ opening-a-file
   dxf-unit
 the-window
   differences
+  align-by-points
 navigate
   hand-and-magnifier
   zoom-and-pages
   rotate-mirror-back-side
+  rotate-to-angle
   wireframe
 inks-and-layers
   inks

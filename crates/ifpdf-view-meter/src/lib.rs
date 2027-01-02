@@ -272,15 +272,15 @@ fn shown_area(meter: &Meter) -> Option<Rect> {
     }
 }
 
-/// The point of the page's default user space under a point of the surface, none off the stage
+/// The point of the page's default user space under a point of the surface, none off the page
 /// (`View::user_point`).
 fn user_point(shows: &Shows, at: [f64; 2]) -> Option<PagePoint> {
-    let [left, top, right, bottom] = shows.stage;
-    let [x, y] = shows.shown(at);
+    let [left, top, right, bottom] = shows.sheet();
+    let [x, y] = shows.upright(shows.shown(at));
     if !(left..=right).contains(&x) || !(top..=bottom).contains(&y) {
         return None;
     }
-    let [x, y] = apply(invert(shows.device?)?, [x, y]);
+    let [x, y] = apply(invert(shows.page_device()?)?, [x, y]);
     Some(PagePoint {
         page: shows.page,
         x,

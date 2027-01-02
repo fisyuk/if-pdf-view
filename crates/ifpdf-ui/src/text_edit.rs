@@ -69,6 +69,8 @@ pub struct TextEdit {
     /// How far the line is moved to the left in its field, the width of the field, whether the text
     /// is longer than it, and whether the text has the focus ([`TextEdit::place`]).
     moved: f64,
+    /// Where the caret and the line stood in the text given up last ([`TextEdit::give_up`]).
+    stood: Option<Stood>,
     room: f64,
     long: bool,
     focused: bool,
@@ -137,6 +139,14 @@ const STEPS: usize = 200;
 struct State {
     text: String,
     at: (usize, usize),
+}
+
+/// The selection of a text by its bytes, the end that stays and then the caret, and how far its line is moved
+/// to the left in the field.
+#[derive(Clone, Copy, Debug)]
+struct Stood {
+    at: (usize, usize),
+    moved: f64,
 }
 
 /// One step of an undo: the piece at the byte `at` that was `old` and is `new`, and the selection
@@ -420,6 +430,7 @@ impl TextEdit {
             wraps: true,
             align: TextAlign::Start,
             moved: 0.0,
+            stood: None,
             room: 0.0,
             long: false,
             focused: false,
@@ -496,7 +507,6 @@ impl TextEdit {
     }
 
     /// Whether there is a step to take back, and one to bring again.
-    #[cfg(any(target_os = "macos", test, feature = "testing"))]
     pub fn undoes(&self) -> [bool; 2] {
         if self.editor.is_composing() {
             return [false; 2];
@@ -660,12 +670,37 @@ impl TextEdit {
     /// Puts `text` in place of the one there, the caret at its end; nothing before it can be taken
     /// back.
     pub fn reset_text(this: &mut WidgetMut<'_, Self>, text: &str) {
+        this.widget.stood = None;
         let editor = &mut this.widget.editor;
         this.widget.history = History::default();
         editor.set_text(text);
         let (fonts, layouts) = this.ctx.text_contexts();
         editor.driver(fonts, layouts).move_to_text_end();
         this.ctx.request_layout();
+    }
+
+    /// [`TextEdit::reset_text`] for a text a command takes from the field: where the caret and the line
+    /// stood in it is kept for [`TextEdit::put_back`].
+    pub(crate) fn give_up(this: &mut WidgetMut<'_, Self>, text: &str) {
+        let stood = Stood {
+            at: this.widget.state().at,
+            moved: this.widget.moved,
+        };
+        Self::reset_text(this, text);
+        this.widget.stood = Some(stood);
+    }
+
+    /// Puts `text`, given up last without its first `cut` bytes, in place of the one there, the caret and the
+    /// line where they stood in it.
+    pub(crate) fn put_back(this: &mut WidgetMut<'_, Self>, text: &str, cut: usize) {
+        let stood = this.widget.stood.take();
+        Self::reset_text(this, text);
+        let Some(stood) = stood else {
+            return;
+        };
+        let at = |byte: usize| text.floor_char_boundary(byte.saturating_sub(cut));
+        Self::select_byte_range(this, at(stood.at.0), at(stood.at.1));
+        this.widget.moved = stood.moved;
     }
 
     /// Selects from the byte `start`, the caret at the byte `end`.

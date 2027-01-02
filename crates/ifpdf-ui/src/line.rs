@@ -42,6 +42,8 @@ pub struct Line {
     end: bool,
     /// Where they do not fit side by side with this much for each, they go one under another.
     folds: Option<f64>,
+    /// One under another, a child that takes the rest is as wide as the row, not as its content asks.
+    across: bool,
 }
 
 /// The widths of things that ask for `whole` and give way down to `least` in `room`: the widest first,
@@ -108,9 +110,9 @@ macro_rules! widths {
         }
         let width = $width;
         match (&width, $line.folds) {
-            (Room::Least, Some(_)) => (folded(&asks, None), true),
+            (Room::Least, Some(_)) => (folded(&asks, None, false), true),
             (Room::Of(width), Some(least)) if rigid + needs(&asks, least) > *width + 0.01 => {
-                (folded(&asks, Some(*width)), true)
+                (folded(&asks, Some(*width), $line.across), true)
             }
             _ => (shared(&asks, rigid, width), false),
         }
@@ -140,10 +142,12 @@ fn needs(asks: &[Ask], least: f64) -> f64 {
     each.sum()
 }
 
-/// The widths of the parts one under another in `width`, or the least ones; a space takes none.
-fn folded(asks: &[Ask], width: Option<f64>) -> Vec<f64> {
+/// The widths of the parts one under another in `width`, or the least ones; a space takes none. With
+/// `across` one that takes the rest has all of `width`.
+fn folded(asks: &[Ask], width: Option<f64>, across: bool) -> Vec<f64> {
     let each = asks.iter().map(|ask| match ask {
         Ask::Rigid(own) => *own,
+        Ask::Rest(whole, least) if across => width.unwrap_or(*whole).max(*least),
         Ask::Own(whole, least) | Ask::Rest(whole, least) => {
             width.map_or(*least, |width| whole.min(width).max(*least))
         }
@@ -199,6 +203,7 @@ impl Line {
             top: false,
             end: false,
             folds: None,
+            across: false,
         }
     }
 
@@ -207,6 +212,15 @@ impl Line {
     pub fn folding(self, least: f64) -> Line {
         Line {
             folds: Some(least),
+            ..self
+        }
+    }
+
+    /// One that folds, in which a child that takes the rest takes the whole row where they stand one under
+    /// another too.
+    pub fn across(self) -> Line {
+        Line {
+            across: true,
             ..self
         }
     }

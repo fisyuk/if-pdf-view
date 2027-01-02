@@ -12,8 +12,8 @@ use ifpdf_view_extension as wire;
 
 use crate::{CommandId, Error};
 
-/// The messages of the errors this crate raises, and those the builder of declared content says by
-/// itself. Who adds the table of `ifpdf-view-commands` has them in it, and does not add these too.
+/// The messages of the errors this crate raises, those of the menus and the keys, and those the builder
+/// of declared content says by itself. Who adds the table of `ifpdf-view-commands` has them in it, and does not add these too.
 pub const ENGLISH_TEXTS: &str = include_str!("../texts/en.ftl");
 pub const RUSSIAN_TEXTS: &str = include_str!("../texts/ru.ftl");
 

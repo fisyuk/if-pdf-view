@@ -55,10 +55,9 @@ impl Platform {
     }
 }
 
-/// Whether a key press moves the row with the focus a place down (`true`) or up its list,
-/// a held key's repeat too: by the system's own keys for a list put
-/// in order, with exactly their modifiers.
-pub fn moves_item(event: &KeyboardEvent, platform: Platform) -> Option<bool> {
+/// The arrow of a key press that puts a list in order, a held
+/// key's repeat too: by the system's own keys for it, with exactly their modifiers.
+fn sorts(event: &KeyboardEvent, platform: Platform) -> Option<NamedKey> {
     let meant = match platform {
         Platform::MacOs => Modifiers::CONTROL | Modifiers::META,
         Platform::Windows => Modifiers::ALT | Modifiers::SHIFT,
@@ -68,8 +67,26 @@ pub fn moves_item(event: &KeyboardEvent, platform: Platform) -> Option<bool> {
         return None;
     }
     match event.key {
-        Key::Named(NamedKey::ArrowDown) => Some(true),
-        Key::Named(NamedKey::ArrowUp) => Some(false),
+        Key::Named(key) => Some(key),
+        _ => None,
+    }
+}
+
+/// Whether a key press moves the row with the focus a place down (`true`) or up its list.
+pub fn moves_item(event: &KeyboardEvent, platform: Platform) -> Option<bool> {
+    match sorts(event, platform)? {
+        NamedKey::ArrowDown => Some(true),
+        NamedKey::ArrowUp => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a key press with the same modifiers moves the row with the focus into the list at the right
+/// (`true`) or at the left of its own.
+pub fn moves_across(event: &KeyboardEvent, platform: Platform) -> Option<bool> {
+    match sorts(event, platform)? {
+        NamedKey::ArrowRight => Some(true),
+        NamedKey::ArrowLeft => Some(false),
         _ => None,
     }
 }

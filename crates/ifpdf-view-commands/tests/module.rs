@@ -749,6 +749,7 @@ fn what_stands_gray_is_offered_and_runs_nothing() {
             id: "second.sell".to_string(),
             several: false,
         },
+        turns: false,
     }];
     let mut bench = bench(&[], &[own, second]);
     let till = Arc::new(Till::default());
@@ -2161,7 +2162,7 @@ fn a_panel_shows_while_its_guest_says_so() {
         let holding = session.holding(bench.window);
         // Of every registered panel: an extension that is off is not asked even so.
         (visible_sections(layout, session.panels(), holding).into_iter())
-            .chain((session.panels().iter()).filter(|spec| spec.is_drawer() && spec.holds(holding)))
+            .chain((session.panels().iter()).filter(|spec| spec.is_drawer() && holding.shows(spec)))
             .map(|panel| panel.id)
             .filter(|id| id.starts_with("shop."))
             .collect()

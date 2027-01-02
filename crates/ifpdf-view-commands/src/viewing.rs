@@ -4,21 +4,22 @@
 //! document, or a page outside the document, changes nothing and returns `Ok`.
 
 use std::path::PathBuf;
-use std::sync::PoisonError;
+use std::sync::{Arc, PoisonError};
 
 pub use ifpdf_program::OPEN;
 use ifpdf_program::input::{NOTCH_ROUNDING, notches};
 pub use ifpdf_program::input::{WHEEL_NOTCH, wheel_pixels};
+use ifpdf_view_document::Tilt;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::Error;
-use crate::arrangement::PAGE_GO;
+use crate::arrangement::{PAGE_GO, TOOL_PICK};
 use crate::extension::{
-    Button, Invocation, PointerEvent, PointerKind, PointerShape, Registrar, Reply, Tool,
-    ToolContext, ToolSpec, ToolView,
+    Button, Content, Invocation, KeyEvent, PointerEvent, PointerKind, PointerShape, Registrar,
+    Reply, Text, Tool, ToolContext, ToolGate, ToolSpec, ToolView,
 };
 use crate::keys::{Chord, Key, Mods};
 use crate::registry::{
@@ -27,7 +28,8 @@ use crate::registry::{
 use crate::session::places::page_rect;
 use crate::session::settings::{WheelDoes, WheelHeld};
 use crate::session::{RunContext, Session, Source, WindowId, WindowRequest};
-use crate::view::{DocumentId, Orientation, Zoom};
+use crate::texts::TextKey;
+use crate::view::{DocumentId, Zoom};
 
 /// File › Open Recent › Clear Menu.
 pub const RECENT_CLEAR: CommandId = CommandId::new("file.recent.clear");
@@ -53,6 +55,8 @@ pub const PAN: CommandId = CommandId::new("view.pan");
 pub const DRAW_STOP: CommandId = CommandId::new("view.draw.stop");
 pub const TURN_CLOCKWISE: CommandId = CommandId::new("view.turn.clockwise");
 pub const TURN_COUNTERCLOCKWISE: CommandId = CommandId::new("view.turn.counterclockwise");
+/// The page at any angle.
+pub const TURN_TO: CommandId = CommandId::new("view.turn.to");
 pub const MIRROR: CommandId = CommandId::new("view.mirror");
 pub const BACK: CommandId = CommandId::new("view.back");
 /// Linked windows: one with another, out of the link, moved alone.
@@ -73,9 +77,6 @@ pub const ZOOM_FIELD: ToolbarPlace = ToolbarPlace::new(ToolbarPlace::NAVIGATE, 6
 /// The toolbar's page field and the page count after it, between Previous Page and Next
 /// Page: at the order of Previous Page, which stands before them for it comes first.
 pub const PAGE_FIELD: ToolbarPlace = ToolbarPlace::new(ToolbarPlace::NAVIGATE, 8);
-/// The toolbar's units, the last of the Measure block: a tool added later comes before
-/// it, and a later group too, for the toolbar puts the units after every group.
-pub const UNITS_FIELD: ToolbarPlace = ToolbarPlace::new(ToolbarPlace::MEASURE, u16::MAX);
 /// The toolbar's icons, our own simple line icons: a folder; four corners; a sheet with
 /// "1"; a grid of pixels; a lens with a minus and with a plus; arrows left and right.
 const OPEN_ICON: Icon = Icon("M3 6H9L11 8H21V19H3Z");
@@ -90,6 +91,13 @@ pub const ZOOM_IN_ICON: Icon = Icon(
 );
 pub const PREVIOUS_ICON: Icon = Icon("M15 5L8 12L15 19");
 pub const NEXT_ICON: Icon = Icon("M9 5L16 12L9 19");
+/// For a person's own toolbar: an arrow at a line on either side, and an arrow back round
+/// three quarters of a circle.
+const FIRST_ICON: Icon = Icon("M17 5L10 12L17 19M7 5V19");
+const LAST_ICON: Icon = Icon("M7 5L14 12L7 19M17 5V19");
+const UPRIGHT_ICON: Icon = Icon(
+    "M5 8V3M5 8H10M5 8C7 5 10 4 13 4.5C17 5.3 20 8.5 20 12.5C20 17 16.5 20 12.5 20C9 20 6 18 5 15",
+);
 /// Copy: a sheet, and behind it what is seen of another.
 pub const COPY_ICON: Icon = Icon("M9 8H20V21H9ZM15 8V3H4V16H9");
 /// The orientation's icons: three quarters of a circle with an arrowhead at its
@@ -98,6 +106,12 @@ pub const COPY_ICON: Icon = Icon("M9 8H20V21H9ZM15 8V3H4V16H9");
 const ROTATE_ICON: Icon =
     Icon("M12 5C15.87 5 19 8.13 19 12C19 15.87 15.87 19 12 19C8.13 19 5 15.87 5 12M2 15L5 12L8 15");
 const MIRROR_ICON: Icon = Icon("M12 2V5M12 8V11M12 14V17M12 20V22M9 7V17L3 12ZM15 7V17L21 12Z");
+/// Reset Orientation's: an arrow back round.
+const RESET_ICON: Icon = Icon(
+    "M5 8V3M5 8H10M5 8C7 5 10 4 13 4.5C17 5.3 20 8.5 20 12.5C20 17 16.5 20 12.5 20C9 20 6 18 5 15",
+);
+/// A sheet off the level.
+const ANGLE_ICON: Icon = Icon("M8 3L21 7L16 21L3 17Z");
 const BACK_ICON: Icon = Icon("M5 3H14L19 8V21H5ZM14 3V8H19");
 
 /// The hand tool's icon: four fingers and a thumb, open.
@@ -240,6 +254,16 @@ pub fn zoom_place_name(near: bool) -> &'static str {
     }
 }
 
+/// The settings of `view.turn.to`. With no angle the tool is taken in hand that has a field for it.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct TurnToSettings {
+    /// How far the picture is seen turned from how the page stands upright: degrees clockwise, −360 to
+    /// 360.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degrees: Option<f64>,
+}
+
 /// The settings of `view.mirror`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -268,6 +292,11 @@ pub struct PanSettings {
     pub dy: f64,
 }
 
+/// Registers the command of the recent files, which a program without a document has too.
+pub(crate) fn register_recent(r: &mut Registrar) -> Result<(), Error> {
+    r.command(ClearRecent)
+}
+
 
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     let key = |key| Chord::new(Mods::NONE, key);
@@ -275,7 +304,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     let primary_shift = |key| Chord::new(Mods::PRIMARY.with(Mods::SHIFT), key);
     let bar = |order| ToolbarPlace::new(ToolbarPlace::NAVIGATE, order);
     r.command(OpenFile)?;
-    r.command(ClearRecent)?;
+    register_recent(r)?;
     r.command(ReloadFile)?;
     r.command(Act::<NoSettings> {
         spec: Spec::new(PAGE_PREVIOUS)
@@ -296,13 +325,15 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(Act::<NoSettings> {
         spec: Spec::new(PAGE_FIRST)
             .menu(MenuPlace::new(MenuId::Document, 1, 0))
-            .chord(key(Key::Home)),
+            .chord(key(Key::Home))
+            .for_toolbar(FIRST_ICON),
         act: |s, w, _| s.go_to_page(w, |_, _| 1),
     })?;
     r.command(Act::<NoSettings> {
         spec: Spec::new(PAGE_LAST)
             .menu(MenuPlace::new(MenuId::Document, 1, 1))
-            .chord(key(Key::End)),
+            .chord(key(Key::End))
+            .for_toolbar(LAST_ICON),
         act: |s, w, _| s.go_to_page(w, |_, pages| pages),
     })?;
     r.command(Act::<NoSettings> {
@@ -426,9 +457,10 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
             .chord(primary_shift(Key::R)),
         act: |s, w, _| s.orient(w, |o| o.turned(-1)),
     })?;
+    r.command(TurnTo)?;
     r.command(Act::<MirrorSettings> {
         spec: Spec::new(MIRROR)
-            .menu(MenuPlace::new(MenuId::View, 2, 2))
+            .menu(MenuPlace::new(MenuId::View, 2, 3))
             .chord(primary_shift(Key::M))
             .toolbar(bar(12).yields(1), MIRROR_ICON),
         act: |s, w, settings| {
@@ -439,9 +471,10 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         },
     })?;
     crate::session::linked::register(r)?;
+    crate::points_tool::register(r)?;
     r.command(Act::<BackSettings> {
         spec: Spec::new(BACK)
-            .menu(MenuPlace::new(MenuId::View, 2, 3))
+            .menu(MenuPlace::new(MenuId::View, 2, 4))
             .chord(primary_shift(Key::B))
             .toolbar(bar(13).yields(1), BACK_ICON),
         act: |s, w, settings| {
@@ -452,15 +485,19 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         },
     })?;
     r.command(Act::<NoSettings> {
-        spec: Spec::new(ORIENTATION_RESET).menu(MenuPlace::new(MenuId::View, 2, 4)),
-        act: |s, w, _| s.orient(w, |_| Orientation::default()),
+        spec: Spec::new(ORIENTATION_RESET)
+            .menu(MenuPlace::new(MenuId::View, 2, 5))
+            .for_toolbar(UPRIGHT_ICON),
+        act: |s, w, _| s.reset_orientation(w),
     })?;
     r.command(Act::<NoSettings> {
         spec: Spec::new(DRAW_STOP)
             .menu(MenuPlace::new(MenuId::View, 3, 0))
-            .chord(key(Key::Escape)),
+            .chord(key(Key::Escape))
+            .stops(),
         act: |s, w, _| s.stop_drawing(w),
     })?;
+    r.tool(Box::new(|| Box::new(ToAngle::default())))?;
     r.tool(Box::new(|| Box::new(Hand::default())))
 }
 
@@ -600,6 +637,57 @@ impl Command for ClearRecent {
 
     fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
         cx.session().change_recent(crate::RecentChange::Cleared);
+        Ok(NoOutput {})
+    }
+}
+
+/// `view.turn.to`: the page seen turned by any angle, of linked files
+/// this one alone. Where it is not
+/// available it changes nothing; over a page repeated it is refused, as the repeat is over a page at an
+/// angle.
+struct TurnTo;
+
+impl Command for TurnTo {
+    type Settings = TurnToSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(TURN_TO).menu(MenuPlace::new(MenuId::View, 2, 2))
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, settings: TurnToSettings) -> Result<NoOutput, Error> {
+        if let Some(degrees) =
+            (settings.degrees).filter(|degrees| Tilt::apart(*degrees, false).is_none())
+        {
+            return Err(Error::new("command.settings")
+                .arg("id", TURN_TO.as_str())
+                .arg(
+                    "reason",
+                    format!("“degrees” must be a number from −360 to 360, got {degrees}"),
+                ));
+        }
+        let Some(window) = cx.window() else {
+            return Ok(NoOutput {});
+        };
+        let session = cx.session();
+        if session.view(window).is_some_and(|view| view.repeats()) {
+            return Err(Error::new("view.turn.repeat"));
+        }
+        if !session.can_turn(window) {
+            return Ok(NoOutput {});
+        }
+        let Some(degrees) = settings.degrees else {
+            session.pick_tool(window, TURN_TO.as_str())?;
+            return Ok(NoOutput {});
+        };
+        let mirrored = (session.view(window)).is_some_and(|view| view.orientation().mirrored());
+        if let Some((turns, tilt)) = Tilt::apart(degrees, mirrored) {
+            if session.linked(window) {
+                session.turn_to(window, turns, tilt);
+            } else {
+                session.look(window, None, |orientation, _| (orientation.at(turns), tilt));
+            }
+        }
         Ok(NoOutput {})
     }
 }
@@ -844,6 +932,97 @@ impl Tool for Hand {
             _ => Reply::Ignored,
         }
     }
+}
+
+/// The tool of `view.turn.to`: it moves the page as the Hand does,
+/// and its strip has the field of the angle and Reset Orientation. Esc gives way to the Hand; the angle
+/// stays.
+#[derive(Default)]
+struct ToAngle {
+    hand: Hand,
+}
+
+impl Tool for ToAngle {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            id: TURN_TO.as_str(),
+            chord: None,
+            icon: ANGLE_ICON,
+            toolbar: None,
+            shape: PointerShape::Hand,
+        }
+    }
+
+    fn gate(&self) -> Option<ToolGate> {
+        Some(Arc::new(|session, window| session.can_turn(window)))
+    }
+
+    fn shape(&self, cx: &ToolView<'_>) -> PointerShape {
+        self.hand.shape(cx)
+    }
+
+    fn pointer(&mut self, cx: &mut ToolContext<'_>, e: &PointerEvent) -> Reply {
+        self.hand.pointer(cx, e)
+    }
+
+    fn key(&mut self, _cx: &mut ToolContext<'_>, e: &KeyEvent) -> Reply {
+        match e.key {
+            Key::Escape => invocation(TOOL_PICK, json!({ "id": HAND })),
+            _ => Reply::Ignored,
+        }
+    }
+
+    fn options(&self, cx: &ToolView<'_>) -> Option<Content> {
+        let (session, window) = (cx.session(), cx.window());
+        let reset = Content::Press {
+            icon: RESET_ICON,
+            label: Text::Key(TextKey::command_title(ORIENTATION_RESET)),
+            run: Invocation {
+                id: ORIENTATION_RESET.as_str().to_string(),
+                settings: json!({}),
+            },
+            on: false,
+            enabled: session.command_available(window, ORIENTATION_RESET.as_str()),
+        };
+        Some(Content::Bar {
+            needed: vec![angle(session, window)?, reset],
+            last: None,
+            under: Vec::new(),
+        })
+    }
+}
+
+/// The field of the angle the page of `window` is seen turned by, for a strip; gray where it cannot be
+/// turned.
+pub(crate) fn angle(session: &Session, window: WindowId) -> Option<Content> {
+    let view = session.view(window)?;
+    let orientation = view.orientation();
+    let told = (view.tilt()).told(orientation.turns(), orientation.mirrored());
+    // The decimals of the number told: two, or the three that tell a page off the level.
+    let decimals = match told.split_once('.') {
+        Some((_, part)) if part.len() > 2 => 3,
+        _ => 2,
+    };
+    let amount = Content::Amount {
+        label: Text::Key(TextKey::message("turn-angle")),
+        value: told.parse().ok()?,
+        decimals,
+        unit: Text::Plain("°".to_string()),
+        tip: None,
+        run: Invocation {
+            id: TURN_TO.as_str().to_string(),
+            settings: json!({}),
+        },
+        key: "degrees".to_string(),
+        enabled: session.can_turn(window),
+        length: None,
+        range: Some([-360.0, 360.0]),
+        check: None,
+    };
+    Some(Content::Stepped {
+        amount: Box::new(amount),
+        step: [0.1, 1.0],
+    })
 }
 
 /// The Magnifier's icon: the zoom buttons' lens and handle with nothing inside; View's pointer

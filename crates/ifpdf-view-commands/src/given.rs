@@ -109,6 +109,14 @@ impl Session {
         self.watched.retain(|watched| watched.watch != watch);
     }
 
+    /// The file brought to `window` was refused before its opening began: the window closes as one whose
+    /// file did not open.
+    pub fn not_begun(&mut self, window: WindowId) {
+        if let Some(view) = self.views.get_mut(&window) {
+            view.unopened = view.document.is_none();
+        }
+    }
+
     /// The number of the window's last opening, which each opening and each stop raises.
     pub fn opening_number(&self, window: WindowId) -> Option<u64> {
         (self.views.get(&window)).map(|view| view.opening_generation)

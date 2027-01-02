@@ -180,6 +180,10 @@ fn a_move_stops_them_until_the_rest() {
     let refused = &bench.session.documents[&id].small.refused;
     assert!(refused.is_empty(), "stopped, not refused");
 
+    // The rest over since the last poll.
+    super::a_rest_unseen_wakes(&mut bench.session, &bench.jobs, |session| {
+        session.thumbnailing.running() > 0
+    });
     bench.session.set_rest(Duration::ZERO);
     until(&mut bench, &stub, 4);
     assert_eq!(pages_by_two(&stub, 1, &[0, 2]), [5, 6, 5, 6]);
@@ -761,6 +765,10 @@ fn pictures_come_before_the_facts() {
         let ends = bench.session.documents[&id].came + hour;
         let wake = bench.session.thumbnails_wake(std::time::Instant::now());
         assert_eq!(wake, Some(ends));
+        // The patience over since the last poll.
+        let over = std::time::Instant::now();
+        bench.session.thumbnailing.patience = over - (ends - hour);
+        assert_eq!(bench.session.wake_at(), Some(over));
 
         bench.session.thumbnailing.patience = Duration::ZERO;
         come(&mut bench, &stub, &[1, 2]);

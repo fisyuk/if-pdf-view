@@ -71,7 +71,8 @@ impl Render for Plates {
 
 /// The fixture scenes of `tests/fixtures/help/scenes`, by id.
 fn fixtures() -> Vec<(String, String)> {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/help/scenes");
+    let folder =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../ifpdf-window/tests/fixtures/help/scenes");
     let mut scenes: Vec<(String, String)> = std::fs::read_dir(folder)
         .expect("the fixture scenes")
         .map(|entry| {

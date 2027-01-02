@@ -74,6 +74,7 @@ impl Session {
             microns,
             document: open.document.file_hash(),
             seed: open.seed,
+            tilt: self.views.get(&window)?.tilt(),
         })
     }
 

@@ -6,7 +6,55 @@
 //! from the leader's place and these two alone, never from its own last place, so that a thousand
 //! moves and every limit met on the way leave the correspondence whole.
 
+use ifpdf_view_document::Tilt;
+
+use crate::laid::{Laid, zoomed};
 use crate::view::Orientation;
+
+/// The largest difference of two scales that are one, a part of the scale: beside it a ratio read
+/// off the two windows is off by its rounding alone.
+pub(crate) const ONE_SCALE: f64 = 1e-6;
+
+/// Whether two scales are one: within `part` of the second.
+pub(crate) fn one_scale(a: f64, b: f64, part: f64) -> bool {
+    (a - b).abs() <= part * b
+}
+
+/// `at` turned clockwise by so many thousandths of a degree about the corner it is told from.
+pub(crate) fn swung(at: [f64; 2], swing: i32) -> [f64; 2] {
+    match Tilt::apart(f64::from(swing) / 1000.0, false) {
+        Some((turns, rest)) => rest.turn(Orientation::UPRIGHT.at(turns).way(at)),
+        None => at,
+    }
+}
+
+/// A page at `tilt` turned by so many thousandths of a degree clockwise: the quarter turn that leaves
+/// the range of its tilt, which goes before the view's own orientation, and its tilt then.
+pub(crate) fn leaned(tilt: Tilt, swing: i32) -> (Orientation, Tilt) {
+    let whole = f64::from(tilt.thousandths() + swing) / 1000.0;
+    match Tilt::apart(whole, false) {
+        Some((turns, tilt)) => (Orientation::UPRIGHT.at(turns), tilt),
+        None => (Orientation::UPRIGHT, tilt),
+    }
+}
+
+/// A file whose page is turned by an angle ([`Links::turning`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Turned<K> {
+    pub key: K,
+    /// The quarter turn of it, which goes before the view's own orientation.
+    pub quarter: Orientation,
+    /// The tilts before and after.
+    pub from: Tilt,
+    pub to: Tilt,
+}
+
+impl<K> Turned<K> {
+    /// By how many thousandths of a degree clockwise its told points turn about their corner.
+    pub(crate) fn swing(&self) -> i32 {
+        self.to.thousandths() - self.from.thousandths()
+    }
+}
 
 /// Where a view stands: what a link reads and gives.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,7 +66,7 @@ pub(crate) struct Place {
     pub orientation: Orientation,
     /// The page point in the middle of the window: from the page's top left corner, y down.
     pub center: [f64; 2],
-    /// The middle of what the view shows whole (`View::stage`), in the same points.
+    /// The middle of what the view shows whole (`View::bounds`), in the same points.
     pub middle: [f64; 2],
     /// Whether a pan moves the page, along the page's own two axes.
     pub moves: [bool; 2],
@@ -30,9 +78,11 @@ pub(crate) struct Stand {
     /// The own page's number less the other's.
     pub page: i64,
     /// The own point of a point of the other's page: turned and mirrored about the page's top left
-    /// corner, then moved by `shift` points. Of the front alone.
+    /// corner, `size` times as large, then moved by `shift` points. Of the front alone.
     pub turn: Orientation,
     pub shift: [f64; 2],
+    /// How much larger the other's artwork is on the own page; 1 but for files aligned by points.
+    pub size: f64,
     /// The own scale over the other's.
     pub zoom: f64,
     /// The own orientation is the other's after this.
@@ -60,20 +110,25 @@ fn across(turn: Orientation, axes: [bool; 2]) -> [bool; 2] {
     if turn.turns() % 2 == 1 { [y, x] } else { axes }
 }
 
-/// A product of scales that stays a scale.
-fn zoomed(by: f64) -> f64 {
-    by.clamp(f64::MIN_POSITIVE, f64::MAX)
-}
-
 impl Stand {
     /// The two views stand alike.
     pub(crate) const SAME: Stand = Stand {
         page: 0,
         turn: Orientation::UPRIGHT,
         shift: [0.0, 0.0],
+        size: 1.0,
         zoom: 1.0,
         look: Orientation::UPRIGHT,
     };
+
+    /// How the other's page lies on the own one.
+    pub(crate) fn laid(&self) -> Laid {
+        Laid {
+            size: self.size,
+            turn: self.turn,
+            shift: self.shift,
+        }
+    }
 
     /// The own axes along which both pages move in their windows, `other` standing in `turn` to `own`:
     /// along another the window has put the page, not the person.
@@ -87,14 +142,25 @@ impl Stand {
     /// middle of the two windows correspond, and along an own axis on which either page fits, the
     /// middles of what they show: there the window has put the page, not the person.
     pub(crate) fn read(own: &Place, other: &Place, one_document: bool) -> Stand {
+        Stand::read_sized(own, other, one_document, 1.0)
+    }
+
+    /// [`Stand::read`] of two whose artwork is of another size: `size` as in [`Stand`], which the
+    /// screen does not tell.
+    pub(crate) fn read_sized(own: &Place, other: &Place, one_document: bool, size: f64) -> Stand {
         let look = other.orientation.undone().after(own.orientation);
         let turn = if one_document {
             Orientation::UPRIGHT
         } else {
             look.undone().of_front()
         };
-        let [cx, cy] = turn.way(other.center);
-        let [mx, my] = turn.way(other.middle);
+        let laid = Laid {
+            size,
+            turn,
+            shift: [0.0, 0.0],
+        };
+        let [cx, cy] = laid.way(other.center);
+        let [mx, my] = laid.way(other.middle);
         let along = |moves: bool, centers: [f64; 2], middles: [f64; 2]| {
             let [own, other] = if moves { centers } else { middles };
             own - other
@@ -107,30 +173,48 @@ impl Stand {
                 along(x, [own.center[0], cx], [own.middle[0], mx]),
                 along(y, [own.center[1], cy], [own.middle[1], my]),
             ],
+            size,
             zoom: zoomed(own.scale / other.scale),
             look,
         }
     }
 
+    /// Whether the page `own` stands beside the page `other` of the other one.
+    pub(crate) fn pairs(&self, own: usize, other: usize) -> bool {
+        number(other).saturating_add(self.page) == number(own)
+    }
+
     /// This, then `next`: with this one of B to A and `next` of C to B, that of C to A.
     pub(crate) fn then(self, next: Stand) -> Stand {
-        let [x, y] = next.turn.way(self.shift);
+        let Laid { size, turn, shift } = self.laid().then(next.laid());
         Stand {
             page: self.page.saturating_add(next.page),
-            turn: next.turn.after(self.turn),
-            shift: [x + next.shift[0], y + next.shift[1]],
+            turn,
+            shift,
+            size,
             zoom: zoomed(self.zoom * next.zoom),
             look: self.look.after(next.look),
         }
     }
 
+    /// This of a file that is `turned`, to one turned by the same angle as it is seen from here.
+    fn with<K>(self, turned: &Turned<K>) -> Stand {
+        Stand {
+            turn: turned.quarter.undone().after(self.turn),
+            shift: swung(self.shift, turned.swing()),
+            look: self.look.after(turned.quarter),
+            ..self
+        }
+    }
+
     /// How the other stands to this one.
     pub(crate) fn inverse(self) -> Stand {
-        let turn = self.turn.undone();
+        let Laid { size, turn, shift } = self.laid().inverse();
         Stand {
             page: self.page.saturating_neg(),
             turn,
-            shift: turn.way(self.shift.map(|along| 0.0 - along)),
+            shift,
+            size,
             zoom: zoomed(1.0 / self.zoom),
             look: self.look.undone(),
         }
@@ -151,7 +235,7 @@ pub(crate) fn follow(leader: &Place, stand: &Stand, own: &Place, pages: usize) -
     else {
         return Follow::NoPage(page);
     };
-    let [x, y] = stand.turn.way(leader.center);
+    let [x, y] = stand.laid().at(leader.center);
     let [leads_x, leads_y] = across(stand.turn, leader.moves);
     let [own_x, own_y] = own.center;
     Follow::To {
@@ -159,8 +243,8 @@ pub(crate) fn follow(leader: &Place, stand: &Stand, own: &Place, pages: usize) -
         orientation: leader.orientation.after(stand.look),
         scale: zoomed(leader.scale * stand.zoom),
         center: [
-            if leads_x { x + stand.shift[0] } else { own_x },
-            if leads_y { y + stand.shift[1] } else { own_y },
+            if leads_x { x } else { own_x },
+            if leads_y { y } else { own_y },
         ],
     }
 }
@@ -405,6 +489,48 @@ impl<K: Copy + Eq> Links<K> {
         }
     }
 
+    /// How each of `files`, with the tilt it has, turns where the page of `own` turns by so many
+    /// thousandths of a degree clockwise and they stay on each other: one that lies mirrored on it turns
+    /// the other way. The turn between the two pages tells it and not their looks: two views of one page,
+    /// one of them mirrored by hand, have one place.
+    pub(crate) fn turning(&self, own: K, swing: i32, files: &[(K, Tilt)]) -> Vec<Turned<K>> {
+        let turned = files.iter().filter_map(|(key, from)| {
+            let mirrored = self.between(*key, own)?.turn.mirrored();
+            let (quarter, to) = leaned(*from, if mirrored { -swing } else { swing });
+            Some(Turned {
+                key: *key,
+                quarter,
+                from: *from,
+                to,
+            })
+        });
+        turned.collect()
+    }
+
+    /// The stands of the `turned` files, members of one set that turn together: to each other they lie as
+    /// they did. `rest`: a member that does not turn, and how the first of the turned ones stands to it
+    /// from now on; the members not turned keep how they stand to each other. None where all turn.
+    pub(crate) fn turn_together(&mut self, turned: &[Turned<K>], rest: Option<(K, Stand)>) {
+        let stands = turned.iter().filter_map(|turned| {
+            let stand = self.member(turned.key)?.stand;
+            Some((turned.key, stand.with(turned)))
+        });
+        let stands: Vec<(K, Stand)> = stands.collect();
+        let Some((_, first)) = stands.first().copied() else {
+            return;
+        };
+        let to_rest = rest.and_then(|(rest, stand)| Some(self.member(rest)?.stand.then(stand)));
+        for (key, stand) in stands {
+            let stand = match to_rest {
+                Some(to_rest) => to_rest.then(first.inverse().then(stand)),
+                None => stand,
+            };
+            if let Some(member) = self.member_mut(key) {
+                member.stand = stand;
+            }
+        }
+    }
+
     /// The view leaves its set; the last one left is no longer linked either.
     pub(crate) fn leave(&mut self, key: K) {
         if let Some(set) = self.set_mut(key) {
@@ -432,24 +558,43 @@ impl<K: Copy + Eq> Links<K> {
         }
     }
 
-    /// How `own` stands to `other` where a person has set the place of either.
-    pub(crate) fn by_hand(&self, own: K, other: K) -> Option<Stand> {
-        let set = |key| self.member(key).is_some_and(|member| member.hand);
-        (self.between(own, other)).filter(|_| set(own) || set(other))
+    /// Whether a person has set how the member `key` stands.
+    pub(crate) fn hand(&self, key: K) -> bool {
+        self.member(key).is_some_and(|member| member.hand)
     }
 
-    /// A view that moved alone is linked again as `read` says it stands now to the view it is given:
-    /// the last leader, else the first member that is not alone. With every other member
-    /// alone it keeps the correspondence it had.
+    /// The marks of a hand of `keys` as they were: [`Links::link`] has dropped one of the two.
+    pub(crate) fn set_hands(&mut self, keys: [K; 2], hands: [bool; 2]) {
+        for (key, hand) in keys.into_iter().zip(hands) {
+            if let Some(member) = self.member_mut(key) {
+                member.hand = hand;
+            }
+        }
+    }
+
+    /// How `own` stands to `other` where a person has set the place of either.
+    pub(crate) fn by_hand(&self, own: K, other: K) -> Option<Stand> {
+        (self.between(own, other)).filter(|_| self.hand(own) || self.hand(other))
+    }
+
+    /// The view one linked again is read against: the last leader, else the first other member that
+    /// is not alone.
+    pub(crate) fn near(&self, key: K) -> Option<K> {
+        let set = self.set(key)?;
+        let near = (set.members.iter()).filter(|member| member.key != key && !member.alone);
+        (near.clone())
+            .find(|member| set.leader == Some(member.key))
+            .or(near.clone().next())
+            .map(|member| member.key)
+    }
+
+    /// A view that moved alone is linked again as `read` says it stands now to the view it is given.
+    /// With every other member alone it keeps the correspondence it had.
     pub(crate) fn again(&mut self, key: K, read: impl FnOnce(K) -> Option<Stand>) {
+        let near = (self.near(key)).and_then(|near| Some((near, self.member(near)?.stand)));
         let Some(set) = self.set_mut(key) else {
             return;
         };
-        let near = (set.members.iter()).filter(|member| member.key != key && !member.alone);
-        let near = (near.clone())
-            .find(|member| set.leader == Some(member.key))
-            .or(near.clone().next())
-            .map(|member| (member.key, member.stand));
         let stand = near.and_then(|(near, sheet)| Some(sheet.then(read(near)?)));
         if let Some(member) = set.member_mut(key) {
             member.alone = false;
@@ -460,6 +605,8 @@ impl<K: Copy + Eq> Links<K> {
 
 #[cfg(test)]
 mod tests {
+    use ifpdf_view_document::Tilt;
+
     use super::{Follow, Links, Place, Stand, follow};
     use crate::view::Orientation;
 
@@ -541,6 +688,56 @@ mod tests {
         }
     }
 
+    /// three files of one set turn together by 10 degrees, one of them mirrored and one out of the
+    /// range of its tilt: what lay on each other lies so still, and each told point has gone by its own
+    /// file's turn.
+    #[test]
+    fn turned_together_they_lie_as_before() {
+        let tilt = |degrees: i32| Tilt::of(degrees * 1000).expect("a tilt");
+        let upright = Orientation::UPRIGHT;
+        let files = [(1, tilt(5)), (2, tilt(-20)), (3, tilt(40))];
+        let stand = |turn: Orientation, shift: [f64; 2], size: f64| Stand {
+            turn,
+            shift,
+            size,
+            zoom: 1.0 / size,
+            look: turn.undone(),
+            ..Stand::SAME
+        };
+        let mut links = Links::default();
+        links.link(1, 2, stand(upright.turned(1).mirror(), [500.0, 30.0], 1.0));
+        links.link(1, 3, stand(upright, [-40.0, 75.0], 1.25));
+        let before = links.clone();
+
+        let turned = links.turning(1, 10_000, &files);
+        let to = turned.iter().map(|of| (of.key, of.quarter, of.to));
+        assert_eq!(
+            to.collect::<Vec<_>>(),
+            [
+                (1, upright, tilt(15)),
+                (2, upright, tilt(-30)),
+                (3, upright.turned(1), tilt(-40)),
+            ]
+        );
+        links.turn_together(&turned, None);
+        for own in &turned {
+            for other in &turned {
+                let lay = before.between(own.key, other.key).expect("a stand").laid();
+                let lies = links.between(own.key, other.key).expect("a stand").laid();
+                for at in [[0.0, 0.0], [120.0, 300.0]] {
+                    let under = own.from.back().turn(lay.at(other.from.turn(at)));
+                    let (is, want) = (lies.at(other.to.turn(at)), own.to.turn(under));
+                    assert!(
+                        near(is, want),
+                        "{} on {}: {is:?} {want:?}",
+                        other.key,
+                        own.key
+                    );
+                }
+            }
+        }
+    }
+
     /// where a follower goes, and the sets.
     #[test]
     fn followers_and_sets() {
@@ -571,13 +768,21 @@ mod tests {
             assert_eq!(follow(&leader, &stand, &own, 9), want);
         }
 
-        // A stand and its inverse come to nothing.
+        // A stand and its inverse come to nothing, the other's artwork of one size and of another;
+        // and so does how the page lies.
         let other = place(upright.turned(1).mirror(), 0.7, [200.0, 310.0], both);
-        let stand = Stand::read(&own, &other, false);
-        for none in [stand.then(stand.inverse()), stand.inverse().then(stand)] {
-            assert_eq!((none.page, none.turn), (0, upright));
-            assert_eq!(none.look, upright);
-            assert!(near(none.shift, [0.0, 0.0]) && (none.zoom - 1.0).abs() < 1e-12);
+        for size in [1.0, 1.25] {
+            let stand = Stand::read_sized(&own, &other, false, size);
+            assert!(near(stand.laid().at(other.center), own.center), "{size}");
+            for none in [stand.then(stand.inverse()), stand.inverse().then(stand)] {
+                assert_eq!((none.page, none.turn), (0, upright));
+                assert_eq!(none.look, upright);
+                assert!(near(none.shift, [0.0, 0.0]) && (none.zoom - 1.0).abs() < 1e-12);
+                assert!((none.size - 1.0).abs() < 1e-12, "{size}");
+            }
+            let laid = stand.laid();
+            let none = laid.then(laid.inverse());
+            assert!(near(none.at([70.0, 30.0]), [70.0, 30.0]), "{size}");
         }
 
         // Three; the third goes alone, the first leads, the third is linked again where it stands:

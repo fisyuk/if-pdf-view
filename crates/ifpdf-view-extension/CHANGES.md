@@ -4,6 +4,70 @@ A section for each number of `INTERFACE`, the newest first: what was, what is an
 
 The promise behind it, in short (the crate's first page has it whole): a name that stands goes on standing and means what it meant; `Declaration`, `CommandDecl`, `ToolDecl`, `PanelFace` and the structures of `kinds` and `canvas` may get fields, so write them with `..` or by their function; an enum that is `#[non_exhaustive]` may get values and `Content` new kinds, so end a `match` on one with `_`.
 
+## 0.56
+
+The main button of a panel may stand beside a gray one. An extension that wants no such pair has nothing to do.
+
+- **`Content::Line` with a `Content::MainButton` and a `Content::Button`**, in either order, stands wherever a main button may: in a panel, in the `head` or the `foot` of a `Pinned`, in a panel's own window, in a `Content::Group`. Both are as wide as their words, side by side from the left; where the panel is too narrow for that, one under the other, each as wide as its content. Alone the main button is as wide as the panel's content, as before.
+- **Beside anything else it stops the extension**, as it does in a row, in a tool's options and in the status line. There is still one to a panel.
+
+A button whose command is gray is now drawn off by View: a `Content::Button`, a `MainButton` and a `Press`, also of `tool.pick` and `check.pick` for a tool or a check that is gray. Nothing is to be written for it.
+
+In a column of tabs a panel has no title line: its content begins right under the tabs, with the help button beside them. Its title is read in the tooltip of its tab.
+
+## 0.55
+
+A page can be shown turned by any angle. An extension that only maps places onto the screen by `Shows`, and draws marks in the page's own space, has nothing to do.
+
+**What to write, or it does not build.** `Shows` has one more field: whoever writes one out in full, in a test as a rule, adds `tilt: None`, an upright page. In the JSON it is `null` there, and may be left out of what is read; all else an extension is told of an upright page is as it was. `FormatDecl` has one more as well: whoever declares a format adds `turns: false`, which says what stood before, and whoever takes `Request::Draw` apart ends the pattern with `..`.
+
+- **`Shows::tilt`** is the angle, in degrees clockwise, and the two sides of the upright page. `device`, `stage` and `turn` are then those of the turned page, and `stage` is the box about it: a point inside it may lie past the page's edge, in a corner.
+- **Who tests, holds or cuts a point by `stage`, sets a mapped one against what is told of the upright page (`Boxes`, `Held::home`), or reads a size off mapped corners, does it in the frame of the upright page.** Write `shows.sheet()` for `shows.stage`, `shows.page_device()` for `shows.device`, and take the point in by `shows.upright(point)` and out by `shows.tilted(point)`. Of an upright page all four give back what they have, to the last bit. A direction seen at a degrees counterclockwise stands at a + `degrees` in that frame.
+- **A change of the angle** is told by `Request::Frame`, as another frame of a repeat is.
+- **What is read from the file stays as it is upright**: areas, boxes, a finder's frame at home, rasters. A point under the pointer is read from the picture as it is seen. The crate's first page says it under "A page shown at an angle".
+- **A page of a format of the extension's own** can be turned where its declaration says **`FormatDecl::turns`**: its reader then draws a page at any angle. `Request::Draw` has **`turn`** for it, degrees clockwise, −45 to 45; the raster is that of the box about the turned page, and the comment of `Draw` has the two formulas, its sides and where a point of the page lies in it. Of an upright page `turn` is 0, as where it is absent, and another number comes to no format that does not say `turns`: in its files the command that turns a page is gray.
+
+## 0.54
+
+How two linked pages lie on each other: of any size, and by how many points they were brought together. An extension that does not read or write a `LinkPair` has nothing to do.
+
+**What to write, or it does not build.** `LinkPair` has two more fields: whoever writes one out in full adds `size: 1.0` and `points: 0`, which say what stood before. In the settings of `view.link` both may be left out.
+
+- **`size`** is how much larger the other window's page is on this one's. A shown point of the other's page is mirrored, turned, **made `size` times as far from the page's corner**, then moved by `shift`. View aligns two files by points, and where their artwork is of another size this is not 1: an extension that draws by the pair and leaves it out draws at a wrong place. In a pair given to `view.link` it is 0.05 to 20; what is outside is refused.
+- **`zoom`** stays the ratio of the two windows' zooms. The artwork is as large on the screen in both where it is 1 over `size`.
+- **`points`** is how many whole points the two files lie on each other by now: 0, 1 or 2; 1 also where both are set and the place holds by A alone, 0 once the files are moved off them and for every link made another way. It is read only: in the settings it is taken and disregarded, so an answer can be given back as it is. Where the points stand is not told. A change of the count is told by `Request::Linked`, as any change of the link, also where the page does not move.
+
+## 0.53
+
+New kinds of content for a panel. An extension that wants none of them has nothing to do, but for two things: a literal `kinds::Rows` takes `..` over `Rows::new`, and a picture among the items of a `Row` in a short list, which was taken until now, stops the extension.
+
+**A head and a foot that stay.** `Content::Pinned(kinds::Pinned { head, body, foot })` is the whole answer for a panel at `PanelPlace::Drawer`, `Source` or `Work`: the list in `body` scrolls, the head over it and the foot under it stay. `body` holds what the items of a `Content::List` do, the one long list among them; `head` and `foot` hold anything a panel does but a long list. Anywhere else it stops the extension.
+
+- **The heights.** Each end is as high as its content: the head at most half of the column, the foot at most half of what the head leaves. What is higher scrolls within itself. The title of the panel with its help button is the first line of the head and scrolls with it there.
+- **Over a new answer** the list keeps its scroll, and what did not change in the head and the foot is not made anew: a filter keeps its focus and its half typed text as the total beside it changes. Give the head and the foot **the same number of items each time**, a button off rather than gone: with another number they go to their top.
+- **Answer with `Pinned` always**, with words in `body` where there is nothing to list: a change between it and a `List` builds the panel anew.
+- A filter in the head is a `kinds::Entry` that takes words: it runs at Enter and as the focus leaves it.
+
+**A second line in a row.** `Content::TwoLines(kinds::TwoLines)`, written over `TwoLines::new(name)`: an item of a `Row`, the name and under it `more` in gray, each cut with "…". Without `more` the name stands at the middle of the same height. A screen reader hears the name, then the line under it.
+
+- **In a long list the list says it**: `kinds::Rows` has the field `lines`, `RowLines::One` by default, `RowLines::Two` for rows of 42. `TwoLines` in a list of `One` stops the extension, for its words would be cut in half. A short list needs nothing.
+- **Beside it** a `Toggle` whose label is the same as the `name` draws its box alone, and a screen reader still hears the label; a `Count` has its own width and not half of the row; a `Note` is cut and never goes under the name.
+
+**A picture in a row of a long list.** `Content::Picture` among the items of a `Row` that answers `Request::Rows`: as high as the words of the row, as wide as its `ratio` says. It is still: a press on it is the row's, `Request::Picture` tells nothing of it, and its `id` may repeat. Give a small image, and the same one until it changes. In a row of a short list, or deeper in a row, as in a `Line`, it stops the extension.
+
+**The main button of a panel.** `Content::MainButton(kinds::MainButton)`, written over `MainButton::new(label, run)`: what one opens the panel for, blue and as wide as the panel's content. `Content::Button` stays as it is, gray.
+
+- **One to a panel.** A second one stops the extension, also in a closed group: two main ones are none.
+- It is an item of its own, in a panel, in the `head` or the `foot` of a `Pinned`, in a panel's own window, in a `Content::Group`. In a row, a `Line`, a tool's options or the status line it stops the extension.
+- **While there is nothing to do, or the work goes on, leave it there with `enabled: false`**, with other words if you like: it changes in place and keeps the focus. Enter in a field of the panel does not press it.
+
+**A choice, a number and a text side by side.** `Content::Controls(kinds::Controls { controls })` holds controls that belong together, each a `kinds::Control`: `Pick`, `Number`, `Words`, written over their `new`. They stand on one line where all fit whole, else on two, else each on its own. By itself in a panel, in a `Content::Group`, or as an item of a `Row` of a short list, of a tree too; anywhere else, in a row of a long list among them, and with no control it stops the extension.
+
+- **A label is heard and not drawn.** `Number::before` is a short word drawn before the field, "C" or "from", and is not heard: say it in the `label` too.
+- **A number typed by half reaches the command.** At `key` stands a number, or the text itself as a string where it is no number, is outside `range`, or is empty. So the command's `settings` schema names both types at `key`: `{ "type": ["number", "string"] }`. Keep the text, answer with `Typed::Text`, and take the rule for not finished. View tells the person why; a text shown already runs nothing anew.
+- **Of a `length`** the unit stands at the unit's key beside a number. Beside a text that key is as `run` has it: the text holds the unit too.
+- `Words` takes any text, an empty one too. With `rows` it has a list, and a row of it runs its own.
+
 ## 0.52
 
 A native extension lays its own picture on the page in the document window, with a border one moves by the mouse. Nothing that stood changed: an extension builds without one line changed, a canvas in a panel too.

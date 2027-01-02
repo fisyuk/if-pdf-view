@@ -77,6 +77,12 @@ impl CommentLayers {
         self.in_flight = false;
     }
 
+    /// The page is shown at another angle: what lies by its raster goes.
+    pub(crate) fn turn(&mut self) {
+        self.places.clear();
+        self.set = None;
+    }
+
     /// The layers held.
     pub(crate) fn layers(&self) -> impl Iterator<Item = &Arc<CommentLayer>> {
         self.own.values().chain(self.set.iter().flatten())
@@ -359,6 +365,7 @@ impl Session {
             layers.refused = None;
         }
         ppis.extend(view.deeper.ppi());
+        let tilted = view.tilted.clone();
         let layers = &mut view.comment_layers;
         layers.places.retain(|ppi, _| ppis.contains(ppi));
         let (Some(area), Some(on_page)) = (self.comments.area(id, page), on_page) else {
@@ -367,13 +374,14 @@ impl Session {
         let Some(open) = self.documents.get(&id) else {
             return;
         };
+        let document = tilted.as_ref().unwrap_or(&open.document);
         for ppi in ppis {
             if layers.places.contains_key(&ppi) {
                 continue;
             }
-            if let Ok(raster) = guarded(|| self.render.raster(&open.document, page, ppi)) {
+            if let Ok(raster) = guarded(|| self.render.raster(document, page, ppi)) {
                 let of = (page, ppi, raster);
-                let at = places(&open.document, of, area, &on_page);
+                let at = places(document, of, area, &on_page);
                 layers.places.insert(ppi, at);
             }
         }
@@ -520,7 +528,7 @@ impl Session {
         };
         let (page, drawn) = (view.page, view.drawn());
         let known = self.comments.area(id, page).cloned();
-        let document = open.document.clone();
+        let document = view.picture_document(&open.document).clone();
         let kept = open.kept.clone();
         let (render, cache) = (Arc::clone(&self.render), self.cache.clone());
         let detail = vec![

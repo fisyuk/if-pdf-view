@@ -29,9 +29,10 @@ pub const TAPE_SET: CommandId = CommandId::new(ifpdf_view_tape::TAPE_SET);
 pub const TAPE_CLEAR: CommandId = CommandId::new(ifpdf_view_tape::TAPE_CLEAR);
 pub const TAPE_SHOW: CommandId = CommandId::new(ifpdf_view_tape::TAPE_SHOW);
 
-/// The page of a shown view with its readings' frame: its device matrix and what the window shows.
+/// The page of a shown view with its readings' frame: its device matrix and what the window shows, of
+/// the upright page whatever angle it is shown at.
 pub(crate) fn frame(view: &View) -> Option<([f64; 6], [f64; 4])> {
-    Some((view.device()?, view.stage()?))
+    Some((view.page_device()?, view.upright_stage()?))
 }
 
 /// The Tape Measure, a guest of the interface registered as the built-in extension `view.tape`.

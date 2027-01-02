@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::meter::{MeterMark, shown_rect};
+use super::meter::{MeterMark, shown_rect, upright_rect};
 use super::quality::{self, MarkColor, MarkColorSettings, key};
 use super::timing::{CallLog, JobLog};
 use super::{RunContext, Session, WindowId, stop_ground};
@@ -25,7 +25,7 @@ use crate::jobs::{Job, JobError, JobHandle, JobResult, Jobs};
 use crate::keys::{Chord, Key, Mods};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, Spec};
 use crate::view::{DocumentId, Keep, View, Zoom, apply, invert};
-use crate::{Error, PagePoint, PageRect, Registrar, Text, units};
+use crate::{Error, Icon, PagePoint, PageRect, Registrar, Text, units};
 
 /// `repeat.on`: Simulate Seamless Print on or off in the window.
 pub const REPEAT_ON: CommandId = CommandId::new("repeat.on");
@@ -487,9 +487,9 @@ impl View {
         }
     }
 
-    /// Whether `rect` has some of its inside on the stage.
+    /// Whether `rect` has some of its inside on the stage, of a page at an angle on the page.
     pub(crate) fn meets_stage(&self, rect: PageRect) -> bool {
-        self.stage().zip(shown_rect(self, rect)).is_some_and(
+        (self.upright_stage().zip(upright_rect(self, rect))).is_some_and(
             |([left, top, right, bottom], [l, t, r, b])| {
                 [l, t, r, b].into_iter().all(f64::is_finite)
                     && l < right
@@ -1878,12 +1878,21 @@ impl Command for On {
     type Output = NoOutput;
 
     fn spec(&self) -> Spec {
-        Spec::new(REPEAT_ON).menu(MenuPlace::new(MenuId::Tools, 2, 0))
+        // The palette has the same icon.
+        Spec::new(REPEAT_ON)
+            .menu(MenuPlace::new(MenuId::Tools, 2, 0))
+            .for_toolbar(Icon(ifpdf_view_seamless::REPEAT_ICON))
     }
 
     fn run(&self, cx: &mut RunContext<'_>, settings: OnSettings) -> Result<NoOutput, Error> {
         if let Some(window) = cx.window() {
-            cx.session().set_repeat(window, settings.on);
+            let session = cx.session();
+            // The frame it repeats is an upright one.
+            let askew = |view: &View| view.askew().is_some() && !view.repeats();
+            if settings.on != Some(false) && session.view(window).is_some_and(askew) {
+                return Err(Error::new("view.turn.repeat"));
+            }
+            session.set_repeat(window, settings.on);
         }
         quality::done(cx, "repeat.");
         Ok(NoOutput {})

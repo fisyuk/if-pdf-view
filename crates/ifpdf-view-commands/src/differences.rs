@@ -3,16 +3,18 @@
 //! as that one is, and goes with either of the two. With it the search for the places where the two
 //! pages differ, their marks and the section Differences.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
 use ifpdf_host::Cancel;
 use ifpdf_view_compare::{
-    Fault, Ink, InkKind, MAX_SIDE, Mode, Overview, OverviewPart, Packed, Page, Pair, Place,
+    Fault, Ink, InkKind, MAX_SIDE, MM, Mode, Overview, OverviewPart, Packed, Page, Pair, Place,
     Placement, Plan, Settings, Sheet, Side, Tile, Trust, Turn, Unlike, Want, ZoneUnlike,
     find_place, tile_size,
 };
+use ifpdf_view_document::Tilt;
 use ifpdf_view_drawing::{
     DrawError, Drawn, Look, ObjectProfiles, Region, TILE_SIDE,
     work::{Budget, last_grant, with_call_want},
@@ -23,7 +25,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::barcodes::{User, bound, bound_in};
-use super::linked::shift_between;
 use super::quality::clamp_fading;
 use super::schedule::{census_spots, plates_request};
 use super::simulation::Gift;
@@ -39,19 +40,24 @@ use crate::extension::{
 use crate::info::InfoState;
 use crate::inks::{Inks, ListedInk};
 use crate::jobs::{Job, JobError, JobResult, JobStop, Jobs};
+use crate::laid::Laid;
 use crate::layers::ViewLayers;
-use crate::link::Stand;
+use crate::link::{ONE_SCALE, Stand, one_scale};
+use crate::points::Open;
+use crate::points_tool::degrees_told;
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, Spec};
-use crate::session::RunContext;
+use crate::session::{Pressure, RunContext};
 use crate::substrate::ViewSubstrate;
 use crate::tabs::{Compared, RowId};
 use crate::texts::TextKey;
-use crate::view::{Crossing, DrawState, Marking, View};
+use crate::view::{Crossing, DrawState, Marking, Orientation, View};
 
 /// The section Differences.
 pub(crate) const DIFFERENCES: &str = "view.differences";
 /// How much the artwork is faded around the marks.
 const FADING: CommandId = CommandId::new("differences.fading");
+/// The setting Comparison Resolution.
+pub(super) const RESOLUTION: CommandId = CommandId::new("differences.ppi");
 /// The marks on the tabs of the two files too.
 const ON_FILES: CommandId = CommandId::new("differences.on.files");
 
@@ -69,6 +75,29 @@ const CHECKS: [&str; 5] = ["break.", "check.", "flexo.", "misregistration.", "re
 
 /// The process inks' names.
 const PROCESS: [&str; 4] = ["Cyan", "Magenta", "Yellow", "Black"];
+
+/// The most characters of a file's name where rows and lines tell of several files.
+pub const NAME_MOST: usize = 50;
+
+/// `name` of at most [`NAME_MOST`] characters: a longer one loses its middle, so that its end and
+/// the extension stay. On one line.
+pub fn shortened(name: &str) -> String {
+    let name: Vec<char> = name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let half = NAME_MOST / 2;
+    match (
+        name.get(..half),
+        name.get(name.len().saturating_sub(half - 1)..),
+    ) {
+        (Some(start), Some(end)) if name.len() > NAME_MOST => {
+            let [start, end] = [start, end].map(|part| part.iter().collect::<String>());
+            format!("{}…{}", start.trim_end(), end.trim_start())
+        }
+        _ => name.into_iter().collect(),
+    }
+}
 
 /// The settings of `window.tab.differences`.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
@@ -134,6 +163,108 @@ impl Command for DifferencesFading {
     }
 }
 
+/// A Comparison Resolution: Auto or the one two files are compared at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum ComparisonPpi {
+    /// 300, less for a very large page.
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "150")]
+    Ppi150,
+    #[serde(rename = "300")]
+    Ppi300,
+    #[serde(rename = "600")]
+    Ppi600,
+    #[serde(rename = "1200")]
+    Ppi1200,
+}
+
+impl ComparisonPpi {
+    /// The choices in the Settings window's order.
+    pub const ALL: [ComparisonPpi; 5] = [
+        ComparisonPpi::Auto,
+        ComparisonPpi::Ppi150,
+        ComparisonPpi::Ppi300,
+        ComparisonPpi::Ppi600,
+        ComparisonPpi::Ppi1200,
+    ];
+
+    /// The stored value: 0 for Auto, else pixels per inch.
+    pub fn ppi(self) -> u32 {
+        match self {
+            ComparisonPpi::Auto => 0,
+            ComparisonPpi::Ppi150 => 150,
+            ComparisonPpi::Ppi300 => 300,
+            ComparisonPpi::Ppi600 => 600,
+            ComparisonPpi::Ppi1200 => 1200,
+        }
+    }
+
+    /// The choice of a stored value; any other is Auto.
+    pub fn of(ppi: u32) -> ComparisonPpi {
+        (ComparisonPpi::ALL.into_iter())
+            .find(|choice| choice.ppi() == ppi)
+            .unwrap_or_default()
+    }
+
+    /// The settings' name: `auto` or the resolution.
+    pub fn name(self) -> &'static str {
+        match self {
+            ComparisonPpi::Auto => "auto",
+            ComparisonPpi::Ppi150 => "150",
+            ComparisonPpi::Ppi300 => "300",
+            ComparisonPpi::Ppi600 => "600",
+            ComparisonPpi::Ppi1200 => "1200",
+        }
+    }
+
+    /// The place in [`PPI`] a pair of pages begins at.
+    fn rung(self) -> usize {
+        (PPI.iter().position(|ppi| *ppi == self.ppi())).unwrap_or(USUAL)
+    }
+}
+
+/// The settings of `differences.ppi`.
+#[derive(Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ResolutionSettings {
+    pub ppi: ComparisonPpi,
+}
+
+/// `differences.ppi`.
+struct Resolution;
+
+impl Command for Resolution {
+    type Settings = ResolutionSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(RESOLUTION)
+    }
+
+    fn run(
+        &self,
+        cx: &mut RunContext<'_>,
+        settings: ResolutionSettings,
+    ) -> Result<NoOutput, Error> {
+        cx.session().set_comparison_ppi(settings.ppi);
+        Ok(NoOutput {})
+    }
+}
+
+/// The Comparison Resolution options, each its text and `differences.ppi` with it.
+pub(super) fn resolution_options() -> Vec<(Text, Invocation)> {
+    let option = |choice: ComparisonPpi| {
+        let text = match choice {
+            ComparisonPpi::Auto => key("settings-auto"),
+            chosen => Text::Plain(chosen.name().to_string()),
+        };
+        (text, run(RESOLUTION, json!({ "ppi": choice })))
+    };
+    ComparisonPpi::ALL.map(option).to_vec()
+}
+
 /// `differences.on.files`.
 struct OnFiles;
 
@@ -165,6 +296,7 @@ impl Command for OnFiles {
 pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
     r.command(Differences)?;
     r.command(DifferencesFading)?;
+    r.command(Resolution)?;
     r.command(OnFiles)
 }
 
@@ -248,6 +380,9 @@ impl Panel for Section {
             hint: None,
         });
         let told = session.differences_told(window);
+        if let Some(unmarked) = told.unmarked {
+            rows.push(Content::Warning(unmarked));
+        }
         if told.unsure {
             rows.push(Content::Warning(key("differences-unsure")));
         }
@@ -268,11 +403,13 @@ impl Panel for Section {
 /// What the section tells of the pair of pages on the screen.
 #[derive(Default)]
 struct Told {
+    /// Why there are no marks, where the place set by hand allows none.
+    unmarked: Option<Text>,
     /// The pages may not lie as they should.
     unsure: bool,
     /// A mark lies off the page shown.
     beyond: bool,
-    /// The resolution it was compared at, lower than [`USUAL_PPI`].
+    /// The resolution it was compared at, where [`coarse`] tells it.
     coarse: Option<u32>,
 }
 
@@ -287,6 +424,7 @@ pub(super) struct AsFile {
     given: Option<Gift>,
     output: Option<[u8; 32]>,
     whole_media: bool,
+    tilt: Tilt,
 }
 
 impl AsFile {
@@ -302,6 +440,7 @@ impl AsFile {
             given: view.given.clone(),
             output: view.output,
             whole_media: view.whole_media,
+            tilt: view.tilt,
         }
     }
 }
@@ -571,6 +710,7 @@ impl Session {
             anchors: Arc::clone(&led.anchors),
             boxes: led.boxes.clone(),
             given: led.given.clone(),
+            strip_closed: led.strip_closed,
             output: led.output,
             media: led.media,
             waits: None,
@@ -582,6 +722,8 @@ impl Session {
             inks_shown: false,
         };
         let (size, whole_media, coming) = (led.size, led.whole_media, own.coming);
+        // At the angle of that one: the pictures are of its document turned.
+        let (upright, tilt, tilted) = (led.upright, led.tilt, led.tilted.clone());
         let Some(next) = self.next_view(to, next) else {
             return;
         };
@@ -592,6 +734,9 @@ impl Session {
         let next = View {
             coming,
             size,
+            upright,
+            tilt,
+            tilted,
             whole_media,
             ..next
         };
@@ -612,8 +757,8 @@ impl Session {
         self.tell_guests(to, |window| ifpdf_view_extension::Request::Frame { window });
     }
 
-    /// Each tab Differences and its second file have the same layers, profiles, output, media, inks
-    /// and document: the one that differs from what they last had in common leads, both differing the
+    /// Each tab Differences and its second file have the same layers, profiles, output, media, inks,
+    /// angle and document: the one that differs from what they last had in common leads, both differing the
     /// file. Whether one took something.
     pub(super) fn differences_as_file(&mut self) -> bool {
         let mut changed = false;
@@ -654,14 +799,19 @@ impl Session {
         };
         let new = AsFile::of(led);
         let (swatches, shades) = (led.swatches.clone(), led.shades.clone());
+        let strip_closed = led.strip_closed;
         let other = |view: &View| (&view.given, view.output) != (&new.given, new.output);
         if self.views.get(&to).is_some_and(other) {
             self.draw_anew(to, |view| {
+                if view.given != new.given {
+                    view.strip_closed = strip_closed;
+                }
                 view.given.clone_from(&new.given);
                 view.output = new.output;
             });
         }
         self.use_profiles(to, new.profiles);
+        self.lean_as(to, from);
         let before = self.shown_inks(to);
         if let Some(view) = self.views.get_mut(&to) {
             view.layers = ViewLayers {
@@ -683,10 +833,18 @@ impl Session {
 
 /// A block's side in pixels: 8 tiles, the level ahead's.
 const SIDE: u32 = crate::prepare::PREPARE_SIDE * TILE_SIDE;
-/// The resolution two pages are compared at where nothing asks for less.
+/// The resolution two pages are compared at where nothing asks for another.
 const USUAL_PPI: u32 = METER_PPI[0];
 /// The resolutions of the comparison: over a bound at one the pair begins again at the next.
-const PPI: [u32; 3] = [USUAL_PPI, 150, 72];
+const PPI: [u32; 5] = [1200, 600, USUAL_PPI, 150, 72];
+/// The place of [`USUAL_PPI`] in [`PPI`].
+const USUAL: usize = 2;
+/// The least resolution two pages are compared at where the size of the artwork chooses it.
+///
+const LEAST_PPI: u32 = 58;
+/// How far the grids of two pages may drift apart along the second one, in its pixels: the bound of the
+/// crate that compares them, which refuses more.
+const DRIFT: f64 = 0.25;
 /// The zones compared in one job.
 const ZONES: usize = 16;
 const MB: u64 = 1 << 20;
@@ -694,12 +852,28 @@ const MB: u64 = 1 << 20;
 /// a sheet of 700 × 1000 mm with ten inks takes 1,022 million at 300 ppi in the worst case.
 const PLATES: u64 = 1024 * MB;
 
-/// The most bytes of the plates of a page, of the marks of a pair of pages and of all pairs.
+/// The most bytes on this machine ([`Session::differences_most`]).
 #[derive(Clone, Copy, Debug)]
 struct Most {
+    /// Of the plates of a page.
+    plates: u64,
+    /// Of the plates of a pair of pages, their overviews counted, and of the plates of all pairs.
+    pair: u64,
+    /// Whether a pair over `pair` begins again at a lower resolution: for a chosen one.
+    held_to: bool,
+    /// Of the marks of a pair of pages.
+    marks: u64,
+    /// Of the marks of all pairs.
+    all: u64,
+}
+
+/// The bounds before the machine's memory and the setting are asked; `unseen` also bounds the plates
+/// of all pairs left in the middle, under every setting.
+#[derive(Clone, Copy, Debug)]
+struct Limits {
     plates: u64,
     marks: u64,
-    all: u64,
+    unseen: u64,
 }
 
 /// A page as it is compared.
@@ -714,8 +888,93 @@ struct Of {
 #[derive(Clone, Debug, PartialEq)]
 struct Key {
     of: [Of; 2],
+    /// The place in [`PPI`] of the resolution asked for.
+    from: usize,
+    /// The second page is compared as its mirror image: the link's stand mirrors it.
+    ///
+    mirrored: bool,
     /// Where a person has set the second page on the first.
-    hand: Option<Placement>,
+    hand: Option<Hand>,
+}
+
+impl Key {
+    /// The resolutions of the two pages at the `at`-th try, the first the one asked for; none past the
+    /// last.
+    fn ppi(&self, at: usize) -> Option<[u32; 2]> {
+        match &self.hand {
+            Some(Hand {
+                ppi: Chosen::Fits(ppi),
+                ..
+            }) => ppi.get(at).copied(),
+            Some(Hand {
+                ppi: Chosen::None(_),
+                ..
+            }) => None,
+            _ => PPI.get(self.from + at).map(|ppi| [*ppi; 2]),
+        }
+    }
+
+    /// Why the pair is not compared at all.
+    fn unmarked(&self) -> Option<Text> {
+        match self.hand.as_ref()?.ppi {
+            Chosen::None(unfit) => Some(unfit.words()),
+            _ => None,
+        }
+    }
+
+    /// Whether the place is taken as it stands, with no search, and nothing tells how far off it can
+    /// be: artwork of another size with no points, moved by hand or set by an extension.
+    fn untold(&self) -> bool {
+        (self.hand.as_ref())
+            .is_some_and(|hand| hand.clicks.is_none() && matches!(hand.ppi, Chosen::Fits(_)))
+    }
+}
+
+/// The second page on the first as a person has set it.
+#[derive(Clone, Debug, PartialEq)]
+struct Hand {
+    /// The second page shown on the first one.
+    laid: Laid,
+    /// The heights of the two pages, points.
+    heights: [f64; 2],
+    /// How far the picture's place may lie from this one, mm: what the clicks of the points leave open;
+    /// none of a place set with no points, where the picture's is taken, or of artwork of another size
+    /// the place as it stands ([`Key::untold`]).
+    clicks: Option<f64>,
+    ppi: Chosen,
+}
+
+/// By which resolutions a place set by hand is compared.
+#[derive(Clone, Debug, PartialEq)]
+enum Chosen {
+    /// Any: the picture finds the place near it.
+    Any,
+    /// Those of the two pages at which the place is good enough as it stands, the finest first.
+    Fits(Vec<[u32; 2]>),
+    None(Unfit),
+}
+
+/// Why no resolution is good enough.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Unfit {
+    /// At none do the pixels of the two pages lie on each other.
+    Size,
+    /// The points leave more than a pixel open.
+    Points,
+    /// The same, and the artwork is turned past the quarter turn by so many degrees.
+    Turned(f64),
+}
+
+impl Unfit {
+    fn words(self) -> Text {
+        match self {
+            Unfit::Size => key("differences-unmarked-size"),
+            Unfit::Points => key("differences-unmarked-points"),
+            Unfit::Turned(degrees) => {
+                message("differences-unmarked-turned", "a", degrees_told(degrees))
+            }
+        }
+    }
 }
 
 /// The plates of a page as they come.
@@ -728,9 +987,11 @@ struct Plates {
 /// A pair of pages compared or being compared.
 struct Couple {
     key: Key,
-    /// The place in [`PPI`].
+    /// Which of the resolutions of the key ([`Key::ppi`]) it is compared at.
     at: usize,
     sheets: [Sheet; 2],
+    /// The width of the second page's own raster where its sheet is the mirror image of it.
+    mirror: Option<u32>,
     inks: Vec<Pair>,
     /// Those of both pages, and the same with nothing in them, for the jobs that fill them; none
     /// before the pair is begun and once it is done.
@@ -744,6 +1005,10 @@ struct Couple {
     unlike: Option<Unlike>,
     done: Option<Done>,
 }
+
+/// The sheets of a pair, and the width of the second page's own raster where its sheet is the mirror
+/// image of it.
+type Sheets = ([Sheet; 2], Option<u32>);
 
 /// How a pair of pages ended.
 #[derive(Clone)]
@@ -828,7 +1093,7 @@ impl From<Fault> for Trouble {
 /// The pairs of pages of the session, and the calls that compare one.
 pub(crate) struct Search {
     side: u32,
-    most: Most,
+    limits: Limits,
     /// The pair longest unseen first.
     couples: Vec<Couple>,
     /// The documents through whose finders' store the calls draw.
@@ -843,10 +1108,10 @@ impl Search {
     pub(crate) fn new() -> Search {
         Search {
             side: SIDE,
-            most: Most {
+            limits: Limits {
                 plates: PLATES,
                 marks: 64 * MB,
-                all: 128 * MB,
+                unseen: 128 * MB,
             },
             couples: Vec::new(),
             stores: Vec::new(),
@@ -875,25 +1140,158 @@ pub(super) fn call_log(value: &(dyn std::any::Any + Send)) -> Option<CallLog> {
     Some(value.downcast_ref::<Landed>()?.log.clone())
 }
 
-/// Where the second page lies on the first by a link's `stand` of the first to it, their crop boxes
-/// at `first` and `second` of the pages shown, the second of `size`: the crate's turn puts the
-/// page's corner back to the origin, the link's turns about it. None of a mirrored stand.
-pub(super) fn placement(
-    stand: &Stand,
-    first: [f64; 2],
-    second: [f64; 2],
-    size: [f64; 2],
-) -> Option<Placement> {
-    if stand.turn.mirrored() {
-        return None;
+/// Where the second page, of `size`, lies on the first as `laid`: the crate's turn puts the page's
+/// corner back to the origin, the link's turns about it. Of a mirrored one the mirror image, its columns
+/// told from the right, in the turn that is left.
+pub(super) fn placement(laid: &Laid, size: [f64; 2]) -> Placement {
+    let plain = match laid.turn.mirrored() {
+        true => Laid {
+            turn: laid.turn.after(Orientation::UPRIGHT.mirror()),
+            shift: laid.at([size[0], 0.0]),
+            ..*laid
+        },
+        false => *laid,
+    };
+    let far = plain.way(size);
+    Placement {
+        turn: Turn::of_quarters(plain.turn.turns()),
+        shift: [
+            plain.shift[0] + far[0].min(0.0),
+            plain.shift[1] + far[1].min(0.0),
+        ],
+        ratio: plain.size,
     }
-    let shift = shift_between(stand.shift, stand.turn, first, second, 1.0);
-    let far = stand.turn.way(size);
-    Some(Placement {
-        turn: Turn::of_quarters(stand.turn.turns()),
-        shift: [shift[0] + far[0].min(0.0), shift[1] + far[1].min(0.0)],
-        ratio: 1.0,
-    })
+}
+
+/// The raster of a page of `size` at `ppi`, as the engine counts it, and a mirrored one's ([`flipped`]).
+fn raster_of(size: [f64; 2], ppi: u32, mirrored: bool) -> [f64; 2] {
+    let [wide, high] = size.map(|side| (side * f64::from(ppi) / 72.0).round().max(1.0));
+    let tile = f64::from(TILE_SIDE);
+    let wide = if mirrored {
+        (wide / tile).ceil() * tile
+    } else {
+        wide
+    };
+    [wide, high]
+}
+
+/// The sheet of the mirror image of `sheet`, whole tiles wide, so that its tiles are those of the page:
+/// the page ends at the right edge, and at the left up to a tile's width has no ink. [`MAX_SIDE`] is
+/// whole tiles, so a side within it stays so.
+fn flipped(sheet: Sheet) -> Sheet {
+    let (wide, high) = sheet.raster;
+    let sheet = Sheet {
+        raster: (wide.next_multiple_of(TILE_SIDE), high),
+        ..sheet
+    };
+    let [width, _] = sheet.extent();
+    let [a, b, c, d, e, f] = sheet.to_page;
+    Sheet {
+        to_page: [-a, -b, c, d, a * width + e, b * width + f],
+        trim: (sheet.trim)
+            .map(|[left, top, right, bottom]| [width - right, top, width - left, bottom]),
+        ..sheet
+    }
+}
+
+/// The resolutions of the two pages at which the second one, of `size`, lies on the first as `laid`
+/// to a pixel at most with no search: for the rung `from` of [`PPI`]
+/// and each below it the nearest one, from [`LEAST_PPI`] to a fifth over the rung and under the one
+/// before. `open` is what the clicks of the points leave open, its pivot on the page shown.
+pub(super) fn fitting(
+    from: usize,
+    laid: &Laid,
+    size: [f64; 2],
+    open: Option<&Open>,
+) -> Result<Vec<[u32; 2]>, Unfit> {
+    // What the clicks leave at the farthest corner of the second page, points of the first.
+    let clicks = open.map_or(0.0, |open| {
+        let [wide, high] = size;
+        let corners = [[0.0, 0.0], [wide, 0.0], [0.0, high], size];
+        let far = corners.into_iter().map(|corner| {
+            let [x, y] = laid.at(corner);
+            (x - open.pivot[0]).hypot(y - open.pivot[1])
+        });
+        open.at + open.by * far.fold(0.0, f64::max)
+    });
+    // The second page's resolution where the grids lie on each other, and how far all is off then, in
+    // pixels of the first.
+    let off = |ppi: u32| {
+        let second = (laid.size * f64::from(ppi)).round();
+        if second < 1.0 {
+            return None;
+        }
+        let other = second as u32;
+        let raster = raster_of(size, other, laid.turn.mirrored());
+        let drift = (laid.size * f64::from(ppi) / second - 1.0).abs() * raster[0].max(raster[1]);
+        if drift > DRIFT {
+            return None;
+        }
+        let pixels = |points: f64| points * f64::from(ppi) / 72.0;
+        let place = placement(laid, raster.map(|side| side * 72.0 / second));
+        let left = place.shift.map(|along| {
+            let along = pixels(along);
+            (along - along.round()).abs()
+        });
+        Some((other, pixels(clicks) + left[0].max(left[1]) + drift))
+    };
+    let most = f64::from(Settings::default().tolerance);
+    let mut found: Vec<[u32; 2]> = Vec::new();
+    let mut unfit = Unfit::Size;
+    let loose = (open.and_then(|open| open.turned)).map_or(Unfit::Points, Unfit::Turned);
+    for rung in PPI.get(from..).unwrap_or_default() {
+        let under = found.last().map_or(u32::MAX, |[ppi, _]| *ppi);
+        let near = (0..*rung).flat_map(|far| [Some(rung + far), rung.checked_sub(far)]);
+        let near = near
+            .flatten()
+            .filter(|ppi| (LEAST_PPI..=rung + rung / 5).contains(ppi) && *ppi < under);
+        let fits = near
+            .filter_map(|ppi| Some((ppi, off(ppi)?)))
+            .find_map(|(ppi, (other, off))| {
+                unfit = loose;
+                (off <= most).then_some([ppi, other])
+            });
+        match fits {
+            Some(fits) => found.push(fits),
+            // The next rung asks no others.
+            None => break,
+        }
+    }
+    if found.is_empty() {
+        Err(unfit)
+    } else {
+        Ok(found)
+    }
+}
+
+/// The place of a page set by hand, as [`Hand`] tells it, of the two rasters in `sheets`: the engine
+/// stands a page on the bottom row of its raster, whose height is whole pixels.
+fn placed(hand: &Hand, sheets: &[Sheet; 2]) -> Placement {
+    let [first, second] = sheets.each_ref().map(Sheet::extent);
+    let corners = [first[1] - hand.heights[0], second[1] - hand.heights[1]];
+    let laid = hand.laid.on_pages([0.0, corners[0]], [0.0, corners[1]]);
+    placement(&laid, second)
+}
+
+/// The place of two pages a person has set as `placement`: as it stands where the resolutions were
+/// chosen for it, else the picture's near it, but where that lies farther off than the clicks of the
+/// points can be: then a person has aligned on artwork that was moved, and sees that (17).
+fn place_by_hand(
+    placement: Placement,
+    hand: &Hand,
+    find: &dyn Fn(&Want) -> Result<Option<Place>, Fault>,
+) -> Result<Option<Place>, Fault> {
+    let want = |exact: Option<Trust>| Want::Hand { placement, exact };
+    let exact = want(Some(Trust::Sure));
+    if hand.ppi != Chosen::Any {
+        return find(&exact);
+    }
+    let near = find(&want(None))?;
+    let moved = near.as_ref().and_then(|place| place.moved);
+    match moved.zip(hand.clicks) {
+        Some((moved, clicks)) if moved > clicks => find(&exact),
+        _ => Ok(near),
+    }
 }
 
 /// The matrix that undoes `[a, b, c, d, e, f]`; none of one that flattens the page.
@@ -916,6 +1314,88 @@ fn pairs([first, second]: [&[Ink]; 2]) -> Vec<Pair> {
     own.chain(alone).collect()
 }
 
+/// The zones of the next job, in no order: of those not `landed` and not `flown` the [`ZONES`] nearest by
+/// `far`, all of them where they are fewer.
+pub(super) fn nearest<'a>(
+    landed: &[bool],
+    flown: impl Iterator<Item = &'a usize>,
+    far: impl Fn(usize) -> u64,
+) -> Vec<usize> {
+    let mut flies = vec![false; landed.len()];
+    for zone in flown {
+        if let Some(flies) = flies.get_mut(*zone) {
+            *flies = true;
+        }
+    }
+    // On the window's thread, up to three times a poll, of up to 65,536 zones: the distance of each once,
+    // and no sort.
+    let mut left: Vec<(u64, usize)> = (landed.iter().zip(&flies).enumerate())
+        .filter(|(_, (landed, flies))| !**landed && !**flies)
+        .map(|(zone, _)| (far(zone), zone))
+        .collect();
+    if left.len() > ZONES {
+        left.select_nth_unstable(ZONES - 1);
+        left.truncate(ZONES);
+    }
+    left.into_iter().map(|(_, zone)| zone).collect()
+}
+
+/// The resolution the section tells of a pair asked for at the place `from` of [`PPI`] and compared at
+/// `ppi`: one under [`USUAL_PPI`] or under the one asked for.
+pub(super) fn coarse(from: usize, ppi: u32) -> Option<u32> {
+    let asked = PPI.get(from).copied().unwrap_or(USUAL_PPI);
+    (ppi < USUAL_PPI || ppi < asked).then_some(ppi)
+}
+
+/// The plates of a pair of pages, for [`plates_go`].
+#[derive(Clone, Copy)]
+pub(super) struct Held {
+    pub plates: u64,
+    /// A tab has its marks.
+    pub shown: bool,
+    /// The pair compared now.
+    pub searched: bool,
+}
+
+/// The `pairs` whose plates go, by their places: the pairs shown are the last, the others stand
+/// longest unseen first. One is spared: the one searched, or the last where a tab shows it, or
+/// where none `shows` a pair and it `stays`. Of the others those not shown have at most `unseen`
+/// bytes together, and all pairs at most `all`; the pairs not shown go first.
+pub(super) fn plates_go(
+    pairs: &[Held],
+    shows: bool,
+    stays: bool,
+    [unseen, all]: [u64; 2],
+) -> Vec<usize> {
+    let last = || {
+        let last = pairs.iter().enumerate().next_back();
+        last.filter(|(_, pair)| pair.shown || (!shows && stays))
+            .map(|(at, _)| at)
+    };
+    let spared = (pairs.iter().position(|pair| pair.searched)).or_else(last);
+    let others = |shown: bool| {
+        let pairs = pairs.iter().copied().enumerate();
+        pairs
+            .filter(move |(at, pair)| Some(*at) != spared && pair.shown == shown && pair.plates > 0)
+    };
+    let mut held: u64 = pairs.iter().map(|pair| pair.plates).sum();
+    let mut hidden: u64 = others(false).map(|(_, pair)| pair.plates).sum();
+    let mut gone = Vec::new();
+    for (at, pair) in others(false) {
+        if hidden > unseen || held > all {
+            (hidden, held) = (hidden - pair.plates, held - pair.plates);
+            gone.push(at);
+        }
+    }
+    for (at, pair) in others(true) {
+        if held > all {
+            held -= pair.plates;
+            gone.push(at);
+        }
+    }
+    gone
+}
+
 fn count(raster: (u32, u32), side: u32) -> usize {
     raster.0.div_ceil(side) as usize * raster.1.div_ceil(side) as usize
 }
@@ -930,9 +1410,10 @@ impl Couple {
             inks: Vec::new(),
         };
         Couple {
-            key,
             at: 0,
+            key,
             sheets: [sheet(), sheet()],
+            mirror: None,
             inks: Vec::new(),
             plates: None,
             blocks: [Vec::new(), Vec::new()],
@@ -944,8 +1425,9 @@ impl Couple {
         }
     }
 
-    /// Begins the comparison of `sheets`, whatever came before: nothing of them is there yet.
-    fn begin(&mut self, sheets: [Sheet; 2], side: u32, most: Most) -> Result<(), Trouble> {
+    /// Begins the comparison of `sheets`, the second the mirror image of a raster as wide as `mirror`,
+    /// whatever came before: nothing of them is there yet.
+    fn begin(&mut self, (sheets, mirror): Sheets, side: u32, most: Most) -> Result<(), Trouble> {
         self.inks = pairs([&sheets[0].inks, &sheets[1].inks]);
         let ppi = sheets[0].ppi;
         let common: Vec<[usize; 2]> = (self.inks.iter())
@@ -964,7 +1446,23 @@ impl Couple {
         self.blocks = SIDES.map(|page| vec![false; count(of(&sheets, page).raster, side)]);
         self.plates = Some([filled, empty]);
         self.sheets = sheets;
+        self.mirror = mirror;
         Ok(())
+    }
+
+    /// The width of the own raster of the page of `side` where its sheet is the mirror image of it.
+    fn mirror(&self, side: Side) -> Option<u32> {
+        self.mirror.filter(|_| side == Side::Second)
+    }
+
+    /// The place on the sheet of `side` that lies at the parts `across` and `down` of its page.
+    fn on_sheet(&self, side: Side, [across, down]: [f64; 2]) -> (f64, f64) {
+        let (wide, high) = of(&self.sheets, side).raster;
+        let x = match self.mirror(side) {
+            Some(own) => f64::from(wide) - f64::from(own) * across,
+            None => f64::from(wide) * across,
+        };
+        (x, f64::from(high) * down)
     }
 
     fn bytes(&self) -> [u64; 2] {
@@ -1004,9 +1502,9 @@ impl Couple {
         SIDES.into_iter().find(left)
     }
 
-    /// The resolution it is compared at.
-    fn ppi(&self) -> u32 {
-        PPI.get(self.at).copied().unwrap_or(72)
+    /// The resolutions its pages are compared at.
+    fn ppi(&self) -> [u32; 2] {
+        self.key.ppi(self.at).unwrap_or([72; 2])
     }
 
     /// Takes what `part` gave. `Ok(true)`: the pair is done.
@@ -1035,6 +1533,9 @@ impl Couple {
                 *landed = true;
                 if !blocks.contains(&false) && !plates.kept.whole() {
                     return Err(Fault::Tile.into());
+                }
+                if most.held_to && self.bytes()[0] > most.pair {
+                    return Err(Trouble::Large);
                 }
                 Ok(false)
             }
@@ -1068,6 +1569,12 @@ impl Couple {
         }
     }
 
+    /// Begins again at the `at`-th of its resolutions; the pair as it was.
+    fn anew(&mut self, at: usize) -> Couple {
+        let fresh = Couple::new(self.key.clone());
+        std::mem::replace(self, Couple { at, ..fresh })
+    }
+
     /// Ends the pair; what is held for its search, for a thread of its own to drop.
     fn end(&mut self, done: Done) -> impl Send + 'static {
         self.done = Some(done);
@@ -1076,11 +1583,24 @@ impl Couple {
     }
 }
 
+/// The rows of a tile `wide` across, each from the right, in a tile of full width: the columns it lacks
+/// are empty, at the left.
+fn reversed(samples: &[u8], wide: u32) -> Vec<u8> {
+    let lacks = (TILE_SIDE.saturating_sub(wide)) as usize;
+    let mut rows = Vec::with_capacity(samples.len() + lacks * samples.len() / wide.max(1) as usize);
+    for row in samples.chunks_exact(wide.max(1) as usize) {
+        rows.resize(rows.len() + lacks, 0);
+        rows.extend(row.iter().rev());
+    }
+    rows
+}
+
 /// The plates of a block as the crate has them: `sheet`'s inks in their order, one a tile lacks
-/// empty.
+/// empty; where it is the mirror image of a raster as wide as `mirror`, the tiles of that one reversed.
 fn packed(
     tiles: &[ifpdf_view_drawing::Tile],
     sheet: &Sheet,
+    mirror: Option<u32>,
     plates: &Plates,
 ) -> Result<Given, Fault> {
     let known = |name: &String| sheet.inks.iter().any(|ink| ink.name == *name);
@@ -1094,31 +1614,65 @@ fn packed(
         return Ok(Given::Unknown(unknown));
     }
     let empty = vec![0; (TILE_SIDE * TILE_SIDE) as usize];
-    let mut given = Vec::with_capacity(tiles.len());
+    let own = (mirror.unwrap_or(sheet.raster.0), sheet.raster.1);
+    let mut drawn = Vec::with_capacity(tiles.len());
     for tile in tiles {
         let region = tile.region;
         let at = (region.x / TILE_SIDE, region.y / TILE_SIDE);
         let whole = (at.0 * TILE_SIDE, at.1 * TILE_SIDE) == (region.x, region.y);
-        if !whole || tile_size(sheet.raster, at) != Some((region.width, region.height)) {
+        if !whole || tile_size(own, at) != Some((region.width, region.height)) {
             return Err(Fault::Tile);
         }
-        let nothing = empty.get(..(region.width * region.height) as usize);
-        let nothing = nothing.unwrap_or_default();
+        let at = match mirror {
+            Some(wide) => (wide.div_ceil(TILE_SIDE) - 1 - at.0, at.1),
+            None => at,
+        };
+        let (wide, high) = tile_size(sheet.raster, at).ok_or(Fault::Tile)?;
+        let nothing = empty.get(..(wide * high) as usize).unwrap_or_default();
         let of = |ink: &Ink| {
             let plate = tile.plates.iter().find(|plate| plate.name == ink.name);
-            plate.map_or(nothing, |plate| &plate.samples[..])
+            match plate {
+                Some(plate) if mirror.is_some() => {
+                    Cow::Owned(reversed(&plate.samples, region.width))
+                }
+                Some(plate) => Cow::Borrowed(&plate.samples[..]),
+                None => Cow::Borrowed(nothing),
+            }
         };
-        given.push(Tile {
-            at,
-            plates: sheet.inks.iter().map(of).collect(),
-        });
+        drawn.push((at, sheet.inks.iter().map(of).collect::<Vec<_>>()));
     }
+    let given: Vec<Tile> = (drawn.iter())
+        .map(|(at, plates)| Tile {
+            at: *at,
+            plates: plates.iter().map(|plate| &plate[..]).collect(),
+        })
+        .collect();
     let parts = given.iter().map(|tile| plates.overview.part(tile));
     let parts = parts.collect::<Result<Vec<_>, _>>()?;
     Ok(Given::Block(plates.kept.pack(&given)?, parts))
 }
 
 impl Session {
+    /// The stored Comparison Resolution.
+    pub fn comparison_ppi(&self) -> ComparisonPpi {
+        ComparisonPpi::of(self.start.differences_ppi)
+    }
+
+    /// `differences.ppi`.
+    fn set_comparison_ppi(&mut self, choice: ComparisonPpi) {
+        if choice == self.comparison_ppi() {
+            return;
+        }
+        // From Auto to 300 the key stays: a call of before would count as in flight for the new pair.
+        self.stop_differences();
+        self.set_application(|arrangement| arrangement.differences_ppi = choice.ppi());
+        // A pair lowered, failed or left in the middle under the bounds of before is compared anew.
+        let anew =
+            |couple: &mut Couple| !(matches!(couple.done, Some(Done::Whole(_))) && couple.at == 0);
+        let couples: Vec<Couple> = self.differing.couples.extract_if(.., anew).collect();
+        self.drop_couples(couples);
+    }
+
     /// The key of the pages the tab Differences `tab` compares; none where one file has no page for
     /// the other's.
     fn differences_key(&self, tab: WindowId) -> Option<Key> {
@@ -1131,17 +1685,41 @@ impl Session {
             Some(Of {
                 document: view.document?,
                 page: view.page,
-                how: view.read_as(),
+                how: view.compared_as(),
             })
         };
         let [first, second] = [of.first, tab].map(|window| self.views.get(&window));
         let (first, second) = (first?, second?);
-        let hand = links.by_hand(of.first, of.second).and_then(|stand| {
-            let corners = (self.crop_corner(of.first), self.crop_corner(tab));
-            placement(&stand, corners.0, corners.1, second.size?)
-        });
+        let hand = match links.by_hand(of.first, of.second) {
+            Some(stand) => {
+                let corners = [of.first, tab].map(|window| self.crop_corner(window));
+                let laid = stand.laid().on_pages(corners[0], corners[1]);
+                let open = self.linked.points.between(of.first, of.second);
+                let open = open.map(|points| points.open().on_page(corners[0]));
+                let size = second.size?;
+                let turned = open.is_some_and(|open| open.turned.is_some());
+                let ppi = if one_scale(laid.size, 1.0, ONE_SCALE) && !turned {
+                    Chosen::Any
+                } else {
+                    match fitting(self.comparison_ppi().rung(), &laid, size, open.as_ref()) {
+                        Ok(ppi) => Chosen::Fits(ppi),
+                        Err(unfit) => Chosen::None(unfit),
+                    }
+                };
+                Some(Hand {
+                    laid,
+                    heights: [first.size?[1], size[1]],
+                    clicks: open.map(|open| open.clicks / MM),
+                    ppi,
+                })
+            }
+            None => None,
+        };
         Some(Key {
             of: [seen(first)?, seen(second)?],
+            from: self.comparison_ppi().rung(),
+            mirrored: (links.between(of.first, of.second))
+                .is_some_and(|stand| stand.turn.mirrored()),
             hand,
         })
     }
@@ -1192,7 +1770,8 @@ impl Session {
             unlike: Arc::clone(unlike),
             side,
             shown: self.pairs_shown(tab, couple),
-            ppi: couple.ppi(),
+            ppi: *of(&couple.ppi(), side),
+            mirror: (couple.mirror(side)).map(|_| of(&couple.sheets, side).raster.0),
             grow: (GROW * view.area.scale).round().max(1.0) as u32,
         });
         let mut colors = [None; 256];
@@ -1226,7 +1805,11 @@ impl Session {
     /// the inks shown do not differ. None where the marks tell, or where nothing is compared.
     pub fn differences_status(&self, window: WindowId) -> Option<Text> {
         let (tab, side) = self.marked_by(window)?;
-        let couple = self.differing.couple(&self.differences_key(tab)?);
+        let pages = self.differences_key(tab)?;
+        if let Some(unmarked) = pages.unmarked() {
+            return Some(unmarked);
+        }
+        let couple = self.differing.couple(&pages);
         let looking = |far: u32| message("status-differences-looking", "n", far.to_string());
         match couple.map(|couple| (couple, &couple.done)) {
             None => Some(looking(0)),
@@ -1246,15 +1829,23 @@ impl Session {
     fn differences_told(&self, window: WindowId) -> Told {
         let told = || {
             let (tab, side) = self.marked_by(window)?;
-            let couple = self.differing.couple(&self.differences_key(tab)?)?;
+            let pages = self.differences_key(tab)?;
+            if let Some(unmarked) = pages.unmarked() {
+                return Some(Told {
+                    unmarked: Some(unmarked),
+                    ..Told::default()
+                });
+            }
+            let couple = self.differing.couple(&pages)?;
             let Some(Done::Whole(unlike)) = &couple.done else {
                 return None;
             };
             let shown = self.pairs_shown(tab, couple);
             Some(Told {
-                unsure: couple.unsure(),
+                unmarked: None,
+                unsure: couple.unsure() || pages.untold(),
                 beyond: (unlike.as_ref()).is_some_and(|unlike| unlike.beyond(side, &shown)),
-                coarse: Some(couple.ppi()).filter(|ppi| *ppi < USUAL_PPI),
+                coarse: coarse(couple.key.from, couple.ppi()[0]),
             })
         };
         told().unwrap_or_default()
@@ -1284,7 +1875,8 @@ impl Session {
             && !seen.any(stopped)
             && [of.first, tab].into_iter().all(ready)
             && self.differences_key(tab).is_some_and(|key| {
-                (self.differing.couple(&key)).is_none_or(|couple| couple.done.is_none())
+                key.unmarked().is_none()
+                    && (self.differing.couple(&key)).is_none_or(|couple| couple.done.is_none())
             })
     }
 
@@ -1345,7 +1937,9 @@ impl Session {
         self.drop_couples(couples);
     }
 
-    /// Rising memory pressure: the calls and the pairs no tab shows go; the finders' stores went.
+    /// Rising memory pressure: the calls and the pairs no tab shows go; the finders' stores went. A pair
+    /// shown waits with its plates until the pressure falls, but where a chosen resolution gave it more
+    /// than Auto's bound it may be the pressure itself: it begins again at the next lower one.
     pub(crate) fn differences_pressed(&mut self) {
         self.stop_differences();
         let shown = self.differences_shown();
@@ -1355,6 +1949,27 @@ impl Session {
         let couples: Vec<Couple> = self.differing.couples.extract_if(.., hidden).collect();
         self.differences_leave_stores(None);
         self.drop_couples(couples);
+        if self.comparison_ppi() == ComparisonPpi::Auto {
+            return;
+        }
+        let most = 2 * self.differences_plates();
+        let over = |couple: &&mut Couple| {
+            couple.done.is_none() && couple.bytes()[0] > most && couple.at + 1 < PPI.len()
+        };
+        let lower = |couple: &mut Couple| couple.anew(couple.at + 1);
+        let old = (self.differing.couples.iter_mut().filter(over)).map(lower);
+        let old: Vec<Couple> = old.collect();
+        self.drop_couples(old);
+    }
+
+    /// The bytes of the plates of a search at a chosen resolution, which share the memory of the tiles;
+    /// 0 under Auto.
+    pub(crate) fn differences_beside_tiles(&self) -> u64 {
+        if self.comparison_ppi() == ComparisonPpi::Auto {
+            return 0;
+        }
+        let couples = self.differing.couples.iter();
+        couples.map(|couple| couple.bytes()[0]).sum()
     }
 
     /// The bytes of the plates and the marks held.
@@ -1400,23 +2015,18 @@ impl Session {
             self.stop_differences();
         }
         let shown = self.differences_shown();
-        let (couples, most) = (&mut self.differing.couples, self.differing.most);
         // The pairs shown are the last seen.
-        couples.sort_by_key(|couple| shown.contains(&couple.key));
+        (self.differing.couples).sort_by_key(|couple| shown.contains(&couple.key));
+        let mut gone = self.settle_plates(&shown);
+        let most = self.differences_most().all;
+        let couples = &mut self.differing.couples;
         let mut held: u64 = couples.iter().map(|couple| couple.bytes()[1]).sum();
-        let hidden = couples.iter().filter(|couple| !shown.contains(&couple.key));
-        let mut unseen: u64 = hidden.map(|couple| couple.bytes()[0]).sum();
-        let mut gone = Vec::new();
-        // The plates of pairs not shown, left in the middle of a search, are the bigger part: they
-        // are counted together. The pair searched is a shown one.
-        while let Some(at) = couples.iter().position(|couple| {
-            let [plates, marks] = couple.bytes();
-            !shown.contains(&couple.key)
-                && ((held > most.all && marks > 0) || (unseen > most.all && plates > 0))
-        }) {
+        while held > most
+            && let Some(at) = (couples.iter())
+                .position(|couple| !shown.contains(&couple.key) && couple.bytes()[1] > 0)
+        {
             let couple = couples.remove(at);
-            let [plates, marks] = couple.bytes();
-            (held, unseen) = (held - marks, unseen - plates);
+            held -= couple.bytes()[1];
             gone.push(couple);
         }
         if !self.differences_waited() {
@@ -1425,9 +2035,55 @@ impl Session {
         self.drop_couples(gone);
     }
 
-    /// When the loop wakes for a comparison: at the session's rest while one is due.
-    pub(crate) fn differences_wake(&self, now: Instant) -> Option<Instant> {
-        (self.session_rest()).filter(|at| *at > now && self.differences_next().is_some())
+    /// Keeps the plates of all pairs of pages within their bounds ([`plates_go`]); the pairs let go. A
+    /// pair shown begins anew when its turn comes.
+    fn settle_plates(&mut self, shown: &[Key]) -> Vec<Couple> {
+        let searched = (self.differences_next()).and_then(|tab| self.differences_key(tab));
+        let couples = &self.differing.couples;
+        let held = |couple: &Couple| Held {
+            plates: couple.bytes()[0],
+            shown: shown.contains(&couple.key),
+            searched: searched.as_ref() == Some(&couple.key),
+        };
+        let pairs: Vec<Held> = couples.iter().map(held).collect();
+        let stays = self.pressure == Pressure::Normal
+            && couples
+                .last()
+                .is_some_and(|last| self.still_compared(&last.key));
+        let most = [self.differing.limits.unseen, self.differences_most().pair];
+        let places = plates_go(&pairs, !shown.is_empty(), stays, most);
+        let begins_anew = |(at, pair): (usize, &Held)| pair.shown && places.contains(&at);
+        if pairs.iter().enumerate().any(begins_anew) {
+            self.stop_differences();
+        }
+        let mut gone = Vec::new();
+        let couples = std::mem::take(&mut self.differing.couples);
+        for (at, mut couple) in couples.into_iter().enumerate() {
+            if places.contains(&at) {
+                if !shown.contains(&couple.key) {
+                    gone.push(couple);
+                    continue;
+                }
+                gone.push(couple.anew(couple.at));
+            }
+            self.differing.couples.push(couple);
+        }
+        gone
+    }
+
+    /// Whether a tab Differences compares the two documents of `key`, whatever it shows now.
+    fn still_compared(&self, key: &Key) -> bool {
+        let documents = key.of.each_ref().map(|of| Some(of.document));
+        self.windows.iter().any(|tab| {
+            (self.tabs.compared(*tab))
+                .is_some_and(|of| [of.first, *tab].map(|file| self.document_id(file)) == documents)
+        })
+    }
+
+    /// When the loop wakes for a comparison: at the session's rest while one is due, where the last
+    /// poll, at `polled`, came before it.
+    pub(crate) fn differences_wake(&self, polled: Instant) -> Option<Instant> {
+        (self.session_rest()).filter(|at| *at > polled && self.differences_next().is_some())
     }
 
     /// Whether a call may start now: all that a search waits for but the comparison itself, of whose
@@ -1468,9 +2124,8 @@ impl Session {
             return;
         };
         let (done, said) = match trouble {
-            Trouble::Large | Trouble::Marks if couple.at + 1 < PPI.len() => {
-                let (at, fresh) = (couple.at + 1, Couple::new(key.clone()));
-                let old = std::mem::replace(couple, Couple { at, ..fresh });
+            Trouble::Large | Trouble::Marks if key.ppi(couple.at + 1).is_some() => {
+                let old = couple.anew(couple.at + 1);
                 self.drop_couples(vec![old]);
                 return;
             }
@@ -1487,30 +2142,58 @@ impl Session {
         self.drop_and_reclaim(held, true);
     }
 
-    /// The bounds on this machine: the plates of a pair of pages take an eighth of its memory at most.
+    /// Auto's bound of the plates of a page: those of a pair take an eighth of the machine's memory at
+    /// most.
+    fn differences_plates(&self) -> u64 {
+        bound_in(2 * self.differing.limits.plates, self.machine_memory) / 2
+    }
+
+    /// The bounds on this machine. A chosen resolution has more: a quarter of the memory for the
+    /// plates of a pair, and one page may take all of it; 1/64 of it for the marks of one.
     fn differences_most(&self) -> Most {
-        let most = self.differing.most;
+        let limits = self.differing.limits;
+        let plates = self.differences_plates();
+        let auto = Most {
+            plates,
+            pair: 2 * plates,
+            held_to: false,
+            marks: limits.marks,
+            all: limits.unseen,
+        };
+        let Some(memory) = self.machine_memory else {
+            return auto;
+        };
+        if self.comparison_ppi() == ComparisonPpi::Auto {
+            return auto;
+        }
+        let pair = auto.pair.max(memory / 4);
+        let marks = auto.marks.max(memory / 64);
         Most {
-            plates: bound_in(2 * most.plates, self.machine_memory) / 2,
-            ..most
+            plates: pair,
+            pair,
+            held_to: true,
+            marks,
+            all: auto.all.max(2 * marks),
         }
     }
 
-    /// The sheets of the pair of `key` at `ppi`: pages of `tab` and of the first file.
-    fn sheets(&self, tab: WindowId, key: &Key, ppi: u32) -> Result<[Sheet; 2], Trouble> {
+    /// The sheets of the pair of `key`, each at its `ppi`: pages of `tab` and of the first file.
+    fn sheets(&self, tab: WindowId, key: &Key, ppi: [u32; 2]) -> Result<Sheets, Trouble> {
         let first = self.tabs.compared(tab).map(|of| of.first);
-        let sheet = |of: &Of, window: Option<WindowId>| {
+        let sheet = |of: &Of, window: Option<WindowId>, ppi: u32| {
             let open = self.documents.get(&of.document);
             let (view, open) = (window.and_then(|window| self.views.get(&window)))
                 .zip(open)
                 .ok_or(Fault::Stale)?;
             let trouble = |error: DrawError| Trouble::Fault(error.to_string());
-            let raster = guarded(|| self.render.raster(&open.document, of.page, ppi));
+            let (tilt, document) = (of.how.tilt, open.document.tilted(of.how.tilt));
+            let raster = guarded(|| self.render.raster(&document, of.page, ppi));
             let raster = raster.map_err(trouble)?;
             if raster.0.max(raster.1) > MAX_SIDE {
                 return Err(Trouble::Large);
             }
             let boxes = guarded(|| self.render.boxes(&open.document, of.page)).map_err(trouble)?;
+            let upright = view.upright.ok_or(Fault::Stale)?;
             let trim = boxes.trim.rect;
             let ink = |ink: &ListedInk| Ink {
                 name: ink.name.clone(),
@@ -1525,14 +2208,21 @@ impl Session {
             Ok(Sheet {
                 raster,
                 ppi,
-                to_page: undone(boxes.device).ok_or(Fault::Value)?,
+                to_page: undone(tilt.after(boxes.device, upright)).ok_or(Fault::Value)?,
+                // A slanted box is no rectangle: the picture finds the place.
                 trim: Some([trim.left, trim.top, trim.right, trim.bottom])
-                    .filter(|[left, top, right, bottom]| left < right && top < bottom),
+                    .filter(|[left, top, right, bottom]| left < right && top < bottom)
+                    .filter(|_| tilt == Tilt::NONE),
                 inks: view.inks.every().iter().map(ink).collect(),
             })
         };
         let [one, other] = &key.of;
-        Ok([sheet(one, first)?, sheet(other, Some(tab))?])
+        let (first, second) = (sheet(one, first, ppi[0])?, sheet(other, Some(tab), ppi[1])?);
+        if !key.mirrored {
+            return Ok(([first, second], None));
+        }
+        let own = second.raster.0;
+        Ok(([first, flipped(second)], Some(own)))
     }
 
     /// Starts the next call of the pair of `key`. `false`: all that is left flies or waits for one
@@ -1551,7 +2241,7 @@ impl Session {
                 let info = self.info.get(&of.document);
                 matches!(info, Some(InfoState::Ready(info)) if info.inks().is_ok())
             };
-            let none = key.of.iter().all(known) && sheets.iter().all(|of| of.inks.is_empty());
+            let none = key.of.iter().all(known) && sheets.0.iter().all(|of| of.inks.is_empty());
             if let Some(couple) = self.differing.couple_mut(key) {
                 if none {
                     let _nothing = couple.end(Done::Whole(None));
@@ -1590,13 +2280,7 @@ impl Session {
             _ => None,
         }
         .unwrap_or([0.5, 0.5]);
-        let center = |sheet: &Sheet| {
-            (
-                f64::from(sheet.raster.0) * middle[0],
-                f64::from(sheet.raster.1) * middle[1],
-            )
-        };
-        let (at, ppi) = (couple.at, couple.ppi());
+        let (at, ppi) = (couple.at, couple.ppi()[0]);
         let [plates_bytes, marks_bytes] = couple.bytes();
         let (part, zones, run): (Part, Vec<usize>, Work) = if let Some(page) = couple.page() {
             let sheet = of(&couple.sheets, page).clone();
@@ -1605,7 +2289,7 @@ impl Session {
             let order = crate::prepare::plan(
                 sheet.raster,
                 side / TILE_SIDE,
-                center(&sheet),
+                couple.on_sheet(page, middle),
                 &HashSet::new(),
                 0,
                 u64::MAX,
@@ -1618,12 +2302,17 @@ impl Session {
                 return Ok(false);
             };
             let plates = Arc::clone(of(empty, page));
-            let run = self.block_work(of(&key.of, page), sheet, plates, block)?;
+            let run = self.block_work(
+                of(&key.of, page),
+                (sheet, couple.mirror(page)),
+                plates,
+                block,
+            )?;
             (Part::Block(page, index(block)), Vec::new(), run)
         } else if let Some(plan) = &couple.plan {
-            let to = center(of(&couple.sheets, Side::Second));
-            let far = |zone: &usize| {
-                let [first, second] = plan.needs(*zone);
+            let to = couple.on_sheet(Side::Second, middle);
+            let far = |zone: usize| {
+                let [first, second] = plan.needs(zone);
                 let Some([left, top, right, bottom]) = second.or(first) else {
                     return 0;
                 };
@@ -1631,15 +2320,12 @@ impl Session {
                 let y = f64::midpoint(f64::from(top), f64::from(bottom)) - to.1;
                 x.hypot(y) as u64
             };
-            let flown = |zone: &usize| {
-                let flights = &self.differing.flights;
-                flights.iter().any(|flight| flight.zones.contains(zone))
-            };
-            let mut left: Vec<usize> = (0..couple.zones.len())
-                .filter(|zone| couple.zones.get(*zone) == Some(&false) && !flown(zone))
-                .collect();
-            left.sort_by_cached_key(far);
-            left.truncate(ZONES);
+            let flown = self
+                .differing
+                .flights
+                .iter()
+                .flat_map(|flight| &flight.zones);
+            let left = nearest(&couple.zones, flown, far);
             let Some(first) = left.first() else {
                 return Ok(false);
             };
@@ -1668,16 +2354,19 @@ impl Session {
                 return Ok(false);
             }
             let (sheets, plates) = (couple.sheets.clone(), filled.clone());
-            let want = key.hand.map_or(Want::Picture, |placement| Want::Hand {
-                placement,
-                exact: None,
-            });
+            let hand = key.hand.clone();
             let run: Work = Box::new(move |stop| {
                 let pages = SIDES.map(|side| Page {
                     overview: &of(&plates, side).overview,
                     kept: &of(&plates, side).kept,
                 });
-                let place = find_place(&want, &sheets, pages, None, &|| stop.is_stopped());
+                let find =
+                    |want: &Want| find_place(want, &sheets, pages, None, &|| stop.is_stopped());
+                let set = hand.map(|hand| (placed(&hand, &sheets), hand));
+                let place = match set {
+                    Some((placement, hand)) => place_by_hand(placement, &hand, &find),
+                    None => find(&Want::Picture),
+                };
                 let given = match place {
                     Ok(place) => Given::Place(Box::new(place.ok_or(JobError::Stopped)?)),
                     Err(fault) => Given::Fault(fault),
@@ -1731,11 +2420,12 @@ impl Session {
         Ok(true)
     }
 
-    /// The drawing of one block's plates, one engine call with the file's own filter of images.
+    /// The drawing of one block's plates, one engine call of the page as `of` has it; `mirror` is the
+    /// width of the page's own raster where `sheet` is the mirror image of it.
     fn block_work(
         &mut self,
         of: &Of,
-        sheet: Sheet,
+        (sheet, mirror): (Sheet, Option<u32>),
         plates: Arc<Plates>,
         (column, row): (u32, u32),
     ) -> Result<Work, Trouble> {
@@ -1745,14 +2435,23 @@ impl Session {
         let open = (self.documents.get_mut(&of.document)).ok_or(Fault::Stale)?;
         let document = open.document.clone();
         let kept = (open.codes).own_store(User::Compare, &document, most);
+        let document = document.tilted(of.how.tilt);
         if !self.differing.stores.contains(&of.document) {
             self.differing.stores.push(of.document);
         }
         let (x, y) = (column * side, row * side);
+        let width = side.min(sheet.raster.0 - x);
+        let (x, width) = match mirror {
+            Some(own) => {
+                let left = sheet.raster.0 - x - width;
+                (left, width.min(own - left))
+            }
+            None => (x, width),
+        };
         let region = Region {
             x,
             y,
-            width: side.min(sheet.raster.0 - x),
+            width,
             height: side.min(sheet.raster.1 - y),
         };
         let mut request = plates_request(
@@ -1785,7 +2484,7 @@ impl Session {
                 grant: last_grant(),
                 ..CallLog::default()
             };
-            let given = packed(&tiles, &sheet, &plates).unwrap_or_else(Given::Fault);
+            let given = packed(&tiles, &sheet, mirror, &plates).unwrap_or_else(Given::Fault);
             Ok((given, log))
         }))
     }
@@ -1820,7 +2519,7 @@ impl Session {
                 lab: None,
             });
             of_mut(&mut sheets, page).inks.extend(more);
-            let begun = couple.begin(sheets, side, most);
+            let begun = couple.begin((sheets, couple.mirror), side, most);
             self.stop_differences();
             if let Err(trouble) = begun {
                 self.differences_troubled(&flight.key, trouble);
@@ -1844,9 +2543,13 @@ impl Session {
 
     /// Small blocks and small bounds: for the tests of this crate.
     #[cfg(test)]
-    pub(crate) fn set_differences_blocks(&mut self, side: u32, [plates, marks, all]: [u64; 3]) {
+    pub(crate) fn set_differences_blocks(&mut self, side: u32, [plates, marks, unseen]: [u64; 3]) {
         self.differing.side = side;
-        self.differing.most = Most { plates, marks, all };
+        self.differing.limits = Limits {
+            plates,
+            marks,
+            unseen,
+        };
     }
 
     /// The bound of the plates of a page on this machine: for the tests of this crate.
@@ -1865,9 +2568,17 @@ impl Session {
                 Some(Done::Whole(_)) => Some(100),
                 None => Some(couple.percent()),
             };
-            (of(&couple.key.of, Side::Second).page, couple.ppi(), far)
+            (of(&couple.key.of, Side::Second).page, couple.ppi()[0], far)
         };
         self.differing.couples.iter().map(held).collect()
+    }
+
+    /// Where a place of each page shown in points, of the pair compared last, lies in its user space: for
+    /// the tests of this crate.
+    #[cfg(test)]
+    pub(crate) fn differences_maps(&self) -> [[f64; 6]; 2] {
+        let couple = self.differing.couples.last().expect("a pair");
+        couple.sheets.each_ref().map(|sheet| sheet.to_page)
     }
 }
 

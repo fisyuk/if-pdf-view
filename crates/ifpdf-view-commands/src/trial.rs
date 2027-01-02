@@ -220,11 +220,13 @@ impl Session {
             k,
             what: super::schedule::What::Shown(view.composite_generation),
             inks: view.ink_generation,
+            tilt: held.need.drawn.tilt,
         };
         if view.shown_key.as_ref() == Some(&key) {
             return;
         }
-        let mut image = ViewImage::new(key.page, key.ppi, held.need.field, key.region);
+        let image = ViewImage::new(key.page, key.ppi, held.need.field, key.region);
+        let mut image = image.at(key.tilt);
         for cell in parts.iter().flat_map(Parts::shown) {
             if let Some(composite) = view.composites.get(&cell.key) {
                 image.place(composite);

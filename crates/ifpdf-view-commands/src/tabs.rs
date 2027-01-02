@@ -31,6 +31,27 @@ impl<K: Copy + Eq> Compared<K> {
     }
 }
 
+/// The pane a tab came into, of a row of several.
+#[derive(Clone, Copy, Debug)]
+struct Took<K> {
+    tab: K,
+    /// Whose pane it was.
+    of: K,
+    /// How many panes the row had.
+    panes: usize,
+}
+
+impl<K: Copy + Eq> Took<K> {
+    /// Puts the tab before in the place of this one among `panes`. `false`: they are others now.
+    fn undo(&self, panes: &mut [K]) -> bool {
+        if self.panes < 2 || panes.len() != self.panes || panes.contains(&self.of) {
+            return false;
+        }
+        let pane = panes.iter_mut().find(|pane| **pane == self.tab);
+        pane.map(|pane| *pane = self.of).is_some()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Row<K> {
     id: RowId,
@@ -48,6 +69,8 @@ struct Row<K> {
     drawn: Option<K>,
     /// The tab Differences, always the last of the row: no file, so never the other one of a file.
     differences: Option<Compared<K>>,
+    /// Whose panes its tabs took, one entry for each tab at most.
+    took: Vec<Took<K>>,
 }
 
 impl<K: Copy + Eq> Row<K> {
@@ -63,6 +86,12 @@ impl<K: Copy + Eq> Row<K> {
                 && let Some(pane) = self.panes.iter_mut().find(|tab| **tab == self.shown)
             {
                 *pane = key;
+                self.took.retain(|took| took.tab != key);
+                self.took.push(Took {
+                    tab: key,
+                    of: self.shown,
+                    panes: self.panes.len(),
+                });
             }
             self.before.retain(|tab| *tab != key);
             self.before.push(self.shown);
@@ -101,6 +130,42 @@ impl<K: Copy + Eq> Row<K> {
         true
     }
 
+    /// Gives the pane of a tab whose file did not open back to the tab it was taken from, which is the
+    /// active one where that one was. What was done to the panes since wins: with another number of
+    /// them, or with either tab where it was not left, nothing changes. `kept`: the panes the row gets
+    /// back once two of its files blink no more, which count in place of those of a beat. The tab given
+    /// back.
+    fn untake(&mut self, key: K, kept: Option<&mut Vec<K>>) -> Option<K> {
+        let at = self.took.iter().position(|took| took.tab == key)?;
+        let gone = self.took.remove(at);
+        let of = gone.of;
+        // Another that took the pane from this one has it from the tab before.
+        for took in &mut self.took {
+            if took.of == key {
+                took.of = of;
+            }
+        }
+        self.place(of)?;
+        if let Some(kept) = kept {
+            if !gone.undo(kept) {
+                return None;
+            }
+            // Of the two that blink one alone has a pane.
+            if self.drawn != Some(of) {
+                gone.undo(&mut self.panes);
+            }
+            return Some(of);
+        }
+        if !gone.undo(&mut self.panes) {
+            return None;
+        }
+        if self.shown == key {
+            self.before.retain(|tab| *tab != of);
+            self.shown = of;
+        }
+        Some(of)
+    }
+
     /// The tab Differences goes with either of its files, and first: the row turns to a file.
     fn end_differences(&mut self, of: K) {
         if let Some(of) = self.differences.take_if(|now| now.files().contains(&of)) {
@@ -132,6 +197,7 @@ impl<K: Copy + Eq> Row<K> {
         };
         self.tabs.remove(at);
         self.before.retain(|tab| *tab != key);
+        self.took.retain(|took| took.tab != key);
         if self.shown == key {
             let neighbor = self.tabs.get(at).or(self.tabs.last()).copied();
             match self.before.pop().or(neighbor) {
@@ -191,6 +257,7 @@ impl<K: Copy + Eq> Rows<K> {
             before: Vec::new(),
             drawn: None,
             differences: None,
+            took: Vec::new(),
         });
         id
     }
@@ -451,6 +518,13 @@ impl<K: Copy + Eq> Rows<K> {
             .find(|tab| *tab != key && file(tab) && may(*tab))
     }
 
+    /// The pane a tab took goes back to the tab it was taken from, before the tab closes, its file not
+    /// opened: [`Row::untake`].
+    pub(crate) fn untake(&mut self, key: K, kept: Option<&mut Vec<K>>) -> Option<K> {
+        let row = self.of(key).and_then(|id| self.row_mut(id))?;
+        row.untake(key, kept)
+    }
+
     /// Takes a document out of its row: the one its row shows now, `None` with the last one, whose
     /// row is gone.
     pub(crate) fn close(&mut self, key: K) -> Option<K> {
@@ -462,12 +536,23 @@ impl<K: Copy + Eq> Rows<K> {
         None
     }
 
-    /// The document the row of `key` shows once those that go are taken from it. `None`: it goes
-    /// whole.
-    pub(crate) fn shown_after(&self, key: K, goes: impl Fn(K) -> bool) -> Option<K> {
+    /// The document the row of `key` shows once those that go are taken from it, the `unopened` of
+    /// them by [`Rows::untake`] first. `None`: it goes whole.
+    pub(crate) fn shown_after(
+        &self,
+        key: K,
+        goes: impl Fn(K) -> bool,
+        unopened: impl Fn(K) -> bool,
+    ) -> Option<K> {
         let mut row = self.row(self.of(key)?)?.clone();
         let going: Vec<K> = row.tabs.iter().copied().filter(|tab| goes(*tab)).collect();
-        (going.into_iter().all(|tab| row.take(tab))).then_some(row.shown)
+        let mut take = |tab| {
+            if unopened(tab) {
+                row.untake(tab, None);
+            }
+            row.take(tab)
+        };
+        (going.into_iter().all(&mut take)).then_some(row.shown)
     }
 
     /// Gives a document a row of its own. `None`: it has one, or is the tab Differences.
@@ -677,7 +762,10 @@ mod tests {
         // It goes with a file, closed or moved out, and the row shows the file shown last.
         for out in [false, true] {
             let (mut rows, id) = made();
-            assert_eq!(rows.shown_after('a', |tab| tab == 'b'), Some('a'));
+            assert_eq!(
+                rows.shown_after('a', |tab| tab == 'b', |_| false),
+                Some('a')
+            );
             if out {
                 rows.move_out('b').expect("a row of its own");
             } else {

@@ -5,10 +5,11 @@
 use std::sync::atomic::AtomicBool;
 
 use ifpdf_view_document::testing::{
-    WIDE_INKS, cmyk_profile, fields_for_pdf, icc_stream, made_csv, objects_pages_pdf,
-    pale_cmyk_profile, printed_pdf, profile_of, profile_of_black, separation, wide_profile,
+    Embedded, Jp2Color, WIDE_INKS, cmyk_profile, fields_for_pdf, form, icc_stream,
+    intents_page_pdf, jpeg2000, made_csv, objects_pages_pdf, pale_cmyk_profile, printed_pdf,
+    profile_of, profile_of_black, separation, wide_profile,
 };
-use ifpdf_view_document::{ColorWalk, FileInfo, WalkEnd, WalkStop};
+use ifpdf_view_document::{ColorWalk, FileInfo, NotUsed, WalkEnd, WalkStop};
 use ifpdf_view_drawing::{
     Drawn, EngineRender, OwnColor, PageBoxes, PageNotes, WideColor, output_key, output_profile,
     tile_cells,
@@ -21,7 +22,9 @@ use super::profiles::hold;
 use super::*;
 
 use crate::session::object_profiles::{APP_PROFILES, PROFILES_USED};
+use crate::session::simulation::status_of;
 use crate::{Invocation, Near, Origin, PAGES, WindowRequest};
+use ifpdf_view_drawing::PictureProfile;
 
 /// the objects of a page an extension leaves out, by the hand and the engine of these tests.
 #[path = "paints_out_tests.rs"]
@@ -41,6 +44,8 @@ enum Held {
     Walk,
     /// The first composite of page 2, the last of its picture in small.
     Small,
+    /// Nothing, but the gathering of the information breaks.
+    Broken,
 }
 
 /// The engine: the profile of each call for a picture, the pages walked, and what is held.
@@ -174,6 +179,10 @@ impl Render for Engine {
 
     fn info(&self, document: &Document, cancel: &Cancel) -> FileInfo {
         self.gathered.fetch_add(1, Ordering::SeqCst);
+        assert!(
+            *self.held.lock().unwrap() != Held::Broken,
+            "a failed gathering"
+        );
         let info = document.info_for(output_profile(document), cancel);
         self.passes(Held::Info);
         info
@@ -468,7 +477,8 @@ fn output(profile: &[u8]) -> Option<[u8; 32]> {
 }
 
 /// The end state of what comes late: which inks are in use on which pages, the profiles that convert,
-/// with their black, and what is said of the colors.
+/// with their black, and what is said of the colors, but that the profile is not the file's: the first
+/// warning where the strip says it too.
 fn late(bench: &Bench) -> [String; 3] {
     let (session, window) = (&bench.session, bench.window);
     let id = bench.view().document().expect("a document");
@@ -476,7 +486,8 @@ fn late(bench: &Bench) -> [String; 3] {
         panic!("the information is read");
     };
     let texts = bench.registrar.text_tables();
-    let mut said: Vec<String> = (session.remarks(window).iter())
+    let foreign = usize::from(session.profile_strip(window).is_some());
+    let mut said: Vec<String> = (session.remarks(window).iter().skip(foreign))
         .chain(&session.profile_remarks(window))
         .map(|remark| remark.text.words(Some(texts), &crate::Language::ENGLISH))
         .collect();
@@ -651,7 +662,7 @@ fn a_profile_of_six_inks_changes_the_picture_alone() {
     assert_eq!(after.0, before.0);
     assert_eq!(in_force(&bench).0, "Press W");
     let status = bench.session.simulation_status(bench.window);
-    let status = status.expect("said in the status line");
+    let status = status.expect("said in the status line").text;
     let texts = bench.registrar.text_tables();
     let status = status.words(Some(texts), &crate::Language::ENGLISH);
     assert!(status.contains("Press W"), "{status}");
@@ -795,6 +806,7 @@ impl wire::Guest for Sheets {
                     from_pdf: false,
                     lines: false,
                 },
+                turns: false,
             }],
             ..Default::default()
         }
@@ -1480,4 +1492,563 @@ fn a_file_that_waited_for_nothing_wakes_the_loop() {
     assert!(bench.session.busy() && wakes_now(&bench));
     bench.session.poll(&bench.jobs);
     assert!(bench.view().document().is_some());
+}
+
+/// What tells of the simulation profile of the bench's window, in English.
+#[derive(Debug, PartialEq)]
+struct ToldOf {
+    strip: Option<String>,
+    /// The first warning in Messages.
+    first: Option<String>,
+    /// The status line's words, and whether they are its yellow first ones.
+    status: Option<(String, bool)>,
+}
+
+fn told_of(bench: &Bench) -> ToldOf {
+    let (session, window) = (&bench.session, bench.window);
+    let say = |text: &crate::Text| {
+        text.words(
+            Some(bench.registrar.text_tables()),
+            &crate::Language::ENGLISH,
+        )
+    };
+    ToldOf {
+        strip: session.profile_strip(window).map(|strip| say(&strip.text)),
+        first: (session.remarks(window).first()).map(|remark| say(&remark.text)),
+        status: (session.simulation_status(window)).map(|told| (say(&told.text), told.warns)),
+    }
+}
+
+/// `profile` is given for the bench's window as "Proof", or none again.
+fn proof(bench: &mut Bench, profile: Option<&[u8]>) {
+    let window = bench.window;
+    match profile {
+        Some(profile) => {
+            (bench.session).give_profile(window, GIVER, "Proof".to_string(), profile.into());
+        }
+        None => bench.session.take_back_profile(window, GIVER),
+    }
+    bench.session.settle(&bench.jobs);
+}
+
+/// The next version of the file of [`opens`] is brought into the window; what it needs is under way.
+fn next_version(bench: &mut Bench, folder: &Folder, pdf: &[u8]) {
+    let shown = bench.view().document();
+    folder.file("sheet.pdf", &[pdf, b"\n"].concat());
+    bench.run("file.reload", json!({}));
+    let window = bench.window;
+    bench.poll_until(|session| session.view(window).and_then(View::document) != shown);
+}
+
+const PROOF: &str = "Simulation profile: Proof in place of the output intent";
+const PROOF_BUILT_IN: &str = "Simulation profile: Proof in place of ISO Coated v2 (built-in)";
+
+
+
+
+#[test]
+fn what_tells_of_a_foreign_profile() {
+    let folder = Folder::new("simulation-foreign");
+    let [press, own, other] = profiles();
+    let intent = |profile: Embedded| vec![("GTS_PDFX", "Custom", profile)];
+    let of_own = || intent(Embedded::Profile(own.clone()));
+    let space = |space: &str| format!("<< /ColorSpace << /S {space} >> >>");
+    let based = || space("[/ICCBased 5 0 R]");
+    let object = "<< /XObject << /X 5 0 R >> >>";
+    let (cmyk, rgb) = ("0 0 0 1 k 0 0 50 50 re f", "1 0 0 rg 50 0 50 50 re f");
+    let mixed = [cmyk, rgb].join(" ");
+    let image = [cmyk, "q 50 0 0 50 50 0 cm /X Do Q"].join(" ");
+    let gray = "/S cs 0.5 sc 0 0 50 50 re f";
+    let spot = format!("{cmyk} 0.5 g 50 0 50 50 re f /S cs 0.7 sc 100 0 50 50 re f");
+    let in_group = form(
+        "/Group << /S /Transparency /I true /CS /DeviceRGB >>",
+        "<< >>",
+        "0 g 0 0 50 50 re f",
+    );
+    let wide = wide_profile("Six inks", &WIDE_INKS, true);
+    let start = |of: &str| Some(format!("Previewed with Proof, not this PDF’s {of}."));
+    let by_name = || start("File");
+
+    type Row<'a> = (
+        &'a str,
+        Vec<u8>,
+        &'a [u8],
+        // The words both texts begin with, where the strip is there; else the first warning's.
+        (Option<String>, Option<&'a str>),
+        Option<(&'a str, bool)>,
+    );
+    let page = |intents: Vec<(&str, &str, Embedded)>, resources: &str, content: &str, objects| {
+        intents_page_pdf(&intents, resources, content, objects)
+    };
+    let icc = |profile: &[u8]| vec![icc_stream(profile)];
+    let none = "<< >>";
+    let rows: Vec<Row<'_>> = vec![
+        (
+            "RGB",
+            page(of_own(), none, &mixed, vec![]),
+            &press,
+            (by_name(), None),
+            Some((PROOF, true)),
+        ),
+        (
+            "CMYK, DeviceGray and a spot ink",
+            page(
+                of_own(),
+                &space(&separation("Spot", [0.0, 0.6, 0.9, 0.0])),
+                &spot,
+                vec![],
+            ),
+            &press,
+            (None, None),
+            Some((PROOF, true)),
+        ),
+        (
+            "gray with a profile",
+            page(of_own(), &based(), gray, icc(&profile_of("Gray", b"GRAY"))),
+            &press,
+            (by_name(), None),
+            Some((PROOF, true)),
+        ),
+        (
+            "CalGray",
+            page(
+                of_own(),
+                &space("[/CalGray << /WhitePoint [0.9505 1 1.089] >>]"),
+                gray,
+                vec![],
+            ),
+            &press,
+            (by_name(), None),
+            Some((PROOF, true)),
+        ),
+        (
+            "a CMYK object with the given profile",
+            page(
+                of_own(),
+                &based(),
+                "/S cs 0.2 0.4 0.6 0.2 sc 0 0 50 50 re f",
+                icc(&press),
+            ),
+            &press,
+            (by_name(), None),
+            Some((PROOF, true)),
+        ),
+        (
+            "gray in an RGB group",
+            page(of_own(), object, &image, vec![in_group]),
+            &press,
+            (by_name(), None),
+            Some((PROOF, true)),
+        ),
+        (
+            "the file's own bytes",
+            page(of_own(), none, &mixed, vec![]),
+            &own,
+            (None, Some("RGB objects in a CMYK file")),
+            None,
+        ),
+        (
+            "no output intent",
+            page(vec![], none, &mixed, vec![]),
+            &press,
+            (None, Some("RGB objects in a CMYK file")),
+            Some((PROOF_BUILT_IN, true)),
+        ),
+        (
+            "a damaged output intent",
+            page(intent(Embedded::Undecodable), none, &mixed, vec![]),
+            &press,
+            (
+                None,
+                Some("Output intent not used: profile damaged. Previewed with Proof."),
+            ),
+            Some((PROOF_BUILT_IN, true)),
+        ),
+        (
+            "a given one of six inks",
+            page(of_own(), none, &mixed, vec![]),
+            &wide,
+            (None, Some("RGB objects in a CMYK file")),
+            Some((PROOF, true)),
+        ),
+        (
+            "the file's has no description",
+            page(
+                intent(Embedded::Profile(pale_cmyk_profile(" "))),
+                none,
+                &mixed,
+                vec![],
+            ),
+            &press,
+            (start("profile"), None),
+            Some((PROOF, true)),
+        ),
+        (
+            "of one name",
+            page(
+                intent(Embedded::Profile(pale_cmyk_profile("Proof"))),
+                none,
+                &mixed,
+                vec![],
+            ),
+            &press,
+            (start("profile of the same name"), None),
+            Some((PROOF, true)),
+        ),
+    ];
+    let is_as = |bench: &Bench, what: &str, (begins, first): &(Option<String>, Option<&str>)| {
+        let told = told_of(bench);
+        let strip = (begins.as_ref())
+            .map(|start| format!("{start} RGB and CMYK colors may no longer match."));
+        assert_eq!(told.strip, strip, "{what}");
+        let message = (begins.as_ref()).map(|start| {
+            format!(
+                "{start} RGB, Lab and objects with embedded profiles are converted to Proof. \
+                 Matching RGB and CMYK colors may differ, and crosses may appear on test pages."
+            )
+        });
+        match (message, first) {
+            (Some(message), _) => assert_eq!(told.first, Some(message), "{what}"),
+            (None, Some(first)) => {
+                let said = told.first.unwrap_or_default();
+                assert!(said.starts_with(first), "{what}: {said}");
+            }
+            (None, None) => assert_eq!(told.first, None, "{what}"),
+        }
+        told.status
+    };
+    // The information of the next version is gathered before that one is shown.
+    let alone = |bench: &mut Bench| {
+        bench.run("ink.alone", json!({ "ink": "Cyan" }));
+        bench.session.settle(&bench.jobs);
+    };
+    for (what, pdf, given, wanted, status) in &rows {
+        let mut bench = opened(&Engine::holding(Held::Nothing), &folder, pdf);
+        assert_eq!(told_of(&bench).strip, None, "{what}: nothing is given");
+        proof(&mut bench, Some(given));
+        let status = status.map(|(words, warns)| (words.to_string(), warns));
+        assert_eq!(is_as(&bench, what, wanted), status, "{what}");
+        if *what == "RGB" {
+            alone(&mut bench);
+            next_version(&mut bench, &folder, pdf);
+            is_as(&bench, "a version of it as it comes", wanted);
+            bench.session.settle(&bench.jobs);
+            assert_eq!(is_as(&bench, "a version of it", wanted), status);
+            proof(&mut bench, None);
+            is_as(&bench, "taken back", &(None, Some("RGB objects")));
+        }
+    }
+
+    // The profile of a CMYK object, by the window's choice: that of the version before too.
+    let pdf = page(
+        of_own(),
+        &based(),
+        "/S cs 0.2 0.4 0.6 0.2 sc 0 0 50 50 re f",
+        icc(&other),
+    );
+    let mut bench = opened(&Engine::holding(Held::Nothing), &folder, &pdf);
+    proof(&mut bench, Some(&press));
+    is_as(&bench, "its profile used", &(by_name(), None));
+    bench.run(PROFILES_USED.as_str(), json!({ "on": false }));
+    is_as(&bench, "its profile ignored", &(None, None));
+    alone(&mut bench);
+    next_version(&mut bench, &folder, &pdf);
+    bench.session.settle(&bench.jobs);
+    is_as(&bench, "ignored in a version of it", &(None, None));
+    bench.run(PROFILES_USED.as_str(), json!({ "on": true }));
+    is_as(&bench, "used again", &(by_name(), None));
+    next_version(&mut bench, &folder, &[&pdf[..], b"\n"].concat());
+    is_as(&bench, "used in a version as it comes", &(by_name(), None));
+
+    // A profile the walk of the pages alone finds.
+    let within = jpeg2000(4, &Jp2Color::Profile(other.clone()), 0);
+    let pdf = page(of_own(), object, &image, vec![within]);
+    let render = Engine::holding(Held::Walk);
+    let mut bench = opens(&render, &folder, &pdf);
+    let _let_go = LetGo(Arc::clone(&render));
+    bench.poll_until(|_| render.entered());
+    give(&mut bench, &press);
+    assert_eq!(told_of(&bench).strip, None, "before the walk has ended");
+    render.latch.open();
+    bench.session.settle(&bench.jobs);
+    proof(&mut bench, Some(&press));
+    is_as(&bench, "after the walk", &(by_name(), None));
+}
+
+/// each reason why the file's output intent is not used, to its words and their color, and
+/// the warning where the fault is the file's, whatever is known of its colors. A file that is no PDF
+/// itself is not said to go through a print profile until one is given.
+#[test]
+fn an_intent_left_out_is_told() {
+    let bench = window_of(&Engine::holding(Held::Nothing));
+    let built_in = "Simulation profile: ISO Coated v2 (built-in)";
+    let left_out = |why: &str| (format!("Output intent not used: {why}. {built_in}"), true);
+    for (reason, wanted) in [
+        (NotUsed::NoIntent, (built_in.to_string(), false)),
+        (NotUsed::NoProfile, (built_in.to_string(), false)),
+        (NotUsed::External, (built_in.to_string(), false)),
+        (
+            NotUsed::Space("RGB ".to_string()),
+            (built_in.to_string(), false),
+        ),
+        (
+            NotUsed::Class("scnr".to_string()),
+            left_out("not an output profile"),
+        ),
+        (NotUsed::TooLarge, left_out("profile too large")),
+        (NotUsed::TooMany, left_out("the file has too many profiles")),
+        (NotUsed::Damaged, left_out("profile damaged")),
+    ] {
+        let picture = PictureProfile::BuiltIn(Some(reason));
+        let told = status_of(&picture, true).expect("the file is a PDF");
+        let texts = bench.registrar.text_tables();
+        let words = told.text.words(Some(texts), &crate::Language::ENGLISH);
+        assert_eq!((words, told.warns), wanted, "{picture:?}");
+    }
+
+    let folder = Folder::new("simulation-left-out");
+    let [press, ..] = profiles();
+    let damaged = [("GTS_PDFX", "Custom", Embedded::Undecodable)];
+    let rgb = "1 0 0 rg 50 0 50 50 re f";
+    let pdf = intents_page_pdf(&damaged, "<< >>", rgb, Vec::new());
+    let warned = |by: &str| {
+        Some(format!(
+            "Output intent not used: profile damaged. Previewed with {by}."
+        ))
+    };
+    for fails in [false, true] {
+        let render = Engine::holding(if fails { Held::Broken } else { Held::Nothing });
+        let mut bench = opened(&render, &folder, &pdf);
+        let id = bench.view().document().expect("a document");
+        let failed = matches!(bench.session.file_info(id), Some(InfoState::Failed(_)));
+        assert_eq!(failed, fails);
+        let before = told_of(&bench);
+        assert_eq!(before.first, warned("ISO Coated v2 (built-in)"), "{fails}");
+        assert_eq!(before.status, Some(left_out("profile damaged")), "{fails}");
+        // As it is in force, whatever is gathered anew by it.
+        let window = bench.window;
+        (bench.session).give_profile(window, GIVER, "Proof".to_string(), press.as_slice().into());
+        bench.poll_until(|session| {
+            let picture = session.picture_profile(id).expect("the document");
+            matches!(picture, PictureProfile::Given { .. })
+        });
+        assert_eq!(told_of(&bench).first, warned("Proof"), "{fails}");
+        bench.session.settle(&bench.jobs);
+        bench.session.take_back_profile(window, GIVER);
+        assert_eq!(told_of(&bench).first, before.first, "{fails}");
+        bench.session.settle(&bench.jobs);
+        assert_eq!(told_of(&bench), before, "{fails}");
+    }
+
+    let mut bench = window_of(&Engine::holding(Held::Nothing));
+    let make: crate::GuestMaker = Arc::new(|| Box::new(Sheets));
+    (bench.registrar.guest_module(make)).expect("the maker registers");
+    points(&mut bench);
+    let inverted = pdf.iter().map(|byte| !byte);
+    let wrapped: Vec<u8> = SHEET.into_iter().chain(inverted).collect();
+    bench.open(&folder.file("made.sheet", &wrapped));
+    bench.session.settle(&bench.jobs);
+    assert!(bench.view().document().is_some());
+    let told = told_of(&bench);
+    assert_eq!((told.first, told.status), (None, None));
+    proof(&mut bench, Some(&press));
+    let told = told_of(&bench);
+    let status = Some((PROOF_BUILT_IN.to_string(), true));
+    assert_eq!((told.strip, told.first, told.status), (None, None, status));
+}
+
+/// a closed strip stays closed for the document while its profile does, and comes with
+/// another profile and with a file opened.
+#[test]
+fn a_closed_strip_stays_closed() {
+    let folder = Folder::new("simulation-closed");
+    let [press, own, other] = profiles();
+    let pdf = sheet(&own);
+    let mut bench = opened(&Engine::holding(Held::Nothing), &folder, &pdf);
+    let window = bench.window;
+    let stands = |bench: &Bench| bench.session.profile_strip(window).is_some();
+    let closes = |bench: &mut Bench| {
+        assert!(stands(bench));
+        bench.session.close_profile_strip(window);
+        assert!(!stands(bench));
+    };
+    proof(&mut bench, Some(&press));
+    let told = told_of(&bench);
+    closes(&mut bench);
+    let of_closed = ToldOf {
+        strip: None,
+        ..told
+    };
+    assert_eq!(told_of(&bench), of_closed, "the rest cannot be closed");
+    next_version(&mut bench, &folder, &pdf);
+    bench.session.settle(&bench.jobs);
+    assert_eq!(told_of(&bench), of_closed, "a version of the file");
+    proof(&mut bench, Some(&press));
+    assert!(!stands(&bench), "the same profile given again");
+    proof(&mut bench, Some(&other));
+    closes(&mut bench);
+
+    let every = wire::OpenedFiles::Every;
+    (bench.session).give_on_open(GIVER, "Proof".to_string(), press.as_slice().into(), every);
+    bench.session.settle(&bench.jobs);
+    assert!(!stands(&bench), "the window shows its document as before");
+    bench.open(&folder.file("sheet.pdf", &pdf));
+    bench.session.settle(&bench.jobs);
+    assert!(stands(&bench), "opened anew");
+}
+
+/// the person takes back the profile given for the document, whoever gave it, and the
+/// extensions hear of it; not while another is being read, and not the one for the files opened.
+#[test]
+fn the_person_takes_the_profile_back() {
+    let folder = Folder::new("simulation-own");
+    let [press, own, other] = profiles();
+    let mut bench = read(&Engine::holding(Held::Nothing), &folder, &sheet(&own));
+    let desks = ["one", "two"].map(|id| hand(&mut bench, Origin::Module, id));
+    points(&mut bench);
+    bench.session.settle(&bench.jobs);
+    let [one, two] = &desks;
+    let window = bench.window;
+    let of_file = || ("File".to_string(), None);
+    let own_id = crate::SIMULATION_OWN.as_str();
+    let available = |bench: &Bench| bench.session.command_available(window, own_id);
+    let takes_back = |bench: &mut Bench| {
+        bench.run(own_id, json!({}));
+        bench.session.settle(&bench.jobs);
+    };
+    let news = |desk: &Mutex<Desk>| std::mem::take(&mut desk.lock().unwrap().news);
+
+    let before = readings(&bench);
+    assert!(!available(&bench), "nothing is given");
+    gives(&mut bench, "one", one, Some(("Proof", &press)));
+    assert!(readings(&bench) != before && available(&bench));
+    desks.iter().for_each(|desk| drop(news(desk)));
+    takes_back(&mut bench);
+    assert_eq!(in_force(&bench), of_file());
+    assert!(readings(&bench) == before && !available(&bench));
+    for desk in &desks {
+        let heard = news(desk);
+        let [(wire::Request::Simulation { .. }, Some(told))] = heard.as_slice() else {
+            panic!("one news of it: {heard:?}");
+        };
+        assert_eq!((&told.given, told.reading), (&None, false));
+    }
+    next_version(&mut bench, &folder, &sheet(&own));
+    assert_eq!(in_force(&bench), of_file(), "a version of the file");
+
+    // The profile for the files opened stands.
+    let every = wire::OpenedFiles::Every;
+    gives_on_open(&mut bench, "one", one, Some(("Proof", &press)), every);
+    for _ in 0..2 {
+        bench.open(&folder.file("next.pdf", &sheet(&own)));
+        bench.session.settle(&bench.jobs);
+        assert_eq!(in_force(&bench).0, "Proof");
+        assert!(bench.session.profile_strip(window).is_some());
+        takes_back(&mut bench);
+        assert_eq!(in_force(&bench), of_file());
+    }
+
+    // Another profile being read, of any extension, is waited for.
+    gives(&mut bench, "one", one, Some(("Proof", &press)));
+    two.lock().unwrap().gives = Some(wire::ProfileFile {
+        name: "Next".to_string(),
+        icc: other.as_slice().into(),
+    });
+    bench.run("two.give", json!({}));
+    let strip = bench.session.profile_strip(window).expect("a strip");
+    assert!(!strip.returns && !available(&bench));
+    bench.run(own_id, json!({}));
+    assert_eq!(in_force(&bench).0, "Proof");
+    bench.session.settle(&bench.jobs);
+    assert_eq!(in_force(&bench).0, "Next");
+    assert!(available(&bench));
+}
+
+/// on the tab Differences the strip, its closing and its button are of the second file;
+/// where two files blink there is none.
+#[test]
+fn the_strip_of_the_tab_differences_is_of_its_second_file() {
+    let folder = Folder::new("simulation-differences");
+    let [press, own, other] = profiles();
+    let mut bench = opened(&Engine::holding(Held::Nothing), &folder, &sheet(&own));
+    let first = bench.window;
+    let second = bench.session.open_tab(first);
+    let path = folder.file("second.pdf", &sheet(&own));
+    bench.run_in(second, "file.open", json!({ "path": path }));
+    bench.session.settle(&bench.jobs);
+    bench.run_in(first, "view.link", json!({ "window": second.0 }));
+    bench.session.turn(second);
+    bench.run_in(second, "window.tab.differences", json!({}));
+    let tab = bench.session.shown_tab(first).expect("a tab");
+    assert_eq!(bench.session.tabs(first), [first, second, tab]);
+    let follows = |bench: &mut Bench| {
+        bench.session.refreshed();
+        bench.session.settle(&bench.jobs);
+    };
+    let gives = |bench: &mut Bench, window: WindowId, profile: &[u8]| {
+        (bench.session).give_profile(window, GIVER, "Proof".to_string(), profile.into());
+        bench.session.settle(&bench.jobs);
+        follows(bench);
+    };
+    let stands = |bench: &Bench| {
+        [first, second, tab].map(|window| bench.session.profile_strip(window).is_some())
+    };
+
+    gives(&mut bench, first, &press);
+    assert_eq!(stands(&bench), [true, false, false], "of the first alone");
+    gives(&mut bench, second, &press);
+    assert_eq!(stands(&bench), [true, true, true]);
+    bench.session.close_profile_strip(tab);
+    assert_eq!(stands(&bench), [true, false, false], "closed on the tab");
+    gives(&mut bench, second, &other);
+    assert_eq!(stands(&bench), [true, true, true], "another profile");
+    bench.session.close_profile_strip(second);
+    assert_eq!(stands(&bench), [true, false, false], "closed on the file's");
+    gives(&mut bench, second, &press);
+    bench.run_in(tab, crate::SIMULATION_OWN.as_str(), json!({}));
+    follows(&mut bench);
+    assert_eq!(stands(&bench), [true, false, false], "taken back");
+    let of_file = ("File".to_string(), None);
+    assert_eq!(in_force_in(&bench, second), of_file);
+    assert_eq!(in_force_in(&bench, first).0, "Proof");
+
+    bench.session.turn(first);
+    assert!(bench.session.profile_strip(first).is_some());
+    bench.run_in(first, "window.tab.blink", json!({ "on": true }));
+    assert!(bench.session.blinking(first).is_some());
+    assert_eq!(bench.session.profile_strip(first), None);
+}
+
+/// a page shown at an angle is seen by the profile given while it stands so, as the page
+/// that has that profile by itself: the turned document is made anew with the open one
+/// (`Session::draw_anew`). Defect: the one turned before, which has the file's own profile.
+#[test]
+fn a_page_at_an_angle_is_seen_by_the_profile_given() {
+    let [press, own, _] = profiles();
+    let (render, folder) = (
+        Engine::holding(Held::Nothing),
+        Folder::new("profile-at-an-angle"),
+    );
+    let tilt = ifpdf_view_document::Tilt::of(30_000).expect("within 45 degrees");
+    let askew = |pdf: &[u8]| {
+        let mut bench = opened(&render, &folder, pdf);
+        (bench.session).look(bench.window, None, |orientation, _| (orientation, tilt));
+        bench.session.settle(&bench.jobs);
+        bench
+    };
+    let mut bench = askew(&sheet(&own));
+    let before = picture(&bench);
+    give(&mut bench, &press);
+    bench.session.settle(&bench.jobs);
+    let turned = bench.view().tilted.as_ref().expect("a turned document");
+    assert_eq!(
+        (turned.tilt(), output_key(turned)),
+        (tilt, output(&press)),
+        "the turned document is of the profile given"
+    );
+    assert!(picture(&bench) != before, "another profile, other colors");
+    assert!(
+        picture(&bench) == picture(&askew(&sheet(&press))),
+        "the picture"
+    );
 }

@@ -35,8 +35,8 @@ use std::mem::Discriminant;
 use std::sync::Arc;
 
 use ifpdf_program::content::{
-    Content, EntryRow, EntryTabs, Fact, Graph, GraphLine, GraphMark, Lead, LengthField, NOTE_FIELD,
-    Own, PickOption, SettingNote, Stands, Takes, Text, TreeItem, TreeNode,
+    Content, Control, EntryRow, EntryTabs, Fact, Graph, GraphLine, GraphMark, Lead, LengthField,
+    NOTE_FIELD, NumberShown, Own, PickOption, SettingNote, Stands, Takes, Text, TreeItem, TreeNode,
 };
 use ifpdf_program::rows::PanelRows;
 use ifpdf_program::texts::{Language, TextKey, Texts};
@@ -63,8 +63,8 @@ use masonry::properties::{Background, BorderColor, ContentColor, Gap, LineBreaki
 use masonry::widgets::{Align, Button, ButtonPress, CheckboxToggled, Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
-use crate::picture::PictureView;
-use crate::shown::Shows;
+use crate::inner::picture::PictureView;
+use crate::inner::shown::Shows;
 use ifpdf_ui::amount::{self, Amount, Typed, number, shown, signed};
 use ifpdf_ui::choice::{Choice, EDGE, Fill};
 use ifpdf_ui::combo_box::{ComboBox, Tabs};
@@ -78,6 +78,7 @@ use ifpdf_ui::line::Line;
 use ifpdf_ui::link::Link;
 use ifpdf_ui::list_row::{ListRow, RowClick, Rule, Step, UnderRow};
 use ifpdf_ui::listing::{Item, Kind, Lay, Listing};
+use ifpdf_ui::main_button::{MainButton, Says};
 use ifpdf_ui::menu_bar::Row;
 use ifpdf_ui::pair::Pair;
 use ifpdf_ui::palette::{self, Palette};
@@ -90,6 +91,7 @@ use ifpdf_ui::strip::{self, Strip};
 use ifpdf_ui::swatch::Swatch;
 use ifpdf_ui::tip::{self, Side, Tip};
 use ifpdf_ui::tree::IconMark;
+use ifpdf_ui::two_lines::{self, TwoLines};
 
 /// A slider's width in a line.
 const RAIL: f64 = by_text(88.0);
@@ -111,6 +113,10 @@ const ENDS_PAD: f64 = 5.0;
 pub enum Bound {
     /// Run this invocation.
     Run(Invocation),
+    /// A picture in a row: nothing of it acts.
+    Still,
+    /// The main button of a panel: run this; what it says is set in place.
+    Main(Invocation),
     /// The tool menu of this opening: its [`Closed`](ifpdf_ui::tool_menu::Closed).
     ToolMenu(u64),
     /// A button of the toolbar: run `run`, at the second click of a double one `twice`.
@@ -190,6 +196,14 @@ pub enum Bound {
         length: Option<(LengthField, [String; 3])>,
         range: Option<[f64; 2]>,
     },
+    /// A number among controls side by side: Enter, and the focus leaving, run `run` with the
+    /// number typed at `key`, or with the text where the field `takes` no such number ([`number_run`]).
+    Number {
+        run: Invocation,
+        key: String,
+        takes: NumberField,
+        shown: NumberShown,
+    },
     /// The value in effect and the steps of the [`Bound::Amount`] bound before it to the same field, a
     /// field of [`Content::Stepped`]: Up and Down step the number typed, else
     /// that value, by the first, with Shift by the second, and run that field's command; runs nothing
@@ -228,6 +242,15 @@ pub enum Bound {
     Choice,
 }
 
+/// What a [`Bound::Number`] takes; the `range` of no length, and the unit beside the field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NumberField {
+    pub decimals: u8,
+    pub range: Option<[f64; 2]>,
+    pub length: Option<(LengthField, [String; 3])>,
+    pub unit: String,
+}
+
 /// A row of a tree as its keys need it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Branch {
@@ -248,7 +271,7 @@ impl Branch {
     }
 
     /// Whether the row opens and closes.
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     pub fn opens(&self) -> bool {
         self.fold.is_some()
     }
@@ -517,7 +540,9 @@ impl RowKey {
 fn each_row<'a>(content: &'a Content, f: &mut impl FnMut(&'a Content)) {
     match content {
         Content::List(items) => items.iter().for_each(|item| each_row(item, f)),
-        Content::Parts { head, items, foot } => {
+        Content::Parts {
+            head, items, foot, ..
+        } => {
             let all = head.iter().chain(items).chain(foot);
             all.for_each(|item| each_row(item, f));
         }
@@ -670,7 +695,55 @@ impl Stood {
     }
 }
 
+/// The controls around one whose own press may take it away with none of its kind in its place,
+/// the nearest first: by how many stand between in the order of the panel's controls, of two equally near the
+/// one after it.
+pub struct Around(Vec<(WidgetId, Option<Stood>)>);
+
+impl Around {
+    /// Of the control `id` among `bound`; none where it is not there.
+    pub fn of(bound: &[(WidgetId, Bound)], id: WidgetId) -> Option<Around> {
+        let all = bound.iter().filter(|(_, bound)| bound.acts());
+        let all: Vec<WidgetId> = all.map(|(id, _)| *id).collect();
+        let at = all.iter().position(|own| *own == id)?;
+        let near = (1..all.len()).flat_map(|far| [at.checked_add(far), at.checked_sub(far)]);
+        let near = near.flatten().filter_map(|at| all.get(at));
+        let stood = |id: &WidgetId| (*id, Stood::of(bound, *id, false));
+        Some(Around(near.map(stood).collect()))
+    }
+
+    /// The nearest of them that stays among `bound` and takes the focus: `takes` gives it that, where it is
+    /// on and can have it. One stays where its widget does, or where its own place finds it again.
+    pub fn nearest(
+        &self,
+        bound: &[(WidgetId, Bound)],
+        mut takes: impl FnMut(&(WidgetId, Bound)) -> bool,
+    ) -> Option<WidgetId> {
+        self.0.iter().find_map(|(id, stood)| {
+            let own = |id: WidgetId| bound.iter().find(|(own, _)| *own == id);
+            let found = || own(stood.as_ref()?.find(bound, false)?);
+            let now = own(*id).or_else(found)?;
+            takes(now).then_some(now.0)
+        })
+    }
+}
+
 impl Bound {
+    /// Whether it is a control, and not a text or a picture beside one, nor the text under a row, which the
+    /// row speaks for.
+    fn acts(&self) -> bool {
+        !matches!(
+            self,
+            Bound::Row { under: true, .. }
+                | Bound::Cells
+                | Bound::Note
+                | Bound::Tip
+                | Bound::Rows
+                | Bound::Picture { .. }
+                | Bound::Still
+        )
+    }
+
     /// Whether it runs as `other`, a button of the toolbar with a second click and without one too: a
     /// tool's gets it as the tool is chosen.
     fn stands_as(&self, other: &Bound) -> bool {
@@ -686,6 +759,7 @@ impl Bound {
     pub fn runs(&self) -> Vec<(&Invocation, Option<&str>)> {
         match self {
             Bound::Run(run)
+            | Bound::Main(run)
             | Bound::Twice { run, .. }
             | Bound::Swatch(run)
             | Bound::Split(run)
@@ -697,6 +771,7 @@ impl Bound {
             } => vec![(run, None)],
             Bound::Field { run, key, .. }
             | Bound::Amount { run, key, .. }
+            | Bound::Number { run, key, .. }
             | Bound::Count { run, key, .. }
             | Bound::Entry { run, key, .. }
             | Bound::Slide(run, key, _)
@@ -717,6 +792,7 @@ impl Bound {
             | Bound::Explain
             | Bound::Rows
             | Bound::Picture { .. }
+            | Bound::Still
             | Bound::Stepped(..)
             | Bound::Pick
             | Bound::Choice => Vec::new(),
@@ -727,7 +803,9 @@ impl Bound {
     pub fn in_place(&self) -> bool {
         matches!(
             self,
-            Bound::Field { many: true, .. }
+            Bound::Main(_)
+                | Bound::Still
+                | Bound::Field { many: true, .. }
                 | Bound::Own { in_place: true, .. }
                 | Bound::Cells
                 | Bound::Note
@@ -743,9 +821,10 @@ impl Bound {
     }
 
     /// Whether a press on it keeps its part of a window as shown until the release: a
-    /// control set in place outlives its part's changes, but for a choice.
+    /// control set in place outlives its part's changes, but for a choice and for a main button, which
+    /// goes with a line made anew as the button beside it changes.
     pub fn holds(&self) -> bool {
-        !self.in_place() || *self == Bound::Pick
+        !self.in_place() || matches!(self, Bound::Pick | Bound::Main(_))
     }
 
     /// What it is, whatever it runs: of the program's own kinds, which are one variant, by the name.
@@ -773,11 +852,13 @@ impl Bound {
         }
         match self {
             Bound::Run(run)
+            | Bound::Main(run)
             | Bound::Field { run, .. }
             | Bound::Swatch(run)
             | Bound::Slide(run, ..)
             | Bound::Rail(run, ..)
             | Bound::Amount { run, .. }
+            | Bound::Number { run, .. }
             | Bound::Count { run, .. }
             | Bound::Entry { run, .. }
             | Bound::Split(run) => vec![id(run)],
@@ -800,6 +881,7 @@ impl Bound {
             | Bound::Explain
             | Bound::Rows
             | Bound::Picture { .. }
+            | Bound::Still
             | Bound::Stepped(..)
             | Bound::Pick
             | Bound::Choice => Vec::new(),
@@ -809,7 +891,21 @@ impl Bound {
 
 /// What a text typed into a field comes to: the command it runs; nothing, where nothing is asked, the
 /// text empty or the one shown; or why the field does not take it.
-pub type Read = Result<Option<Invocation>, Error>;
+pub type Read<T = Invocation> = Result<Option<T>, Error>;
+
+/// What a typed text runs, and the word of one that reached the command though the field does not take it
+/// as a number: it is told after the command, unless that was itself refused.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ran {
+    pub run: Invocation,
+    pub told: Option<Error>,
+}
+
+impl From<Invocation> for Ran {
+    fn from(run: Invocation) -> Ran {
+        Ran { run, told: None }
+    }
+}
 
 /// What a field of a number takes, for the word of a text it does not.
 #[derive(Clone, Copy, Debug, Default)]
@@ -820,6 +916,8 @@ pub struct Numbers<'a> {
     pub least: Option<f64>,
     /// The unit's sign the field shows and lets be typed.
     pub sign: Option<char>,
+    /// The words of the unit beside a field that lets them be typed.
+    pub unit: &'a str,
     pub length: Option<&'a (LengthField, [String; 3])>,
 }
 
@@ -845,9 +943,10 @@ pub fn refused(text: &str, takes: Numbers<'_>) -> Error {
             (rest, Some((field, unit)))
         }
         None => (
-            takes
-                .sign
-                .map_or(text, |sign| text.strip_suffix(sign).unwrap_or(text)),
+            takes.sign.map_or_else(
+                || without_unit(text, takes.unit),
+                |sign| text.strip_suffix(sign).unwrap_or(text),
+            ),
             None,
         ),
     };
@@ -932,10 +1031,68 @@ pub fn amount(
         range,
         least: Some(0.0),
         length,
-        sign: None,
+        ..Numbers::default()
     };
     let (number, unit) = read.ok_or_else(|| refused(text, takes))?;
     Ok(with_length(run, key, number, length.zip(unit)))
+}
+
+/// `text` without the `unit` after it, the blanks between them too.
+fn without_unit<'a>(text: &'a str, unit: &str) -> &'a str {
+    let rest = Some(unit).filter(|unit| !unit.is_empty());
+    let rest = rest.and_then(|unit| text.trim_end().strip_suffix(unit));
+    rest.map_or(text, str::trim_end)
+}
+
+/// The invocation of a number among controls (`Bound::Number`) with its typed `text` at `key`: the number,
+/// with the field's own unit after it or without; else the text, and the word why it is no number there,
+/// an emptied field without one. The number `shown` already runs nothing. A text kept and typed again runs and
+/// is told again; one the field now reads as a number runs by Enter, not `left`.
+pub fn number_run(
+    run: Invocation,
+    key: String,
+    takes: &NumberField,
+    shown: &NumberShown,
+    (text, left): (&str, bool),
+) -> Read<Ran> {
+    let text = text.trim();
+    let length = takes.length.as_ref();
+    let range = takes.range.filter(|_| length.is_none());
+    let within = |number: f64| range.is_none_or(|[least, most]| (least..=most).contains(&number));
+    let bare = without_unit(text, if length.is_some() { "" } else { &takes.unit });
+    let read = number_in(bare, (takes.decimals, length), range);
+    let read = read.filter(|(number, _)| within(*number));
+    if text == number_text(shown, takes.decimals).trim() {
+        let kept = matches!(shown, NumberShown::Text(_)) && !text.is_empty();
+        if !kept || read.is_some() && left {
+            return Ok(None);
+        }
+    }
+    if let Some((number, unit)) = read {
+        return Ok(with_length(run, key, number, length.zip(unit)).map(Ran::from));
+    }
+    let mut run = run;
+    put(&mut run, key, text.into());
+    let told = (!text.is_empty()).then(|| {
+        let takes = Numbers {
+            decimals: takes.decimals,
+            range,
+            least: Some(0.0),
+            unit: &takes.unit,
+            length,
+            ..Numbers::default()
+        };
+        refused(text, takes)
+    });
+    Ok(Some(Ran { run, told }))
+}
+
+/// What the field of a number shows.
+fn number_text(value: &NumberShown, decimals: u8) -> String {
+    match value {
+        NumberShown::Number(number) => shown(*number, decimals),
+        NumberShown::Text(text) => text.clone(),
+    }
 }
 
 /// An invocation with `number` at `key` and, of a length, its unit at the field's own key.
@@ -1081,6 +1238,36 @@ pub fn degrees(text: &str) -> Option<f64> {
 const ANGLES: [f64; 2] = [-180.0, 180.0];
 const ANGLE_DECIMALS: u8 = 2;
 
+/// A checkbox alone, `name` its name for a screen reader, `says` its tooltip.
+fn bare_check(
+    name: &str,
+    says: String,
+    (on, enabled): (bool, bool),
+    run: &Invocation,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    // The name in a label laid in no width: the checkbox's name, as the whole one's is.
+    let label = NewWidget::new(look::label(name)).with_props(LineBreaking::Clip);
+    let check = look::checkbox(on, label, enabled);
+    bound.push((check.id(), Bound::Run(run.clone())));
+    let bare = Bare {
+        inner: check.erased().to_pod(),
+        says,
+        cut: None,
+        own: true,
+        side: Side::Under,
+        on,
+        click: |on| CheckboxToggled(!on),
+        square: true,
+        enabled,
+        look: Look::default(),
+        drawn: (false, false),
+    };
+    let bare = NewWidget::new(bare);
+    bound.push((bare.id(), Bound::Run(run.clone())));
+    bare.erased()
+}
+
 /// The short form of a bar's item: a `Line` of colors and an amount
 /// with the amount's name not shown, still its name for a screen reader; a `Toggle` bare, the
 /// checkbox alone, its name for a screen reader ([`Bare`], the whole name its tooltip). Bound as
@@ -1100,26 +1287,7 @@ pub fn short(
     } = content
     {
         let name = text(texts, label);
-        // The name in a label laid in no width: the checkbox's name, as the whole one's is.
-        let label = NewWidget::new(look::label(name.clone())).with_props(LineBreaking::Clip);
-        let check = look::checkbox(*on, label, *enabled);
-        bound.push((check.id(), Bound::Run(run.clone())));
-        let bare = Bare {
-            inner: check.erased().to_pod(),
-            says: name,
-            cut: None,
-            own: true,
-            side: Side::Under,
-            on: *on,
-            click: |on| CheckboxToggled(!on),
-            square: true,
-            enabled: *enabled,
-            look: Look::default(),
-            drawn: (false, false),
-        };
-        let bare = NewWidget::new(bare);
-        bound.push((bare.id(), Bound::Run(run.clone())));
-        return Some(bare.erased());
+        return Some(bare_check(&name, name.clone(), (*on, *enabled), run, bound));
     }
     let Content::Line(first, second) = content else {
         return None;
@@ -1422,6 +1590,30 @@ pub fn bar_item(
         .unwrap_or_else(|| build(texts, kinds, item, true, bound))
 }
 
+/// An item at the end of the status line: as in a bar, a button low enough for the line.
+pub fn status_item(
+    texts: &Texts,
+    kinds: &Kinds,
+    item: &Content,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let Content::Button {
+        label,
+        run,
+        enabled,
+        tip,
+    } = item
+    else {
+        return bar_item(texts, kinds, item, bound);
+    };
+    let press = Press::new(texts, label, run, *enabled, tip.as_ref());
+    let hint = Hint::new(press.shown.clone());
+    let button = low_face(&hint, press.said(None), *enabled);
+    let button = tipped(button, press, Some(hint), Side::Above, bound);
+    let height = (look::size::STATUS - 2.0).px();
+    NewWidget::new(SizedBox::new(button).height(height)).erased()
+}
+
 /// A `Press` as a 24 × 24 icon button: on as the current tool and dimmed
 /// where not `enabled`; `keys`: how it takes the focus. Any other content: none.
 fn icon_press(
@@ -1609,6 +1801,20 @@ pub fn build(
             let side = if row { Side::Under } else { Side::Above };
             let press = Press::new(texts, label, run, *enabled, tip.as_ref());
             cut_button(press, side, bound)
+        }
+        Content::Controls(controls) => beside(texts, controls, bound),
+        // An item of a row, which builds it.
+        Content::TwoLines { name, .. } => NewWidget::new(Elided::told(text(texts, name))).erased(),
+        Content::MainButton {
+            label,
+            run,
+            enabled,
+            tip,
+        } => {
+            let says = main_says(texts, label, tip.as_ref(), *enabled);
+            let button = NewWidget::new(MainButton::new(says));
+            bound.push((button.id(), Bound::Main(run.clone())));
+            button.erased()
         }
         Content::Toggle {
             label,
@@ -1834,6 +2040,8 @@ pub fn build(
         }
         Content::Line(first, second) => {
             let button = matches!(**first, Content::Button { .. });
+            // Two buttons stand side by side, whichever of them is the panel's main one.
+            let close = button || matches!(**first, Content::MainButton { .. });
             // A choice after a swatch of its own name: the name is said once, the field keeps it
             // for a screen reader.
             let named = match (&**first, &**second) {
@@ -1859,7 +2067,7 @@ pub fn build(
                 ),
             };
             let pair = Pair::new(first, second);
-            NewWidget::new(if button { pair.close() } else { pair }).erased()
+            NewWidget::new(if close { pair.close() } else { pair }).erased()
         }
         Content::Entry {
             label,
@@ -1982,7 +2190,9 @@ pub fn build(
             NewWidget::new(list).erased()
         }
         // The whole of a drawer, which the frame takes apart.
-        Content::Parts { head, items, foot } => {
+        Content::Parts {
+            head, items, foot, ..
+        } => {
             let all = head.iter().chain(items).chain(foot);
             build(
                 texts,
@@ -2026,25 +2236,14 @@ pub fn build(
             run,
             label,
         } => {
-            let indent = (INDENT * f64::from(*depth)).px();
+            let indent = INDENT * f64::from(*depth);
             let line = Flex::row()
                 .cross_axis_alignment(CrossAxisAlignment::Center)
-                .with_fixed_spacer(indent);
+                .with_fixed_spacer(indent.px());
             let line = match folded {
                 Some(folded) => {
-                    let icon = if *folded { FOLDED } else { UNFOLDED };
                     let name = text(texts, label);
-                    let fold = IconButton::new(icon, &name, false, ICON, ICON);
-                    let fold = fold.tip(Side::Left);
-                    // Its tooltip clear of the eyes after the folds, of a row one deeper too.
-                    let row = INDENT * f64::from(*depth);
-                    let eye = ICON + INDENT + GAP_SMALL + BUTTON;
-                    fold.set_group(Rect::new(-row, 0.0, eye, ICON));
-                    let fold = NewWidget::new(fold);
-                    if let Some(run) = run {
-                        bound.push((fold.id(), Bound::Run(run.clone())));
-                    }
-                    line.with_fixed(fold)
+                    line.with_fixed(triangle(texts, &name, indent, *folded, run.as_ref(), bound))
                 }
                 None => line.with_fixed_spacer(ICON.px()),
             };
@@ -2237,8 +2436,8 @@ pub fn build(
                 .collect();
             bound.extend(inner);
             let platform = ifpdf_program::keys::Platform::current();
-            let [up, down, menu] = crate::key_events::item_keys(platform);
-            let own = crate::key_events::platform(platform);
+            let [up, down, menu] = crate::inner::key_events::item_keys(platform);
+            let own = crate::inner::key_events::platform(platform);
             let about = Text::Message {
                 key: TextKey::message("inks-keys"),
                 args: vec![("up", up), ("down", down), ("menu", menu)],
@@ -2300,6 +2499,12 @@ pub fn build(
                 .and_then(|at| items.get(at + 1..))
                 .filter(|words| !words.is_empty())
                 .filter(|words| words.iter().all(|item| matches!(item, Content::Note(_))));
+            // Its name where that is of two lines: what stands beside it has another form then.
+            let two = items.iter().find_map(|item| match item {
+                Content::TwoLines { name, .. } => Some(text(texts, name)),
+                _ => None,
+            });
+            let controls = (items.iter()).any(|item| matches!(item, Content::Controls(_)));
             let mut line = Line::new().close();
             // Of such a row the switch and, beside it or under it, its buttons.
             let mut pages = None;
@@ -2320,6 +2525,7 @@ pub fn build(
             // What else a press on is one on the row: what holds its words, and words that do not name it.
             let mut title = Vec::new();
             let mut locked = Vec::new();
+            let first = bound.len();
             // Where the last square without words ends: such a one takes its own width and names
             // nothing.
             let mut bare = None;
@@ -2344,6 +2550,69 @@ pub fn build(
                         held = Some(words);
                         pages = Some((NewWidget::new(Align::left(switch)).erased(), None));
                         line
+                    }
+                    // The name is said once.
+                    Content::Toggle {
+                        label,
+                        on,
+                        run,
+                        enabled,
+                        hint: None,
+                    } if two.is_some() && two == Some(text(texts, label)) => {
+                        let name = text(texts, label);
+                        let state = (*on, *enabled);
+                        line.rigid(bare_check(&name, String::new(), state, run, bound))
+                    }
+                    Content::Controls(controls) => line.rest(beside(texts, controls, bound)),
+                    // The indent is a part that gives way, after the controls have.
+                    //
+                    Content::Fold {
+                        depth,
+                        folded,
+                        run,
+                        label,
+                    } if controls => {
+                        let indent = INDENT * f64::from(*depth);
+                        let room = NewWidget::new(Elided::new("").heard(false));
+                        let line = line.column(room, indent);
+                        match folded {
+                            Some(folded) => {
+                                let name = text(texts, label);
+                                let run = run.as_ref();
+                                line.rigid(triangle(texts, &name, indent, *folded, run, bound))
+                            }
+                            None => line.space(ICON),
+                        }
+                    }
+                    Content::TwoLines { name, more } => {
+                        let name = text(texts, name);
+                        own_name.get_or_insert_with(|| name.clone());
+                        let tip = tooltip.clone().filter(|tip| !name.ends_with(tip));
+                        let name = NewWidget::new(cut(name, tip));
+                        named.push(name.id());
+                        let more = more.as_ref().map(|more| {
+                            let gray = match *selected {
+                                true => look::color::SECONDARY_ON_CURRENT,
+                                false => SECONDARY,
+                            };
+                            let more = Elided::told(text(texts, more)).color(gray);
+                            let more = NewWidget::new(more);
+                            named.push(more.id());
+                            more
+                        });
+                        let lines = NewWidget::new(TwoLines::new(name, more));
+                        title.push(lines.id());
+                        line.rest(lines)
+                    }
+                    Content::Picture(shown) => {
+                        let high = match two {
+                            Some(_) => two_lines::HIGH,
+                            None => TEXT_LINE,
+                        };
+                        let name = text(texts, &shown.name);
+                        let picture = NewWidget::new(PictureView::new(shown, name).still(high));
+                        bound.push((picture.id(), Bound::Still));
+                        line.own(picture)
                     }
                     Content::Toggle {
                         label,
@@ -2492,7 +2761,10 @@ pub fn build(
                         if let Some((field, words)) = count_field(texts, item, bound) =>
                     {
                         held = Some(words);
-                        line.rest(field)
+                        match two {
+                            Some(_) => line.own(field),
+                            None => line.rest(field),
+                        }
                     }
                     Content::Value { label, value } => {
                         let (value, words) = value_line(texts, label, value, true);
@@ -2567,6 +2839,22 @@ pub fn build(
                 title.push(room.id());
                 line = line.rest_at(at, room);
             }
+            // A left press on a box with its words is the box's alone, not the row's command too.
+            if run.is_some() {
+                let boxes = items.iter().filter_map(|item| match item {
+                    Content::Toggle { run, .. } => Some(run),
+                    _ => None,
+                });
+                let boxes = Vec::from_iter(boxes);
+                let own = bound
+                    .iter()
+                    .skip(first)
+                    .filter_map(|(id, bound)| match bound {
+                        Bound::Run(run) if boxes.contains(&run) => Some(*id),
+                        _ => None,
+                    });
+                locked.extend(own);
+            }
             // A last mark keeps the panel's margin to the row's right edge.
             if matches!(items.last(), Some(Content::Mark { .. })) {
                 line = line.space(PANEL_MARGIN);
@@ -2596,6 +2884,8 @@ pub fn build(
                         | Content::Explained { .. }
                         | Content::Group { .. }
                         | Content::Palette(_)
+                        | Content::TwoLines { .. }
+                        | Content::Controls(_)
                         | Content::Line(..)
                 ),
             };
@@ -2621,6 +2911,8 @@ pub fn build(
             let hidden = hidden.then(|| text(texts, &Text::Key(TextKey::message("row-hidden"))));
             let said = said_of(tooltip.as_deref(), own_name.as_ref());
             let said = Vec::from_iter([hidden, said].into_iter().flatten());
+            let choice = tree.is_some() && row_keys || list && run.is_some();
+            let chosen = choice.then(|| text(texts, &Text::Key(TextKey::message("row-selected"))));
             let mut row = ListRow::new(
                 NewWidget::new(line)
                     .with_props(Padding::from_vh(air.px(), Length::ZERO))
@@ -2637,6 +2929,7 @@ pub fn build(
             .hover(hover.is_some())
             .grows(says.is_some() || button || paged || words.is_some() || items.iter().any(folds))
             .keys(row_keys)
+            .chosen(chosen)
             .stop(stop.unwrap_or(tree.is_none()));
             if list {
                 row = row.list(inner);
@@ -2677,7 +2970,11 @@ fn group(
     let title = text(texts, title);
     let icon = if *folded { FOLDED } else { UNFOLDED };
     let fold = IconButton::new(icon, &title, false, BUTTON, ICON);
-    let fold = NewWidget::new(fold.tip(Side::Left).keys(Keys::Stop));
+    let fold = NewWidget::new(
+        fold.tip(Side::Left)
+            .keys(Keys::Stop)
+            .folding(!*folded, fold_word(texts, *folded)),
+    );
     bound.push((fold.id(), Bound::Run(run.clone())));
     let line = Flex::row()
         .cross_axis_alignment(CrossAxisAlignment::Center)
@@ -2723,6 +3020,169 @@ fn of_above(item: &Content) -> bool {
     matches!(&items[..], [mark, rest @ ..] if led(mark) && !rest.is_empty() && rest.iter().all(says))
 }
 
+/// Whether what a fold opens is open, in a word for a screen reader.
+pub fn fold_word(texts: &Texts, folded: bool) -> String {
+    let key = if folded {
+        "fold-collapsed"
+    } else {
+        "fold-expanded"
+    };
+    text(texts, &Text::Key(TextKey::message(key)))
+}
+
+/// The button that opens and closes a row `indent` from its list's edge.
+fn triangle(
+    texts: &Texts,
+    name: &str,
+    indent: f64,
+    folded: bool,
+    run: Option<&Invocation>,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<IconButton> {
+    let icon = if folded { FOLDED } else { UNFOLDED };
+    let fold = IconButton::new(icon, name, false, ICON, ICON).tip(Side::Left);
+    // Its tooltip clear of the eyes after the folds, of a row one deeper too.
+    let eye = ICON + INDENT + GAP_SMALL + BUTTON;
+    fold.set_group(Rect::new(-indent, 0.0, eye, ICON));
+    let fold = NewWidget::new(fold.folding(!folded, fold_word(texts, folded)));
+    bound.extend(run.map(|run| (fold.id(), Bound::Run(run.clone()))));
+    fold
+}
+
+
+
+
+fn beside(
+    texts: &Texts,
+    controls: &[Control],
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    let numbers = (controls.iter()).all(|control| matches!(control, Control::Number { .. }));
+    let first = if numbers {
+        controls.len().div_ceil(2)
+    } else {
+        1
+    };
+    let words = (controls.iter()).rposition(|control| matches!(control, Control::Words { .. }));
+    let line = || {
+        let line = Line::new().gap(GAP_SMALL);
+        line.folding(f64::INFINITY).across()
+    };
+    let (mut over, mut under) = (line(), line());
+    for (at, one) in controls.iter().enumerate() {
+        let one = control(texts, one, bound);
+        let to = if at < first { &mut over } else { &mut under };
+        let own = std::mem::take(to);
+        *to = match words == Some(at) {
+            true => own.rest(one),
+            false => own.own(one),
+        };
+    }
+    if controls.len() == 1 {
+        return NewWidget::new(over).erased();
+    }
+    let both = [over, under].into_iter().fold(line(), |both, part| {
+        let rests = part.rests();
+        let part = NewWidget::new(part);
+        if rests {
+            both.rest(part)
+        } else {
+            both.own(part)
+        }
+    });
+    NewWidget::new(both).erased()
+}
+
+/// One of [`beside`], its name for a screen reader alone.
+fn control(
+    texts: &Texts,
+    control: &Control,
+    bound: &mut Vec<(WidgetId, Bound)>,
+) -> NewWidget<dyn Widget> {
+    match control {
+        Control::Pick {
+            label,
+            options,
+            chosen,
+        } => {
+            let (given, rows) = picked(texts, options, *chosen);
+            let field = NewWidget::new(ComboBox::pick(&text(texts, label), given, rows).tight());
+            bound.push((field.id(), Bound::Pick));
+            field.erased()
+        }
+        Control::Number {
+            label,
+            before,
+            value,
+            unit,
+            decimals,
+            range,
+            length,
+            run,
+            key,
+        } => {
+            let unit = text(texts, unit);
+            let given = (number_text(value, *decimals), *decimals);
+            let field = Amount::showing(text(texts, label), None, given, unit.clone(), true);
+            let field = field.bare().echoing();
+            let range = range.filter(|_| length.is_none());
+            let field = match range {
+                Some(range) => field.within(range, *decimals),
+                None => field,
+            };
+            let field = NewWidget::new(field);
+            let takes = NumberField {
+                decimals: *decimals,
+                range,
+                length: length.clone().map(|field| (field, unit_words(texts))),
+                unit,
+            };
+            let own = Bound::Number {
+                run: run.clone(),
+                key: key.clone(),
+                takes,
+                shown: value.clone(),
+            };
+            bound.push((field.id(), own));
+            match before {
+                Some(before) => {
+                    let word = NewWidget::new(Elided::new(text(texts, before)).heard(false));
+                    let line = Line::new().gap(GAP_SMALL).rigid(word).own(field);
+                    NewWidget::new(line).erased()
+                }
+                None => field.erased(),
+            }
+        }
+        Control::Words {
+            label,
+            value,
+            rows,
+            run,
+            key,
+        } => {
+            let (name, given) = (text(texts, label), text(texts, value));
+            let (rows, _) = entry_list(texts, rows, None);
+            let listed = !rows.is_empty();
+            let field = ComboBox::entry(&name, &name, given.clone(), rows).filling();
+            let field = match listed {
+                true => field.reading(),
+                false => field.yielding(),
+            };
+            let field = NewWidget::new(field);
+            let own = Bound::Entry {
+                run: run.clone(),
+                key: key.clone(),
+                length: None,
+                angle: None,
+                given,
+                entered: None,
+            };
+            bound.push((field.id(), own));
+            field.erased()
+        }
+    }
+}
+
 /// What `item`, whose own widget is `built`, is to the column it stands in: a row of words, a
 /// switch or a field is one of a list, for these name it.
 pub fn kind(item: &Content, built: WidgetId) -> Kind {
@@ -2739,6 +3199,7 @@ pub fn kind(item: &Content, built: WidgetId) -> Kind {
                 | Content::Value { .. }
                 | Content::Cells { .. }
                 | Content::Count { .. }
+                | Content::TwoLines { .. }
                 | Content::Toggle { hint: None, .. }
         ),
     };
@@ -2994,6 +3455,15 @@ impl<'a> Press<'a> {
         let parts = [Some(&self.shown), owner, self.tip.as_ref()];
         let parts: Vec<&str> = parts.into_iter().flatten().map(String::as_str).collect();
         parts.join(", ")
+    }
+}
+
+/// What a main button says.
+pub fn main_says(texts: &Texts, label: &Text, tip: Option<&Text>, enabled: bool) -> Says {
+    Says {
+        label: text(texts, label),
+        tip: tip.map(|tip| text(texts, tip)),
+        enabled,
     }
 }
 
@@ -4155,6 +4625,42 @@ mod tests {
         assert_eq!(again("other"), None);
     }
 
+    /// of the controls A, P, B and C, P pressed, the nearest one that stays and is on has the
+    /// focus where P is gone; where P stays, on or off, it is its own.
+    #[test]
+    fn the_nearest_control_stands_for_one_that_went() {
+        let ids: Vec<WidgetId> = (0..8)
+            .map(|_| NewWidget::new(Label::new("")).id())
+            .collect();
+        let of = |name: char| {
+            let (id, settings) = (format!("panel.{name}"), serde_json::json!({}));
+            Bound::Run(Invocation { id, settings })
+        };
+        let list = |from: usize, names: &str| -> Vec<(WidgetId, Bound)> {
+            let bound = names.chars().map(of);
+            ids[from..].iter().copied().zip(bound).collect()
+        };
+        let old = list(0, "apbc");
+        let given = |now: &str, off: &str| {
+            let now = list(4, now);
+            let stood = Stood::of(&old, ids[1], false).expect("it is there");
+            let nearest = || {
+                let around = super::Around::of(&old, ids[1]).expect("it is there");
+                around.nearest(&now, |(_, own)| !off.chars().any(|name| *own == of(name)))
+            };
+            let id = stood.find(&now, true).or_else(nearest)?;
+            let (_, own) = now.into_iter().find(|(own, _)| *own == id)?;
+            "apbc".chars().find(|name| own == of(*name))
+        };
+        assert_eq!(given("abc", ""), Some('b'), "the one after it");
+        assert_eq!(given("ac", ""), Some('a'), "nearer than the next but one");
+        assert_eq!(given("a", ""), Some('a'));
+        assert_eq!(given("", ""), None);
+        assert_eq!(given("apbc", "p"), Some('p'), "it is there");
+        assert_eq!(given("abc", "b"), Some('a'), "passed by");
+        assert_eq!(given("abc", "ab"), Some('c'));
+    }
+
     /// a number keeps its unit on its line, and only a whole word is a unit.
     #[test]
     fn a_number_is_not_parted_from_its_unit() {
@@ -4218,9 +4724,94 @@ mod tests {
         }
     }
 
-    /// every text the sources of this crate tell by a key of their own, and the three
-    /// units of a length, stands in both tables of `ifpdf-program`: a program without the commands has
-    /// no others.
+    /// what a number among controls runs by its text: the number, or the text and the word
+    /// why it is none, each time it is typed; the number it shows already nothing, nor a text shown that the
+    /// field now reads, but by Enter.
+    #[test]
+    fn a_number_or_the_text_typed() {
+        use ifpdf_program::content::NumberShown;
+        use serde_json::{Value, json};
+
+        use super::{NumberField, number_run};
+
+        let was = json!({ "value": 1, "unit": "pt" });
+        let run = Invocation {
+            id: "rule.set".to_string(),
+            settings: was.clone(),
+        };
+        let points = NumberField {
+            decimals: 1,
+            range: Some([0.0, 400.0]),
+            length: None,
+            unit: "pt".to_string(),
+        };
+        let words = ["mm", "in", "pt"].map(str::to_string);
+        let length = NumberField {
+            length: Some((field(Millimeters, [2, 3, 2]), words)),
+            ..points.clone()
+        };
+        let (five, text) = (NumberShown::Number(5.0), |text: &str| {
+            NumberShown::Text(text.to_string())
+        });
+        // What the field shows and what is typed there, and at the value's key, at the unit's, and the code
+        // of the word; none where nothing runs.
+        type Given = Option<(Value, &'static str, Option<&'static str>)>;
+        let number = |number: f64, unit| Some((json!(number), unit, None));
+        let half = |text: &str, code| Some((json!(text), "pt", code));
+        let read = |takes: &NumberField, shown: &NumberShown, typed: &str, left| -> Given {
+            let key = "value".to_string();
+            let ran = number_run(run.clone(), key, takes, shown, (typed, left));
+            let ran = ran.expect("never an error alone")?;
+            let unit = &ran.run.settings["unit"];
+            let unit = ["mm", "in", "pt"].into_iter().find(|one| unit == *one);
+            let value = ran.run.settings["value"].clone();
+            let value = value.as_f64().map_or(value, |number| json!(number));
+            Some((
+                value,
+                unit.expect("a unit"),
+                ran.told.map(|error| error.code),
+            ))
+        };
+        for (takes, shown, typed, given) in [
+            (&points, &five, "12.5", number(12.5, "pt")),
+            (&points, &five, "7 pt", number(7.0, "pt")),
+            (&points, &five, "4 1", half("4 1", Some("number.read"))),
+            (&points, &five, "-", half("-", Some("number.read"))),
+            (&points, &five, "700", half("700", Some("number.range"))),
+            (
+                &points,
+                &five,
+                "700 pt",
+                half("700 pt", Some("number.range")),
+            ),
+            (&points, &five, "", half("", None)),
+            (&points, &five, "5", None),
+            (
+                &points,
+                &text("4 1"),
+                "4 1",
+                half("4 1", Some("number.read")),
+            ),
+            (&points, &text(""), "", None),
+            (&length, &five, "2 in", number(2.0, "in")),
+            (&length, &five, "700", number(700.0, "mm")),
+            (&length, &five, "2 i", half("2 i", Some("number.length"))),
+        ] {
+            for left in [false, true] {
+                let what = format!("{typed:?} over {shown:?}, left {left}");
+                assert_eq!(read(takes, shown, typed, left), given, "{what}");
+            }
+        }
+        // 300 was out of a range that is wider now.
+        assert_eq!(
+            read(&points, &text("300"), "300", false),
+            number(300.0, "pt")
+        );
+        assert_eq!(read(&points, &text("300"), "300", true), None);
+    }
+
+    /// every text the builder's sources tell by a key of their own, and the three units
+    /// of a length, stands in both tables of `ifpdf-program`: a program without the commands has no others.
     #[test]
     fn every_text_is_in_the_programs_tables() {
         let mut own = Texts::new();
@@ -4234,7 +4825,7 @@ mod tests {
         let mut keys = ["mm", "in", "pt"]
             .map(|unit| TextKey::message(format!("gauge-unit-{unit}")))
             .to_vec();
-        let mut folders = vec![root.join("src")];
+        let mut folders = vec![root.join("src/inner")];
         while let Some(folder) = folders.pop() {
             for entry in std::fs::read_dir(&folder).expect("the sources are readable") {
                 let path = entry.expect("an entry of the sources").path();

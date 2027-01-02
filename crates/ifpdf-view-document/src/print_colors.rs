@@ -25,6 +25,9 @@ pub struct PrintColors<'a> {
     pub rgb_group: Pages,
     /// The pages with CMYK objects in a gray transparency group, likewise.
     pub gray_group: Pages,
+    /// Gray with a profile of its own is printed, `ICCBased` of one component or `CalGray`: its ink
+    /// values are made by the simulation profile, unlike those of `DeviceGray`.
+    pub profiled_gray: bool,
     /// The output intents that differ; none where they do not.
     pub intents: Option<Differing<'a>>,
     /// Whether every page was read: with one that was not, the pages are those known.
@@ -72,6 +75,12 @@ impl FileInfo {
         if !cmyk {
             return None;
         }
+        let of_gray = |space: &ColorSpaceData| {
+            matches!(
+                (space.family.as_str(), space.components),
+                ("ICCBased", 1) | ("CalGray", _)
+            ) && prints(&space.contexts)
+        };
         let (rgb, lab) = converted(data);
         let [rgb_group, gray_group] = walked.map(ColorFacts::groups).unwrap_or_default();
         let kinds = |class, pages: &Pages| match walked {
@@ -85,6 +94,7 @@ impl FileInfo {
             lab,
             rgb_group,
             gray_group,
+            profiled_gray: data.color_spaces.iter().any(of_gray),
             intents: differing(intents, used),
             whole: data.unread.is_empty(),
         })

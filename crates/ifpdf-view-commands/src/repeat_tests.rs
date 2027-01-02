@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ifpdf_view_document::Tilt;
 use ifpdf_view_document::testing::{
     SEAMLESS_PAGE, SEAMLESS_QUARTERS, SEAMLESS_STEP, SEAMLESS_TRIM, SEAMLESS_WEAK, seamless_pdf,
 };
@@ -239,6 +240,7 @@ fn a_shift_opens_no_strip() {
             microns: 2000,
             document,
             seed: *seed,
+            tilt: Tilt::NONE,
         };
         apart.offset("Cyan", FINE)[0] > 0
     };
@@ -1742,6 +1744,7 @@ fn each_ink_takes_its_cut_along() {
         microns: APART,
         document,
         seed,
+        tilt: Tilt::NONE,
     };
     let between = |seed: u32| {
         let [cyan, magenta] = ["Cyan", "Magenta"].map(|ink| apart(seed).offset(ink, 127));

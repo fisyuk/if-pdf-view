@@ -243,6 +243,9 @@ fn a_move_stops_the_block_in_flight_and_the_rest_brings_it_again() {
             .collect();
         assert_eq!(stopped, [false, true], "elsewhere {elsewhere}");
         assert!(bench.session.wake_at().is_some(), "the rest wakes the loop");
+        // Also where it ended after the last poll.
+        let begun = crate::Session::search_in_flight;
+        crate::session::tests::a_rest_unseen_wakes(&mut bench.session, &bench.jobs, begun);
         bench.session.set_rest(Duration::ZERO);
         bench.stub.let_all();
         bench.settle();

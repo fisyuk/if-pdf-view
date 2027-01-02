@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use ifpdf_view_document::Tilt;
 use ifpdf_view_drawing::{Drawn, PaintNames, PaintsOut};
 use ifpdf_view_extension::Native;
 
@@ -40,10 +41,13 @@ impl View {
         self.paints_out.len()
     }
 
-    /// [`View::drawn`] with nothing left out: how what is told of the file, and what is drawn of
-    /// another page, is asked.
+    /// [`View::drawn`] with nothing left out and upright: how what is told of the file, and what is
+    /// drawn of another page, is asked.
     pub(crate) fn drawn_whole(&self) -> Drawn {
-        self.drawn().whole()
+        Drawn {
+            tilt: Tilt::NONE,
+            ..self.drawn().whole()
+        }
     }
 
     /// [`View::read_as`] without the objects left out of the page shown: how what is measured on the

@@ -15,6 +15,29 @@
 //! A *window* here is a document's, told by its number: several may stand as tabs in one window of
 //! the system ([`Query::Tabs`]), one of them shown, and a document keeps its number as it moves.
 //!
+//! # A page shown at an angle
+//!
+//! (0.55) The person can look at a page turned by any angle; the file is not changed by it.
+//! [`Shows::tilt`] says so, with the angle and the sides of the upright page. What is shown then is
+//! the box about the turned page, whose corners are no page.
+//!
+//! - **Who only maps places onto the screen**, by [`Shows::device`], [`Shows::shown`] and
+//!   [`Shows::surface`], has nothing to do: these are the maps of the turned page.
+//! - **Who tests, holds or cuts a point by [`Shows::stage`], sets a mapped one against what is told of
+//!   the upright page, or reads a size off mapped corners, does it in the frame of the upright page**:
+//!   [`Shows::sheet`] is the page there and [`Shows::page_device`] the map into it;
+//!   [`Shows::upright`] takes a shown point in, [`Shows::tilted`] takes one out. Of an upright page all
+//!   four give what `stage`, `device` and the point itself are, to the last bit.
+//! - A change of the angle is told by [`Request::Frame`].
+//! - **A page of an extension's own format** is turned by its reader, where the format says that it can
+//!   ([`FormatDecl::turns`], [`Request::Draw`]).
+//!
+//! So "as shown" has two meanings. It is **the turned page** for [`Shows`], and for what is asked or
+//! answered under the pointer: [`Query::Snap`], [`Query::Edge`], [`Query::Letter`], a [`LinkPair`]. It
+//! is **the upright page**, after its `/Rotate`, for what is read from the file: the boxes of a page
+//! ([`Query::Boxes`]), the frame of a finder at home ([`Held::home`], [`Request::Plan`]), the map of a
+//! raster, and all that is read by them. An area read from the file has the numbers it has upright.
+//!
 //! # What a thing is, not where it stands
 //!
 //! An extension says what a thing is; where it stands and how it looks is View's, and a new look asks
@@ -326,7 +349,7 @@
 //! | What | Where |
 //! |---|---|
 //! | a list out of a drawer | a side section, a panel's own window, a tab of the Settings window, a tool's options, a pop-up |
-//! | a list too deep | a drawer's content that is neither the list nor a [`Content::List`] with the list among its items |
+//! | a list too deep | a drawer's content that is neither the list, nor a [`Content::List`] with the list among its items, nor a [`Content::Pinned`] with it in its `body`: a head and a foot hold none |
 //! | a second list | one panel |
 //! | more rows than asked | [`Response::Rows`] |
 //! | a row that is no [`Content::Row`], nor, in the place Structure, a [`Content::LayerRow`] | [`Response::Rows`] |
@@ -334,7 +357,19 @@
 //! | a row with a key that is none of these | [`Response::KeyedRows`] |
 //! | a [`Content::LayerRow`] | anywhere but in the rows of the place Structure |
 //! | more indexes than keys, or another answer | [`Response::RowsAt`] |
-//! | a list, a picture, the Navigator or the buttons of a place ([`Content::Places`]) | in a row |
+//! | a list, the Navigator or the buttons of a place ([`Content::Places`]) | in a row |
+//! | a picture ([`Content::Picture`]) | in a row that is not of a long list, and deeper in one that is, as in a [`Content::Line`] |
+//! | a name of two lines ([`kinds::TwoLines`]) | anywhere but in a row, twice in one row, and in a long list with rows lower than 42 |
+//! | controls side by side ([`kinds::Controls`]) | anywhere but in a panel, by themselves, in a group or in a row of a short list; with no control in them |
+//!
+//! A head and a foot that stay over and under a list are [`kinds::Pinned`]. It stops the extension anywhere
+//! but as the whole answer for a panel at [`PanelPlace::Drawer`], [`PanelPlace::Source`] or
+//! [`PanelPlace::Work`]: in the place Structure, whose list has a head and a foot already, in a section, a
+//! panel's own window, the middle of a program's window, a [`Content::List`].
+//!
+//! The main button of a panel is [`kinds::MainButton`]. A second one in the same panel stops the extension,
+//! and so does one that is no item of its own: in a row, in a tool's options, in the status line. In a
+//! [`Content::Line`] it may stand beside a [`Content::Button`] and nothing else (0.56).
 //!
 //! A failure of [`Request::Rows`] stops nothing: its rows are late. Nor does one of
 //! [`Request::RowsAt`]: that refresh is as of a list without keys.
@@ -499,7 +534,7 @@ pub mod kinds;
 /// The interface's version, major and minor: every form of the interface has a number of its
 /// own (`tests/form.rs`). Before 1.0 View takes a guest of exactly its own version. The WIT package
 /// `ifpdf:view-extension@<major>.<minor>.0` says the same.
-pub const INTERFACE: (u16, u16) = (0, 52);
+pub const INTERFACE: (u16, u16) = (0, 56);
 
 /// The text of `extension.wit`, from which a guest's bindings are made: a crate taken by git has no
 /// path to the file.
@@ -2030,18 +2065,18 @@ pub enum Content {
     /// A field for a text of several lines (0.42), in a panel's section, its drawer or its own window,
     /// as an item of the panel's list, not of a row; elsewhere it stops the extension. Three lines high
     /// to eight by its text, then scrolled. Enter makes a new line; the focus leaving with a changed
-    /// text, or Enter with Command, on Windows and Linux with Ctrl, runs `run` with the text at `key`;
-    /// Escape shows `value` again.
+    /// text, a command of the person's, which comes after it, or Enter with Command, on Windows and Linux
+    /// with Ctrl, runs `run` with the text at `key`; Escape shows `value` again.
     ///
     /// Two answers give the same field where the panel, `key` and `run` without what it has at `key` are
     /// the same. So `value` may change, and the text being typed stays; the new value shows when that
     /// ends.
     ///
     /// A text half typed runs in the window of the document it was typed for: as another tab is shown,
-    /// the panel closes, the language changes, the window closes or the person reloads the file by a
-    /// button, by its key or from the system's menu bar. It is dropped where the extension is switched
-    /// off or stops, and where another document takes the place of that one in any other way: a reload
-    /// chosen in the menu bar inside the window, on Linux, is one.
+    /// the panel closes, the language changes, the window closes or the person runs a command by a
+    /// button, a key or a menu, a reload of the file among them. An item of the Edit menu acts on the text
+    /// itself and runs nothing. The text is dropped where the extension is switched off or stops, and where
+    /// another document takes the place of that one in any other way.
     Lines {
         label: Text,
         value: String,
@@ -2075,7 +2110,7 @@ pub enum Content {
     /// ([`Request::Rows`]; the crate's document, "A long list"): `count` rows, each `height` logical
     /// pixels high, taken into [`ROW_HEIGHTS`] (one not finite: 24, as View's own rows). In a panel
     /// at [`PanelPlace::Drawer`], [`PanelPlace::Source`] or [`PanelPlace::Work`] alone, as its whole
-    /// content or an item of its top [`Content::List`], one a panel;
+    /// content or an item of its top [`Content::List`] or of the `body` of a [`Content::Pinned`], one a panel;
     /// elsewhere it stops the guest. Another `id` is another list and begins at its top. With rows as
     /// high as View's own, in place of a number: [`kinds::Rows`].
     Rows {
@@ -2089,11 +2124,15 @@ pub enum Content {
     /// 1. Of that built-in extension alone: any other that gives it is stopped.
     #[serde(skip)]
     CommentButtons(usize),
-    /// A picture a native extension draws, in a panel's section, drawer or own window alone;
-    /// elsewhere, or from an outside extension, it stops the guest. A new `image`, `ratio` or
+    /// A picture a native extension draws, in a panel's section, drawer or own window, or in a row as
+    /// below; elsewhere, or from an outside extension, it stops the guest. A new `image`, `ratio` or
     /// `name` is set in place, so a drag goes on; `id` is the picture's own, once a panel. What the
     /// person does with it goes to the extension's attendant. The image fills its place whatever
     /// its sides, stretched across and down apart; none: the background alone.
+    ///
+    /// (0.53) Also an item of a [`Content::Row`] that answers [`Request::Rows`]: there it is as high as
+    /// the row's words and still, a press on it is the row's, the attendant is told nothing of it, and
+    /// its `id` may repeat.
     #[serde(skip)]
     Picture {
         id: String,
@@ -2146,6 +2185,15 @@ pub enum Content {
         control: Box<Content>,
         note: Option<Text>,
     },
+    /// (0.53) A list that scrolls between a head and a foot that stay, the whole of a drawer:
+    /// [`kinds::Pinned`].
+    Pinned(kinds::Pinned),
+    /// The main button of a panel (0.53): [`kinds::MainButton`].
+    MainButton(kinds::MainButton),
+    /// In a row: its name and a line under it (0.53): [`kinds::TwoLines`].
+    TwoLines(kinds::TwoLines),
+    /// A choice, a number and a text side by side (0.53): [`kinds::Controls`].
+    Controls(kinds::Controls),
 }
 
 /// The least and the most height of a row of [`Content::Rows`], logical pixels.
@@ -2583,17 +2631,27 @@ pub fn invert(m: [f64; 6]) -> Option<[f64; 6]> {
 /// setting `pair` of View's command `view.link`, and what [`Query::Linked`] answers. A shown point
 /// (from the shown box's top left, y down, as [`Shows::shown`]) of the other's page is mirrored left
 /// to right where `mirror`, turned `turn` quarter turns clockwise, both about the page's top left
-/// corner, then moved by `shift` points: that is this window's point.
+/// corner, made `size` times as far from it, then moved by `shift` points of this window's page: that
+/// is this window's point.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkPair {
     /// This window's page number less the other's.
     pub page: i64,
     pub shift: [f64; 2],
-    /// This window's zoom over the other's.
+    /// How much larger the other's page is on this window's, 0.05 to 20: 1 but for files aligned by
+    /// points, and where the settings leave it out.
+    pub size: f64,
+    /// This window's zoom over the other's. The artwork is as large on the screen in both where it is
+    /// 1 over `size`.
     pub zoom: f64,
     pub turn: u8,
     pub mirror: bool,
+    /// How many whole points the two files lie on each other by now: 1 where both are set and the
+    /// place holds by A alone, 0 once the files are moved off them and for every link made another
+    /// way. Read only: in the settings it is taken and disregarded, so that an answer can be given
+    /// back as it is.
+    pub points: u8,
 }
 
 /// A window linked with the one asked for ([`Linked`]).
@@ -2677,9 +2735,90 @@ pub struct Shows {
     /// document.
     #[serde(default)]
     pub document: u64,
+    /// (0.55) The angle the page is shown turned by, with the sides of the upright page; `None` where it
+    /// stands upright. `device`, `stage` and `turn` are those of the page as it is shown, turned.
+    #[serde(default)]
+    pub tilt: Option<Tilted>,
+}
+
+/// (0.55) A page shown turned by an angle ([`Shows::tilt`]), after its `/Rotate` and before the view's
+/// turn and mirror: what is shown is the box about the turned page, and that is [`Shows::stage`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tilted {
+    /// Degrees clockwise, −45 to 45, not 0.
+    pub degrees: f64,
+    /// The width and the height of the upright page, points.
+    pub sides: [f64; 2],
+}
+
+impl Tilted {
+    /// A direction on the upright page as it lies on the page as shown, both y down.
+    fn turn(&self, [x, y]: [f64; 2]) -> [f64; 2] {
+        let (sin, cos) = self.degrees.to_radians().sin_cos();
+        [x * cos - y * sin, x * sin + y * cos]
+    }
 }
 
 impl Shows {
+    /// (0.55) The frame of the upright page, left, top, right and bottom: what a point of the page is
+    /// tested by, held in and cut by, [`Shows::upright`] first. The `stage` where the page is upright.
+    pub fn sheet(&self) -> [f64; 4] {
+        match &self.tilt {
+            Some(Tilted { sides: [w, h], .. }) => [0.0, 0.0, *w, *h],
+            None => self.stage,
+        }
+    }
+
+    /// (0.55) The map from the default user space into the frame of the upright page, [`Shows::sheet`]:
+    /// what the sides of an area are read by. The `device` where the page is upright.
+    pub fn page_device(&self) -> Option<[f64; 6]> {
+        let device = self.device?;
+        if self.tilt.is_none() {
+            return Some(device);
+        }
+        let [a, b, c, d, e, f] = device;
+        let back = |way| self.turned_back(way);
+        let ([a, b], [c, d]) = (back([a, b]), back([c, d]));
+        let [e, f] = self.upright([e, f]);
+        Some([a, b, c, d, e, f])
+    }
+
+    /// (0.55) The point of the upright page's frame under a shown point: itself where the page is
+    /// upright.
+    pub fn upright(&self, s: [f64; 2]) -> [f64; 2] {
+        let Some(tilt) = &self.tilt else {
+            return s;
+        };
+        let ([x, y], [w, h]) = (self.middle(), tilt.sides);
+        let [dx, dy] = self.turned_back([s[0] - x, s[1] - y]);
+        [w / 2.0 + dx, h / 2.0 + dy]
+    }
+
+    /// (0.55) The shown point a point of the upright page's frame stands at: [`Shows::upright`] undone.
+    pub fn tilted(&self, u: [f64; 2]) -> [f64; 2] {
+        let Some(tilt) = &self.tilt else {
+            return u;
+        };
+        let ([x, y], [w, h]) = (self.middle(), tilt.sides);
+        let [dx, dy] = tilt.turn([u[0] - w / 2.0, u[1] - h / 2.0]);
+        [x + dx, y + dy]
+    }
+
+    /// The middle of the stage, about which the page is turned.
+    fn middle(&self) -> [f64; 2] {
+        let [left, top, right, bottom] = self.stage;
+        [(left + right) / 2.0, (top + bottom) / 2.0]
+    }
+
+    /// A direction of the page as shown, in the frame of the upright one.
+    fn turned_back(&self, way: [f64; 2]) -> [f64; 2] {
+        self.tilt.map_or(way, |tilt| {
+            let degrees = -tilt.degrees;
+            Tilted { degrees, ..tilt }.turn(way)
+        })
+    }
+
     /// The shown point under a point of the surface.
     pub fn shown(&self, at: [f64; 2]) -> [f64; 2] {
         shown_at(self.turn_back, self.scale, self.origin, at)
@@ -2767,11 +2906,12 @@ pub enum Request {
     /// by [`Response::Done`].
     Tabs { window: u64 },
     /// The window shows another stage of the page: a new frame, step or axes of the repeat
-    /// (Simulate Seamless Print), or the other area of the page, the whole media box or the crop box;
-    /// answered by [`Response::Done`].
+    /// (Simulate Seamless Print), the other area of the page, the whole media box or the crop box, or
+    /// (0.55) another angle the page is turned by ([`Shows::tilt`]); answered by [`Response::Done`].
     Frame { window: u64 },
     /// The profiles the window's pictures go through are others: another one given by an extension
-    /// stands for its document, or none any more ([`Effect::SimulationProfile`]); or (0.41) the
+    /// stands for its document, or none any more ([`Effect::SimulationProfile`]), taken back by its
+    /// giver or by the person, with View's own button; or (0.41) the
     /// person took or left the profiles embedded in objects
     /// ([`SimulationProfile::object_profiles`]). What they are now is told by
     /// [`Query::SimulationProfile`]. The news alone is no answer to a gift, for the second cause may
@@ -3027,12 +3167,24 @@ pub enum Request {
     /// Every ink of the page is handed over by [`Reach::plate`]; answered by [`Response::Done`].
     /// `inks` is how many inks the file described has, as View holds them: the call's time grows
     /// with them and with the pixels of `region`.
+    ///
+    /// (0.55) `turn`: the page is turned by so many degrees clockwise, −45 to 45, 0 for an upright one;
+    /// another number comes to a format that says [`FormatDecl::turns`] alone. The raster then is that
+    /// of the box about the turned page, `region` is in its pixels, and a sample past the page's edge is
+    /// 0. With s and c the sine and the cosine of `turn`, and w and h the page's sides in points:
+    ///
+    /// - the box is w·c + h·|s| wide and w·|s| + h·c high, each × ppi / 72, rounded, at least 1;
+    /// - the point (x, y) of the page, points from its top left corner, y down, lies at
+    ///   (x·c − y·s + max(h·s, 0), x·s + y·c + max(−w·s, 0)) from the top left corner of the box, which
+    ///   is that of the raster: × ppi / 72, it is the place in pixels.
     Draw {
         format: String,
         page: usize,
         ppi: u32,
         region: [u32; 4],
         inks: usize,
+        #[serde(default)]
+        turn: f64,
     },
     /// Whether the extension takes this file, which has a PDF's header: to a format with
     /// [`Gives::Pdf`]'s `from_pdf` alone. Answered by [`Response::TakesPdf`] within 2 seconds.
@@ -3377,7 +3529,8 @@ pub enum Effect {
     /// another is read takes its place, and that one is told no more. It stands while the document
     /// is in the window, the document made anew, read again after a change of its file or shown by
     /// the other area of its pages among them, and until any extension gives another: only the one
-    /// that gave it takes it back, and under it lies the file's. It goes with the extension
+    /// that gave it takes it back, or the person, by View's own button, which is the same as
+    /// `given: None` of the giver; and under it lies the file's. It goes with the extension
     /// switched off or stopped. A built-in extension's alone (an outside one is stopped for
     /// asking), and without JSON, for the bytes.
     #[serde(skip)]
@@ -4285,7 +4438,8 @@ pub struct PanelFace {
     /// Empty: the generic icon. Not every form of a panel shows one.
     pub icon: Icon,
     /// (0.51) A message of the extension's own texts: one short word for the panel where the panels are
-    /// told apart by words. None: its title.
+    /// told apart by words. None: its title. In a column of tabs the panel has no title line: the tooltip
+    /// of its tab and a screen reader tell the title.
     #[serde(default)]
     pub word: Option<String>,
     /// (0.51) The panel is read in a wide column: a table, a picture. How wide that is is View's.
@@ -5241,6 +5395,11 @@ pub struct FormatDecl {
     #[serde(default)]
     pub starts: Vec<Start>,
     pub gives: Gives,
+    /// (0.55) Its reader draws a page turned by any angle ([`Request::Draw`]'s `turn`): of a format with
+    /// [`Gives::Pages`]. Where it does not, the pages of its files are shown upright alone. A PDF the
+    /// extension makes can always be turned: View draws it.
+    #[serde(default)]
+    pub turns: bool,
 }
 
 /// Bytes a format's file has at `at`. In a file longer than a PDF may be (2 GiB) they are looked for

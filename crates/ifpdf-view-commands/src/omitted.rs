@@ -997,11 +997,12 @@ impl Session {
     }
 
     /// The top left corner of the first sign at the page, and the area's width: 6 outside the shown
-    /// page's top right corner, or, where the sign would not stand wholly inside the document area
-    /// there, 8 inside the area's top right corner.
+    /// page's top right corner, or, where the sign would not stand there wholly inside the part of the
+    /// document area with nothing laid over it ([`Session::set_free_top`]), 8 inside that part's top
+    /// right corner.
     fn sign_place(&self, window: WindowId) -> Option<([f64; 2], f64)> {
         let view = self.views.get(&window)?;
-        let area = view.area();
+        let (area, free) = (view.area(), view.free_top());
         // The shown box's top right corner, whatever the turns and the mirror: `affine` maps
         // the page onto `[0, sides]` from the origin.
         let corner = view.page_size().map(|size| {
@@ -1011,9 +1012,9 @@ impl Session {
         let at = corner
             .map(|[x, y]| [x + OUTSIDE, y - OUTSIDE - SIGN])
             .filter(|&[left, top]| {
-                left >= 0.0 && top >= 0.0 && left + SIGN <= area.width && top + SIGN <= area.height
+                left >= 0.0 && top >= free && left + SIGN <= area.width && top + SIGN <= area.height
             });
-        let at = at.unwrap_or([area.width - INSIDE - SIGN, INSIDE]);
+        let at = at.unwrap_or([area.width - INSIDE - SIGN, free + INSIDE]);
         Some((at, area.width))
     }
 

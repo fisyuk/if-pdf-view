@@ -135,6 +135,8 @@ pub fn hold_click(
 pub struct ListRow {
     child: WidgetPod<dyn Widget>,
     selected: bool,
+    /// Where the row can be chosen, what a reader says of the chosen one where the system does not.
+    chosen: Option<String>,
     dimmed: bool,
     summary: bool,
     tooltip: Option<String>,
@@ -162,7 +164,8 @@ pub struct ListRow {
     named: Vec<WidgetId>,
     /// What in it is no control: a press there is one on the row itself.
     title: Vec<WidgetId>,
-    /// The controls in it that are off, a left press on which is nothing to the row.
+    /// The controls in it a left press on which is nothing to the row: those that are off, and a
+    /// box with its words in a row with a command of its own.
     off: Vec<WidgetId>,
 }
 
@@ -180,6 +183,7 @@ impl ListRow {
         ListRow {
             child: child.to_pod(),
             selected,
+            chosen: None,
             dimmed,
             summary,
             tooltip,
@@ -250,7 +254,7 @@ impl ListRow {
         self
     }
 
-    /// The controls in it that are off.
+    /// The controls in it a left press on which is nothing to the row.
     pub fn off(mut self, off: Vec<WidgetId>) -> Self {
         self.off = off;
         self
@@ -273,6 +277,13 @@ impl ListRow {
     pub fn list(mut self, inner: Vec<WidgetId>) -> Self {
         self.steps = true;
         self.inner = Some(inner);
+        self
+    }
+
+    /// The row can be chosen, and says of itself whether it is; the chosen one in these `words` where the
+    /// system's reader says nothing of a row by itself.
+    pub fn chosen(mut self, words: Option<String>) -> Self {
+        self.chosen = words;
         self
     }
 
@@ -508,9 +519,15 @@ impl Widget for ListRow {
         _props: &PropertiesRef<'_>,
         node: &mut Node,
     ) {
-        // Windows lets a reader choose an item only where this is said, true or false.
-        if self.selected || self.tree.is_some() && self.keys {
+        // Windows lets a reader choose an item only where this is said, true or false. On macOS
+        // a list's row that is not the chosen one says nothing: the reader coming to it would press it.
+        let mac = cfg!(target_os = "macos");
+        let says = self.chosen.is_some() && !mac || self.tree.is_some() && self.keys;
+        if self.selected || says {
             node.set_selected(self.selected);
+        }
+        if let Some(words) = self.chosen.as_ref().filter(|_| self.selected && mac) {
+            node.set_role_description(words.clone());
         }
         if !self.named.is_empty() {
             node.set_labelled_by(self.named.iter().map(|id| (*id).into()).collect::<Vec<_>>());

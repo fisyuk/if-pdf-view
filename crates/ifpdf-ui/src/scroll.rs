@@ -136,8 +136,9 @@ impl<W: Widget + ?Sized> Scroll<W> {
         }
     }
 
-    /// The scroll of a field's text: the text alone is a stop of Tab, so that the focus leaving
-    /// it leaves the field, and the scroll's own height is its text's.
+    /// The scroll of a field's text or of a row of controls: what is in it alone is a
+    /// stop of Tab, so that the focus leaving it leaves the field, and the scroll's own height is its
+    /// content's.
     pub fn of_field(mut self) -> Self {
         self.field = true;
         self
@@ -369,6 +370,12 @@ impl<W: Widget + FromDynWidget + ?Sized> Scroll<W> {
             w.offset = offset;
             w.scrolled = (w.scrolled + by).max(0.0);
             w.content = w.content.max(offset + w.view.height);
+            // Up again, the room past the end that the offset no longer needs is no place to scroll to.
+            let room = w.content;
+            w.trim();
+            if w.content < room {
+                this.ctx.request_layout();
+            }
             this.ctx.request_compose();
             this.ctx.request_render();
         }
@@ -654,6 +661,8 @@ impl<W: Widget + FromDynWidget + ?Sized> Widget for Scroll<W> {
     fn accessibility_role(&self) -> Role {
         match self.of_tab {
             Some(_) => Role::TabPanel,
+            // Around a row of controls, which a screen reader is told of alone.
+            None if self.field && self.over => Role::GenericContainer,
             None => Role::ScrollView,
         }
     }

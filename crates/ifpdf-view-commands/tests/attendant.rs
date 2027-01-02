@@ -12,13 +12,13 @@ use std::time::{Duration, Instant};
 use ifpdf_view_commands::jobs::{Job, JobError, JobResult, Jobs, Wake};
 use ifpdf_view_commands::{
     AbsentRow, Answer, Arrangement, Attendant, Attending, Availability, Button, COLUMN_WIDTH,
-    Command, CommandId, Content, DRAWER_SHOWN, DRAWER_WIDTH, DocumentId, Error, HAND, INKS, Icon,
-    Invocation, JobId, JobOf, JobWhen, MESSAGES, MarkColor, MarkPick, Mods, NAVIGATOR, NamedLayout,
-    News, NoOutput, NoSettings, Overlay, OwnPart, PAGES, Panel, PanelLayout, PanelSpec, PanelView,
-    PictureAct, PictureDo, PointerEvent, PointerKind, PointerShape, Pressure, Registrar, Reply,
-    RunContext, Session, SettingsTab, Source, Spec, Start, SurfacePoint, Text, TextKey, Tool,
-    ToolContext, ToolGate, ToolSpec, ToolView, Turn, Unavailable, Values, ViewWithout, WindowId,
-    WindowRequest,
+    Command, CommandId, Content, DRAWER_SHOWN, DRAWER_WIDTH, DocumentId, Edges, Error, Files, HAND,
+    INKS, Icon, Invocation, JobId, JobOf, JobWhen, MESSAGES, MarkColor, MarkPick, Mods, NAVIGATOR,
+    NamedLayout, News, NoOutput, NoSettings, Overlay, OwnPart, PAGES, Panel, PanelLayout,
+    PanelSpec, PanelView, PictureAct, PictureDo, PointerEvent, PointerKind, PointerShape, Pressure,
+    Registrar, Reply, RunContext, Session, SettingsTab, Source, Spec, Start, SurfacePoint, Text,
+    TextKey, Tool, ToolContext, ToolGate, ToolSpec, ToolView, Turn, Unavailable, Values,
+    ViewWithout, WindowId, WindowRequest,
 };
 use ifpdf_view_extension as wire;
 use serde_json::{Value, json};
@@ -556,6 +556,7 @@ impl wire::Guest for Slow {
                 extensions: vec!["slow".to_string()],
                 starts: Vec::new(),
                 gives: wire::Gives::Pages,
+                turns: false,
             }],
             ..Default::default()
         }
@@ -3513,6 +3514,214 @@ fn one_drawer_always_stands_in_the_column() {
     assert_eq!(bench.session.open_drawer(window), Some("second.tray"));
 }
 
+
+
+#[test]
+fn a_column_with_no_tab_gives_the_rail_back() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let ids = |drawers: Vec<&PanelSpec>| drawers.iter().map(|panel| panel.id).collect::<Vec<_>>();
+    let looks = |bench: &Bench, tab: WindowId| {
+        let session = &bench.session;
+        let drawers = session.drawers_at_hand(tab);
+        let stands = session.stands_among(tab, &drawers);
+        assert_eq!(stands, session.open_drawer(tab));
+        let width = session.drawer_width(tab);
+        (session.column(tab), ids(drawers), stands, width)
+    };
+    let mut hidden = drawers_of_view();
+    hidden.extend([TRAY, WELL, "second.tray"]);
+    let gate = Gate::default();
+    let mut r = arranged_as(&book, &other, &hidden, &faces(&[ASK], ""));
+    let sheet = slow(&mut r, "railed", &gate, &Gate::opened());
+    let mut bench = bench(r);
+    let (one, two) = (file("rails-one", 1), file("rails-two", 1));
+    let a = bench.window;
+    let b = bench.session.open_tab(a);
+    bench.open(a, &one);
+    bench.open(b, &two);
+    bench.turn(a);
+    bench
+        .run("tool.pick", json!({ "id": "tally.mark" }))
+        .expect("the tool of its panel");
+    bench.poll();
+    let (_, usual, _, left) = looks(&bench, a);
+    assert!(usual.contains(&PAGES) && !usual.contains(&ASK));
+    for tab in [a, b] {
+        bench.says(&book, tab, Some("tally.view"));
+    }
+    let entry = |bench: &Bench| {
+        let forms = &bench.session.start_arrangement().arrangements;
+        forms.get("tally.view").cloned()
+    };
+
+    // No panel offered: nothing stands open, as in the usual arrangement, and nothing is written.
+    assert_eq!(looks(&bench, a), (false, usual.clone(), None, left));
+    assert_eq!(entry(&bench), None);
+
+    // Offered: the column, where the person opens it and gives it a width.
+    open(&book).asked_in = Some(a);
+    bench.poll();
+    let opens = |id: &str| json!({ "id": id, "open": true });
+    let wide = |width: f64| json!({ "place": "drawer", "width": width });
+    bench.run("window.drawer", opens(ASK)).expect("open");
+    bench.run("window.width", wide(333.0)).expect("wide");
+    bench.poll();
+    let column = (true, vec![ASK], Some(ASK), 333.0);
+    assert_eq!(looks(&bench, a), column);
+    let kept = entry(&bench);
+
+    // A file it is not offered for: the rail, and a drawer opened there is the usual arrangement's.
+    bench.turn(b);
+    bench.poll();
+    assert_eq!(looks(&bench, b), (false, usual.clone(), None, left));
+    bench
+        .run_in(b, "window.drawer", opens(PAGES))
+        .expect("open");
+    bench.run_in(b, "window.width", wide(222.0)).expect("wide");
+    bench.poll();
+    assert_eq!(looks(&bench, b), (false, usual.clone(), Some(PAGES), 222.0));
+    let start = &bench.session.start_arrangement().layout;
+    let now = (start.drawer.as_deref(), start.drawer_width);
+    assert_eq!(now, (Some(PAGES), 222.0));
+    assert_eq!(entry(&bench), kept, "nothing of the column is stored over");
+
+    // Reset Arrangement there is of the rail's drawers; the column waits with what it had.
+    bench
+        .run_in(b, "window.arrangement.reset", json!({}))
+        .expect("reset");
+    bench.poll();
+    let begins = PanelLayout::defaults(bench.session.panels());
+    assert_ne!(
+        (Some(PAGES), 222.0),
+        (begins.drawer.as_deref(), begins.drawer_width)
+    );
+    let reset = (begins.drawer.as_deref(), begins.drawer_width);
+    let (rail, _, stands, width) = looks(&bench, b);
+    assert_eq!((rail, (stands, width)), (false, reset));
+    bench
+        .run_in(b, "window.drawer", opens(PAGES))
+        .expect("open");
+
+    // And one after it for which it is offered.
+    bench.turn(a);
+    bench.poll();
+    assert_eq!(looks(&bench, a), column);
+
+    // While a file opens in its tab, what was before stays; the rail comes with the file.
+    let path = json!({ "path": sheet.0.to_str().expect("a path of Unicode") });
+    bench.run("file.open", path).expect("it opens");
+    gate.reached();
+    open(&book).asked_in = None;
+    bench.poll();
+    assert!(bench.session.view(a).expect("its view").opening());
+    assert!(bench.session.column(a), "no blink of the rail");
+    gate.open();
+    bench.session.settle(&bench.jobs);
+    let (column_now, _, stands, _) = looks(&bench, a);
+    assert_eq!((column_now, stands), (false, Some(PAGES)));
+    open(&book).asked_in = Some(a);
+    bench.poll();
+    assert_eq!(looks(&bench, a), column);
+
+    // Its guest fails: the usual arrangement, as before.
+    open(&book).fault = Some("guest.panel");
+    _ = bench.sheet_in(a);
+    bench.poll();
+    assert!(bench.session.extension_stopped("tally"));
+    assert!(!bench.session.column(a));
+    assert!(
+        bench
+            .session
+            .drawers_at_hand(a)
+            .iter()
+            .any(|panel| panel.id == PAGES)
+    );
+}
+
+
+
+#[test]
+fn the_panels_go_back_with_the_pane() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let mut bench = bench(arranged_as(&book, &other, &[TRAY], &faces(&[], "")));
+    let (one, two) = (file("back-one", 1), file("back-two", 1));
+    let a = bench.window;
+    let b = bench.session.open_tab(a);
+    bench.open(a, &one);
+    bench.open(b, &two);
+    bench.turn(a);
+    bench.session.set_panes(a, 2);
+    bench.session.refreshed();
+    bench.says(&book, a, Some("tally.view"));
+    let usual = |bench: &Bench| bench.session.drawer_shown(b, TRAY);
+    assert!(!usual(&bench), "the arrangement of the left pane's file");
+
+    let tab = bench.session.open_tab(a);
+    bench.turn(tab);
+    let gone =
+        std::env::temp_dir().join(format!("ifpdf-view-back-gone-{}.pdf", std::process::id()));
+    let path = json!({ "path": gone.to_str().expect("a path of Unicode") });
+    bench.run_in(tab, "file.open", path).expect("it begins");
+    bench.session.settle(&bench.jobs);
+    bench.turn(b);
+    assert!(usual(&bench), "the tab that came has the usual one");
+    bench.session.close_window(tab);
+    assert_eq!(bench.session.panes(b), [a, b]);
+    assert!(!usual(&bench));
+}
+
+
+
+#[test]
+fn a_column_goes_with_its_last_tab() {
+    let (book, other) = (Shared::default(), Shared::default());
+    let mut hidden = drawers_of_view();
+    hidden.extend([TRAY, WELL]);
+    let works = faces(&["second.tray", ASK], "");
+    let mut bench = bench(arranged_as(&book, &other, &hidden, &works));
+    let window = bench.window;
+    bench.says(&book, window, Some("tally.view"));
+    let at_hand = |bench: &Bench| {
+        let drawers = bench.session.drawers_at_hand(window);
+        drawers.iter().map(|panel| panel.id).collect::<Vec<_>>()
+    };
+    assert!(bench.session.column(window), "one of two");
+    assert_eq!(at_hand(&bench), ["second.tray"]);
+    for shown in [false, true] {
+        let away = json!({ "id": "second.tray", "shown": shown });
+        bench.run("window.drawer.shown", away).expect("put away");
+        bench.poll();
+        assert_eq!(bench.session.column(window), shown);
+        assert_eq!(at_hand(&bench).contains(&PAGES), !shown);
+    }
+
+    // The arrangement of the second, its column with the panel of the first alone.
+    let works = faces(&[ASK], "");
+    let mut bench = crate::bench(arranged_as(&book, &other, &[], &works));
+    let window = bench.window;
+    bench
+        .run("tool.pick", json!({ "id": "tally.mark" }))
+        .expect("the tool of its panel");
+    open(&book).asked_in = Some(window);
+    bench.says(&other, window, Some("second.view"));
+    let drawers = at_hand(&bench);
+    for id in drawers.iter().filter(|id| **id != ASK) {
+        let away = json!({ "id": id, "shown": false });
+        bench.run("window.drawer.shown", away).expect("put away");
+    }
+    bench.poll();
+    assert_eq!(
+        (bench.session.column(window), at_hand(&bench)),
+        (true, vec![ASK])
+    );
+    open(&book).fault = Some("guest.panel");
+    _ = bench.sheet_in(window);
+    bench.poll();
+    assert!(bench.session.extension_stopped("tally"));
+    assert!(!bench.session.column(window));
+    assert!(at_hand(&bench).contains(&PAGES));
+}
+
 /// on the tab Differences a drawer of an extension that waits for nothing stays open
 /// as a tool is taken; and the first drawer is one with something for the kind of the file.
 #[test]
@@ -3681,4 +3890,48 @@ fn the_column_has_a_width_of_its_own() {
         sets(&mut bench, asked);
         assert_eq!(width(&bench), now, "at the left");
     }
+}
+
+/// Tells the files given to it in its turn, which says that nothing changed.
+struct Opens(Arc<Mutex<Vec<PathBuf>>>);
+
+impl Attendant for Opens {
+    fn turn(&mut self, cx: &mut Attending<'_>) -> Turn {
+        let opened = std::mem::take(&mut *self.0.lock().expect("whole"));
+        for path in opened {
+            cx.file_opened(path);
+        }
+        Turn::default()
+    }
+}
+
+/// a file an attendant tells goes first in the recent files, and the
+/// poll answers that something shown changed though its turn does not; one that the window's command of
+/// files does not take is passed by, and the poll answers that nothing did.
+#[test]
+fn a_file_told_is_recent() {
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let mut r = Registrar::new();
+    r.add(&ViewWithout(&[])).expect("View registers");
+    r.program_attendant("opens", Box::new(Opens(Arc::clone(&opened))))
+        .expect("an id of its own");
+    r.edges(Edges {
+        files: Some(Files {
+            command: "file.open".to_string(),
+            extensions: vec!["txt".to_string()],
+        }),
+        ..Edges::default()
+    });
+    let mut bench = bench(r);
+    bench.session.settle(&bench.jobs);
+    let [basil, mint, other] =
+        ["basil.txt", "mint.TXT", "notes.md"].map(|name| std::env::temp_dir().join(name));
+    let mut tell = |files: &[&PathBuf]| {
+        *opened.lock().expect("whole") = files.iter().copied().cloned().collect();
+        let shown = bench.poll();
+        (shown, bench.session.recent().files().to_vec())
+    };
+    let listed = [&mint, &basil].map(|path| path.to_str().expect("Unicode").to_string());
+    assert_eq!(tell(&[&basil, &other, &mint]), (true, listed.to_vec()));
+    assert_eq!(tell(&[&other]), (false, listed.to_vec()));
 }

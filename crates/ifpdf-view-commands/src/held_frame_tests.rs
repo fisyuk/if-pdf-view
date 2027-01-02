@@ -1068,6 +1068,35 @@ fn an_outside_piece_counts_the_most_plates_with_no_census() {
     }
 }
 
+/// the time of "Reading…" and the rest a frame waits for, each over since the last poll, wake
+/// for one poll.
+#[test]
+fn a_time_over_since_the_last_poll_wakes_for_a_frame() {
+    use crate::session::tests::{rest_ends, wakes_now};
+    let mut shows = Shows::new(Plan {
+        pieces: 1,
+        shows: 1,
+        ..Default::default()
+    });
+    shows.release(1);
+    shows.bench.session.poll(&shows.bench.jobs);
+    let over = Instant::now();
+    shows.reads_since(over - READING);
+    assert_eq!(shows.bench.session.wake_at(), Some(over), "Reading…");
+    shows.bench.session.poll(&shows.bench.jobs);
+    assert!(!wakes_now(&shows.bench.session), "Reading…, once");
+
+    shows.release(1);
+    let (session, window) = (&mut shows.bench.session, shows.bench.window);
+    session.set_rest(Duration::from_secs(3600));
+    session.poll(&shows.bench.jobs);
+    session.set_frame_state(window, FrameState::Waiting);
+    let over = rest_ends(session);
+    assert_eq!(session.wake_at(), Some(over), "the rest");
+    session.poll(&shows.bench.jobs);
+    assert!(!wakes_now(session), "the rest, once");
+}
+
 /// before the guest shows, the frame is empty and then says "Reading…"; once it does, its
 /// tags are the guest's after each piece and each command, a later `Done` takes nothing back, tags
 /// equal to those shown are those, and between two pieces nothing is built.

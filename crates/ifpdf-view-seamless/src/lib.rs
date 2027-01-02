@@ -33,7 +33,7 @@ const REPEAT_STEP: &str = "repeat.step";
 const MARK_PICKER: &str = "mark.picker";
 
 /// The icon of Simulate Seamless Print: the page between two halves of its neighbors.
-const REPEAT_ICON: &str = "M8 5H16V19H8ZM1 5H5V19H1M23 5H19V19H23";
+pub const REPEAT_ICON: &str = "M8 5H16V19H8ZM1 5H5V19H1M23 5H19V19H23";
 
 /// The file boxes in the order of `RepeatSettings::boxes`.
 const FILE_BOXES: [FrameBox; 4] = [

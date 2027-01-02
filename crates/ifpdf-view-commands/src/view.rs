@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
+use ifpdf_view_document::{Document, Tilt};
 use ifpdf_view_drawing::{
     Composite, Drawn, Field, ImageFilter, InkKind, LineWeight, Look, MAX_SIDE, ObjectProfiles,
     Offsets, Overlay, PageBoxes, Print, ROUGH_K, Region, Repeat, ShownInks, TILE_SIDE, Tile,
@@ -114,6 +115,14 @@ impl Orientation {
         let turns = (i16::from(self.turns) + i16::from(quarters)).rem_euclid(4);
         Orientation {
             turns: turns as u8,
+            ..self
+        }
+    }
+
+    /// The same side and mirror at `turns` quarter turns clockwise.
+    pub(crate) fn at(self, turns: u8) -> Orientation {
+        Orientation {
+            turns: turns % 4,
             ..self
         }
     }
@@ -221,6 +230,14 @@ impl Orientation {
             (_, true) => [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
         }
     }
+}
+
+/// A page shown at an angle: the angle and the sides of the upright
+/// page, in points. What is shown is the box about it, of the sides `tilt.size(sides)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Askew {
+    pub tilt: Tilt,
+    pub sides: [f64; 2],
 }
 
 pub(crate) use ifpdf_view_extension::{apply, invert};
@@ -409,14 +426,14 @@ pub(crate) struct Need {
     pub visible: Region,
 }
 
-/// The page, the ppi and the weight of the lines of a picture: pictures of one ppi stand for several
-/// zooms.
-pub(crate) type PictureOf = (usize, u32, LineWeight);
+/// The page, the ppi, the weight of the lines and the angle of a picture: pictures of one ppi stand for
+/// several zooms.
+pub(crate) type PictureOf = (usize, u32, LineWeight, Tilt);
 
 impl Need {
     /// What the need's picture is of.
     pub(crate) fn of(&self) -> PictureOf {
-        (self.page, self.ppi, self.drawn.lines)
+        (self.page, self.ppi, self.drawn.lines, self.drawn.tilt)
     }
 
     /// The sheet's cells the need asks.
@@ -900,12 +917,28 @@ pub struct View {
     pub(crate) name: Option<String>,
     pub(crate) pages: usize,
     pub(crate) page: usize,
-    /// The page's sides in points (`Render::size`); `None` before a document or when refused.
+    /// The sides of the page as it is shown, in points: of one turned by `tilt` those of the box about
+    /// it. `None` before a document or when refused. [`View::take_page`] and [`View::lean`] write it
+    /// with the two fields below.
     pub(crate) size: Option<[f64; 2]>,
+    /// The page's own sides (`Render::size`), before the tilt.
+    pub(crate) upright: Option<[f64; 2]>,
+    /// The angle the page is shown turned by, before the side, the mirror and the quarter turns.
+    ///
+    pub(crate) tilt: Tilt,
+    /// The document with its pages turned by `tilt`; none of an upright page
+    /// ([`View::picture_document`]).
+    pub(crate) tilted: Option<Document>,
+    /// The page's images are drawn without the smoothing they ask for, since of the files linked this
+    /// one or another is shown at an angle. The session writes it.
+    pub(crate) unsmoothed: bool,
     pub(crate) zoom: Zoom,
     /// The scale Fit gives at most: the panes linked beside it have pages that fit no larger.
     /// The session writes it.
     pub(crate) fit_most: Option<f64>,
+    /// What the files aligned with this one by points show, its own page with it.
+    /// The session writes it.
+    pub(crate) beside: Option<Beside>,
     pub(crate) scale: f64,
     /// The movement of the zoom that has not landed yet.
     pub(crate) loose: Option<Loose>,
@@ -918,14 +951,18 @@ pub struct View {
     /// The places looked at before and left by Previous View.
     pub(crate) history: History,
     pub(crate) area: Area,
+    /// Where the area's part with nothing laid over it begins, from its top ([`Session::set_free_top`]).
+    ///
+    /// [`Session::set_free_top`]: crate::Session::set_free_top
+    pub(crate) free_top: f64,
     pub(crate) picture_generation: u64,
     pub(crate) opening_generation: u64,
     /// The view's one image: its need's composites placed into one picture.
     pub(crate) shown: Option<Arc<ViewImage>>,
     /// What the shown image holds, for its need.
     pub(crate) shown_key: Option<ShownKey>,
-    /// The sides and the anchor of the page shown by the picture that [`View::under_picture_of`] left
-    /// here, until one of this document's own comes.
+    /// The sides and the anchor, both before the tilt, of the page shown by the picture that
+    /// [`View::under_picture_of`] left here, until one of this document's own comes.
     pub(crate) shown_of: Option<([f64; 2], [f64; 2])>,
     /// Of a document whose pages a reader describes, what stays at its place on the screen as a page
     /// gets another size, by the page, points from its top left corner; empty for any other.
@@ -996,6 +1033,9 @@ pub struct View {
     /// each ask sets it anew.
     pub(crate) held_back: bool,
     pub(crate) message: Option<Error>,
+    /// A file brought to it did not open while it showed no document. It outlives the message,
+    /// and says nothing once a document is shown.
+    pub(crate) unopened: bool,
     /// The current page's boxes (`Render::boxes`), read with its size; `None` before a document.
     pub(crate) boxes: Option<Result<PageBoxes, Error>>,
     /// The unit of lengths: the application's (`Session::set_units`, its one writer), here so that
@@ -1022,6 +1062,9 @@ pub struct View {
     /// The profile an extension gave for the document, and the digest its page is drawn under, none
     /// while the file's own profile is in force: both set by [`crate::session`]'s `simulation` alone.
     pub(crate) given: Option<Gift>,
+    /// The person closed the strip that tells of that profile: until another is in force, or a file is
+    /// opened. It goes wherever `given` goes.
+    pub(crate) strip_closed: bool,
     pub(crate) output: Option<[u8; 32]>,
     /// What extensions leave out of the pages: set by [`crate::session`]'s `paints_out` alone.
     pub(crate) paints_out: crate::session::paints_out::Sets,
@@ -1135,9 +1178,11 @@ impl View {
             page: old.page,
             zoom: old.zoom,
             fit_most: old.fit_most,
+            beside: old.beside,
             scale: old.scale,
             loose: old.loose,
             orientation: old.orientation,
+            tilt: old.tilt,
             origin: old.origin,
             kept: old.kept,
             history: old.history.clone(),
@@ -1187,7 +1232,7 @@ impl View {
         let before = old.shown_of.filter(|_| old.shown_key.is_none());
         View {
             shown: old.shown.clone(),
-            shown_of: before.or_else(|| old.size.zip(old.anchor())),
+            shown_of: before.or_else(|| old.upright.zip(old.anchor())),
             shown_quick: old.shown_quick,
             stands: false,
             shown_k: old.shown_k,
@@ -1205,17 +1250,25 @@ impl View {
     }
 
     /// What stays at its place on the screen as the page shown gets another size, points from its top
-    /// left corner; none of a document no reader describes.
+    /// left corner before the tilt; none of a document no reader describes.
     pub(crate) fn anchor(&self) -> Option<[f64; 2]> {
         self.anchors.get(self.page.checked_sub(1)?).copied()
+    }
+
+    /// The point of the area (logical pixels) the anchor of the page shown stands at.
+    pub(crate) fn anchor_place(&self) -> Option<[f64; 2]> {
+        self.area_point(apply(self.tilt.affine(self.upright?), self.anchor()?))
     }
 
     /// The image shown, where it is of this page before a reader described it with another size or
     /// anchor, and how far it stands from where it would by this page: points of the page as turned.
     pub fn shown_apart(&self) -> Option<(&Arc<ViewImage>, [f64; 2])> {
         let image = self.shown.as_ref().filter(|_| self.shown_key.is_none())?;
-        let (was, now) = self.shown_of.zip(self.size.zip(self.anchor()))?;
-        let at = |(size, anchor)| apply(self.orientation.affine(size), anchor);
+        let (was, now) = self.shown_of.zip(self.upright.zip(self.anchor()))?;
+        let at = |(sides, anchor)| {
+            let leant = apply(self.tilt.affine(sides), anchor);
+            apply(self.orientation.affine(self.tilt.size(sides)), leant)
+        };
         let ([x, y], [left, top]) = (at(now), at(was));
         (was != now).then_some((image, [x - left, y - top]))
     }
@@ -1242,6 +1295,9 @@ impl View {
             name: of.name.clone(),
             pages: of.pages,
             size: of.size,
+            upright: of.upright,
+            tilted: of.tilted.clone(),
+            unsmoothed: of.unsmoothed,
             shown: of.shown.clone(),
             shown_key: of.shown_key.clone(),
             shown_of: of.shown_of,
@@ -1265,6 +1321,7 @@ impl View {
             means: of.means,
             lines: of.lines,
             given: of.given.clone(),
+            strip_closed: of.strip_closed,
             output: of.output,
             media: of.media,
             mode: Mode::Preview,
@@ -1277,6 +1334,26 @@ impl View {
             meter_read: 0,
             ..self.made_anew(of)
         }
+    }
+}
+
+/// The common region of files aligned by points, as it lies on the page of one of them.
+///
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Beside {
+    /// The page it lies on, and its sides: it holds on no other.
+    pub page: usize,
+    pub size: [f64; 2],
+    /// Left, top, right and bottom, points from the page's top left.
+    pub of: [f64; 4],
+}
+
+impl Beside {
+    /// Whether the two are one but for the rounding of a stand read anew.
+    pub(crate) fn is(&self, other: &Beside) -> bool {
+        let mut sides = self.of.into_iter().zip(other.of);
+        (self.page, self.size) == (other.page, other.size)
+            && sides.all(|(one, other)| (one - other).abs() <= 1e-6)
     }
 }
 
@@ -1310,9 +1387,11 @@ impl View {
             // Kept.
             zoom,
             fit_most,
+            beside,
             scale,
             loose,
             orientation,
+            tilt,
             origin,
             kept,
             history,
@@ -1328,6 +1407,7 @@ impl View {
             layers: _,
             // The window's own, not the document's: they are in this view already.
             area: _,
+            free_top: _,
             picture_generation: _,
             opening_generation: _,
             composite_generation: _,
@@ -1339,6 +1419,7 @@ impl View {
             whole_media: _,
             // Laid on the new version before it came into the window.
             given: _,
+            strip_closed: _,
             output: _,
             media: _,
             mode: _,
@@ -1359,6 +1440,9 @@ impl View {
             name: _,
             pages: _,
             size: _,
+            upright: _,
+            tilted: _,
+            unsmoothed: _,
             shown: _,
             shown_key: _,
             shown_of: _,
@@ -1386,6 +1470,7 @@ impl View {
             state: _,
             held_back: _,
             message: _,
+            unopened: _,
             boxes: _,
             means: _,
             lines: _,
@@ -1424,9 +1509,11 @@ impl View {
             page: crossing.page,
             zoom: *zoom,
             fit_most: *fit_most,
+            beside: *beside,
             scale: *scale,
             loose: *loose,
             orientation: *orientation,
+            tilt: *tilt,
             origin: *origin,
             kept: *kept,
             history: history.within(crossing.pages),
@@ -1451,8 +1538,13 @@ impl Default for View {
             pages: 0,
             page: 1,
             size: None,
+            upright: None,
+            tilt: Tilt::NONE,
+            tilted: None,
+            unsmoothed: false,
             zoom: Zoom::Fit,
             fit_most: None,
+            beside: None,
             scale: 1.0,
             loose: None,
             orientation: Orientation::default(),
@@ -1460,6 +1552,7 @@ impl Default for View {
             kept: Kept::default(),
             history: History::default(),
             area: Area::default(),
+            free_top: 0.0,
             picture_generation: 0,
             opening_generation: 0,
             shown: None,
@@ -1497,6 +1590,7 @@ impl Default for View {
             state: DrawState::Idle,
             held_back: false,
             message: None,
+            unopened: false,
             boxes: None,
             units: Units::Millimeters,
             smoothing: Smoothing::default(),
@@ -1506,6 +1600,7 @@ impl Default for View {
             boxes_shown: false,
             whole_media: false,
             given: None,
+            strip_closed: false,
             output: None,
             paints_out: Default::default(),
             media: false,
@@ -1571,7 +1666,8 @@ impl View {
         self.pages
     }
 
-    /// The page's sides in points, when known.
+    /// The sides of the page as it is shown, in points, when known: of a page shown at an angle those
+    /// of the box about it.
     pub fn page_size(&self) -> Option<[f64; 2]> {
         self.size
     }
@@ -1785,7 +1881,7 @@ impl View {
     /// Where the anchor of the page shown stands, for the page in its place to put its own there.
     pub(crate) fn held(&self) -> Option<HeldAnchor> {
         Some(HeldAnchor {
-            at: self.area_point(self.anchor()?)?,
+            at: self.anchor_place()?,
             size: self.size?,
             scale: self.scale,
         })
@@ -1800,21 +1896,22 @@ impl View {
             zoom: self.zoom,
             scale: self.scale,
             orientation: self.orientation,
+            tilt: self.tilt,
             center: self.page_point(self.center()).map(|at| self.told(at)),
         })
     }
 
     /// The point of the page's default user space under a point of the area: the
-    /// page point s of [`View::page_point`], `None` off the stage ([`View::stage`]), through the
-    /// inverse of the page's device matrix (`PageBoxes::device`); `None` while the boxes are not
-    /// read or refused.
+    /// page point s of [`View::page_point`], `None` off the page's own stage
+    /// ([`View::upright_stage`]), through the inverse of the page's device matrix
+    /// (`PageBoxes::device`); `None` while the boxes are not read or refused.
     pub fn user_point(&self, at: [f64; 2]) -> Option<PagePoint> {
-        let [left, top, right, bottom] = self.stage()?;
-        let [x, y] = self.page_point(at)?;
+        let [left, top, right, bottom] = self.upright_stage()?;
+        let [x, y] = self.upright_point(self.page_point(at)?)?;
         if !(left..=right).contains(&x) || !(top..=bottom).contains(&y) {
             return None;
         }
-        let [ux, uy] = apply(invert(self.device()?)?, [x, y]);
+        let [ux, uy] = apply(invert(self.page_device()?)?, [x, y]);
         Some(PagePoint {
             page: self.page,
             x: ux,
@@ -1822,8 +1919,9 @@ impl View {
         })
     }
 
-    /// A point of the page's default user space as shown: points from the shown box's top left,
-    /// y down (`PageBoxes::device`); `None` while the boxes are not read or refused.
+    /// A point of the page's default user space as shown: points from the top left of the shown box,
+    /// or of the box about the turned page, y down ([`View::device`]); `None` while the boxes are not
+    /// read or refused.
     pub fn shown_point(&self, x: f64, y: f64) -> Option<[f64; 2]> {
         Some(apply(self.device()?, [x, y]))
     }
@@ -1836,8 +1934,30 @@ impl View {
         (areas.page == self.page).then_some((areas, boxes))
     }
 
-    /// The page's device matrix, when its boxes are read.
-    pub(crate) fn device(&self) -> Option<[f64; 6]> {
+    /// The map from the page's default user space into the page as it is shown, turned by its angle;
+    /// when its boxes are read.
+    pub fn device(&self) -> Option<[f64; 6]> {
+        let device = self.page_device()?;
+        match self.tilt == Tilt::NONE {
+            true => Some(device),
+            false => Some(self.tilt.after(device, self.upright?)),
+        }
+    }
+
+    /// The angle the page is shown turned by, before the side, the mirror and the quarter turns.
+    pub fn tilt(&self) -> Tilt {
+        self.tilt
+    }
+
+    /// The page's own sides in points and the angle it is shown at; `None` of an upright page, and
+    /// before its size is read.
+    pub fn askew(&self) -> Option<Askew> {
+        let (tilt, sides) = (self.tilt, self.upright?);
+        (tilt != Tilt::NONE).then_some(Askew { tilt, sides })
+    }
+
+    /// The page's own device matrix, upright whatever the angle, when its boxes are read.
+    pub(crate) fn page_device(&self) -> Option<[f64; 6]> {
         match self.boxes.as_ref()? {
             Ok(boxes) => Some(boxes.device),
             Err(_) => None,
@@ -1849,10 +1969,11 @@ impl View {
         &self.meter
     }
 
-    /// The page point (default user space) of a shown point `s`, clamped to the stage
+    /// The page point (default user space) of a shown point `s`, clamped to the page's own stage
     /// (`tape::end_point`); `None` while the boxes are not read.
     pub fn from_shown(&self, s: [f64; 2]) -> Option<PagePoint> {
-        let [x, y] = crate::tape::end_point(self.device()?, self.stage()?, s)?;
+        let (device, stage) = (self.page_device()?, self.upright_stage()?);
+        let [x, y] = crate::tape::end_point(device, stage, self.upright_point(s)?)?;
         Some(PagePoint {
             page: self.page,
             x,
@@ -1873,6 +1994,11 @@ impl View {
 
     pub fn area(&self) -> Area {
         self.area
+    }
+
+    /// Where the area's part with nothing laid over it begins, from its top, logical pixels.
+    pub fn free_top(&self) -> f64 {
+        self.free_top
     }
 
     /// The image shown, if any; it stands scaled by the view's level over its own (`ppi / 72`)
@@ -1946,13 +2072,19 @@ impl View {
     }
 
     /// How the window draws its page, its look: the view's layers, what an extension leaves out of the
-    /// page shown, [`View::images`] and, on a page of lines alone, their weight on the display the
-    /// window stands on now. A picture is asked by [`View::drawn_at`].
+    /// page shown, [`View::images`] or none in a link with a file at an angle, the angle and, on a page
+    /// of lines alone, their weight on the display the window stands on now. Its document is
+    /// [`View::picture_document`]. A picture is asked by [`View::drawn_at`].
     pub fn drawn(&self) -> Drawn {
         let lines = self.lines.then(|| self.line_width.weight(self.area.scale));
         Drawn {
-            images: self.images(),
+            images: if self.unsmoothed {
+                ImageFilter::Off
+            } else {
+                self.images()
+            },
             lines: lines.unwrap_or_default(),
+            tilt: self.tilt,
             ..self.measured_as()
         }
     }
@@ -1974,9 +2106,9 @@ impl View {
         self.drawn_at(self.ppi())
     }
 
-    /// The page, the ppi and the weight of lines of the view's own picture.
+    /// The page, the ppi, the weight of lines and the angle of the view's own picture.
     pub(crate) fn picture_of(&self) -> PictureOf {
-        (self.page, self.ppi(), self.picture_drawn().lines)
+        (self.page, self.ppi(), self.picture_drawn().lines, self.tilt)
     }
 
     /// How a page is drawn for what reads the file by its plates, whatever the window's tool: the
@@ -2156,16 +2288,17 @@ impl View {
         field.unwrap_or_else(|| Field::page(sheet))
     }
 
-    /// Whether the image shown is of the present page and stage: while a new frame's pictures come
+    /// Whether the image shown is of the present page, angle and stage: while a new frame's pictures come
     /// the former ones stand in their places, but none of them is the whole of what is shown now.
     pub(crate) fn of_stage(&self) -> bool {
         self.shown_key.as_ref().is_some_and(|key| {
-            key.page == self.page && self.field(key.field.sheet, key.ppi) == key.field
+            (key.page, key.tilt) == (self.page, self.tilt)
+                && self.field(key.field.sheet, key.ppi) == key.field
         })
     }
 
     /// Whether the sharp picture kept while the tab was hidden is still of what the window shows:
-    /// its page, ppi and weight of lines on `field`, all of `visible` in it.
+    /// its page, ppi, weight of lines and angle on `field`, all of `visible` in it.
     pub(crate) fn kept_stands(&self, field: &Field, visible: Region) -> bool {
         self.stands
             && self.shown_key.as_ref().is_some_and(|key| {
@@ -2190,11 +2323,93 @@ impl View {
         Some(repeat.stage())
     }
 
+    /// The stage on the page before its angle, points from the page's own top left: what of the page
+    /// there is to point at. A page shown at an angle repeats nothing,
+    /// so its stage is the page.
+    pub(crate) fn upright_stage(&self) -> Option<[f64; 4]> {
+        if self.tilt == Tilt::NONE {
+            return self.stage();
+        }
+        let [width, height] = self.upright?;
+        Some([0.0, 0.0, width, height])
+    }
+
+    /// The point of the page before its angle under one of the page as it is shown.
+    pub(crate) fn upright_point(&self, at: [f64; 2]) -> Option<[f64; 2]> {
+        if self.tilt == Tilt::NONE {
+            return Some(at);
+        }
+        Some(apply(invert(self.tilt.affine(self.upright?))?, at))
+    }
+
+    /// The document the view's pictures are drawn from: `open`, the one it shows, or that one with its
+    /// pages turned by the view's angle.
+    pub(crate) fn picture_document<'a>(&'a self, open: &'a Document) -> &'a Document {
+        self.tilted.as_ref().unwrap_or(open)
+    }
+
+    /// The page shown is of `document` and has the sides `size`.
+    pub(crate) fn take_page(&mut self, document: &Document, size: [f64; 2]) {
+        self.upright = Some(size);
+        self.lean(document, self.tilt);
+    }
+
+    /// The pages of `document`, the one shown, stand at the angle `tilt`; upright where its reader
+    /// draws them so alone ([`Document::turns`]).
+    pub(crate) fn lean(&mut self, document: &Document, tilt: Tilt) {
+        let tilt = if document.turns() { tilt } else { Tilt::NONE };
+        self.tilt = tilt;
+        self.tilted = (tilt != Tilt::NONE).then(|| document.tilted(tilt));
+        self.size = self.upright.map(|size| tilt.size(size));
+    }
+
+    /// [`View::lean`] of a page shown: none of its pictures at the angle before is a source of the new
+    /// ones.
+    pub(crate) fn lean_anew(&mut self, document: &Document, tilt: Tilt) {
+        self.lean(document, tilt);
+        self.overview = None;
+        self.ground.cap = None;
+        self.around.rested = None;
+        self.comment_layers.turn();
+    }
+
+    /// How a comparison reads the page: [`View::read_as`], as it is shown, at its angle and with no
+    /// smoothing of images where one of the files is at an angle.
+    pub(crate) fn compared_as(&self) -> Drawn {
+        Drawn {
+            images: if self.unsmoothed {
+                ImageFilter::Off
+            } else {
+                ImageFilter::Document
+            },
+            tilt: self.tilt,
+            ..self.read_as()
+        }
+    }
+
     /// The stage as the window shows the page, turned and mirrored with it, points from the shown
     /// page's top left.
     pub(crate) fn shown_stage(&self) -> Option<[f64; 4]> {
         let size = self.size?;
         Some(turned(self.orientation.affine(size), self.stage()?))
+    }
+
+    /// What the window fits, centers and holds by the pan limits, as [`View::stage`]: of a file aligned
+    /// with others by points the region common to them, else the stage. Everything drawn and told goes
+    /// by the stage: a view shows its own page alone.
+    pub(crate) fn bounds(&self) -> Option<[f64; 4]> {
+        let stage = self.stage()?;
+        let beside = self.beside.filter(|beside| {
+            (beside.page, Some(beside.size)) == (self.page, self.size)
+                && self.repetition().is_none()
+        });
+        Some(beside.map_or(stage, |beside| beside.of))
+    }
+
+    /// The bounds as the window shows the page ([`View::shown_stage`]).
+    fn shown_bounds(&self) -> Option<[f64; 4]> {
+        let size = self.size?;
+        Some(turned(self.orientation.affine(size), self.bounds()?))
     }
 
     /// The region of the field the window's visible region reads: itself, with a shift
@@ -2386,7 +2601,7 @@ impl View {
     /// the shown page's stage stretched by the ratio of the sides, turned with
     /// the shown page, so that a page of the shown page's size gets the shown page's fit.
     pub(crate) fn fit_of(&self, size: [f64; 2]) -> Option<f64> {
-        let [width, height] = self.size?;
+        let ([width, height], size) = (self.size?, self.tilt.size(size));
         let mut stretch = [size[0] / width, size[1] / height];
         if self.orientation.turns() % 2 == 1 {
             stretch.swap(0, 1);
@@ -2394,7 +2609,7 @@ impl View {
         self.fit_by(stretch)
     }
 
-    /// The scale at which the shown stage fits the view's own area, whatever the panes beside it ask.
+    /// The scale at which the view's bounds fit its own area, whatever the panes beside it ask.
     pub(crate) fn own_fit(&self) -> Option<f64> {
         self.fit_by([1.0, 1.0])
     }
@@ -2405,12 +2620,13 @@ impl View {
         Some(self.fit_most.map_or(own, |most| own.min(most)))
     }
 
-    /// `Zoom::Fit`'s scale, the shown stage's sides times `stretch`: within the levels of a page of
+    /// `Zoom::Fit`'s scale, the sides of the shown bounds times `stretch`: within the levels of a page of
     /// those sides ([`levels`]), and of a whole ppi, rounded down ([`whole_ppi`]), so that the window
     /// shows the picture unstretched.
     fn fit_by(&self, [wide, tall]: [f64; 2]) -> Option<f64> {
-        let [left, top, right, bottom] = self.shown_stage()?;
-        let (width, height) = ((right - left) * wide, (bottom - top) * tall);
+        let sides =
+            |[left, top, right, bottom]: [f64; 4]| [(right - left) * wide, (bottom - top) * tall];
+        let (shown, [width, height]) = (sides(self.shown_stage()?), sides(self.shown_bounds()?));
         if self.area.width <= 0.0 || self.area.height <= 0.0 {
             return None;
         }
@@ -2428,7 +2644,7 @@ impl View {
             page.swap(0, 1);
         }
         let page = [page[0] * wide, page[1] * tall];
-        let [least, most] = levels(page, [width, height], level);
+        let [least, most] = levels(page, shown, level);
         let display = self.area.scale;
         Some(whole_ppi(level.clamp(least, most) / display, display))
     }
@@ -2456,16 +2672,16 @@ impl View {
     }
 
     /// Recomputes the scale from the zoom mode and places the page, keeping `keep`; then the pan
-    /// limits hold. Fit stands the page's middle in the area's, with a repeat the frame's, whatever
+    /// limits hold. Fit stands the middle of the bounds in the area's, with a repeat the frame's, whatever
     /// `keep`; a page just shown at another zoom with a repeat, the frame's top left corner, where
     /// four copies meet, as near as no gray beside the copies lets it.
     pub(crate) fn relayout(&mut self, keep: Keep) {
-        let Some((scale, size)) = self.zoom_scale().zip(self.size) else {
+        let of = (self.zoom_scale().zip(self.size)).zip(self.bounds());
+        let Some(((scale, size), bounds)) = of else {
             return;
         };
         let (turn, frame) = (self.orientation.affine(size), self.frame());
-        let [width, height] = size;
-        let [left, top, right, bottom] = turned(turn, frame.unwrap_or([0.0, 0.0, width, height]));
+        let [left, top, right, bottom] = turned(turn, frame.unwrap_or(bounds));
         let put = match keep {
             _ if self.zoom == Zoom::Fit => {
                 Some([f64::midpoint(left, right), f64::midpoint(top, bottom)])
@@ -2516,6 +2732,15 @@ impl View {
             self.origin = shown;
         }
         self.choose();
+    }
+
+    /// The bounds are others: the view is laid out by them. The place shown stays where the page moves
+    /// both ways, also one past the edge of a region that is gone.
+    pub(crate) fn lay_by_bounds(&mut self) {
+        if self.zoom != Zoom::Fit && self.moves() == [true; 2] {
+            self.choose();
+        }
+        self.relayout(Keep::Place);
     }
 
     /// Keeps the place shown now: its point in the middle, and the edges that are past the area's.
@@ -2624,9 +2849,9 @@ impl View {
         [self.area.width / 2.0, self.area.height / 2.0]
     }
 
-    /// How the shown stage lies over the area, across and down; `None` with no page size.
+    /// How the shown bounds lie over the area, across and down; `None` with no page size.
     fn edges(&self) -> Option<[Edges; 2]> {
-        let [left, top, right, bottom] = self.shown_stage()?;
+        let [left, top, right, bottom] = self.shown_bounds()?;
         let axis = |low: f64, high: f64, area: f64, origin: f64| {
             let room = (high - low) * self.scale - area;
             let gray = [origin + low * self.scale, area - origin - high * self.scale];
@@ -2642,25 +2867,25 @@ impl View {
         ])
     }
 
-    /// Whether a pan moves the page across and down: where the shown stage is larger than the area
-    /// by one device pixel or more. By less it is larger only by rounding, as Fit's own side can
-    /// come out, and stays centered.
+    /// Whether a pan moves the page across and down: where the shown bounds are larger than the area
+    /// by one device pixel or more. By less they are larger only by rounding, as Fit's own side can
+    /// come out, and stay centered.
     pub(crate) fn moves(&self) -> [bool; 2] {
         let larger = |axis: Edges| axis.room * self.area.scale >= 1.0;
         self.edges().map_or([false; 2], |edges| edges.map(larger))
     }
 
-    /// The pan limits: along an axis where the page moves ([`View::moves`]), the stage's edge
-    /// goes as far as the area's middle, so that any point of the stage can stand there; along any
-    /// other the stage is centered. On the shown sides.
+    /// The pan limits: along an axis where the page moves ([`View::moves`]), the edge of the
+    /// bounds goes as far as the area's middle, so that any point of them can stand there; along any
+    /// other they are centered. On the shown sides.
     pub(crate) fn clamp(&mut self) {
-        let Some([left, top, right, bottom]) = self.shown_stage() else {
+        let Some([left, top, right, bottom]) = self.shown_bounds() else {
             return;
         };
         let moves = self.moves();
         let area = [self.area.width, self.area.height];
-        let stage = [(left, right), (top, bottom)];
-        let axes = self.origin.iter_mut().zip(stage).zip(area).zip(moves);
+        let bounds = [(left, right), (top, bottom)];
+        let axes = self.origin.iter_mut().zip(bounds).zip(area).zip(moves);
         for (((origin, (low, high)), area), moves) in axes {
             let (first, last) = (0.0 - low * self.scale, area - high * self.scale);
             *origin = if moves {

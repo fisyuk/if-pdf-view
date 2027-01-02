@@ -50,6 +50,7 @@ Shows the page among copies of itself, edge to edge, as it prints round a cylind
 
 ## Good to know
 
+- It cannot be turned on while the page stands at an angle (see {page:rotate-to-angle}): {cmd:view.orientation.reset} first.
 - A gap narrower than one or two screen pixels shows only when you zoom in on the seam.
 - A box that reaches past the crop box, such as a bleed box out among the marks, can be chosen only while {cmd:view.media} is on; see {page:document-and-pages}.
 - The die line's ink must be marked **Technical** in the {panel:view.inks} section. With **Staggered cut**, **Plate trim** gives way to it; **Overhang** acts under the cut too.

@@ -5,18 +5,20 @@ use ifpdf_program::Invocation;
 use ifpdf_program::content::Content;
 use ifpdf_program::input::KeyEvent;
 use ifpdf_program::keys::{Chord, Key, Mods};
-use ifpdf_ui::amount::{Amount, Typed};
-use ifpdf_ui::combo_box::ComboBox;
+use ifpdf_ui::amount::{Amount, AmountAct, Typed};
+use ifpdf_ui::combo_box::{ComboAct, ComboBox};
 use ifpdf_ui::press::Platform;
 use ifpdf_ui::root::Tree;
 use ifpdf_ui::text_edit::TextEdit;
 use masonry::core::keyboard::Key as Logical;
-use masonry::core::{KeyboardEvent, Widget, WidgetId, WidgetMut};
+use masonry::core::{ErasedAction, KeyboardEvent, Widget, WidgetId, WidgetMut};
 
-use crate::content::{self, Bound, Read, amount, count, entry, number_in, with_length};
-use crate::focus::Focus;
-use crate::key_events::of;
-use crate::shown::without;
+use crate::inner::content::{
+    self, Around, Bound, Ran, Read, Stood, amount, count, entry, number_in, with_length,
+};
+use crate::inner::focus::Focus;
+use crate::inner::key_events::of;
+use crate::inner::shown::without;
 
 /// Whether a text is half typed in the field `id`, or its list is open: of a panel's own window too.
 pub fn typed_into(tree: &impl Tree, id: WidgetId) -> bool {
@@ -34,11 +36,39 @@ pub fn typed_into(tree: &impl Tree, id: WidgetId) -> bool {
     busy == Some(true)
 }
 
+/// Whether a text is half typed in the field `id`: a list merely open is none.
+pub fn typing_in(tree: &impl Tree, id: WidgetId) -> bool {
+    let typing = tree.look(id, |field| {
+        if let Some(field) = field.downcast::<ComboBox>() {
+            field.inner().typing()
+        } else if let Some(field) = field.downcast::<Amount>() {
+            field.inner().typing()
+        } else if let Some(field) = field.downcast::<Typed>() {
+            field.inner().typing()
+        } else {
+            false
+        }
+    });
+    typing == Some(true)
+}
+
+/// Whether `action` is a field's that gives its text, entered or left.
+pub fn gives_text(action: &ErasedAction) -> bool {
+    matches!(
+        action.downcast_ref(),
+        Some(ComboAct::Entered(_) | ComboAct::Left(_))
+    ) || matches!(
+        action.downcast_ref(),
+        Some(AmountAct::Entered(_) | AmountAct::Left(_))
+    )
+}
+
 /// Whether what is bound so is typed into or opens a list.
 pub fn takes_hands(bound: &Bound) -> bool {
     matches!(
         bound,
         Bound::Amount { .. }
+            | Bound::Number { .. }
             | Bound::Count { .. }
             | Bound::Field { .. }
             | Bound::Entry { .. }
@@ -51,7 +81,7 @@ pub fn takes_hands(bound: &Bound) -> bool {
 /// The text areas of the fields among `bound`, in its order.
 pub fn areas(tree: &mut impl Tree, bound: &[(WidgetId, Bound)]) -> Vec<WidgetId> {
     let area = |(id, bound): &(WidgetId, Bound)| match bound {
-        Bound::Amount { .. } | Bound::Count { .. } => {
+        Bound::Amount { .. } | Bound::Number { .. } | Bound::Count { .. } => {
             tree.edit_id(*id, |mut field| field.downcast::<Amount>().widget.area())
         }
         Bound::Entry { .. } => (tree.edit_id(*id, |mut field| {
@@ -66,17 +96,131 @@ pub fn areas(tree: &mut impl Tree, bound: &[(WidgetId, Bound)]) -> Vec<WidgetId>
     bound.iter().filter_map(area).collect()
 }
 
+/// The focus given to the nearest control of `around` among `bound` now, a field's in its text: one that is
+/// off or takes no focus is passed by. The one that has it.
+pub fn focus_nearest<T: Tree + Focus>(
+    tree: &mut T,
+    around: &Around,
+    bound: &[(WidgetId, Bound)],
+) -> Option<WidgetId> {
+    around.nearest(bound, |own| {
+        let area = areas(tree, std::slice::from_ref(own)).first().copied();
+        let takes = tree.look(area.unwrap_or(own.0), |widget| {
+            !widget.ctx().is_disabled() && widget.accepts_focus()
+        });
+        takes == Some(true)
+            && match area {
+                Some(area) => tree.focus_text(area),
+                None => tree.focus(own.0),
+            }
+    })
+}
+
+/// A field whose Enter gave the focus up, by its place among the bindings of its panel: Tab goes on from
+/// it, though its own command, or a job's end, makes it anew.
+pub struct Entered {
+    field: WidgetId,
+    stood: Option<Stood>,
+    /// How many fields stand before it, and how many there are: for one in a long list, whose own place
+    /// is not told ([`Stood`]).
+    among: (usize, usize),
+}
+
+impl Entered {
+    /// Of the `field` among `bound`, in a `long` list's rows or not; none where it is not there.
+    pub fn of(bound: &[(WidgetId, Bound)], field: WidgetId, long: bool) -> Option<Entered> {
+        let before = typed_in(bound).position(|id| id == field)?;
+        Some(Entered {
+            field,
+            stood: Stood::of(bound, field, long),
+            among: (before, typed_in(bound).count()),
+        })
+    }
+
+    /// Puts the place Tab goes on from on the field that stands there among `bound` now, where that was
+    /// made anew; the field. Nothing has the focus.
+    pub fn follow<T: Tree + Focus>(
+        &self,
+        tree: &mut T,
+        bound: &[(WidgetId, Bound)],
+    ) -> Option<WidgetId> {
+        if typed_in(bound).any(|id| id == self.field) {
+            return Some(self.field);
+        }
+        let stood = (self.stood.as_ref()).and_then(|stood| stood.find(bound, false));
+        let (before, all) = self.among;
+        let alike = || {
+            let now = typed_in(bound).count() == all;
+            typed_in(bound).nth(before).filter(|_| now)
+        };
+        let field = stood.or_else(alike)?;
+        let own = bound.iter().find(|(id, _)| *id == field)?;
+        let area = areas(tree, std::slice::from_ref(own)).first().copied()?;
+        tree.anchor(area);
+        Some(field)
+    }
+}
+
+/// The fields typed into among `bound`, in its order.
+fn typed_in(bound: &[(WidgetId, Bound)]) -> impl Iterator<Item = WidgetId> {
+    let fields = bound.iter().filter(|(_, bound)| is_typed(bound));
+    fields.map(|(id, _)| *id)
+}
+
+/// Whether what is bound so is typed into.
+fn is_typed(bound: &Bound) -> bool {
+    matches!(
+        bound,
+        Bound::Amount { .. }
+            | Bound::Number { .. }
+            | Bound::Count { .. }
+            | Bound::Entry { .. }
+            | Bound::Field { .. }
+    )
+}
+
+/// Whether a text half typed among `bound` is in the way of another content in its place:
+/// in a field of several lines always, in one of a line not where that content is of
+/// another document, `elsewhere`. Of another page the text of a line is taken before this is asked.
+pub fn holds_typed(tree: &impl Tree, bound: &[(WidgetId, Bound)], elsewhere: bool) -> bool {
+    bound.iter().any(|(id, bound)| {
+        let holds = is_typed(bound) && (!elsewhere || LinesOf::is(bound));
+        holds && typing_in(tree, *id)
+    })
+}
+
+/// Whether a text is half typed in a field of one line among `bound`.
+pub fn line_typed(tree: &impl Tree, bound: &[(WidgetId, Bound)]) -> bool {
+    let line = |bound: &Bound| is_typed(bound) && !LinesOf::is(bound);
+    (bound.iter()).any(|(id, bound)| line(bound) && typing_in(tree, *id))
+}
+
 /// The text typed in the field `id` and not taken yet, the value in effect shown in it again: for a
 /// chord taken from it and for its window's close. The toolbar's fields, which have no binding, and
 /// a tool's own are one widget, a number another, a form's text a third.
 pub fn take_edit(tree: &mut impl Tree, id: WidgetId, bound: Option<&Bound>) -> Option<String> {
     let take = |mut widget: WidgetMut<'_, dyn Widget>| match bound {
         None | Some(Bound::Entry { .. }) => ComboBox::take(&mut widget.downcast()),
-        Some(Bound::Amount { .. } | Bound::Count { .. }) => Amount::take(&mut widget.downcast()),
+        Some(Bound::Amount { .. } | Bound::Number { .. } | Bound::Count { .. }) => {
+            Amount::take(&mut widget.downcast())
+        }
         Some(Bound::Field { .. }) => Typed::take(&mut widget.downcast()),
         _ => None,
     };
     tree.edit_id(id, take).flatten()
+}
+
+/// What the field being typed in among `bound` runs before a command of the person's: what it
+/// runs when the focus leaves it, one that Enter alone enters too.
+pub fn half_typed<'a>(
+    tree: &mut impl Tree,
+    mut bound: impl Iterator<Item = (WidgetId, &'a Bound)>,
+) -> Read<Ran> {
+    let typed = bound.find(|(id, _)| typing_in(tree, *id));
+    let text = typed.and_then(|(id, bound)| Some((take_edit(tree, id, Some(bound))?, bound)));
+    text.map_or(Ok(None), |(text, bound)| {
+        typed_run(bound.clone(), &text, true)
+    })
 }
 
 /// What the field being typed in among `bound` runs as its window closes: what it runs when the
@@ -85,7 +229,7 @@ pub fn take_edit(tree: &mut impl Tree, id: WidgetId, bound: Option<&Bound>) -> O
 pub fn closing_run<'a>(
     tree: &mut impl Tree,
     bound: impl Iterator<Item = (WidgetId, &'a Bound)>,
-) -> Read {
+) -> Read<Ran> {
     let mut fields = bound.filter(|(_, bound)| {
         let entered = matches!(
             bound,
@@ -103,8 +247,14 @@ pub fn closing_run<'a>(
 }
 
 /// The same of a field in any window.
-pub fn typed_run(bound: Bound, text: &str, left: bool) -> Read {
-    match bound {
+pub fn typed_run(bound: Bound, text: &str, left: bool) -> Read<Ran> {
+    let read = match bound {
+        Bound::Number {
+            run,
+            key,
+            takes,
+            shown,
+        } => return content::number_run(run, key, &takes, &shown, (text, left)),
         Bound::Amount {
             run,
             key,
@@ -123,7 +273,8 @@ pub fn typed_run(bound: Bound, text: &str, left: bool) -> Read {
         } => entry(run, key, (length, angle), &given, (text, left), entered),
         Bound::Field { run, key, .. } => content::left(run, key, text),
         _ => Ok(None),
-    }
+    };
+    read.map(|run| run.map(Ran::from))
 }
 
 /// The chord a field in use gives away in every window: a key down with Primary or Control held (on
@@ -306,6 +457,13 @@ pub fn lines_given(panel: &str, content: &Content, given: &mut Vec<(LinesOf, boo
     match content {
         Content::List(items) => {
             for item in items {
+                lines_given(panel, item, given);
+            }
+        }
+        Content::Parts {
+            head, items, foot, ..
+        } => {
+            for item in head.iter().chain(items).chain(foot) {
                 lines_given(panel, item, given);
             }
         }

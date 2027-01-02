@@ -2,7 +2,7 @@
 //! contents are told to differ in nothing else ([`blank`]).
 
 use ifpdf_program::Invocation;
-use ifpdf_program::content::{Content, Graph, SettingNote, Text};
+use ifpdf_program::content::{Content, Control, Graph, SettingNote, Text};
 use ifpdf_program::picture::PanelPicture;
 use ifpdf_program::texts::Texts;
 use ifpdf_ui::amount::Typed;
@@ -18,8 +18,10 @@ use ifpdf_ui::tip::Tip;
 use masonry::core::{Widget, WidgetMut};
 use masonry::widgets::Label;
 
-use crate::content::{self, Kinds, drawing, picked, text};
-use crate::picture::PictureView;
+use ifpdf_ui::main_button::{MainButton, Says};
+
+use crate::inner::content::{self, Kinds, drawing, picked, text};
+use crate::inner::picture::PictureView;
 
 /// A text set in place: a row's values in columns, a note or the note behind an amount's mark.
 pub enum Shows {
@@ -38,6 +40,8 @@ pub enum Shows {
     Pick(String, Vec<Row>),
     /// The value of a text of several lines.
     Lines(String),
+    /// What a main button says.
+    Main(Says),
     /// What a kind of the program's own shows.
     Own(Given),
 }
@@ -73,6 +77,7 @@ pub fn show(mut widget: WidgetMut<'_, dyn Widget>, kinds: &Kinds, now: Shows) {
             ComboBox::show_chosen(&mut widget.downcast::<ComboBox>(), given, rows);
         }
         Shows::Lines(given) => Typed::set_given(&mut widget.downcast::<Typed>(), &given),
+        Shows::Main(says) => MainButton::set(&mut widget.downcast::<MainButton>(), says),
         Shows::Own(now) => (kinds.show)(widget, &now),
     }
 }
@@ -87,6 +92,15 @@ pub fn shows(texts: &Texts, kinds: &Kinds, item: &Content, out: &mut Vec<Shows>)
         } => {
             let cells = cells.iter().map(|cell| text(texts, cell));
             out.push(Shows::Cells(cells.collect(), *original));
+        }
+        Content::MainButton {
+            label,
+            enabled,
+            tip,
+            ..
+        } => {
+            let says = content::main_says(texts, label, tip.as_ref(), *enabled);
+            out.push(Shows::Main(says));
         }
         Content::Under { text, .. } => shows(texts, kinds, text, out),
         Content::Note(note) | Content::Warning(note) => {
@@ -119,6 +133,17 @@ pub fn shows(texts: &Texts, kinds: &Kinds, item: &Content, out: &mut Vec<Shows>)
         } => {
             let (given, rows) = picked(texts, options, *chosen);
             out.push(Shows::Pick(given, rows));
+        }
+        Content::Controls(controls) => {
+            for control in controls {
+                if let Control::Pick {
+                    options, chosen, ..
+                } = control
+                {
+                    let (given, rows) = picked(texts, options, *chosen);
+                    out.push(Shows::Pick(given, rows));
+                }
+            }
         }
         // The control's before the note, as `content::build` binds them.
         Content::Setting { control, note, .. } => {
@@ -170,6 +195,12 @@ pub fn blank(kinds: &Kinds, item: &Content) -> Content {
             cells.fill(none());
             *original = false;
         }
+        Content::MainButton {
+            label,
+            enabled,
+            tip,
+            ..
+        } => (*label, *enabled, *tip) = (none(), false, None),
         Content::Under { text, .. } => **text = blank(kinds, text),
         Content::Note(note)
         | Content::Warning(note)
@@ -196,6 +227,13 @@ pub fn blank(kinds: &Kinds, item: &Content) -> Content {
         }
         Content::Stepped { amount, .. } => **amount = blank(kinds, amount),
         Content::Pick { chosen, .. } => *chosen = 0,
+        Content::Controls(controls) => {
+            for control in controls {
+                if let Control::Pick { chosen, .. } = control {
+                    *chosen = 0;
+                }
+            }
+        }
         // What its command is told at the key is the typed text.
         Content::Lines {
             value,

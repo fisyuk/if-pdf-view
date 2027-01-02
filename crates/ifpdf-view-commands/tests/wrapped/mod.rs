@@ -124,6 +124,7 @@ impl wire::Guest for Toy {
                 from_pdf,
                 lines: false,
             },
+            turns: false,
         };
         wire::Declaration {
             about: wire::About {

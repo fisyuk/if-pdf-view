@@ -145,37 +145,46 @@ pub fn key(event: &KeyboardEvent) -> Option<Key> {
     })
 }
 
+/// The modifiers a row of a list is moved with.
+fn item_mods(platform: Platform) -> Mods {
+    match platform {
+        Platform::MacOs => Mods {
+            primary: true,
+            control: true,
+            ..Mods::NONE
+        },
+        Platform::Windows => Mods {
+            alt: true,
+            shift: true,
+            ..Mods::NONE
+        },
+        Platform::Linux => Mods {
+            alt: true,
+            ..Mods::NONE
+        },
+    }
+}
+
+/// The keys of [`press::moves_across`], out of the first list and into it, as `platform` writes them.
+pub fn across_keys(platform: Platform) -> [String; 2] {
+    let mods = item_mods(platform);
+    let chords = [Chord::new(mods, Key::Right), Chord::new(mods, Key::Left)];
+    chords.map(|chord| chord_text(chord, platform, &Layout::default()))
+}
+
 /// The keys of [`press::moves_item`], up and down, then the one that opens a row's menu (on macOS
 /// the one a person has not changed), as `platform` writes them.
 pub fn item_keys(platform: Platform) -> [String; 3] {
-    let (mods, menu) = match platform {
+    let mods = item_mods(platform);
+    let menu = match platform {
         Platform::MacOs => {
-            let mods = Mods {
-                primary: true,
-                control: true,
-                ..Mods::NONE
-            };
             let control = Mods {
                 control: true,
                 ..Mods::NONE
             };
-            (mods, Chord::new(control, Key::Enter))
+            Chord::new(control, Key::Enter)
         }
-        Platform::Windows => {
-            let mods = Mods {
-                alt: true,
-                shift: true,
-                ..Mods::NONE
-            };
-            (mods, Chord::new(Mods::SHIFT, Key::F10))
-        }
-        Platform::Linux => {
-            let mods = Mods {
-                alt: true,
-                ..Mods::NONE
-            };
-            (mods, Chord::new(Mods::SHIFT, Key::F10))
-        }
+        Platform::Windows | Platform::Linux => Chord::new(Mods::SHIFT, Key::F10),
     };
     let chords = [Chord::new(mods, Key::Up), Chord::new(mods, Key::Down), menu];
     // None of them is a sign of the keyboard's layout.

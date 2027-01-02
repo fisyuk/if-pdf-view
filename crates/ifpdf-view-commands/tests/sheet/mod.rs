@@ -25,6 +25,7 @@ pub fn declaration() -> wire::FormatDecl {
             bytes: LEAD.to_vec(),
         }],
         gives: wire::Gives::Pages,
+        turns: false,
     }
 }
 

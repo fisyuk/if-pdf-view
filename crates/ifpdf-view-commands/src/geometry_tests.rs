@@ -13,7 +13,7 @@ use ifpdf_view_document::testing::{
     SNAPS_UPRIGHT, SNAPS_WIDE, STAGGERED_DIE, boxed_pages_pdf, crop_rotated_pdf, edges_pdf,
     edges_turn, overhang_pdf, pages_pdf, seamless_pdf, snaps_pdf, staggered_pdf,
 };
-use ifpdf_view_document::{Document, MadeOf};
+use ifpdf_view_document::{Document, MadeOf, Tilt};
 use ifpdf_view_drawing::{CUT_PAGE_BYTES, EngineRender, KEPT_BYTES, Kept, PageBoxes, Painted};
 use ifpdf_view_qc::{Apart, BUDGET, SHOWN_EPSILON};
 use serde_json::json;
@@ -122,6 +122,7 @@ fn edges_where_the_print_stands() {
             microns: 2000,
             document: hash,
             seed,
+            tilt: Tilt::NONE,
         };
         apart.offset(ink, 300)[1]
     };

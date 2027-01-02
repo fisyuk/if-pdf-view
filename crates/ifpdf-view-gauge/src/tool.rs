@@ -101,7 +101,9 @@ pub(crate) struct Area {
 }
 
 /// What a window shows, read as View's own maps read it (by the matrices of [`Shows`]), with the
-/// window's gauge and the unit of lengths: the gauge's code reads it as it read View's view.
+/// window's gauge and the unit of lengths: the gauge's code reads it as it read View's view. Of a
+/// page shown at an angle every shown point here, and every angle on the page, is of the upright
+/// page's frame ([`Shows::sheet`]): a band lies on the page, and its edges are the page's.
 pub(crate) struct Sight {
     pub shows: Shows,
     pub gauge: GaugeState,
@@ -115,35 +117,35 @@ impl Sight {
 
     /// The shown point under a point of the surface.
     pub(crate) fn page_point(&self, at: [f64; 2]) -> Option<[f64; 2]> {
-        Some(self.shows.shown(at))
+        Some(self.shows.upright(self.shows.shown(at)))
     }
 
     /// The point of the surface a shown point stands at.
     pub(crate) fn area_point(&self, s: [f64; 2]) -> Option<[f64; 2]> {
-        Some(self.shows.surface(s))
+        Some(self.shows.surface(self.shows.tilted(s)))
     }
 
     /// A point of the page's default user space as shown; `None` while the boxes are not read.
     pub(crate) fn shown_point(&self, x: f64, y: f64) -> Option<[f64; 2]> {
-        Some(apply(self.shows.device?, [x, y]))
+        Some(apply(self.device()?, [x, y]))
     }
 
     pub(crate) fn stage(&self) -> Option<[f64; 4]> {
-        Some(self.shows.stage)
+        Some(self.shows.sheet())
     }
 
     pub(crate) fn device(&self) -> Option<[f64; 6]> {
-        self.shows.device
+        self.shows.page_device()
     }
 
     /// The page's device matrix and the stage.
     pub(crate) fn frame(&self) -> Option<([f64; 6], [f64; 4])> {
-        Some((self.shows.device?, self.shows.stage))
+        Some((self.device()?, self.shows.sheet()))
     }
 
     /// The page point of a shown point, clamped to the stage ([`end_point`]).
     pub(crate) fn page_of(&self, s: [f64; 2]) -> Option<PagePoint> {
-        let [x, y] = end_point(self.shows.device?, self.shows.stage, s)?;
+        let [x, y] = end_point(self.device()?, self.shows.sheet(), s)?;
         Some(PagePoint {
             page: self.page(),
             x,
@@ -154,12 +156,12 @@ impl Sight {
     /// The point of the page's default user space under a point of the surface, `None` off the
     /// stage.
     pub(crate) fn user_point(&self, at: [f64; 2]) -> Option<PagePoint> {
-        let [left, top, right, bottom] = self.shows.stage;
+        let [left, top, right, bottom] = self.shows.sheet();
         let [x, y] = self.page_point(at)?;
         if !(left..=right).contains(&x) || !(top..=bottom).contains(&y) {
             return None;
         }
-        let [ux, uy] = apply(invert(self.shows.device?)?, [x, y]);
+        let [ux, uy] = apply(invert(self.device()?)?, [x, y]);
         Some(PagePoint {
             page: self.page(),
             x: ux,
@@ -187,8 +189,20 @@ impl Sight {
         Area { width, height }
     }
 
-    pub(crate) fn orientation(&self) -> Orientation {
-        Orientation::of(self.shows.turn)
+    /// The angle as seen of a line at `page` degrees on the page ([`angle_seen`]).
+    pub(crate) fn angle_seen(&self, page: f64) -> f64 {
+        angle_seen(&self.shows, page)
+    }
+
+    /// The angle on the page of a line at `seen` degrees as seen: [`Sight::angle_seen`] undone. A
+    /// page at an angle has it in the angle's own thousandths of a degree, so that a level line is
+    /// level as seen.
+    pub(crate) fn angle_on_page(&self, seen: f64) -> f64 {
+        let angle = Orientation::of(self.shows.turn).angle_on_page(seen);
+        match self.shows.tilt {
+            Some(tilt) => finer(angle + tilt.degrees),
+            None => angle,
+        }
     }
 
     pub(crate) fn units(&self) -> Unit {
@@ -196,11 +210,20 @@ impl Sight {
     }
 }
 
+/// The angle as seen of a line at `page` degrees on the page `shows` tells: turned with the page
+/// first, then as the view turns and mirrors it.
+pub(crate) fn angle_seen(shows: &Shows, page: f64) -> f64 {
+    let page = shows.tilt.map_or(page, |tilt| page - tilt.degrees);
+    Orientation::of(shows.turn).angle_seen(page)
+}
+
 /// The catch: View's `Query::Edge` in a window during one request; the first
 /// failure of a query is kept and ends the request, and asks nothing more.
 pub(crate) struct Edge<'a> {
     pub reach: &'a mut dyn Reach,
     pub window: u64,
+    /// What the window shows, for a page at an angle: the catch is asked of the page as shown.
+    pub shows: Option<Shows>,
     pub failed: Option<Failure>,
 }
 
@@ -211,13 +234,29 @@ impl Edge<'_> {
         if self.failed.is_some() {
             return None;
         }
+        let turned = self.shows.and_then(|shows| Some((shows, shows.tilt?)));
+        let (from, angle) = match turned {
+            Some((shows, tilt)) => {
+                let angle = (along - tilt.degrees).rem_euclid(180.0);
+                (shows.tilted(at), angle)
+            }
+            None => (at, along),
+        };
         let query = Query::Edge {
             window: self.window,
-            at,
-            along,
+            at: from,
+            along: angle,
         };
         match self.reach.ask(query) {
-            Ok(Answer::Edge(place)) => place,
+            // The place as shown goes back by its point: across the line the two frames count from
+            // points of their own.
+            Ok(Answer::Edge(place)) => match turned {
+                Some((shows, _)) => {
+                    let caught = shows.upright(put(from, angle, place?));
+                    Some(crate::along(caught, along))
+                }
+                None => place,
+            },
             Ok(_) => {
                 self.failed = Some(crate::guest::out_of_place("edge"));
                 None
@@ -345,7 +384,7 @@ fn span(rect: [f64; 4], at: [f64; 2], angle: f64) -> Option<[[f64; 2]; 2]> {
 /// upright band, [`FROM_END`] from the left or upper end of what of it is in the area, in its middle
 /// where that is shorter than twice that; `None` where the line misses the area.
 fn handle(view: &Sight, band: &Band) -> Option<[f64; 2]> {
-    let seen = view.orientation().angle_seen(band.angle);
+    let seen = view.angle_seen(band.angle);
     let [from, to] =
         [band.from, band.to].map(|line| view.area_point(view.shown_point(line.at.x, line.at.y)?));
     let [from, to] = [from?, to?];
@@ -372,7 +411,7 @@ fn hit(view: &Sight, band: &Band, at: [f64; 2], ring: bool) -> Option<Hit> {
     if ring.is_some_and(|[x, y]| (at[0] - x).hypot(at[1] - y) <= HANDLE) {
         return Some(Hit::Handle);
     }
-    let seen = view.orientation().angle_seen(band.angle);
+    let seen = view.angle_seen(band.angle);
     let from = surface_place(view, &band.from, seen)?;
     let to = surface_place(view, &band.to, seen)?;
     let at = along(at, seen);
@@ -473,7 +512,7 @@ impl Turn {
         let device = view.device()?;
         let [a, b] = [band.from, band.to].map(|line| apply(device, [line.at.x, line.at.y]));
         let middle = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
-        let seen = view.orientation().angle_seen(band.angle);
+        let seen = view.angle_seen(band.angle);
         let (pointer, inside) = Turn::about(view, middle, at)?;
         Some(Turn {
             middle,
@@ -506,7 +545,7 @@ impl Turn {
         }
         let free = rest(self.band + (pointer - self.pointer));
         let seen = if shift { by_45(free) } else { free };
-        if turned(view, band, view.orientation().angle_on_page(seen)).is_some() {
+        if turned(view, band, view.angle_on_page(seen)).is_some() {
             self.last = seen;
         }
     }
@@ -694,7 +733,7 @@ impl SizeGauge {
             return plain;
         };
         let [across, down] = kept.near.map(|near| near.unwrap_or(plain));
-        match angle.map(|angle| view.orientation().angle_seen(angle)) {
+        match angle.map(|angle| view.angle_seen(angle)) {
             Some(0.0) => down,
             Some(90.0) => across,
             Some(_) => across.min(down),
@@ -799,7 +838,7 @@ impl SizeGauge {
         (dx, dy): (f64, f64),
     ) -> Reply {
         let to = [at[0] + dx, at[1] + dy];
-        let seen = view.orientation().angle_seen(band.angle);
+        let seen = view.angle_seen(band.angle);
         // Along a level or an upright band, one line of it or the whole: the pointer alone.
         if (seen == 0.0 && dy == 0.0) || (seen == 90.0 && dx == 0.0) {
             if !reaches(view, to) {
@@ -1034,7 +1073,7 @@ impl SizeGauge {
                 Some(Drawn::Band(self.band(view, at, angle)?))
             }
             Moving::Turn(turn) => {
-                let angle = view.orientation().angle_on_page(turn.last);
+                let angle = view.angle_on_page(turn.last);
                 Some(Drawn::Band(turned(view, &held(view)?, angle)?))
             }
             Moving::Ray => {
@@ -1058,7 +1097,7 @@ impl SizeGauge {
         let free = rest(angle_of(by));
         let seen = if shift { by_45(free) } else { free };
         let foot = put(at, seen, along(p, seen));
-        Some((view.orientation().angle_on_page(seen), foot))
+        Some((view.angle_on_page(seen), foot))
     }
 
     /// A move while the handle turns the band: [`Turn::follow`].
@@ -1221,7 +1260,7 @@ impl SizeGauge {
     /// How far `other`, a line put by the pointer, is from the first line of a band in progress,
     /// across it on the surface.
     fn off_first(&self, view: &Sight, other: Option<GaugeLine>) -> Option<f64> {
-        let seen = view.orientation().angle_seen(self.angle);
+        let seen = view.angle_seen(self.angle);
         let first = surface_place(view, &self.first?, seen)?;
         let other = surface_place(view, &other?, seen)?;
         Some((other - first).abs())
@@ -1295,7 +1334,7 @@ impl SizeGauge {
 fn next_angle(view: &Sight, mods: Mods) -> f64 {
     let seen = view.gauge.angle.unwrap_or_default();
     let seen = if mods.shift { rest(seen + 90.0) } else { seen };
-    view.orientation().angle_on_page(seen)
+    view.angle_on_page(seen)
 }
 
 /// The nearest multiple of 45 to an angle as seen, by [`rest`].
@@ -1335,7 +1374,7 @@ fn label_lines(kept: &Kept, view: &Sight, band: &Band) -> Vec<Text> {
         return Vec::new();
     };
     let Gauged { size, near, .. } = gauged(device, band);
-    let (unit, angle) = (view.units(), view.orientation().angle_seen(band.angle));
+    let (unit, angle) = (view.units(), view.angle_seen(band.angle));
     let (seen, slanted) = (angle == 90.0, angle != 0.0 && angle != 90.0);
     let (d, e) = (length(size, unit), length(near, unit));
     let mm = size * MM_PER_POINT;
@@ -1406,7 +1445,7 @@ fn type_size(size: f64, rule: Option<&GivenSize>) -> Option<Text> {
 /// it was put, moved into the view when that place is scrolled out while the band is in sight; away
 /// from the first line.
 fn label_place(view: &Sight, band: &Band) -> Option<([f64; 2], [f64; 2])> {
-    let seen = view.orientation().angle_seen(band.angle);
+    let seen = view.angle_seen(band.angle);
     let from = surface_place(view, &band.from, seen)?;
     let at = view.area_point(view.shown_point(band.to.at.x, band.to.at.y)?)?;
     let to = along(at, seen);
@@ -1438,7 +1477,7 @@ fn marks(kept: &Kept, view: &Sight, drawn: &Drawn, out: &mut Vec<Mark>) {
         shape: Shape::Band {
             from: [from.x, from.y],
             to: to.map(|to| [to.x, to.y]),
-            angle: view.orientation().angle_seen(angle),
+            angle: view.angle_seen(angle),
             fading: u8::try_from(kept.look.fading).unwrap_or(100),
         },
         style: Style::Color(kept.look.color),
@@ -1462,7 +1501,7 @@ fn marks(kept: &Kept, view: &Sight, drawn: &Drawn, out: &mut Vec<Mark>) {
         && let Some(from) = view.shown_point(line.at.x, line.at.y)
         && let Some(from) = view.area_point(from)
     {
-        let a = angle_text(view.orientation().angle_seen(*angle), false);
+        let a = angle_text(view.angle_seen(*angle), false);
         out.push(Mark {
             space: Space::Surface,
             shape: Shape::Label {
@@ -1498,7 +1537,7 @@ fn changing(
         let size = view.and_then(|view| {
             let band = held(view)?;
             let mm = as_shown(gauged(view.device()?, &band).size, unit)?;
-            let seen = view.orientation().angle_seen(band.angle);
+            let seen = view.angle_seen(band.angle);
             (in_range(mm) && known(kept, seen, mm).is_none()).then_some(mm)
         });
         return match size {
@@ -1508,7 +1547,7 @@ fn changing(
     };
     // With no angle in effect, none is larger.
     let larger = view.zip(state.angle).is_some_and(|(view, seen)| {
-        let angle = view.orientation().angle_on_page(seen);
+        let angle = view.angle_on_page(seen);
         view.stage().is_some() && on_stage(view, mm / MM_PER_POINT, 0.0, angle).is_none()
     });
     let larger = larger.then(|| Content::Label(key("gauge-larger")));
@@ -1637,7 +1676,7 @@ impl SizeGauge {
         let at = view.and_then(|view| Some((view, self.aimed(view)?)));
         at.map_or(Aim::Away, |(view, (point, angle))| Aim::At {
             point,
-            line: angle.map(|angle| view.orientation().angle_seen(angle)),
+            line: angle.map(|angle| view.angle_seen(angle)),
         })
     }
 
@@ -1649,7 +1688,7 @@ impl SizeGauge {
             return PointerShape::Cross;
         };
         // the pointer names the line as seen.
-        let edge = |angle: f64| match view.orientation().angle_seen(angle) {
+        let edge = |angle: f64| match view.angle_seen(angle) {
             seen if seen <= 22.5 || seen >= 157.5 => PointerShape::EdgeLevel,
             seen if seen < 67.5 => PointerShape::EdgeRising,
             seen if seen <= 112.5 => PointerShape::EdgeUpright,

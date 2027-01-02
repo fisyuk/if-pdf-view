@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use ifpdf_view_document::Tilt;
 use ifpdf_view_document::testing::pages_pdf;
 use ifpdf_view_drawing::{EngineRender, TileCache, TileStore, ViewImage};
 use ifpdf_view_extension as wire;
@@ -202,6 +203,7 @@ impl wire::Guest for Forms {
             extensions: vec![ending.to_string()],
             starts: Vec::new(),
             gives,
+            turns: true,
         };
         let command = |id: &str| wire::CommandDecl {
             id: id.to_string(),
@@ -978,16 +980,18 @@ fn a_new_answer_comes_before_the_drawing() {
 
 /// a page that grows stays where it was: its anchor at the same point of the window, the picture
 /// of the page before over that place until the first of the new one, an own frame of the repeat on the
-/// artwork.
+/// artwork. So it is at an angle, where nothing is repeated.
 #[test]
 fn a_page_that_grows_stays_at_its_place() {
     let near = |a: [f64; 2], b: [f64; 2]| (0..2).all(|at| (a[at] - b[at]).abs() < 0.1);
+    let angle = Tilt::of(10_000).expect("an angle");
     let turns = [
-        ("upright", Orientation::default()),
-        ("turned", Orientation::default().turned(1)),
-        ("mirrored", Orientation::default().mirror()),
+        ("upright", Orientation::default(), Tilt::NONE),
+        ("turned", Orientation::default().turned(1), Tilt::NONE),
+        ("mirrored", Orientation::default().mirror(), Tilt::NONE),
+        ("at an angle", Orientation::default().turned(1), angle),
     ];
-    for (name, turn) in turns {
+    for (name, turn, tilt) in turns {
         let mut bench = Bench::new(name, &[("a.tif", 10)]);
         let window = bench.window;
         bench.session.set_area(window, 150.0, 180.0, 1.0);
@@ -996,17 +1000,21 @@ fn a_page_that_grows_stays_at_its_place() {
         let view = bench.session.views.get_mut(&window).expect("the window");
         view.orientation = turn;
         view.relayout(Keep::Place);
+        bench.session.look(window, None, |turn, _| (turn, tilt));
         bench.settle();
-        let own =
-            json!({ "rect": { "page": 1, "left": 40, "bottom": 60, "right": 160, "top": 260 } });
-        (bench.run("repeat.own", own)).expect("an own frame");
-        bench.settle();
+        let upright = tilt == Tilt::NONE;
+        if upright {
+            let own = json!({ "rect": { "page": 1, "left": 40, "bottom": 60, "right": 160, "top": 260 } });
+            (bench.run("repeat.own", own)).expect("an own frame");
+            bench.settle();
+        }
         let view = |bench: &Bench| bench.session.view(window).expect("the window").clone();
-        let frame = |bench: &Bench| bench.session.own_frame(&view(bench)).expect("a frame");
+        let frame = |bench: &Bench| bench.session.own_frame(&view(bench));
         let (first, drawn) = (frame(&bench), bench.desk.of("draw").len());
         let anchored = |bench: &Bench| {
             let view = view(bench);
-            view.area_point(view.anchor().expect("an anchor"))
+            let anchor = view.anchor().expect("an anchor");
+            view.area_point(apply(tilt.affine(view.upright.expect("a page")), anchor))
                 .expect("a page")
         };
         let stood = anchored(&bench);
@@ -1026,7 +1034,8 @@ fn a_page_that_grows_stays_at_its_place() {
             let (shown, by) = view.shown_apart().expect("the picture of another page");
             assert!(Arc::ptr_eq(shown, image));
             let size = [200.0, 300.0];
-            let [x, y] = apply(view.orientation().affine(size), [0.0, 0.0]);
+            let top_left = apply(tilt.affine(size), [0.0, 0.0]);
+            let [x, y] = apply(view.orientation().affine(tilt.size(size)), top_left);
             let origin = view.origin();
             [
                 origin[0] + (x + by[0]) * view.scale(),
@@ -1048,7 +1057,8 @@ fn a_page_that_grows_stays_at_its_place() {
                 );
                 desk.opened.lock().unwrap().len() > before
             });
-            assert_eq!(view(&bench).page_size(), Some([wide, 330.0]), "{name}");
+            let size = tilt.size([wide, 330.0]);
+            assert_eq!(view(&bench).page_size(), Some(size), "{name}");
             let now = anchored(&bench);
             assert!(near(stood, now), "{name}: {stood:?}, then {now:?}");
             let now = corner(&bench, &old);
@@ -1056,8 +1066,8 @@ fn a_page_that_grows_stays_at_its_place() {
                 near(stood, now),
                 "{name}: the picture {stood:?}, then {now:?}"
             );
-            let moved = first.map(|side| side + 30.0);
-            assert_eq!(frame(&bench), moved, "{name}");
+            let moved = first.map(|frame| frame.map(|side| side + 30.0));
+            assert_eq!((frame(&bench), moved.is_some()), (moved, upright), "{name}");
         }
         held.store(false, Ordering::SeqCst);
         bench.until("its own picture", |session| {

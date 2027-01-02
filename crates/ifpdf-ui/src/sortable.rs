@@ -85,8 +85,55 @@ pub struct Sortable {
 /// The place (1-based) a row taken from `from` (0-based) takes when let go at local `y` among
 /// `count` rows: the gap nearest `y`, counted after the row's removal.
 pub(crate) fn place(from: usize, y: f64, count: usize) -> usize {
-    let gap = (y / ROW).round().clamp(0.0, count as f64) as usize;
+    let gap = gap(y, count);
     if gap <= from { gap + 1 } else { gap }
+}
+
+/// The gap among `count` rows nearest the local `y`, from 0 above the first.
+pub(crate) fn gap(y: f64, count: usize) -> usize {
+    (y / ROW).round().clamp(0.0, count as f64) as usize
+}
+
+/// How fast a drag at `y` scrolls a list of `count` rows down, logical pixels a second, and how far at
+/// most: until the list's first or last row is whole in the box `view`, its first at `top`. None away
+/// from the edges, toward an edge the pointer has not moved to since the press at `pressed`, where the
+/// press was in this list, and with no row left that way.
+pub(crate) fn pull(
+    view: Rect,
+    top: f64,
+    count: usize,
+    pressed: Option<f64>,
+    y: f64,
+) -> Option<(f64, f64)> {
+    let bottom = top + ROW * count as f64;
+    let (above, below) = (view.y0 + ROW - y, y - (view.y1 - ROW));
+    let speed = |past: f64| PULL + PULL_MORE * past;
+    let left = |room: f64| room > 0.01;
+    if above > 0.0 && pressed.is_none_or(|from| y < from) && left(view.y0 - top) {
+        Some((-speed(above), view.y0 - top))
+    } else if below > 0.0 && pressed.is_none_or(|from| y > from) && left(bottom - view.y1) {
+        Some((speed(below), bottom - view.y1))
+    } else {
+        None
+    }
+}
+
+/// How far a list goes in a frame of this `interval`, nanoseconds, by what [`pull`] says.
+pub(crate) fn pulled((speed, most): (f64, f64), interval: u64) -> f64 {
+    let by = speed * Duration::from_nanos(interval).as_secs_f64().min(PULL_STEP);
+    if by.abs() < most.abs() { by } else { most }
+}
+
+/// Lays half opacity over a row.
+pub(crate) fn fade(painter: &mut Painter<'_>, row: Rect) {
+    painter.fill(row, HALF).draw();
+}
+
+/// The mark of the gap at `y` a dragged row would take, from `x0` to `x1`.
+pub(crate) fn mark(painter: &mut Painter<'_>, [x0, x1]: [f64; 2], y: f64) {
+    painter
+        .fill(Rect::new(x0, y - 1.0, x1, y + 1.0), CURRENT)
+        .draw();
 }
 
 impl Sortable {
@@ -152,24 +199,12 @@ impl Sortable {
         }
     }
 
-    /// How fast the drag scrolls the list down now, logical pixels a second, and how far at most:
-    /// until the list's first or last row is whole in the box. None away from the edges, toward
-    /// an edge the pointer has not moved to, and with no row left that way.
+    /// How the drag scrolls the list now ([`pull`]).
     fn pull(&self) -> Option<(f64, f64)> {
         let press = self.press.filter(|_| self.drag.is_some())?;
         let (view, top) = self.seen?;
-        let bottom = top + ROW * self.rows.len() as f64;
-        let y = self.pointer.y;
-        let (above, below) = (view.y0 + ROW - y, y - (view.y1 - ROW));
-        let speed = |past: f64| PULL + PULL_MORE * past;
-        let left = |room: f64| room > 0.01;
-        if above > 0.0 && y < press.window && left(view.y0 - top) {
-            Some((-speed(above), view.y0 - top))
-        } else if below > 0.0 && y > press.window && left(bottom - view.y1) {
-            Some((speed(below), bottom - view.y1))
-        } else {
-            None
-        }
+        let (count, pressed) = (self.rows.len(), Some(press.window));
+        pull(view, top, count, pressed, self.pointer.y)
     }
 
     /// Told by the scroll around it of its box: the row dragged stays under the pointer, whoever
@@ -320,11 +355,10 @@ impl Widget for Sortable {
         _props: &mut PropertiesMut<'_>,
         interval: u64,
     ) {
-        let (Some(scroll), Some((speed, most))) = (self.scroll, self.pull()) else {
+        let (Some(scroll), Some(pull)) = (self.scroll, self.pull()) else {
             return;
         };
-        let by = speed * Duration::from_nanos(interval).as_secs_f64().min(PULL_STEP);
-        let by = if by.abs() < most.abs() { by } else { most };
+        let by = pulled(pull, interval);
         ctx.mutate_later(scroll, move |mut scroll| {
             Scroll::by(&mut scroll.downcast::<Scroll<Flex>>(), by);
         });
@@ -384,13 +418,9 @@ impl Widget for Sortable {
         };
         let width = ctx.content_box().width();
         let top = at - press.grab;
-        painter
-            .fill(Rect::new(0.0, top, width, top + ROW), HALF)
-            .draw();
-        let gap = (at / ROW).round().clamp(0.0, self.rows.len() as f64) * ROW;
-        painter
-            .fill(Rect::new(0.0, gap - 1.0, width, gap + 1.0), CURRENT)
-            .draw();
+        fade(painter, Rect::new(0.0, top, width, top + ROW));
+        let gap = gap(at, self.rows.len()) as f64 * ROW;
+        mark(painter, [0.0, width], gap);
     }
 
     fn accessibility_role(&self) -> Role {

@@ -163,13 +163,13 @@ pub fn frame_words(held: &wire::Held, wait: &str, reading: &str) -> Option<Text>
 }
 
 /// The corners of a thing of the page moved into the copy the frame was dragged in: the frame as
-/// dragged against the same at home, in shown points.
+/// dragged against the same at home, both of the upright page.
 pub fn moved_by_copy(
     shows: &wire::Shows,
     held: &wire::Held,
     corners: [[f64; 2]; 4],
 ) -> Option<[[f64; 2]; 4]> {
-    let device = shows.device?;
+    let device = shows.page_device()?;
     let back = wire::invert(device)?;
     let [left, bottom, right, top] = held.rect;
     let a = wire::apply(device, [left, top]);

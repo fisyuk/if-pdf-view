@@ -45,3 +45,4 @@ words: ruler, measure distance, length, angle, dimension, tape, trap width, snap
 - Lengths follow the units of the window: {cmd:view.units}.
 - Hold Alt for {cmd:tool.deeper} to place an end exactly: see {page:deeper-zoom}.
 - With {cmd:repeat.on}, the line measures across the seam, and the page's own edge does not catch.
+- On a page turned with {page:rotate-to-angle}, the line stays on the artwork and keeps its length; its angle and **Width and height** are those on the screen, so they show how far off level an edge is.

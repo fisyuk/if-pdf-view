@@ -246,6 +246,7 @@ const FIELDS: &[(&str, &[&str])] = &[
             "w",
             "a",
             "began",
+            "event_ms",
             "frame_ms",
             "scene_ms",
             "draw_ms",

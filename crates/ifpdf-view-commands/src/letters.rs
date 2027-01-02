@@ -237,8 +237,9 @@ impl Session {
             return None;
         }
         let held = letters.held.as_ref()?.as_ref().ok()?;
-        let [left, top, right, bottom] = view.stage()?;
-        if !((left..=right).contains(&at[0]) && (top..=bottom).contains(&at[1])) {
+        let [left, top, right, bottom] = view.upright_stage()?;
+        let [x, y] = view.upright_point(at)?;
+        if !((left..=right).contains(&x) && (top..=bottom).contains(&y)) {
             return None;
         }
         // As the catch: under a staggered cut the die decides which copy a place shows.

@@ -25,10 +25,10 @@ use masonry::properties::{Gap, Padding};
 use masonry::widgets::{Flex, Label, SizedBox};
 use tracing::{Span, trace_span};
 
-use crate::focus::{Note, escaped};
-use crate::hold::Pointer;
-use crate::picture::PictureView;
-use crate::second_press::{PressedAgain, SecondPress};
+use crate::inner::focus::{Note, escaped};
+use crate::inner::hold::Pointer;
+use crate::inner::picture::PictureView;
+use crate::inner::second_press::{PressedAgain, SecondPress};
 
 /// The window's color, the side panel's.
 pub const WINDOW: Color = look::color::WINDOW;
@@ -46,6 +46,17 @@ pub const ROW: WidgetTag<SizedBox> = WidgetTag::named("panel row");
 pub const ITEMS: WidgetTag<Listing> = WidgetTag::named("panel column");
 pub const LINE: WidgetTag<Label> = WidgetTag::named("panel status");
 
+/// What the root sees of the window before its widgets do, shared with what the window keeps beside them.
+/// Of a panel in the middle of a window made of parts it is the frame's: the toolkit asks the root of a
+/// window alone.
+#[derive(Clone, Default)]
+pub struct Shared {
+    pub pointer: Rc<Pointer>,
+    pub second: Rc<SecondPress>,
+    pub clicked: Rc<Cell<Option<WidgetId>>>,
+    pub noted: Note,
+}
+
 /// The window's root: the row, the picture, the column and the status line, placed.
 pub struct PanelRoot {
     above: WidgetPod<SizedBox>,
@@ -62,6 +73,9 @@ pub struct PanelRoot {
     pointer: Rc<Pointer>,
     /// Shared with what the window keeps beside its widgets.
     pub noted: Note,
+    /// The least width of the middle it stands in, in a window made of parts: the frame has the status
+    /// line and what the root alone is asked. None in a window of its own.
+    framed: Option<f64>,
 }
 
 /// The parts the panel gives.
@@ -75,14 +89,19 @@ pub struct Parts {
 }
 
 impl PanelRoot {
-    /// The root with its picture, and its column's list; the panel gives nothing yet.
+    /// The root with its picture, and its column's list; the panel gives nothing yet. `framed`: it stands
+    /// in the middle of a window, of this least width.
     pub fn new(
         picture: NewWidget<PictureView>,
-        clicked: Rc<Cell<Option<WidgetId>>>,
-        second: Rc<SecondPress>,
-        pointer: Rc<Pointer>,
-        noted: Note,
+        shared: Shared,
+        framed: Option<f64>,
     ) -> (PanelRoot, WidgetId) {
+        let Shared {
+            pointer,
+            second,
+            clicked,
+            noted,
+        } = shared;
         let above = NewWidget::new(SizedBox::empty())
             .with_tag(ROW)
             .with_props(Padding::from_vh(OVER.px(), GAP_LARGE.px()));
@@ -114,12 +133,13 @@ impl PanelRoot {
                 picture: false,
                 canvas: false,
                 beside: true,
-                status: true,
+                status: framed.is_none(),
             },
             clicked,
             second,
             pointer,
             noted,
+            framed,
         };
         (root, list)
     }
@@ -152,7 +172,9 @@ impl Widget for PanelRoot {
         action: &ErasedAction,
         source: WidgetId,
     ) {
-        hold_click(&self.clicked, ctx, action, source);
+        if self.framed.is_none() {
+            hold_click(&self.clicked, ctx, action, source);
+        }
     }
 
     fn on_text_event(
@@ -161,7 +183,9 @@ impl Widget for PanelRoot {
         _props: &mut PropertiesMut<'_>,
         event: &TextEvent,
     ) {
-        escaped(ctx, event, &self.noted);
+        if self.framed.is_none() {
+            escaped(ctx, event, &self.noted);
+        }
     }
 
     fn register_children(&mut self, ctx: &mut RegisterCtx<'_>) {
@@ -189,7 +213,12 @@ impl Widget for PanelRoot {
     }
 
     fn layout(&mut self, ctx: &mut LayoutCtx<'_>, _props: &PropertiesRef<'_>, size: Size) {
-        let parts = self.parts;
+        let mut parts = self.parts;
+        // As little as the frame leaves the middle, the column would take all of it.
+        let tight = (self.framed).is_some_and(|least| size.width - COLUMN < least);
+        if tight && (parts.picture || parts.canvas) {
+            parts.beside = false;
+        }
         ctx.set_stashed(&mut self.above, !parts.above);
         ctx.set_stashed(&mut self.picture, !parts.picture);
         if let Some(canvas) = &mut self.canvas {
@@ -232,7 +261,12 @@ impl Widget for PanelRoot {
         }
         let place = Rect::from_origin_size((picture, top), (column, middle));
         let beside = parts.beside.then(|| (self.beside.id(), place));
-        self.pointer.placed(ctx, beside.into_iter().collect());
+        let scrolls = beside.into_iter().collect();
+        if self.framed.is_some() {
+            self.pointer.inside(scrolls);
+        } else {
+            self.pointer.placed(ctx, scrolls);
+        }
     }
 
     fn paint(
@@ -253,7 +287,7 @@ impl Widget for PanelRoot {
         ctx: QueryCtx<'c>,
         pos: Point,
     ) -> Option<WidgetRef<'c, dyn Widget>> {
-        if self.second.hides() {
+        if self.framed.is_none() && self.second.hides() {
             return None;
         }
         find_widget_under_pointer(self, ctx, pos)

@@ -24,7 +24,7 @@ use super::{
 };
 use crate::jobs::Job;
 use crate::reopen::WRITING;
-use crate::{Arrangement, Error, SettingsTab, WindowRequest};
+use crate::{Error, SettingsTab, WindowRequest};
 
 type Said<T> = Result<T, SourceError>;
 
@@ -367,7 +367,7 @@ fn without_a_key_nothing_of_the_updates_is_there() {
     assert_eq!(dark.asked(), [0; 3]);
 
     let light = Bench::new(Memory::default());
-    assert_eq!(tabs(&light)[4], SettingsTab::Updates);
+    assert_eq!(tabs(&light)[6], SettingsTab::Updates);
     assert_eq!(tabs(&light).len(), SettingsTab::ALL.len() + 1);
     assert!(own(&light));
     assert_eq!(light.asked(), [0; 3], "a start asks nothing");
@@ -1035,10 +1035,8 @@ fn started_again(source: Memory, before: &Bench, checks: Option<&str>) -> Bench 
 
 fn drawn(mut bench: Bench, checks: Option<&str>) -> Bench {
     if let Some(checks) = checks {
-        let stored = Arrangement {
-            checks: checks.to_string(),
-            ..bench.session.start_arrangement().clone()
-        };
+        let mut stored = bench.session.start_arrangement().clone();
+        stored.checks = checks.to_string();
         bench.session.set_start_arrangement(stored);
     }
     bench.shows_a_page();
@@ -1827,10 +1825,8 @@ fn a_failed_installation_is_told_once() {
         let system = Some(System::MacosUniversal);
         let mut bench = Bench::at(source, Some(build), system, folder.to_path_buf());
         *bench.exchange.way.lock().unwrap() = Way::Itself(None);
-        let stored = Arrangement {
-            checks: "auto".to_string(),
-            ..bench.session.start_arrangement().clone()
-        };
+        let mut stored = bench.session.start_arrangement().clone();
+        stored.checks = "auto".to_string();
         bench.session.set_start_arrangement(stored);
         bench
     };

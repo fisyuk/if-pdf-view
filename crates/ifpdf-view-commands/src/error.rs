@@ -165,6 +165,7 @@ pub const ERROR_CODES: &[&str] = &[
     "repeat.ink",
     "repeat.step",
     "repeat.no-shape",
+    "view.turn.repeat",
     "meter.outside",
     "meter.full",
     "tape.outside",

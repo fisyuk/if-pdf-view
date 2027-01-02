@@ -6,18 +6,25 @@
 
 use std::sync::Arc;
 
-use ifpdf_view_document::{Document, GivenProfile, ProfileRefused};
-use ifpdf_view_drawing::{PictureProfile, file_sha256, output_key, picture_sha256, prepare};
+use ifpdf_view_document::{Document, FileInfo, GivenProfile, ProfileRefused};
+use ifpdf_view_drawing::{
+    ObjectProfiles, PictureProfile, file_sha256, output_key, picture_sha256, prepare,
+};
 use ifpdf_view_extension as wire;
 
 use super::{
-    DocumentId, Job, JobError, JobHandle, JobResult, Jobs, Open, Opened, Session, View, Way,
-    WindowId,
+    DocumentId, Job, JobError, JobHandle, JobResult, Jobs, Open, Opened, RunContext, Session, View,
+    Way, WindowId, object_profiles,
 };
-use crate::InfoState;
-use crate::extension::Text;
+use crate::extension::{Registrar, Text};
+use crate::registry::{Command, NoOutput, NoSettings, Spec};
 use crate::texts::TextKey;
 use crate::timing::{CallLog, JobLog};
+use crate::{CommandId, Error, InfoState, remarks};
+
+/// The command of the strip's button: the document of the window is seen through the profile of its own
+/// output intent again, whoever gave the other.
+pub const SIMULATION_OWN: CommandId = CommandId::new("simulation.own");
 
 /// A profile given for the document of a window, and the extension that gave it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +76,14 @@ enum Reading {
 /// What its job gives.
 type Read = Result<Arc<GivenProfile>, ProfileRefused>;
 
+/// The strip over the page of a document seen through a profile that is not its file's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProfileStrip {
+    pub text: Text,
+    /// Whether the profile can be taken back now: not while another is being read.
+    pub returns: bool,
+}
+
 /// Whether a profile for `files` is for the file with `picture`: by what the file is seen through
 /// without any gift, for the job that opened it may have laid one on.
 fn is_for(files: wire::OpenedFiles, picture: &PictureProfile) -> bool {
@@ -82,10 +97,63 @@ fn is_for(files: wire::OpenedFiles, picture: &PictureProfile) -> bool {
     }
 }
 
+/// The status line's words on the simulation profile.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimulationStatus {
+    pub text: Text,
+    /// It is not the file's, or the file's is left out: yellow, first in the line. Else the built-in
+    /// one of a file that brings none, plain and in its middle.
+    pub warns: bool,
+}
+
+/// The status line's words on `picture`, that of a file that is a PDF itself where `own_pdf`:
+/// none under the file's own profile, and none on
+/// the built-in one of any other file, which is not for print.
+pub(crate) fn status_of(picture: &PictureProfile, own_pdf: bool) -> Option<SimulationStatus> {
+    match picture {
+        PictureProfile::Given { name, file, .. } => {
+            let id = match **file {
+                PictureProfile::Own { .. } => "status-simulation",
+                PictureProfile::BuiltIn(_) | PictureProfile::Given { .. } => {
+                    "status-simulation-built-in"
+                }
+            };
+            let name = crate::remarks::named(name).unwrap_or_default();
+            Some(SimulationStatus {
+                text: Text::Message {
+                    key: TextKey::message(id),
+                    args: vec![("profile", name)],
+                },
+                warns: true,
+            })
+        }
+        PictureProfile::BuiltIn(Some(reason)) if own_pdf => {
+            let built_in = Text::Key(TextKey::message("status-built-in"));
+            Some(match crate::remarks::left_out(reason) {
+                Some(why) => SimulationStatus {
+                    text: Text::Join(vec![why, Text::Plain(". ".to_string()), built_in]),
+                    warns: true,
+                },
+                None => SimulationStatus {
+                    text: built_in,
+                    warns: false,
+                },
+            })
+        }
+        PictureProfile::Own { .. } | PictureProfile::BuiltIn(_) => None,
+    }
+}
+
 impl View {
     /// The profile given for the window's document, in force or the same as the file's.
     pub(crate) fn given(&self) -> Option<&Gift> {
         self.given.as_ref()
+    }
+
+    /// `gift`, another than before, is in force from now on: a strip closed told of the other one.
+    fn gets(&mut self, gift: Option<Gift>) {
+        self.given = gift;
+        self.strip_closed = false;
     }
 }
 
@@ -114,9 +182,82 @@ impl Open {
         }
         self.profiles.under(&self.document);
     }
+
+    /// Whether it is a PDF itself, neither made of another file nor drawn by a format's reader.
+    fn own_pdf(&self) -> bool {
+        self.document.made().is_none() && self.document.format().is_none()
+    }
+
+    /// Makes View's own warnings and the words of the strip, by `info`, the file's information where
+    /// it is there, and by the walk of the pages once that has ended; `honored`: the embedded profiles
+    /// of CMYK objects are used. A made PDF has none: its colors are its maker's, and no other program
+    /// will convert it.
+    fn warn_of_colors(&mut self, info: Option<&FileInfo>, honored: bool) {
+        if !self.own_pdf() {
+            return;
+        }
+        let own = self.document.intent_profile().and_then(Result::ok);
+        // The profile the plates are made by: the warnings tell of ink values. Under a given one no
+        // output intent's is used.
+        let plates = matches!(self.picture.of_plates(), PictureProfile::Own { .. });
+        let used = own.filter(|_| plates).map(|own| &own.sha256);
+        let walked = self.walked.as_deref();
+        let colors = info.and_then(|info| info.print_colors(used, walked));
+        let mixed = colors.as_ref().is_some_and(|colors| {
+            let pages = [
+                &colors.rgb,
+                &colors.lab,
+                &colors.rgb_group,
+                &colors.gray_group,
+            ];
+            colors.profiled_gray || pages.iter().any(|pages| !pages.is_empty())
+        });
+        let others = || {
+            let (info, own) = info.zip(own)?;
+            Some(honored && object_profiles::others(info, walked, &own.sha256))
+        };
+        let foreign = match &self.picture {
+            PictureProfile::Given {
+                name,
+                picture_alone: false,
+                file,
+            } => match &**file {
+                PictureProfile::Own { description } if mixed || others() == Some(true) => {
+                    Some(remarks::of_foreign(name, description.as_deref()))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let (strip, warning) = foreign.map(|of| (of.strip, of.warning)).unzip();
+        let mut said: Vec<_> = (warning.into_iter())
+            .chain(remarks::of_left_out(&self.picture))
+            .collect();
+        if let Some(colors) = &colors {
+            let pages = self.document.page_count();
+            said.extend(remarks::of_colors(colors, &self.picture, pages));
+        }
+        self.remarks = said;
+        self.foreign = strip;
+    }
 }
 
 impl Session {
+    /// Makes View's own warnings of the document `id` anew, and the words of its strip: the one place
+    /// that does, for all they are made of is here.
+    pub(super) fn warn_of_colors(&mut self, id: DocumentId) {
+        // The tab Differences shows the document of its second file, by the same choice.
+        let honored = (self.views.values())
+            .any(|view| view.document == Some(id) && view.profiles == ObjectProfiles::Used);
+        let info = match self.info.get(&id) {
+            Some(InfoState::Ready(info)) => Some(&**info),
+            _ => None,
+        };
+        if let Some(open) = self.documents.get_mut(&id) {
+            open.warn_of_colors(info, honored);
+        }
+    }
+
     /// `by` gives the profile of `bytes`, called `name`, for the document of `window`: it takes the
     /// place of one still being read, and is in force once it is read. The picture stays meanwhile.
     pub(crate) fn give_profile(
@@ -211,22 +352,52 @@ impl Session {
             .is_some_and(|standing| standing.gift == *gift && is_for(standing.files, picture))
     }
 
-    /// The status line's part, in yellow: the picture of `window` is shown through a profile an
-    /// extension gave, and in place of which.
-    pub fn simulation_status(&self, window: WindowId) -> Option<Text> {
+    /// The status line's part on the simulation profile of `window`: one an extension gave, and in
+    /// place of which, or the built-in one, and why where the file's is left out.
+    pub fn simulation_status(&self, window: WindowId) -> Option<SimulationStatus> {
         let id = self.views.get(&window)?.document?;
-        let Some(PictureProfile::Given { name, file, .. }) = self.picture_profile(id) else {
+        let open = self.documents.get(&id)?;
+        status_of(&open.picture, open.own_pdf())
+    }
+
+    /// The strip over the page of `window`: its document is seen through a profile that is not the
+    /// file's, and its colors may no longer match by it. On the tab Differences it is that of its second
+    /// file. None once the person closed it; nor where two files blink, for it would come and go with
+    /// them.
+    pub fn profile_strip(&self, window: WindowId) -> Option<ProfileStrip> {
+        let view = self.views.get(&self.compared_file(window))?;
+        if view.strip_closed || self.blinking(window).is_some() {
             return None;
-        };
-        let id = match **file {
-            PictureProfile::Own { .. } => "status-simulation",
-            _ => "status-simulation-built-in",
-        };
-        let name = crate::remarks::named(name).unwrap_or_default();
-        Some(Text::Message {
-            key: TextKey::message(id),
-            args: vec![("profile", name)],
+        }
+        Some(ProfileStrip {
+            text: self.documents.get(&view.document?)?.foreign.clone()?,
+            returns: self.has_foreign_profile(window),
         })
+    }
+
+    /// Closes that strip of `window` until another profile is in force there, or a file is opened.
+    pub fn close_profile_strip(&mut self, window: WindowId) {
+        let file = self.compared_file(window);
+        if let Some(view) = self.views.get_mut(&file) {
+            view.strip_closed = true;
+        }
+    }
+
+    /// Whether [`SIMULATION_OWN`] has a profile to take back in `window`: one is in force for its
+    /// document, and none is being read, which would come after it and undo it.
+    pub(super) fn has_foreign_profile(&self, window: WindowId) -> bool {
+        let file = self.compared_file(window);
+        let reads = |of| self.gifts.contains_key(&GiftFor::Window(of));
+        let picture = || self.picture_profile(self.views.get(&file)?.document?);
+        !reads(window) && !reads(file) && matches!(picture(), Some(PictureProfile::Given { .. }))
+    }
+
+    /// The person takes back the profile given for the document of `window`, whoever gave it; the one
+    /// given for the files opened stands.
+    fn see_as_own(&mut self, window: WindowId) {
+        if self.has_foreign_profile(window) {
+            self.put_in_force(self.compared_file(window), None);
+        }
     }
 
     /// Whether a gift of `by` is being read for `window`.
@@ -416,15 +587,11 @@ impl Session {
         open.see_through(gift.as_ref());
         let output = output_key(&open.document);
         log_in_force(window, by, &open.document);
-        // The warnings name the profile, the same bytes by another name too.
-        if let Some(InfoState::Ready(info)) = self.info.get(&id) {
-            open.warn_of_colors(info);
-        }
         if view.output == output {
-            self.with_view(window, |view| view.given = gift);
+            self.with_view(window, |view| view.gets(gift));
         } else {
             self.draw_anew(window, |view| {
-                view.given = gift;
+                view.gets(gift);
                 view.output = output;
                 // Kept by the inks' names alone.
                 view.swatches.clear();
@@ -433,6 +600,8 @@ impl Session {
             self.let_pictures_go(id);
             self.ask_information(id);
         }
+        // They name the profile, the same bytes by another name too, whatever is known of the file.
+        self.warn_of_colors(id);
         self.hear_profiles(true);
         self.tell_guests(window, |window| wire::Request::Simulation { window });
     }
@@ -449,6 +618,28 @@ impl Session {
         self.let_store_go(codes);
         self.drop_and_reclaim(small, true);
     }
+}
+
+struct Own;
+
+impl Command for Own {
+    type Settings = NoSettings;
+    type Output = NoOutput;
+
+    fn spec(&self) -> Spec {
+        Spec::new(SIMULATION_OWN).mcp()
+    }
+
+    fn run(&self, cx: &mut RunContext<'_>, _: NoSettings) -> Result<NoOutput, Error> {
+        if let Some(window) = cx.window() {
+            cx.session().see_as_own(window);
+        }
+        Ok(NoOutput {})
+    }
+}
+
+pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
+    r.command(Own)
 }
 
 /// The log's line of the profile the document of `window` is seen through from now on, given or

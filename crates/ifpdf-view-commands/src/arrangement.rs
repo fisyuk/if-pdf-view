@@ -10,13 +10,20 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub(crate) use ifpdf_program::kept::{CHECKS_UNASKED, COLUMN_WIDE, Kept, clamp, language_default};
+pub use ifpdf_program::kept::{
+    COLUMN_WIDTH, DRAWER_WIDTH, HELP_TEXT, HELP_TEXT_STEPS, HelpTextStep, NamedLayout, PanelLayout,
+    SIDE_WIDTH, SectionState,
+};
+pub use ifpdf_program::{LANGUAGES, TOOL_PICK};
+
 use crate::Error;
 use crate::extension::{Holding, PanelSpec, Registrar};
 use crate::gauge;
-use crate::keys::{Chord, Key, Mods};
 use crate::registry::{Command, CommandId, MenuId, MenuPlace, NoOutput, Spec};
 use crate::session::curve::StoredCurve;
 use crate::session::deeper::{DEEPER_TIMES, Reticle};
+use crate::session::differences::ComparisonPpi;
 use crate::session::objects::ObjectsView;
 use crate::session::repeat::RepeatBox;
 use crate::session::settings::{
@@ -25,7 +32,6 @@ use crate::session::settings::{
 use crate::session::{RunContext, Session, WindowId, curve, quality};
 use crate::units::Units;
 
-pub const TOOL_PICK: CommandId = CommandId::new("tool.pick");
 pub const PAGE_GO: CommandId = CommandId::new("view.page.go");
 pub const WINDOW_TOOLBAR: CommandId = CommandId::new("window.toolbar");
 pub const WINDOW_COMPARISON_BAR: CommandId = CommandId::new("window.comparison.bar");
@@ -59,176 +65,18 @@ pub const HELP_TEXT_SIZE: CommandId = CommandId::new("help.text.size");
 
 /// The version of the stored form.
 const VERSION: u32 = 1;
-/// The drawer's width: default, least, most; logical pixels.
-pub const DRAWER_WIDTH: [f64; 3] = [240.0, 160.0, 480.0];
-/// The width of the column the drawers of an arrangement with a panel to work in stand in: default,
-/// least, most; logical pixels.
-pub const COLUMN_WIDTH: [f64; 3] = [240.0, 160.0, 640.0];
-/// Its first width where a panel in it is read in a wide column.
-pub(crate) const COLUMN_WIDE: f64 = 360.0;
-/// The side panel's width: default, least, most; logical pixels.
-pub const SIDE_WIDTH: [f64; 3] = [280.0, 200.0, 480.0];
 /// The width of a page's picture in Pages: default, least, most; logical pixels.
 /// In the drawer's default width with its bar the first gives
 /// two in a row, the least three, the most one.
 pub const THUMBNAIL_SIZE: [f64; 3] = [96.0, 48.0, 202.0];
-/// The size of the Help window's text: default, least, most; percent.
-pub const HELP_TEXT: [u32; 3] = [100, 100, 200];
-/// The sizes the Help window's buttons and keys go through; percent.
-pub const HELP_TEXT_STEPS: [u32; 6] = [100, 110, 125, 150, 175, 200];
-
-/// What a button or a key of the Help window does to its text's size.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HelpTextStep {
-    Larger,
-    Smaller,
-    /// Back to the default.
-    Usual,
-}
-
-impl HelpTextStep {
-    pub const ALL: [HelpTextStep; 3] = [
-        HelpTextStep::Larger,
-        HelpTextStep::Smaller,
-        HelpTextStep::Usual,
-    ];
-
-    /// The keys that do it in the Help window, the shown one first. The registry binds them to the
-    /// page's zoom, so no command of the help can have them.
-    pub const fn chords(self) -> &'static [Chord] {
-        const fn primary(key: Key) -> Chord {
-            Chord::new(Mods::PRIMARY, key)
-        }
-        match self {
-            // With Shift it is the + of a US keyboard; so the - too, for the two are a pair.
-            HelpTextStep::Larger => {
-                const {
-                    &[
-                        primary(Key::Equal),
-                        Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::Equal),
-                    ]
-                }
-            }
-            HelpTextStep::Smaller => {
-                const {
-                    &[
-                        primary(Key::Minus),
-                        Chord::new(Mods::PRIMARY.with(Mods::SHIFT), Key::Minus),
-                    ]
-                }
-            }
-            HelpTextStep::Usual => const { &[primary(Key::Digit0)] },
-        }
-    }
-
-    /// What `chord` does, if it is one of theirs.
-    pub fn of(chord: Chord) -> Option<HelpTextStep> {
-        (HelpTextStep::ALL.into_iter()).find(|step| step.chords().contains(&chord))
-    }
-
-    /// The size after it from `percent`: the next of [`HELP_TEXT_STEPS`], `percent` itself at an end.
-    pub fn from(self, percent: u32) -> u32 {
-        let mut steps = HELP_TEXT_STEPS.into_iter();
-        let next = match self {
-            HelpTextStep::Larger => steps.find(|step| *step > percent),
-            HelpTextStep::Smaller => steps.rfind(|step| *step < percent),
-            HelpTextStep::Usual => Some(HELP_TEXT[0]),
-        };
-        next.unwrap_or(percent)
-    }
-}
-
-/// A section of the side panel in the user's order; or the entry of a drawer with a full mode,
-/// for its `full` alone: no section.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SectionState {
-    pub id: String,
-    pub open: bool,
-    pub folded: bool,
-
-
-    #[serde(default)]
-    pub full: bool,
-}
-
-impl SectionState {
-    fn new(id: &str) -> SectionState {
-        SectionState {
-            id: id.to_string(),
-            open: true,
-            folded: false,
-            full: false,
-        }
-    }
-}
-
-/// How the panels of a window stand: what an arrangement by name has apart from the usual one.
-/// Whether a panel is seen, whatever its form, says
-/// [`Session::in_sight`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PanelLayout {
-    /// The side panel is shown.
-    pub side: bool,
-    /// The panel id of the drawer opened last. Which one stands says [`Session::open_drawer`].
-    pub drawer: Option<String>,
-    /// Logical pixels; of the one that stands, [`Session::drawer_width`].
-    pub drawer_width: f64,
-    pub side_width: f64,
-    /// The user's order of the sections; an id no longer registered stays, not shown, and so
-    /// does the entry of a drawer with a full mode.
-    pub sections: Vec<SectionState>,
-}
-
-/// An arrangement by name as a person left it, apart from the usual one.
-///
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct NamedLayout {
-    #[serde(flatten)]
-    pub layout: PanelLayout,
-    /// The width the person gave the column ([`COLUMN_WIDTH`]), apart from that of a drawer at the
-    /// left, which every entry has.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub column_width: Option<f64>,
-    /// What the person showed (`true`) or hid against the declaration, drawers and sections alike: a
-    /// newer declaration rules over all the rest.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub chosen: BTreeMap<String, bool>,
-}
-
-/// The arrangements by name, each read alone: one that is no layout is dropped.
-fn read_arrangements<'de, D: serde::Deserializer<'de>>(
-    from: D,
-) -> Result<BTreeMap<String, NamedLayout>, D::Error> {
-    let value: Value = Deserialize::deserialize(from)?;
-    let Value::Object(entries) = value else {
-        return Ok(BTreeMap::new());
-    };
-    let read = |(id, value): (String, Value)| match serde_json::from_value(value) {
-        Ok(entry) => Some((id, entry)),
-        Err(error) => {
-            tracing::warn!(arrangement = %id, %error, "a stored arrangement is no layout: dropped alone");
-            None
-        }
-    };
-    Ok(entries.into_iter().filter_map(read).collect())
-}
 
 /// The arrangement of a window's frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Arrangement {
-    pub version: u32,
-    pub toolbar: bool,
-    /// The usual layout of the panels; its keys stand at the top level of the stored form.
+    /// What every program keeps; its fields are read and written as the arrangement's own.
+    #[doc(hidden)]
     #[serde(flatten)]
-    pub layout: PanelLayout,
-    /// The layouts a person changed in the arrangements of the extensions, by their ids; one nobody
-    /// changed is as its extension declares it and has no entry.
-    #[serde(
-        default,
-        deserialize_with = "read_arrangements",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
-    pub arrangements: BTreeMap<String, NamedLayout>,
+    pub kept: Kept,
     /// The ink meter's measurement resolution in ppi, one for the application: 72–1200;
     /// absent, 300. The stored key keeps its name `meter_dpi`: the arrangement is a file on the
     /// user's disk, and a key renamed would reset a saved value. Stored only while not the
@@ -245,13 +93,6 @@ pub struct Arrangement {
     /// written again.
     #[serde(default = "coverage_limit_default", skip_serializing)]
     pub coverage_limit: u32,
-    /// The setting "Keep Timing Logs of Files", one for the
-    /// application: absent in the older stored forms, read as on.
-    #[serde(
-        default = "keep_logs_default",
-        skip_serializing_if = "is_keep_logs_default"
-    )]
-    pub keep_logs: bool,
     /// The setting of edge smoothing for new windows, one
     /// for the application: on or off; absent, on.
     #[serde(
@@ -279,12 +120,6 @@ pub struct Arrangement {
         skip_serializing_if = "is_line_weight_default"
     )]
     pub line_weight: u32,
-    /// The interface's language, `en` or `ru`; absent or another value, `en`.
-    #[serde(
-        default = "language_default",
-        skip_serializing_if = "is_language_default"
-    )]
-    pub language: String,
     /// The view of Objects: `structure` or `imposition`; absent or another
     /// value, `structure`. Stored only while it is not that.
     #[serde(
@@ -292,11 +127,6 @@ pub struct Arrangement {
         skip_serializing_if = "is_objects_view_default"
     )]
     pub objects_view: String,
-    /// Whether the program looks for a new version of itself:
-    /// `ask`, `auto` or `manual`; absent or another value, `ask`: the person was not asked yet.
-    /// Stored only while it is not the default.
-    #[serde(default = "checks_default", skip_serializing_if = "is_checks_default")]
-    pub checks: String,
     /// The Memory Cache in MiB: one of [`TILE_MEMORY_MIB`], 0
     /// for Unlimited, as chosen also where the machine offers less (`settings::memory_choice`);
     /// else [`NO_TILE_MEMORY`], which is not stored.
@@ -312,6 +142,13 @@ pub struct Arrangement {
         skip_serializing_if = "is_blink_every_default"
     )]
     pub blink_every: u32,
+    /// Whether a point linked files are aligned by snaps to a line, a corner or a page box near it;
+    /// absent, yes. Stored only while it does not.
+    #[serde(
+        default = "points_snap_default",
+        skip_serializing_if = "is_points_snap_default"
+    )]
+    pub points_snap: bool,
     /// How much the artwork is faded around the marks of a comparison, in percent; absent,
     /// 85. Stored only while it is not that.
     #[serde(
@@ -319,6 +156,11 @@ pub struct Arrangement {
         skip_serializing_if = "is_differences_fading_default"
     )]
     pub differences_fading: u32,
+    /// The setting Comparison Resolution: 0 for Auto, else the pixels per
+    /// inch two files are compared at, 150, 300, 600 or 1200; absent or another value, Auto. Stored
+    /// only while it is not Auto.
+    #[serde(default, skip_serializing_if = "is_differences_ppi_default")]
+    pub differences_ppi: u32,
     /// Whether the comparison bar is shown while the tab shown is linked with another of its window,
     /// one for all windows; absent, on.
     #[serde(
@@ -608,13 +450,6 @@ pub struct Arrangement {
         skip_serializing_if = "is_thumbnail_size_default"
     )]
     pub thumbnail_size: f64,
-    /// The size of the Help window's text, percent ([`HELP_TEXT`]); absent, the default. Stored only
-    /// while not the default.
-    #[serde(
-        default = "help_text_default",
-        skip_serializing_if = "is_help_text_default"
-    )]
-    pub help_text: u32,
     /// The greatest distance between any two inks in Simulate Misregistration, in micrometers:
     /// at most 10000; out of range or absent, 200.
     ///
@@ -762,25 +597,6 @@ pub struct Arrangement {
     /// written again.
     #[serde(default = "barcode_popups_default", skip_serializing)]
     pub barcode_popups: bool,
-    /// Each extension's own settings, JSON under its id, at most [`crate::guest::SETTINGS_MAX`]
-    /// bytes, written by its query of saving. Reset Layout
-    /// keeps them. Stored only while there are any.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extension_settings: BTreeMap<String, serde_json::Value>,
-    /// The extensions switched off, by id: each on by default, so only an off one is kept.
-    /// Reset Layout keeps them. Stored only while there are any.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub extensions: BTreeMap<String, bool>,
-    /// The chosen set of keyboard shortcuts, by its id; absent, or
-    /// one that names no set, Standard. The two are kept as they were read, whatever this build
-    /// does not know in them, and read piece by piece ([`crate::Session::key_sets`]). Reset Layout
-    /// keeps them. Stored only while there are any.
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub key_set: Value,
-    /// The person's own sets, each with its id, its name and its entries in the order they were
-    /// made: a row and its keys.
-    #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub key_sets: Value,
     /// The form stores only choices for `piece`, `around` and `rest_order`: absent in
     /// the older stored forms, whose `off` and `auto` may be the defaults before 2026-12-16
     /// ([`Arrangement::from_json`] drops them once). A mark and not a new `version`: a build
@@ -801,14 +617,26 @@ pub struct Arrangement {
     pub modes_parted: bool,
 }
 
+impl std::ops::Deref for Arrangement {
+    type Target = Kept;
+
+    fn deref(&self) -> &Kept {
+        &self.kept
+    }
+}
+
+impl std::ops::DerefMut for Arrangement {
+    fn deref_mut(&mut self) -> &mut Kept {
+        &mut self.kept
+    }
+}
+
 /// The Piece Size values: Auto (0), then the sides.
 pub const PIECE_SIZES: [u32; 4] = [0, 256, 512, 1024];
 /// The Line Weight in Drawings values: Auto (0), then pixels of the display.
 pub const LINE_WEIGHTS: [u32; 7] = [0, 1, 2, 3, 4, 6, 8];
 /// The one of them that holds until another is chosen.
 const LINE_WEIGHT: u32 = 0;
-/// The interface's languages.
-pub const LANGUAGES: [&str; 2] = ["en", "ru"];
 /// The Memory Cache values in MiB, Unlimited (0) last: half of
 /// the machine's memory. A machine offers a part of them (`settings::memory_offered`).
 pub const TILE_MEMORY_MIB: [u32; 7] = [512, 1024, 2048, 4096, 8192, 16384, 0];
@@ -864,6 +692,14 @@ fn is_blink_every_default(every: &u32) -> bool {
     *every == blink_every_default()
 }
 
+fn points_snap_default() -> bool {
+    true
+}
+
+fn is_points_snap_default(on: &bool) -> bool {
+    *on == points_snap_default()
+}
+
 fn differences_fading_default() -> u32 {
     85
 }
@@ -878,6 +714,10 @@ fn is_tile_memory_default(mib: &u32) -> bool {
 
 fn is_tile_disk_default(gib: &u32) -> bool {
     *gib == tile_disk_default()
+}
+
+fn is_differences_ppi_default(ppi: &u32) -> bool {
+    *ppi == 0
 }
 
 fn is_piece_default(piece: &u32) -> bool {
@@ -902,10 +742,6 @@ fn is_guard_default(on: &bool) -> bool {
 
 fn is_thumbnail_size_default(size: &f64) -> bool {
     *size == thumbnail_size_default()
-}
-
-fn is_help_text_default(percent: &u32) -> bool {
-    *percent == help_text_default()
 }
 
 fn is_around_default(around: &String) -> bool {
@@ -938,14 +774,6 @@ fn is_process_default(on: &bool) -> bool {
 
 fn is_free_on_close_default(on: &bool) -> bool {
     *on == free_on_close_default()
-}
-
-fn is_keep_logs_default(on: &bool) -> bool {
-    *on == keep_logs_default()
-}
-
-fn is_language_default(language: &String) -> bool {
-    *language == language_default()
 }
 
 fn is_tile_disk_place_default(place: &String) -> bool {
@@ -1276,10 +1104,6 @@ fn thumbnail_size_default() -> f64 {
     THUMBNAIL_SIZE[0]
 }
 
-fn help_text_default() -> u32 {
-    HELP_TEXT[0]
-}
-
 fn around_default() -> String {
     crate::Around::default().name().to_string()
 }
@@ -1328,28 +1152,12 @@ fn is_objects_view_default(view: &String) -> bool {
     *view == objects_view_default()
 }
 
-fn checks_default() -> String {
-    crate::updates::Checks::Ask.name().to_string()
-}
-
-fn is_checks_default(checks: &String) -> bool {
-    *checks == checks_default()
-}
-
-fn language_default() -> String {
-    LANGUAGES[0].to_string()
-}
-
 fn tile_memory_default() -> u32 {
     NO_TILE_MEMORY
 }
 
 fn tile_disk_default() -> u32 {
     4
-}
-
-fn keep_logs_default() -> bool {
-    true
 }
 
 fn smoothing_default() -> bool {
@@ -1368,74 +1176,6 @@ fn coverage_limit_default() -> u32 {
     ifpdf_view_qc::LIMIT[0]
 }
 
-/// A width clamped to `[least, most]`; a width that is not a number is the default.
-pub(crate) fn clamp(width: f64, [default, least, most]: [f64; 3]) -> f64 {
-    if width.is_finite() {
-        width.clamp(least, most)
-    } else {
-        default
-    }
-}
-
-impl PanelLayout {
-    /// The side panel shown, no drawer open, the default widths, every side panel open and unfolded
-    /// in registration order.
-    pub fn defaults(panels: &[PanelSpec]) -> PanelLayout {
-        PanelLayout {
-            side: true,
-            drawer: None,
-            drawer_width: DRAWER_WIDTH[0],
-            side_width: SIDE_WIDTH[0],
-            sections: Vec::new(),
-        }
-        .merge(panels)
-    }
-
-    /// A stored layout against today's panels: an id no longer registered stays where it
-    /// was; a side panel missing comes open and unfolded before the first listed side panel
-    /// registered after it, with none to the end; a drawer with a full mode has an entry too, a
-    /// missing one at the end; an open drawer that is not a registered drawer closes;
-    /// the widths are clamped.
-    pub(crate) fn merge(mut self, panels: &[PanelSpec]) -> PanelLayout {
-        let mut seen: Vec<String> = Vec::new();
-        self.sections.retain(|section| {
-            let first = !seen.contains(&section.id);
-            seen.push(section.id.clone());
-            first
-        });
-        let sides: Vec<&PanelSpec> = panels.iter().filter(|spec| spec.is_side()).collect();
-        for (index, spec) in sides.iter().enumerate() {
-            if self.section(spec.id).is_none() {
-                let after = sides.get(index + 1..).unwrap_or_default();
-                let before = (self.sections.iter())
-                    .position(|section| after.iter().any(|next| next.id == section.id));
-                let at = before.unwrap_or(self.sections.len());
-                self.sections.insert(at, SectionState::new(spec.id));
-            }
-        }
-        for spec in panels {
-            if spec.is_drawer() && spec.full_mode && self.section(spec.id).is_none() {
-                self.sections.push(SectionState::new(spec.id));
-            }
-        }
-        if self
-            .drawer
-            .as_deref()
-            .is_some_and(|id| !panels.iter().any(|p| p.is_drawer() && p.id == id))
-        {
-            self.drawer = None;
-        }
-        self.drawer_width = clamp(self.drawer_width, DRAWER_WIDTH);
-        self.side_width = clamp(self.side_width, SIDE_WIDTH);
-        self
-    }
-
-    /// The state of the section `id`.
-    pub fn section(&self, id: &str) -> Option<&SectionState> {
-        self.sections.iter().find(|section| section.id == id)
-    }
-}
-
 
 
 #[derive(Default, Deserialize)]
@@ -1449,23 +1189,19 @@ impl Arrangement {
     /// The toolbar shown, the panels by [`PanelLayout::defaults`], every setting its default.
     pub fn defaults(panels: &[PanelSpec]) -> Arrangement {
         Arrangement {
-            version: VERSION,
-            toolbar: true,
-            layout: PanelLayout::defaults(panels),
-            arrangements: BTreeMap::new(),
+            kept: Kept::defaults(VERSION, panels),
             meter_ppi: meter_ppi_default(),
             coverage_limit: coverage_limit_default(),
-            keep_logs: keep_logs_default(),
             smoothing: smoothing_default(),
             smoothing_grid: smoothing_grid_default(),
             piece: 0,
             line_weight: line_weight_default(),
-            language: language_default(),
             objects_view: objects_view_default(),
-            checks: checks_default(),
             tile_memory_mib: tile_memory_default(),
             blink_every: blink_every_default(),
+            points_snap: points_snap_default(),
             differences_fading: differences_fading_default(),
+            differences_ppi: 0,
             comparison_bar: comparison_bar_default(),
             tile_disk_gib: tile_disk_default(),
             tile_disk_place: tile_disk_place_default(),
@@ -1514,7 +1250,6 @@ impl Arrangement {
             deeper_map: deeper_map_default(),
             guard: guard_default(),
             thumbnail_size: thumbnail_size_default(),
-            help_text: help_text_default(),
             misregistration: misregistration_default(),
             repeat_by: repeat_by_default(),
             seam_lines: seam_lines_default(),
@@ -1541,10 +1276,6 @@ impl Arrangement {
             files_outside: files_outside_default(),
             file_changed: file_changed_default(),
             barcode_popups: barcode_popups_default(),
-            extension_settings: BTreeMap::new(),
-            extensions: BTreeMap::new(),
-            key_set: Value::Null,
-            key_sets: Value::Null,
             choices_only: true,
             choices_only_all: true,
             modes_parted: true,
@@ -1555,10 +1286,8 @@ impl Arrangement {
     /// A stored arrangement against today's panels: the usual layout by the merge of its own, every
     /// setting held to its bounds. The arrangements by name are the session's to bring to the panels.
     pub fn merge(mut self, panels: &[PanelSpec]) -> Arrangement {
-        self.layout = self.layout.merge(panels);
+        self.kept = self.kept.merge(panels);
         self.thumbnail_size = clamp(self.thumbnail_size, THUMBNAIL_SIZE);
-        let [_, least, most] = HELP_TEXT;
-        self.help_text = self.help_text.clamp(least, most);
         let [_, least, most] = ifpdf_view_qc::METER_PPI;
         self.meter_ppi = self.meter_ppi.clamp(least, most);
         let [_, least, most] = ifpdf_view_qc::LIMIT;
@@ -1668,6 +1397,7 @@ impl Arrangement {
             self.tile_memory_mib = tile_memory_default();
         }
         self.differences_fading = quality::clamp_fading(i64::from(self.differences_fading));
+        self.differences_ppi = ComparisonPpi::of(self.differences_ppi).ppi();
         if !BLINK_EVERY.contains(&self.blink_every) {
             self.blink_every = blink_every_default();
         }
@@ -1682,6 +1412,7 @@ impl Arrangement {
     /// The stored form: JSON, the fields in the struct's order; the values that have a default
     /// only while not the default: `language`, `keep_logs`, `debug_panel`, the meter's ppi, the
     /// coverage limit, smoothing and its grid, the two cache bounds, the disk cache's place, `piece`,
+    /// `differences_ppi`,
     /// `line_weight`, `around`, `rest_order`, Highlight Break's three, Total ink coverage's two,
     /// Highlight Overprints' four, the Size Gauge's three, the deeper zoom's four, the unit of
     /// lengths, `overlay`, `process`, `checks` and `objects_view`.
@@ -1789,7 +1520,7 @@ pub fn visible_sections<'p>(
                 .find(|spec| spec.is_side() && spec.id == section.id)
                 .copied()
         })
-        .filter(|spec| spec.holds(holding))
+        .filter(|spec| holding.shows(spec))
         .collect()
 }
 
@@ -2002,7 +1733,7 @@ impl Session {
             .iter()
             .find(|panel| panel.id == id && panel.in_structure());
         if let Some(panel) = inside {
-            return panel.holds(holding)
+            return holding.shows(panel)
                 && !self.is_differences(window)
                 && self.objects_view(window) == ObjectsView::Structure
                 && self.in_sight(window, crate::panels::OBJECTS);
@@ -2035,14 +1766,18 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         },
     })?;
     r.command(OnWindow::<ShownSettings> {
-        spec: Spec::new(WINDOW_TOOLBAR).menu(window(1, 0)),
+        spec: Spec::new(WINDOW_TOOLBAR)
+            .menu(window(1, 0))
+            .in_view_on_mac(),
         act: |s, w, settings| {
             s.arrange_toolbar(w, settings.shown);
             Ok(())
         },
     })?;
     r.command(OnWindow::<ShownSettings> {
-        spec: Spec::new(WINDOW_COMPARISON_BAR).menu(window(1, 1)),
+        spec: Spec::new(WINDOW_COMPARISON_BAR)
+            .menu(window(1, 1))
+            .in_view_on_mac(),
         act: |s, _, settings| {
             let mut shown = s.comparison_bar();
             flip(&mut shown, settings.shown);
@@ -2051,7 +1786,7 @@ pub(crate) fn register(r: &mut Registrar) -> Result<(), Error> {
         },
     })?;
     r.command(OnWindow::<ShownSettings> {
-        spec: Spec::new(WINDOW_SIDE).menu(window(1, 2)),
+        spec: Spec::new(WINDOW_SIDE).menu(window(1, 2)).in_view_on_mac(),
         act: |s, w, settings| {
             s.arrange(w, |a, _| {
                 flip(&mut a.side, settings.shown);
@@ -2226,41 +1961,12 @@ mod tests {
 
     use serde_json::{Value, json};
 
-    use super::{Arrangement, HelpTextStep, PanelLayout};
+    use super::{Arrangement, Kept, PanelLayout};
     use crate::jobs::Jobs;
-    use crate::keys::{Chord, Key, Mods};
     use crate::methods::{KeptMethod, MethodKind, Methods};
     use crate::{
         Around, Registrar, RestOrder, RunContext, Session, StoredCurve, Units, ViewExtension,
     };
-
-    /// a step from a size, at both ends and between two steps, and back to the usual one.
-    #[test]
-    fn the_steps_of_the_help_text() {
-        let through = |step: HelpTextStep, first: u32| -> Vec<u32> {
-            let next = |percent: &u32| Some(step.from(*percent)).filter(|next| next != percent);
-            std::iter::successors(Some(first), next).collect()
-        };
-        assert_eq!(
-            through(HelpTextStep::Larger, 100),
-            [100, 110, 125, 150, 175, 200]
-        );
-        assert_eq!(
-            through(HelpTextStep::Smaller, 200),
-            [200, 175, 150, 125, 110, 100]
-        );
-        assert_eq!(HelpTextStep::Larger.from(130), 150);
-        assert_eq!(HelpTextStep::Smaller.from(130), 125);
-        assert_eq!(
-            [100, 130, 200].map(|p| HelpTextStep::Usual.from(p)),
-            [100; 3]
-        );
-        // The + of a US keyboard and the - beside it, both with Shift.
-        let with_shift = [Key::Equal, Key::Minus]
-            .map(|key| HelpTextStep::of(Chord::new(Mods::PRIMARY.with(Mods::SHIFT), key)));
-        let steps = [HelpTextStep::Larger, HelpTextStep::Smaller];
-        assert_eq!(with_shift, steps.map(Some));
-    }
 
     /// each stored pair of the two former settings is carried into the two of now, once: the
     /// form written after has none of them, and a choice made later stays. Defect: a person's New
@@ -2325,7 +2031,9 @@ mod tests {
             "debug_panel",
             "tile_memory_mib",
             "blink_every",
+            "points_snap",
             "differences_fading",
+            "differences_ppi",
             "tile_disk_gib",
             "coverage_limit",
             "wheel",
@@ -2345,9 +2053,10 @@ mod tests {
                 a.tile_disk_gib,
                 a.debug_panel,
                 a.line_weight,
+                a.differences_ppi,
             )
         };
-        let defaults = (0, "en".to_string(), super::NO_TILE_MEMORY, 4, false, 0);
+        let defaults = (0, "en".to_string(), super::NO_TILE_MEMORY, 4, false, 0, 0);
         fn breaks(a: &Arrangement) -> (u32, &str, u32) {
             (a.minimum_dot, &a.break_color, a.break_fading)
         }
@@ -2472,6 +2181,7 @@ mod tests {
         // (b)
         let object = stored.as_object_mut().unwrap();
         object.insert("piece".into(), json!(300));
+        object.insert("differences_ppi".into(), json!(450));
         object.insert("line_weight".into(), json!(5));
         object.insert("language".into(), json!("de"));
         object.insert("tile_memory_mib".into(), json!(3000));
@@ -2673,6 +2383,7 @@ mod tests {
             ("log.keep", json!({ "on": false })),
             ("app.smoothing", json!({ "mode": "4x4" })),
             ("app.piece", json!({ "size": "512" })),
+            ("differences.ppi", json!({ "ppi": "600" })),
             ("app.lineweight", json!({ "width": "3" })),
             ("app.language", json!({ "language": "ru" })),
             ("app.cache.memory", json!({ "mib": 2048 })),
@@ -2797,7 +2508,10 @@ mod tests {
         assert_eq!(entry(beside), entry(frame), "every frame's");
         assert_eq!(frame.methods, library, "kept by Reset Layout");
         assert_eq!(beside.methods, library, "every frame's");
-        assert_eq!(settings(frame), (512, "ru".to_string(), 2048, 16, true, 3));
+        assert_eq!(
+            settings(frame),
+            (512, "ru".to_string(), 2048, 16, true, 3, 600)
+        );
         let sizes = [frame, beside].map(|a| a.thumbnail_size);
         assert_eq!(sizes, [48.0; 2], "every frame's, kept by Reset Layout");
         let sizes = [frame, beside].map(|a| a.help_text);
@@ -2959,6 +2673,7 @@ mod tests {
             let stored: Value = serde_json::from_str(&text).unwrap();
             let keys = [
                 "piece",
+                "differences_ppi",
                 "line_weight",
                 "around",
                 "rest_order",
@@ -3043,6 +2758,12 @@ mod tests {
                 json!({ "size": "512" }),
                 json!({ "size": "auto" }),
                 ("piece", json!(512)),
+            ),
+            (
+                "differences.ppi",
+                json!({ "ppi": "1200" }),
+                json!({ "ppi": "auto" }),
+                ("differences_ppi", json!(1200)),
             ),
             (
                 "app.lineweight",
@@ -3478,11 +3199,14 @@ mod tests {
             piece: 256,
             around: around.into(),
             rest_order: order.into(),
-            layout: PanelLayout {
-                side_width: 333.0,
-                ..PanelLayout::defaults(&[])
+            kept: Kept {
+                layout: PanelLayout {
+                    side_width: 333.0,
+                    ..PanelLayout::defaults(&[])
+                },
+                language: "ru".into(),
+                ..Arrangement::defaults(&[]).kept
             },
-            language: "ru".into(),
             ..Arrangement::defaults(&[])
         };
         assert_eq!(read(&older("off", "auto")), expected("half", "sharp"));

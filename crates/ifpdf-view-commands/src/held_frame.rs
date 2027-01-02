@@ -13,7 +13,7 @@ use ifpdf_view_drawing::{DrawError, Drawn, Region, TILE_SIDE};
 use ifpdf_view_extension as wire;
 
 use super::barcodes::{BLOCK, Lit, User, bound, tiles_around};
-use super::meter::shown_rect;
+use super::meter::upright_rect;
 use super::places::Brought;
 use super::quality::key;
 use super::schedule::{census_spots, plates_at, plates_request};
@@ -390,12 +390,13 @@ impl Session {
         let Some(view) = self.views.get(&window) else {
             return Ok(());
         };
-        let (Some(document), Some([wide, high])) = (view.document, view.size) else {
+        // Of the upright page, whatever angle it is shown at: what is read is of the file.
+        let (Some(document), Some([wide, high])) = (view.document, view.upright) else {
             return Ok(());
         };
         let outside = || find.outside();
         let rect = view.cut_to_copy(rect).ok_or_else(outside)?;
-        let shown = shown_rect(view, rect).ok_or_else(outside)?;
+        let shown = upright_rect(view, rect).ok_or_else(outside)?;
         let [l, t, r, b] = view.home_rect(shown);
         let home = [l.max(0.0), t.max(0.0), r.min(wide), b.min(high)];
         if !(home.iter().all(|side| side.is_finite()) && home[0] < home[2] && home[1] < home[3]) {
@@ -403,7 +404,7 @@ impl Session {
         }
         // As dragged, cut to the page as its home is, in its copy.
         let [dx, dy] = [shown[0] - l, shown[1] - t];
-        let back = view.device().and_then(invert);
+        let back = view.page_device().and_then(invert);
         let rect = back.map_or(rect, |back| {
             let a = apply(back, [home[0] + dx, home[1] + dy]);
             let b = apply(back, [home[2] + dx, home[3] + dy]);
@@ -514,17 +515,17 @@ impl Session {
     /// When the loop wakes for a frame: "Reading…" shows [`READING`] after its
     /// start, and a guest that shows is asked for its tags once more then; a frame that waits for
     /// its window's picture is tried again when that picture may begin, at the end of the window's
-    /// rest.
-    pub(crate) fn frame_wakes(&self, now: Instant) -> Option<Instant> {
+    /// rest. Each where the last poll, at `polled`, came before it.
+    pub(crate) fn frame_wakes(&self, polled: Instant) -> Option<Instant> {
         let of = |window: &WindowId| {
             let view = self.views.get(window)?;
             let frame = view.held_frame.frame.as_ref()?;
             let shown = match frame.state {
                 // Its percent told again while "Reading…" shows. A guest that shows has no wake for
                 // it: the percent changes at a piece's end, where its tags are asked for anyway.
-                FrameState::Reading { since } if now >= since + READING => {
+                FrameState::Reading { since } if polled >= since + READING => {
                     let told = !frame.showing && frame.calls.percent().is_some();
-                    told.then_some(now + PERCENT_EVERY)
+                    told.then_some(polled + PERCENT_EVERY)
                 }
                 FrameState::Reading { since } => Some(since + READING),
                 _ => None,
@@ -532,7 +533,11 @@ impl Session {
             let due = frame.state.unanswered();
             let rest = view.moved.as_ref().map(|(_, at)| *at + self.rest);
             let rest = rest.filter(|_| due && !view.held_frame.in_flight);
-            shown.into_iter().chain(rest).filter(|at| *at > now).min()
+            shown
+                .into_iter()
+                .chain(rest)
+                .filter(|at| *at > polled)
+                .min()
         };
         let shown = (self.windows.iter()).filter(|window| !self.hidden(**window));
         shown.filter_map(of).min()

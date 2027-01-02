@@ -1732,7 +1732,16 @@ fn every_mark_color_is_one_swatch() {
         bench.run("check.pick", pick(id, true));
         seen(&bench, sections(&bench));
     }
-    let tools: Vec<&str> = bench.registrar.tools().map(|(_, spec)| spec.id).collect();
+    // Align by Points needs a second file linked with this one, and Rotate to Angle a page that is not
+    // repeated; the strips of both have no color.
+    let tools = bench.registrar.tools().map(|(_, spec)| spec.id);
+    let tools: Vec<&str> = tools
+        .filter(|id| {
+            ![crate::LINK_POINTS, crate::TURN_TO]
+                .map(|of| of.as_str())
+                .contains(id)
+        })
+        .collect();
     for id in tools {
         bench.run("tool.pick", json!({ "id": id }));
         let tool = bench.registrar.make_tool(id).expect("the tool");
@@ -2205,6 +2214,18 @@ fn the_check_comes_in_its_order() {
         bench.session.set_prepare(Prepare::Off);
         bench.drain(&stub);
     }
+}
+
+/// a rest over since the last poll wakes for the check.
+#[test]
+fn a_rest_over_since_the_last_poll_wakes_for_the_check() {
+    let (mut bench, stub, _strip, _folder) = strip_bench("rest-over-check");
+    bench.session.set_rest(Duration::from_secs(3600));
+    bench.run("coverage.measured", json!({ "on": true }));
+    bench.drain(&stub);
+    let begun = crate::Session::check_flying;
+    super::a_rest_unseen_wakes(&mut bench.session, &bench.jobs, begun);
+    bench.drain(&stub);
 }
 
 /// a pan, a zoom, a page change, an area read by the Inkspector and an opening in another window

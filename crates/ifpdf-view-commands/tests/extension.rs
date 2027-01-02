@@ -304,6 +304,8 @@ fn an_extension_registers_beside_view() {
             ("view.tape", "view.tape"),
             ("view.gauge", "view.gauge"),
             ("view.barcodes", "view.barcode"),
+            ("view", "view.link.points"),
+            ("view", "view.turn.to"),
             ("test", "test.pick")
         ]
     );

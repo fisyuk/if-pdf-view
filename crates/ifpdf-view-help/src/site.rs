@@ -46,7 +46,7 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 
-use ifpdf_view_commands::{Language, Offer, Platform, Registrar, Shortcuts};
+use ifpdf_view_commands::{Language, Offer, Platform, Registrar, standard_shortcuts};
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 
@@ -640,7 +640,7 @@ impl<'a> Site<'a> {
             let cx = Context {
                 registrar: self.registrar,
                 offer: self.offer,
-                keys: &Shortcuts::standard(self.registrar, self.offer, platform),
+                keys: &standard_shortcuts(self.registrar, self.offer, platform),
                 language: Language::new(language),
                 platform,
                 app: self.app,

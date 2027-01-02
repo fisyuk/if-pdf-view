@@ -62,8 +62,8 @@ impl Wait {
 
     /// After a poll of `session` that did not bring the state: [`Wait::check`], and a failure
     /// at once when this poll and the one before showed no job running and no wake armed.
-    /// Two polls, because `Session::wake_at` drops a wake that came due after the poll's
-    /// scheduling; the next poll starts that work.
+    /// Two polls, a margin: `Session::wake_at` names also a time that came after the poll's
+    /// scheduling.
     #[track_caller]
     pub(crate) fn polled(&mut self, session: &Session, what: impl Display) {
         self.check(&what);

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use ifpdf_view_document::Tilt;
 use ifpdf_view_document::testing::{
     REGISTER_ARM, REGISTER_CROSS, REGISTER_GROUND, REGISTER_INKS, REGISTER_PATCH, register_pdf,
 };
@@ -319,6 +320,7 @@ fn a_pan_ends_as_a_window_opened_there() {
             microns: 400,
             document: hash,
             seed: *seed,
+            tilt: Tilt::NONE,
         };
         apart.offset("Black", PPI)[0] < -8
     });

@@ -366,13 +366,13 @@ impl Session {
     }
 
     /// When the loop wakes for the check: at the session's rest while one is due or a whole page is
-    /// not in use, now where that rest came since [`Session::settle_check`] looked.
-    pub(crate) fn check_wake(&self, now: Instant) -> Option<Instant> {
+    /// not in use, past already where that rest came since the last poll, at `polled`.
+    pub(crate) fn check_wake(&self, polled: Instant) -> Option<Instant> {
         let rest = self.session_rest();
         if (self.coverage.pages.iter()).any(|page| page.whole.is_some() && !page.used) {
-            return Some(rest.map_or(now, |at| at.max(now)));
+            return Some(rest.map_or(polled, |at| at.max(polled)));
         }
-        rest.filter(|at| *at > now && (self.windows.iter()).any(|w| self.check_due(*w)))
+        rest.filter(|at| *at > polled && (self.windows.iter()).any(|w| self.check_due(*w)))
     }
 
     /// How far the check of a window's page is, by the picture shown: `None` with the setting off

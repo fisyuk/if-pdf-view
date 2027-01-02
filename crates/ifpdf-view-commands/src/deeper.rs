@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ifpdf_host::Cancel;
+use ifpdf_program::settings::Setting;
+use ifpdf_view_document::Tilt;
 use ifpdf_view_drawing::{
     Composite, DrawError, Region, TILE_SIDE, Tile, TileKey, ViewImage, in_memory, lacking_near,
     lookup, render_missing, tile_cells, tile_region,
@@ -24,7 +26,7 @@ use super::schedule::{
 };
 use super::timing::{CallLog, Value};
 use super::{Ask, Kind, PageSheet, RunContext, Running, Session, WindowId, draw_error, guarded};
-use crate::extension::{Content, PagePoint, Text};
+use crate::extension::{PagePoint, Text};
 use crate::jobs::{Job, JobError, JobResult, Jobs};
 use crate::registry::{Command, CommandId, Icon, NoOutput, Spec};
 use crate::units::Units;
@@ -81,8 +83,8 @@ impl Reticle {
     }
 }
 
-/// The sides of a page's raster at a ppi.
-type Sheet = ((DocumentId, usize, u32), (u32, u32));
+/// The sides of a page's raster at a ppi and an angle.
+type Sheet = ((DocumentId, usize, u32, Tilt), (u32, u32));
 
 /// A window's deeper zoom: the point it shows, none while there is no box, and the pictures around
 /// it. Nothing of it is the view's: the view's generation, need, state and status line never hear
@@ -281,32 +283,29 @@ impl Session {
         }
     }
 
-    /// The choice of the magnification in the Settings window, each its text and `app.deeper`.
-    pub(crate) fn deeper_options(&self) -> Content {
+    /// The setting of the magnification, each choice its text and `app.deeper`.
+    pub(crate) fn deeper_setting(&self) -> Setting {
         let option = |times: &u8| {
             let run = run(APP_DEEPER, json!({ "times": times }));
             (Text::Plain(format!("{times}×")), run)
         };
         let times: Vec<u8> = DEEPER_TIMES.into_iter().rev().collect();
-        Content::Choice {
-            label: key("settings-deeper"),
-            options: times.iter().map(option).collect(),
-            chosen: times.iter().position(|times| *times == self.start.deeper),
-        }
+        let options = times.iter().map(option).collect();
+        let chosen = times.iter().position(|times| *times == self.start.deeper);
+        Setting::one_of(APP_DEEPER, "settings-deeper", options, chosen).about("deeper-zoom-note")
     }
 
-    /// The choice of the reticle in the Settings window, each its text and `app.deeper.reticle`.
-    pub(crate) fn reticle_options(&self) -> Content {
+    /// The setting of the reticle, each choice its text and `app.deeper.reticle`.
+    pub(crate) fn reticle_setting(&self) -> Setting {
         let option = |reticle: &Reticle| {
             let run = run(APP_DEEPER_RETICLE, json!({ "reticle": reticle.name() }));
             (key(&format!("reticle-{}", reticle.name())), run)
         };
+        let options = Reticle::ALL.iter().map(option).collect();
         let chosen = Reticle::of(&self.start.deeper_reticle);
-        Content::Choice {
-            label: key("settings-reticle"),
-            options: Reticle::ALL.iter().map(option).collect(),
-            chosen: Reticle::ALL.iter().position(|reticle| *reticle == chosen),
-        }
+        let chosen = Reticle::ALL.iter().position(|reticle| *reticle == chosen);
+        Setting::one_of(APP_DEEPER_RETICLE, "settings-reticle", options, chosen)
+            .about("reticle-note")
     }
 
     /// How many times closer than the view the deeper zoom shows, as set.
@@ -382,10 +381,13 @@ impl Session {
         let open = self.documents.get(&id)?;
         let page = view.page;
         let ppi = ppi_of(view.level() * f64::from(times), view.lines);
-        let at = (id, page, ppi);
+        let at = (id, page, ppi, view.tilt);
         let sheet = match view.deeper.sheet {
             Some((of, sheet)) if of == at => sheet,
-            _ => guarded(|| self.render.raster(&open.document, page, ppi)).ok()?,
+            _ => {
+                let document = view.picture_document(&open.document);
+                guarded(|| self.render.raster(document, page, ppi)).ok()?
+            }
         };
         let field = view.field(sheet, ppi);
         let (side, middle) = view.deeper_side();
@@ -422,6 +424,7 @@ impl Session {
         let Some(open) = self.documents.get(id) else {
             return;
         };
+        let document = view.tilted.as_ref().unwrap_or(&open.document);
         let cells = need.cells();
         for (ceiling, full) in [(need.max_k, true), (1, false)] {
             let lacking: Vec<(u32, u32)> = (cells.iter().copied())
@@ -432,15 +435,9 @@ impl Session {
                 .collect();
             let of = (need.page, need.ppi);
             let drawn = &need.drawn;
-            let found = in_memory(
-                &self.cache,
-                &open.document,
-                of,
-                ceiling,
-                drawn,
-                &lacking,
-                |_| true,
-            );
+            let found = in_memory(&self.cache, document, of, ceiling, drawn, &lacking, |_| {
+                true
+            });
             for tile in found {
                 let cell = (tile.key.column, tile.key.row);
                 deeper.tiles.insert(cell, (tile, full));
@@ -477,7 +474,8 @@ impl Session {
                 .get(&place)
                 .is_some_and(|image| (image.region, image.k()) == (composite.region, composite.k));
             if !stands {
-                images.insert(place, Arc::new(ViewImage::of_cell(field, composite)));
+                let image = ViewImage::of_cell(field, composite).at(held.need.drawn.tilt);
+                images.insert(place, Arc::new(image));
                 changed = true;
             }
         }
@@ -549,12 +547,13 @@ impl Session {
             || self.deeper_work(window, Some(Instant::now())).is_some()
     }
 
-    /// When a box waiting for its point's rest alone may go on, after `now`.
-    pub(super) fn deeper_wakes(&self, now: Instant) -> Option<Instant> {
+    /// When a box waiting for its point's rest alone may go on, where the last poll, at `polled`, came
+    /// before it.
+    pub(super) fn deeper_wakes(&self, polled: Instant) -> Option<Instant> {
         let of = |window: &WindowId| {
             let at = self.views.get(window)?.deeper.moved? + self.rest;
-            let waits = at > now
-                && self.deeper_work(*window, Some(now)).is_none()
+            let waits = at > polled
+                && self.deeper_work(*window, Some(polled)).is_none()
                 && self.deeper_work(*window, None).is_some();
             waits.then_some(at)
         };
@@ -639,7 +638,7 @@ impl Session {
         let Some(open) = self.documents.get(&id) else {
             return;
         };
-        let document = open.document.clone();
+        let document = view.picture_document(&open.document).clone();
         let render = Arc::clone(&self.render);
         let composing = matches!(work, Work::Compose(_));
         let (cells, job, detail) = match work {
@@ -824,10 +823,11 @@ impl Session {
         let (point, line, times) = view.deeper.aim?;
         let ppi = ppi_of(view.level() * f64::from(times), view.lines);
         let (_, middle) = view.deeper_side();
-        let at = (view.document?, view.page, ppi);
+        let at = (view.document?, view.page, ppi, view.tilt);
         let sheet = view.deeper.sheet.filter(|(of, _)| *of == at);
         let open = self.documents.get(&at.0)?;
-        let given = sheet.map(|(_, sides)| PageSheet::of(&open.document, sides));
+        let given =
+            sheet.map(|(_, sides)| PageSheet::of(view.picture_document(&open.document), sides));
         // None where the engine gave no raster: the page's own sides, rounded.
         let sheet = sheet.map(|(_, sheet)| sheet).or_else(|| {
             let sides = view.size?.map(|side| side * f64::from(ppi) / 72.0);

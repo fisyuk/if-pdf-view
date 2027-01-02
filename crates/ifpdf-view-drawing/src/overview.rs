@@ -39,7 +39,7 @@ pub fn overview(image: &ViewImage, most: u32) -> ViewImage {
         width: sides.0,
         height: sides.1,
     };
-    let mut out = ViewImage::new(image.page, image.ppi, Field::page(sides), region);
+    let mut out = ViewImage::new(image.page, image.ppi, Field::page(sides), region).at(image.tilt);
     let mut lines = image.rgba.chunks_exact(width as usize * 4);
     let into = out.rgba.chunks_exact_mut(sides.0 as usize * 4);
     for (into, rows) in into.zip(runs(height, sides.1)) {
